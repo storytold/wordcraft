@@ -2055,6 +2055,43 @@ fn control_shift_over_a_held_key_leaves_the_direction_alone() {
     assert!(reads_rtl(&h), "the next hold, on its own, sets it");
 }
 
+/// #4553: the same when that key is let go in the very frame the pair goes down, whichever event comes first in the
+/// frame: the frame before still had the key down, so the hold began over it.
+#[test]
+fn control_shift_pressed_as_a_held_key_is_let_go_leaves_the_direction_alone() {
+    let ctrl = control_held();
+    let both = Modifiers { shift: true, ..ctrl };
+    for release_first in [false, true] {
+        let mut h = direction_app();
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ArrowLeft, true, Modifiers::NONE)]);
+        let mut events = vec![key_event(Key::ControlLeft, true, ctrl), key_event(Key::ShiftRight, true, both)];
+        let release = key_event(Key::ArrowLeft, false, if release_first { Modifiers::NONE } else { both });
+        events.insert(if release_first { 0 } else { events.len() }, release);
+        batch_frame(&mut h, events);
+        mods_frame(&mut h, both, vec![]);
+        mods_frame(&mut h, ctrl, vec![key_event(Key::ShiftRight, false, ctrl)]);
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
+        assert!(!reads_rtl(&h), "the arrow key let go {} the pair went down", if release_first { "just before" } else { "just after" });
+        control_shift(&mut h, Key::ShiftRight, |_, _| {});
+        assert!(reads_rtl(&h), "the next hold, on its own, sets it");
+    }
+    // The whole pair pressed and let go in the frame the key is let go.
+    let mut h = direction_app();
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ArrowLeft, true, Modifiers::NONE)]);
+    batch_frame(
+        &mut h,
+        vec![
+            key_event(Key::ControlLeft, true, ctrl),
+            key_event(Key::ShiftRight, true, both),
+            key_event(Key::ArrowLeft, false, both),
+            key_event(Key::ShiftRight, false, ctrl),
+            key_event(Key::ControlLeft, false, Modifiers::NONE),
+        ],
+    );
+    crate::test_harness::frames(&mut h, 2);
+    assert!(!reads_rtl(&h), "the pair tapped as the arrow key is let go");
+}
+
 /// #4553: the keys are followed while the window draws no page (Reading Mode) too. A Shift key let go there is let
 /// go for the page: the Ctrl key let go back on the page ends no pair. And a key pressed there makes the hold that
 /// key's, as on the page.

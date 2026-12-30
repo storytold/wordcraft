@@ -34,6 +34,9 @@ pub(crate) struct DirectionChord {
     shift_unseen: bool,
     /// The direction a pair let go in that frame asks for, until the page takes it; the next frame's reading drops it.
     pending: Option<bool>,
+    /// The last frame read ended with another key down. A hold that begins in the frame that key is let go began
+    /// over it, though this frame's end no longer shows the key.
+    other_down: bool,
 }
 
 impl DirectionChord {
@@ -179,6 +182,8 @@ pub(crate) fn read_direction_chord(app: &mut WordApp, ctx: &egui::Context) {
     // A key the last frame already knew nothing of is let go in this one unless this frame knows of it (`keep`):
     // until then it is half of no pair, whatever is pressed and let go in this frame.
     let (stale_ctrl, stale_shift) = (chord.ctrl_unseen, chord.shift_unseen);
+    // Read before the events: letting go of every key forgets the rest of what is kept here.
+    let was_down = chord.other_down;
     chord.pending = ctx.input(|i| {
         let mut wanted = None;
         let (mut ctrl, mut shift) = (i.modifiers.ctrl, i.modifiers.shift);
@@ -195,11 +200,15 @@ pub(crate) fn read_direction_chord(app: &mut WordApp, ctx: &egui::Context) {
         // A release that never arrived (the window lost the keyboard mid-hold) must not leave a key held.
         chord.keep(ctrl, shift);
         // Another key in this frame, or one still down (held from before the pair too), makes the hold that key's
-        // business, also when the pair was let go earlier in the same frame.
-        let other = keyed || key_down || i.keys_down.iter().any(|k| !is_modifier_key(*k));
+        // business, also when the pair was let go earlier in the same frame. So does a key that was down when the
+        // last frame ended and is let go in this one: the order of its release and the pair's presses inside one
+        // frame is not something to rely on (the key stage may have taken the release), so both orders count.
+        let down = key_down || i.keys_down.iter().any(|k| !is_modifier_key(*k));
+        let other = keyed || down || was_down;
         if other {
             chord.spoil();
         }
+        chord.other_down = down;
         wanted.filter(|_| !other && (ctrl || !stale_ctrl) && (shift || !stale_shift))
     });
     app.canvas.direction_chord = chord;
