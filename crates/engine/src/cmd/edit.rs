@@ -1150,7 +1150,14 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
         // Replacing a symbol gives the new text the symbol's formatting, not its own font.
         let props = s.doc.para_at(&a).map(|p| p.props_of_char(a.off).clone().without_symbol()).unwrap_or_default();
         let len = s.doc.para_at(&b).map_or(0, |p| p.len());
+        // The controls the match reaches, by their ranges as they were before the loop: up to this
+        // match nothing has moved yet.
+        let over = || controls.iter().filter(|r| r.content_start() <= b && a <= r.end);
+        // Where the match first takes text, which a control's marker is not.
+        let text = over().next().and_then(|_| super::controls::first_text(&s.doc, &a, &b));
         let mut at = s.doc.delete_range(&a, &b)?;
+        // The markers the deletion kept are what its paragraph has more than the text on both sides.
+        let kept = s.doc.para_at(&at).map_or(0, |p| (p.len() + b.off).saturating_sub(a.off + len)) / wordcraft_doc::para::OBJ.len_utf8();
         let parts: Vec<&str> = with.split(['\r', '\u{2029}']).collect();
         let parts_count = parts.len();
         for (k, part) in parts.into_iter().enumerate() {
@@ -1162,16 +1169,12 @@ fn replace_found(s: &mut Session, results: Vec<Found>) -> Result<(), CmdError> {
             }
         }
         restore_spanned_para_state(&mut s.doc, &a, parts_count, &spanned);
-        // What the match did to the controls, told from their ranges as they were before the loop:
-        // up to this match nothing has moved yet. A marker it took alone stays, behind the new text.
-        let taken = |marker: &Pos| a <= *marker && *marker < b;
-        let over = || controls.iter().filter(|r| r.content_start() <= b && a <= r.end);
-        let kept = over().filter(|r| taken(&r.start) != taken(&r.end)).count();
         // New text among a control's own words, with every marker where it was, changes nothing
         // about the control: only a placeholder has to be looked at then.
         if (a != b || !with.is_empty()) && over().any(|r| with.is_empty() || kept > 0 || r.control.showing_placeholder) {
-            // The controls that lost words of theirs or got the new text.
-            let changed: Vec<&Pos> = over().filter(|r| r.start < a && (a < r.end || (a == r.end && !with.is_empty()))).map(|r| &r.start).collect();
+            // The controls that lost text of theirs or got the new text.
+            let lost = |end: &Pos| text.as_ref().is_some_and(|text| text < end);
+            let changed: Vec<&Pos> = over().filter(|r| r.start < a && (lost(&r.end) || (a <= r.end && !with.is_empty()))).map(|r| &r.start).collect();
             at = super::controls::after_replacement(s, &a, at, kept, &changed)?;
         }
         keep_place(s, &a, &b, len, &at);

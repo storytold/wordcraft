@@ -506,13 +506,28 @@ fn show_placeholder(s: &mut Session, r: &ControlRange) -> Result<usize, CmdError
     Ok(text.len())
 }
 
+/// Where the text from `a` up to `b` begins that is more than a control's marker: a deletion can
+/// leave a marker where it is, and takes no word with it. A paragraph mark is text.
+pub fn first_text(doc: &wordcraft_doc::Document, a: &Pos, b: &Pos) -> Option<Pos> {
+    let para = doc.para_at(a)?;
+    let to = if a.path == b.path { b.off } else { para.len() };
+    let mut off = a.off;
+    for c in para.text.get(a.off..to)?.chars() {
+        if !matches!(para.object_at(off), Some(InlineObject::ControlStart { .. } | InlineObject::ControlEnd)) {
+            break;
+        }
+        off += c.len_utf8();
+    }
+    (off < to || a.path != b.path).then(|| Pos { off, ..a.clone() })
+}
+
 /// After Replace All put its text in from `a` to `at` (#12658): a control that the text reaches into
 /// holds content now, not its placeholder, so typing there adds to it. What is left of the
 /// placeholder's words is content too, in the formatting typed text would get; its revision marks
 /// and links are not formatting and stay. A control left empty shows its placeholder: also one
 /// whose marker the match took in from outside, which stays behind the new text with the other
-/// `kept` markers. `changed` has the start markers of the controls that lost words to the match or
-/// got the new text: one that the match took only a marker of keeps its placeholder. Returns `at`,
+/// `kept` markers. `changed` has the start markers of the controls that lost text to the match or
+/// got the new text: one that the match took only markers of keeps its placeholder. Returns `at`,
 /// moved along with a placeholder that went in before it.
 pub fn after_replacement(s: &mut Session, a: &Pos, mut at: Pos, kept: usize, changed: &[&Pos]) -> Result<Pos, CmdError> {
     let behind = Pos { off: at.off + kept * OBJ.len_utf8(), ..at.clone() };
@@ -1881,5 +1896,40 @@ mod editing_tests {
             type_at_its_end(&mut s);
             assert_eq!(s.doc.control_text(&s.doc.control_ranges(StoryRef::Body)[0]), "!", "{find}");
         }
+    }
+
+    /// A control in the placeholder of another one: a match of nothing but their markers takes no
+    /// word of either, so both go on showing their placeholders.
+    #[test]
+    fn a_match_of_a_nested_controls_marker_leaves_both_placeholders() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        run(&mut s, "developer.richText", json!({"tag": "outer"}));
+        run(&mut s, "developer.plainText", json!({"tag": "inner"}));
+        let showing = |s: &Session| s.doc.control_ranges(StoryRef::Body).iter().filter(|r| r.control.showing_placeholder).count();
+        assert_eq!(showing(&s), 2, "one placeholder in the other");
+        let before = text(&s);
+        assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "^g", "with": ""}))["replaced"], 4);
+        assert_eq!((text(&s), showing(&s)), (before, 2));
+    }
+
+    /// The end of a control that begins at a table is kept as any marker whose partner a match
+    /// leaves: the control behind it, emptied by the same match, shows its placeholder.
+    #[test]
+    fn a_control_emptied_along_with_the_end_of_one_around_a_table_shows_its_placeholder() {
+        use wordcraft_doc::{Block, InlineObject, Table};
+        let mut doc = wordcraft_doc::Document::from_text("x\n");
+        doc.insert_object(&Pos::body(0, 1), InlineObject::ControlEnd, &Default::default()).unwrap();
+        let mut table = Table::new(1, 1, 100.0);
+        table.controls.open = vec![Default::default()];
+        doc.body.insert(0, Arc::new(Block::Table(table)));
+        let mut s = Session::new(doc);
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "developer.plainText", json!({"tag": "name"}));
+        let placeholder = info(&mut s)["placeholder"].as_str().unwrap().to_string();
+        run(&mut s, "text.insert", json!({"text": "cat"}));
+        assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "^g^p^gcat", "with": ""}))["replaced"], 1);
+        let r = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == "name").unwrap();
+        assert_eq!((r.control.showing_placeholder, s.doc.control_text(&r)), (true, placeholder));
+        assert!(!s.doc.has_unbalanced_controls(), "the control around the table still ends");
     }
 }
