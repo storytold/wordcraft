@@ -47,7 +47,7 @@ pub struct ViewState {
     #[serde(default)]
     pub format_shape_pane: bool,
     pub multi_page: bool,
-    /// One Page or Page Width was chosen last: keep one page per row when a typed or wheel zoom replaces the fit mode.
+    /// Keep one page per row after choosing Vertical, One Page or Page Width, including after a zoom change.
     #[serde(default)]
     pub single_column: bool,
     /// Zoom to fit: "pageWidth", "onePage", "multiplePages", or empty.
@@ -161,6 +161,17 @@ fn default_read_zoom() -> f32 {
     1.0
 }
 
+impl ViewState {
+    /// Take the app-wide settings a view keeps a copy of from the saved preferences: Read Mode's
+    /// page colour and Check spelling as you type (#5740). A view made active goes through this
+    /// (a document switched to, opened or made, a window's view put back), so a change made while
+    /// another view was active holds in this one too.
+    pub(crate) fn follow_prefs(&mut self, prefs: &crate::prefs::Prefs) {
+        self.read_page_color = prefs.read_page_color;
+        self.proofing = prefs.check_spelling;
+    }
+}
+
 impl Default for ViewState {
     fn default() -> Self {
         ViewState {
@@ -172,7 +183,7 @@ impl Default for ViewState {
             marks: false,
             ruler: true,
             gridlines: false,
-            table_gridlines: true,
+            table_gridlines: false,
             nav_pane: false,
             styles_pane: false,
             styles_pane_dock: StylesPaneDock::Right,

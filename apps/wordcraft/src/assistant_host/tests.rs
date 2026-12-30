@@ -20,6 +20,8 @@ const MODEL: &str = "anthropic/claude-sonnet-5";
 #[derive(Default)]
 struct Fake {
     bodies: Mutex<Vec<Value>>,
+    /// The model the account suggests, when it isn't `MODEL`.
+    suggested: Mutex<Option<String>>,
 }
 
 fn reply(content_type: &str, body: String) -> WireResponse {
@@ -52,7 +54,8 @@ impl Wire for Fake {
                     body: Box::new(Cursor::new(json!({"message": "unknown key", "type": "INVALID_CONTO_KEY"}).to_string())),
                 });
             }
-            let config = json!({"contoId": "conto-7", "status": "active", "model": MODEL, "balance": balance});
+            let suggested = self.suggested.lock().unwrap().clone().unwrap_or_else(|| MODEL.into());
+            let config = json!({"contoId": "conto-7", "status": "active", "model": suggested, "balance": balance});
             return Ok(reply("application/json", config.to_string()));
         }
         if req.url == format!("{BASE}/edge/balance") {
@@ -314,4 +317,42 @@ fn a_secret_string_is_what_the_store_hands_back() {
     let c = s.host.layer.connection().unwrap().unwrap();
     let reference = c.auth.secret_ref().unwrap();
     assert_eq!(s.secrets.get(reference).unwrap().map(|k: SecretString| k.expose().to_string()).as_deref(), Some("ck-fant-test-key"));
+}
+
+/// A suggestion that is empty, no model name or no longer offered gives way to a model the account does offer.
+#[test]
+fn a_suggestion_the_account_does_not_offer_gives_way_to_one_it_does() {
+    for (at, suggested) in ["", "  ", "not a model name\n", "nobody/retired"].into_iter().enumerate() {
+        let s = setup(&format!("suggested-{at}"));
+        *s.fake.suggested.lock().unwrap() = Some(suggested.into());
+        let id = s.host.layer.save_key("ck-fant-test-key", None).unwrap();
+        assert!(s.host.layer.bound().is_none());
+        s.host.layer.ensure_some_binding().unwrap_or_else(|e| panic!("{suggested:?}: {e}"));
+        let first = s.host.layer.connection().unwrap().unwrap().models[0].id.clone();
+        assert_eq!(s.host.layer.bound(), Some((id.clone(), first)), "{suggested:?}");
+        // A conversation starts on a model that runs: the one the tool is bound to now.
+        s.host.layer.bind(&id, "openai/gpt-6").unwrap();
+        let (mut provider, model) = s.host.provider().unwrap();
+        assert_eq!(model, "openai/gpt-6", "{suggested:?}");
+        s.host.agree().unwrap();
+        provider.complete(&conversation(&model)).unwrap();
+    }
+}
+
+/// A key file no key can be read from leaves the user to connect one, instead of hiding that a key is missing.
+#[test]
+fn an_older_key_file_without_a_usable_key_does_not_count_as_one() {
+    let s = setup("legacy-junk");
+    let file = s.dir.join("assistant").join("fantastico.key");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let long = format!("ck-fant-{}", "x".repeat(MAX_KEY_BYTES as usize));
+    for junk in [&b""[..], b" \n ", b"ck-fant-\xff\xfe", b"something else", long.as_bytes()] {
+        std::fs::write(&file, junk).unwrap();
+        s.host.forget_has_key();
+        assert!(!s.host.has_key(), "{} bytes", junk.len());
+        assert!(s.host.connection().is_err());
+    }
+    // The file doesn't stand in the way of a checked new key, which replaces it.
+    s.host.connect("ck-fant-test-key".into()).unwrap();
+    assert!(s.host.has_key() && !file.exists());
 }

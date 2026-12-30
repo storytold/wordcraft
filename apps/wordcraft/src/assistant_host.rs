@@ -41,6 +41,8 @@ const ENDPOINT: &str = "https://fantastico.cc/api";
 const LABEL: &str = "FANTASTICO";
 /// The account service's site for WordCraft: where a key comes from and the credit is topped up.
 const SITE: &str = "https://artcraft.fantastico.cc";
+/// How every account key starts.
+const KEY_PREFIX: &str = "ck-fant-";
 /// The largest key file of an older WordCraft read back (a key is under a hundred bytes).
 const MAX_KEY_BYTES: u64 = 4096;
 /// How long `has_key`'s answer is reused: the pane asks every frame.
@@ -174,17 +176,33 @@ impl Layer {
         self.bind(&connection.id, model)
     }
 
-    /// The tool bound to something: the model it has, else the account's suggestion, else the
-    /// first model of the connection.
+    /// Whether `connection` offers `model`. One its saved list doesn't have is looked for in the
+    /// account's current list once.
+    fn offers(&self, connection: &Connection, model: &str) -> bool {
+        connection.models.iter().any(|m| m.id.as_str() == model)
+            || self.manager.test_saved(&connection.id, true).is_ok_and(|report| report.models.iter().any(|m| m.id.as_str() == model))
+    }
+
+    /// The model to run on when the user has picked none: the account's suggestion, else the model
+    /// the tool is bound to, else the connection's first chat model. A suggestion that is empty or
+    /// that the account doesn't offer (any more) is passed over.
+    fn starting_model(&self, connection: &Connection) -> Result<String, String> {
+        let suggested = self.account_client(connection).ok().and_then(|c| c.account().ok()).and_then(|a| a.model);
+        suggested
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty() && self.offers(connection, m))
+            .or_else(|| self.bound().map(|(_, m)| m.as_str().to_string()))
+            .or_else(|| connection.models.iter().map(|m| m.id.as_str()).find(|id| ModelInfo::is_chat(id)).map(str::to_string))
+            .ok_or_else(|| "The account offers no models".to_string())
+    }
+
+    /// The tool bound to something: the model it has, else the one to start on.
     fn ensure_some_binding(&self) -> Result<(), String> {
         if self.bound().is_some() {
             return Ok(());
         }
         let connection = self.connection()?.ok_or("No account key is set")?;
-        let suggested = self.account_client(&connection).ok().and_then(|c| c.account().ok()).and_then(|a| a.model);
-        let first = connection.models.first().map(|m| m.id.as_str().to_string());
-        let model = suggested.or(first).ok_or("The account offers no models")?;
-        self.bind(&connection.id, &model)
+        self.bind(&connection.id, &self.starting_model(&connection)?)
     }
 
     fn load_ledger(&self) -> ConsentLedger {
@@ -290,7 +308,7 @@ impl LayerHost {
     /// kept. Returns the trimmed key and its account.
     fn verify(&self, key: &str) -> Result<(String, Account), String> {
         let key = key.trim().to_string();
-        if !key.starts_with("ck-fant-") {
+        if !key.starts_with(KEY_PREFIX) {
             return Err("This is not an account key: an account key starts with ck-fant-".into());
         }
         let config = FantasticoConfig::new(SecretString::new(key.clone())).with_base_url(ENDPOINT);
@@ -313,13 +331,15 @@ impl LayerHost {
         b.total_remaining_usd.filter(|t| t.is_finite()).unwrap_or(b.remaining_usd)
     }
 
+    /// The key in an older WordCraft's file; `None` for a file that holds none (empty, not text,
+    /// far too long for a key, or not an account key).
     fn read_legacy(&self) -> Option<String> {
         let size = std::fs::metadata(&self.legacy).ok()?.len();
         if size > MAX_KEY_BYTES {
             return None;
         }
         let key = std::fs::read_to_string(&self.legacy).ok()?.trim().to_string();
-        (!key.is_empty()).then_some(key)
+        key.starts_with(KEY_PREFIX).then_some(key)
     }
 
     /// Move an older WordCraft's key file into the keychain, when there is one and no connection
@@ -361,7 +381,7 @@ impl LayerHost {
 
 impl AssistantHost for LayerHost {
     fn service(&self) -> Service {
-        Service { name: "FANTASTICO".into(), url: SITE.into(), key_prefix: "ck-fant-".into() }
+        Service { name: "FANTASTICO".into(), url: SITE.into(), key_prefix: KEY_PREFIX.into() }
     }
 
     fn has_key(&self) -> bool {
@@ -371,7 +391,8 @@ impl AssistantHost for LayerHost {
         {
             return answer;
         }
-        let answer = self.legacy.is_file() || self.layer.connection().ok().flatten().is_some();
+        // An older key file counts only when a key can be read from it: any other leaves the user to connect one.
+        let answer = self.read_legacy().is_some() || self.layer.connection().ok().flatten().is_some();
         *cached = Some((Instant::now(), answer));
         answer
     }
@@ -431,14 +452,13 @@ impl AssistantHost for LayerHost {
         Some(Self::account_of(info))
     }
 
-    /// The conversation's endpoint, and the account's suggested model (the model the tool is
-    /// bound to when the account can't be read).
+    /// The conversation's endpoint, and the model it starts on ([`Layer::starting_model`]).
     fn provider(&self) -> Result<(Box<dyn Provider + Send>, String), String> {
         let connection = self.connection()?;
-        self.layer.ensure_some_binding()?;
-        let suggested = self.layer.account_client(&connection).ok().and_then(|c| c.account().ok()).and_then(|a| a.model);
-        // `ensure_some_binding` just made sure the tool is bound to a model.
-        let model = suggested.or_else(|| self.layer.bound().map(|(_, m)| m.as_str().to_string())).ok_or("The account offers no models")?;
+        let model = self.layer.starting_model(&connection)?;
+        if self.layer.bound().is_none() {
+            self.layer.bind(&connection.id, &model)?;
+        }
         Ok((Box::new(LayerProvider { layer: self.layer.clone() }), model))
     }
 
