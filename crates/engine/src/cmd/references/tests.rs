@@ -164,6 +164,46 @@ fn body_para_layout<'a>(layout: &'a wordcraft_layout::DocLayout, path: &Path) ->
 }
 
 #[test]
+fn picture_captions_follow_the_anchor_unless_the_caption_style_sets_direction() {
+    for (rtl, prescribed) in [(true, None), (false, None), (true, Some(false))] {
+        let mut s = session_with_inline_picture_at_paragraph_start("Tail");
+        crate::cmd::para::ensure_builtin_style(&mut s, "Caption");
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        styles.get_mut("Normal").unwrap().para.bidi = Some(!rtl);
+        styles.get_mut("Caption").unwrap().para.bidi = prescribed;
+        s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.bidi = Some(rtl);
+        s.run("references.caption", &json!({"position":"below","text":"2026"})).unwrap();
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [&s.doc, &reopened] {
+            let caption = doc.body[1].as_para().unwrap();
+            assert_eq!(doc.styles.resolve_para(&caption.props).bidi, prescribed.unwrap_or(rtl));
+            if prescribed.is_some() {
+                assert_eq!(caption.props.bidi, None, "the caption should keep following its style");
+            }
+            assert_eq!(doc.body[2].as_para().unwrap().props.bidi, Some(rtl), "the tail keeps the picture paragraph direction");
+        }
+    }
+}
+
+#[test]
+fn captions_outside_a_table_follow_the_table_while_those_inside_follow_the_picture() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.table", &json!({"rows":1,"cols":2})).unwrap();
+    s.run("table.rtl", &json!({"value":true})).unwrap();
+    let cell = s.sel.focus.clone();
+    s.doc.para_mut(cell.story, &cell.path).unwrap().props.bidi = Some(false);
+    s.run("insert.shape", &json!({"kind":"ellipse"})).unwrap();
+    s.run("references.caption", &json!({"label":"Figure"})).unwrap();
+    let inner = s.doc.para_at(&s.sel.focus).unwrap();
+    assert!(!s.doc.styles.resolve_para(&inner.props).bidi);
+    s.run("references.caption", &json!({"label":"Table","position":"above"})).unwrap();
+    let outer = s.doc.para_at(&s.sel.focus).unwrap();
+    assert!(s.doc.styles.resolve_para(&outer.props).bidi);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.sel.focus.path.depth(), 1);
+}
+
+#[test]
 fn inline_picture_caption_below_splits_before_following_text_and_round_trips() {
     let mut s = session_with_inline_picture_at_paragraph_start("Text after the picture.");
     let before = s.doc.clone();
