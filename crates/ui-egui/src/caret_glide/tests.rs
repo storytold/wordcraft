@@ -47,7 +47,7 @@ impl Rig {
         look
     }
 
-    /// A key (arrow, typing) moves the caret: the command restarts the blink.
+    /// A navigation key (arrow, Home) moves the caret: the command restarts the blink.
     fn key_to(&mut self, to: Bar) {
         self.f.target = to;
         self.f.cause += 1;
@@ -103,7 +103,7 @@ fn the_glide_follows_words_measured_curve() {
 }
 
 /// Word: a second key before the caret arrives makes it snap to where it was heading and set
-/// off from there (held arrow keys, quick typing).
+/// off from there (held arrow keys).
 #[test]
 fn a_new_key_move_sets_off_from_where_the_caret_was_heading() {
     let mut r = Rig::new(bar(0.0, 0.0));
@@ -435,4 +435,59 @@ fn the_canvas_caret_glides_after_a_key() {
     h.state_mut().run("ui.caretAnimation", json!({"value": true})).unwrap();
     crate::test_harness::frames(&mut h, 1);
     assert!(drawn(&h).is_some());
+}
+
+/// Typing puts the caret in its new place in the frame that paints the character, at rest and
+/// past where it stood: it never glides trailing the text just typed (a navigation key still
+/// glides, as `the_canvas_caret_glides_after_a_key` shows).
+#[test]
+fn typing_puts_the_caret_in_its_new_place_at_once() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text here"})).unwrap();
+    // Animation effects off while the harness starts, as in the test above, so the caret is at
+    // rest before typing: the glide (or its absence) is the typing's alone.
+    a.run("ui.animations", json!({"value": "off"})).unwrap();
+    let drawn = |h: &egui_kittest::Harness<'static, WordApp>| h.state().canvas.glide.drawn();
+    let gliding = |h: &egui_kittest::Harness<'static, WordApp>| h.state().canvas.glide.is_gliding();
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).with_step_dt(DT as f32).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    // kittest zeroes egui's animation time, and the framework runs no animation while it is zero (the motion mode in
+    // `Env` drops to Off): give it the time a real window has, so the setting under test is the only thing off.
+    h.ctx.all_styles_mut(|style| style.animation_time = egui::Style::default().animation_time);
+    for _ in 0..3 {
+        crate::test_harness::frames(&mut h, 1);
+    }
+    h.state_mut().run("ui.animations", json!({"value": "on"})).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    for _ in 0..8 {
+        crate::test_harness::frames(&mut h, 1);
+        if h.state().canvas.focused(&ctx) {
+            break;
+        }
+    }
+    assert!(h.state().canvas.focused(&ctx), "the canvas takes the focus it asked for");
+    for _ in 0..30 {
+        crate::test_harness::frames(&mut h, 1);
+    }
+    let near = |a: Bar, b: Bar| distance(a, b) < 0.01;
+    let end = drawn(&h).expect("the focused canvas draws a caret");
+    assert!(!gliding(&h), "at rest before typing");
+    h.event(egui::Event::Text("x".into()));
+    crate::test_harness::frames(&mut h, 1);
+    assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).ends_with('x'), "the character was typed");
+    assert!(!gliding(&h), "typing does not set the caret gliding");
+    let typed = drawn(&h).expect("the caret is drawn in the typing frame");
+    assert!(typed[0].x > end[0].x, "already past where it stood: {typed:?} from {end:?}");
+    for _ in 0..20 {
+        crate::test_harness::frames(&mut h, 1);
+    }
+    let settled = drawn(&h).expect("the caret is still drawn");
+    assert!(!gliding(&h) && near(typed, settled), "where it was drawn in the typing frame is where it settles: {typed:?} vs {settled:?}");
 }

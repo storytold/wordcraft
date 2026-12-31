@@ -117,9 +117,9 @@ pub struct Prefs {
     pub numerals: wordcraft_layout::NumeralMode,
     /// File › Options › Proofing › Check spelling as you type, kept between runs (#1792).
     pub check_spelling: bool,
-    /// File › Options › Advanced › Animation: the caret glides to its new place and its blink
-    /// fades, as Word's does on Windows (on, the default), or it jumps and blinks on and off
-    /// (off).
+    /// File › Options › Advanced › Animation: the caret glides to its new place for navigation
+    /// keys (in place at once when typing) and its blink fades, as Word's does on Windows (on,
+    /// the default), or it jumps and blinks on and off (off).
     pub caret_animation: bool,
     /// Custom keyboard shortcuts (Customize Keyboard, #368); the session owns them while running.
     pub keyboard: Shortcuts,

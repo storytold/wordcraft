@@ -2,6 +2,7 @@
 //! pass's press and keys have moved the caret before it is looked at. The marks are an app
 //! canvas control, so they paint through the pipeline's `Draw` with theme stroke widths.
 
+use craft::behavior::editor::EditorInput;
 use craft::behavior::kurbo::Point;
 use craft::behavior::motion::MotionMode;
 use craft::behavior::{Input, Metrics};
@@ -160,7 +161,10 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     let on = ((since_ms / 530.0) as u64).is_multiple_of(2);
     let dim_body = dims_body(app, &doc);
     let frame_nr = ctx.cumulative_frame_nr();
-    let keys = !pass.editor_input.is_empty();
+    // Only a navigation key (an arrow, Home, …) glides the caret. Typed text and every other edit
+    // put it in its new place in the frame that paints the text, so it never trails behind the
+    // character just typed.
+    let keys = pass.editor_input.iter().any(|e| matches!(e, EditorInput::Move(..)));
     // PLAN: assumed `ToolPass::press.phase` readable here (`PressPhase::Idle` when no button is involved).
     let pointer = !matches!(pass.press.phase, craft::behavior::press::PressPhase::Idle);
     // The view this pass shows: the page view reports its view on every pass, changed or not, so the glide compares
