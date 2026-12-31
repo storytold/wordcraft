@@ -480,6 +480,39 @@ fn recovery_restore_opens_beside_unsaved_work_without_autosave_permission() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn recovery_opens_and_restores_without_an_open_document() {
+    let (mut app, root) = recovery_app();
+    app.start_screen();
+    let mut h = recovery_harness(app);
+    assert!(!h.state().has_document());
+    settle_recovery(&mut h);
+    assert!(!h.state().has_document());
+    assert!(h.state().ui.backstage);
+    assert_eq!(h.state().ui.backstage_page, "recover", "startup recovery stays on the Recover page without a document");
+
+    h.get_by_label("Home").click();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.backstage_page, "home");
+
+    h.get_by_label("Recover").click();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.backstage_page, "recover", "File > Recover works without a document");
+
+    h.get_by_label("Refresh").click();
+    settle_recovery(&mut h);
+    assert_eq!(h.state().session.recovery_documents().len(), 1);
+
+    h.get_by_label("Restore").click();
+    settle_recovery(&mut h);
+    assert!(h.state().has_document());
+    assert!(!h.state().ui.backstage);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Recovered synthetic work");
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn personal_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("wc-ui-personal-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);

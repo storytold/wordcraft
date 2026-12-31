@@ -1641,6 +1641,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "file.newFromTemplate"
             | "file.listTemplates"
             | "file.open"
+            | "file.recover"
             | "file.close"
             | "file.options"
             | "file.setAuthor"
@@ -1688,6 +1689,8 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.statusCount"
             | "ui.scrollSpeed"
             | "ui.touchpadScrollSpeed"
+            | "ui.recoveryDiscard"
+            | "ui.recoveryReclaim"
             | "ui.checkForUpdates"
     ) || id.starts_with("help.")
 }
