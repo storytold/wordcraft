@@ -186,9 +186,9 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         _ if cells && (id.starts_with("table.") || matches!(id, "text.tab" | "text.backTab")) => run(s, v),
         // Copy and Cut of whole cells take a table of them (#1744).
         "edit.copy" | "edit.cut" if cells => run(s, v),
-        // Paste can lay a copied table over the selected cells. Let it inspect the selection
-        // before the ordinary column replacement deletes it.
-        "edit.paste" if cells => run(s, v),
+        // Paste can lay a copied table over the selected cells. Paste Formatting needs the
+        // same rectangle to paint just the selected cells, keeping their text.
+        "edit.paste" | "edit.pasteFormat" if cells => run(s, v),
         "edit.copy" => copy(s, &segs),
         "edit.cut" => {
             // What the deletion takes goes to the clipboard too.
