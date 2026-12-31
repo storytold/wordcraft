@@ -1699,6 +1699,66 @@ mod spelling_navigation_tests {
         s.run("edit.undo", &json!({})).unwrap();
         assert_eq!(s.doc.final_text(StoryRef::Body), "First brwn and brwn end.");
     }
+
+    /// A collapsed caret on a misspelled word inside an overlapping grammar issue still allows
+    /// Change All, while an explicit selection matching the grammar issue stays refused.
+    #[test]
+    fn change_all_resolves_spelling_under_collapsed_caret_overlapping_grammar() {
+        let mut s = Session::new(Document::from_text("A sentense sentense."));
+        // Selecting the repeated-word grammar issue explicitly keeps Change All disabled.
+        s.sel = Selection { anchor: Pos::body(0, 2), focus: Pos::body(0, 19) };
+        assert!(matches!(s.run("review.changeAll", &json!({"text": "sentence"})), Err(crate::CmdError::Disabled(_))));
+
+        // A collapsed caret on the second misspelled word resolves the spelling issue underneath.
+        s.sel = Selection::caret(Pos::body(0, 11));
+        let done = s.run("review.changeAll", &json!({"text": "sentence"})).unwrap();
+        assert_eq!(done["word"], "sentense");
+        assert_eq!(done["changed"], 2);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "A sentence sentence.");
+    }
+
+    /// With Track Changes enabled, running Change All from the second occurrence accounts for the
+    /// retained tracked deletion in the earlier occurrence so the caret lands after the replacement.
+    #[test]
+    fn change_all_with_track_changes_on_second_occurrence_keeps_caret_after_replacement() {
+        let mut s = Session::new(Document::from_text("The brwn fox and brwn dog."));
+        s.doc.settings.track_changes = true;
+        s.sel = Selection::caret(Pos::body(0, 18));
+        let done = s.run("review.changeAll", &json!({"text": "brown"})).unwrap();
+        assert_eq!(done["changed"], 2);
+        assert_eq!(s.doc.final_text(StoryRef::Body), "The brown fox and brown dog.");
+        // Stored text retains both tracked deletions after each insertion (`"brownbrwn"`): the
+        // caret must land right after the second `"brown"` (offset 27), not inside it (offset 23).
+        let stored = &s.doc.para_at(&Pos::body(0, 0)).unwrap().text;
+        assert_eq!(stored, "The brownbrwn fox and brownbrwn dog.");
+        assert_eq!(s.sel.focus.off, 27);
+        assert_eq!(&stored[..s.sel.focus.off], "The brownbrwn fox and brown");
+        assert_eq!(s.run("review.spelling", &json!({"wrap": false})).unwrap()["done"], true);
+    }
+
+    /// Repeated misspellings inside a showing content-control placeholder are consumed together
+    /// when the first edit replaces the whole placeholder: stale earlier targets are skipped and
+    /// `changed` counts only applied edits.
+    #[test]
+    fn change_all_skips_stale_targets_in_showing_placeholder() {
+        let mut s = Session::new(Document::new());
+        s.run("developer.plainText", &json!({})).unwrap();
+        s.run("developer.properties", &json!({"placeholder": "brwn fox brwn"})).unwrap();
+        let ctrl_start = s.doc.para_at(&Pos::body(0, 0)).unwrap().text.find("brwn").unwrap();
+        s.sel = Selection::caret(Pos::body(0, ctrl_start + 1));
+
+        let done = s.run("review.changeAll", &json!({"text": "brown"})).unwrap();
+        assert_eq!(done["changed"], 1);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "brown");
+
+        // Even when the replacement equals the misspelled word itself, the consumed placeholder
+        // must not be edited twice.
+        s.run("edit.undo", &json!({})).unwrap();
+        s.sel = Selection::caret(Pos::body(0, ctrl_start + 1));
+        let same = s.run("review.changeAll", &json!({"text": "brwn"})).unwrap();
+        assert_eq!(same["changed"], 1);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "brwn");
+    }
 }
 
 /// #6086 review: A pre-existing table whose cell paragraphs and runs are all redlined (including an

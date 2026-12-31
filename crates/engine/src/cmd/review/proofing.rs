@@ -121,10 +121,16 @@ pub(super) fn all_issues(s: &mut Session, _: &Value) -> CmdResult {
 /// "every occurrence" only means something for spelling — which is also where Word offers
 /// Change All (`docs/spelling-review.md`).
 fn spelling_at_caret(s: &Session) -> Option<(Pos, Pos, String)> {
-    let (a, b, i) = issue_at(s, &s.sel.focus)?;
-    if i.kind != wordcraft_proof::IssueKind::Spelling {
-        return None;
-    }
+    let (a, b, _) = match issue_at(s, &s.sel.focus)? {
+        issue if issue.2.kind == wordcraft_proof::IssueKind::Spelling => issue,
+        // For a collapsed caret inside an overlapping grammar issue (such as a repeated
+        // misspelled word), resolve the spelling issue beneath the caret. Preserve exact
+        // selection priority so a selected grammar issue stays unavailable.
+        _ if s.sel.is_collapsed() => para_issues(s, s.sel.focus.story, &s.sel.focus.path)
+            .into_iter()
+            .find(|(a, b, i)| i.kind == wordcraft_proof::IssueKind::Spelling && a.off <= s.sel.focus.off && s.sel.focus.off <= b.off)?,
+        _ => return None,
+    };
     let word = s.doc.para_at(&a)?.text.get(a.off..b.off)?.to_string();
     (!word.trim().is_empty()).then_some((a, b, word))
 }
@@ -161,23 +167,50 @@ pub(super) fn change_all(s: &mut Session, v: &Value) -> CmdResult {
             }
         }
     }
-    let changed = targets.len();
+    let in_range =
+        |pos: &Pos, start: &Pos, end: &Pos| (&pos.path.0, pos.off) >= (&start.path.0, start.off) && (&pos.path.0, pos.off) <= (&end.path.0, end.off);
+    let mut changed = 0usize;
     let mut after_current: Option<Pos> = None;
+    let mut consumed_placeholder: Option<(Pos, Pos)> = None;
     for (a, b) in targets.into_iter().rev() {
-        let is_current = a == cur_a && b == cur_b;
+        if let Some((ref ph_start, ref ph_end)) = consumed_placeholder
+            && in_range(&a, ph_start, ph_end)
+            && in_range(&b, ph_start, ph_end)
+        {
+            continue;
+        }
+        if s.doc.para_at(&a).and_then(|p| p.text.get(a.off..b.off)) != Some(word.as_str()) {
+            continue;
+        }
+        // Editing inside a showing content-control placeholder replaces the whole placeholder in
+        // `prepare_edit`; remember its range so earlier collected targets inside it are skipped.
+        let placeholder =
+            s.doc.control_at(&a).filter(|r| r.control.showing_placeholder && r.contains(&b)).map(|r| (r.content_start(), r.end.clone()));
+        let is_current = (a == cur_a && b == cur_b)
+            || placeholder.as_ref().is_some_and(|(ph_start, ph_end)| in_range(&cur_a, ph_start, ph_end) && in_range(&cur_b, ph_start, ph_end));
+        let len_before = s.doc.para_at(&a).map_or(0, |p| p.text.len());
+        let replaced_end_off = placeholder.as_ref().filter(|(_, ph_end)| ph_end.path == a.path).map_or(b.off, |(_, ph_end)| ph_end.off);
         s.sel = Selection { anchor: a.clone(), focus: b.clone() };
         crate::cmd::type_text(s, &text)?;
+        changed += 1;
+        if let Some(ph) = placeholder {
+            consumed_placeholder = Some(ph);
+        }
         let inserted_end = s.sel.focus.clone();
         if is_current {
             after_current = Some(inserted_end);
         } else if let Some(after) = &mut after_current {
             if a.path == after.path {
+                // Measure stored text growth so retained tracked deletions shift `after` accurately.
+                let len_after = s.doc.para_at(&inserted_end).map_or(0, |p| p.text.len());
                 if inserted_end.path == a.path {
-                    let delta = inserted_end.off as isize - b.off as isize;
+                    let delta = len_after as isize - len_before as isize;
                     after.off = (after.off as isize + delta).max(0) as usize;
                 } else if inserted_end.path.0.len() == a.path.0.len() {
+                    let tail_after = len_before.saturating_sub(replaced_end_off);
+                    let replacement_end = len_after.saturating_sub(tail_after);
                     after.path = inserted_end.path;
-                    after.off = inserted_end.off.saturating_add(after.off.saturating_sub(b.off));
+                    after.off = replacement_end.saturating_add(after.off.saturating_sub(replaced_end_off));
                 }
             } else if inserted_end.path != a.path {
                 let common = a.path.0.iter().zip(&inserted_end.path.0).take_while(|(x, y)| x == y).count();
