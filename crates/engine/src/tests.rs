@@ -11768,6 +11768,30 @@ fn column_selection_from_points() {
 }
 
 #[test]
+fn style_inspector_reads_both_breaks_around_a_short_section() {
+    let mut s = s();
+    run(&mut s, "layout.break", json!({"kind":"continuous"}));
+    run(&mut s, "text.insert", json!({"text":"Middle"}));
+    run(&mut s, "layout.break", json!({"kind":"oddPage"}));
+    run(&mut s, "text.insert", json!({"text":"Last"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    let inspect = |s: &mut Session| run(s, "styles.inspect", json!({}))["paragraph"].clone();
+    assert!(inspect(&mut s)["sectionBreakBefore"].is_null());
+    run(&mut s, "select.text", json!({"text":"Middle"}));
+    let middle = inspect(&mut s);
+    assert_eq!(middle["sectionBreakBefore"], "continuous");
+    assert_eq!(middle["sectionBreakAfter"], "oddPage");
+    run(&mut s, "select.text", json!({"text":"Last"}));
+    let last = inspect(&mut s);
+    assert_eq!(last["sectionBreakBefore"], middle["sectionBreakAfter"]);
+    assert!(last["sectionBreakAfter"].is_null());
+    run(&mut s, "caret.docStart", json!({}));
+    let first = inspect(&mut s);
+    assert!(first["sectionBreakBefore"].is_null());
+    assert_eq!(first["sectionBreakAfter"], middle["sectionBreakBefore"]);
+}
+
+#[test]
 fn style_inspector_reports_and_clears_levels() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Chapter one"}));

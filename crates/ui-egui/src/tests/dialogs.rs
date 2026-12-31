@@ -182,6 +182,23 @@ fn password_protected_documents_ask_for_the_password() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn style_inspector_tracks_the_section_boundary_across_a_caret_move() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = typed();
+    a.ui.language = "en".into();
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("layout.break", json!({"kind":"evenPage"})).unwrap();
+    a.run("styles.inspector", json!({"value":true})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(4);
+    h.get_by_label("Section break before — Even Page");
+    h.state_mut().run("caret.docStart", json!({})).unwrap();
+    h.run_steps(3);
+    h.get_by_label("Section break after — Even Page");
+    assert!(h.query_by_label("Section break before — Even Page").is_none());
+}
+
 /// #778: Edit Recipient List shows every record with the list's filter and sort, and its
 /// Filter and Sort section maps to `mailings.filterRecipients`.
 #[test]

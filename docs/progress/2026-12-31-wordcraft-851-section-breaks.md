@@ -1,0 +1,1 @@
+- 2026-12-31 · Style Inspector and `styles.inspect` show the types of section breaks immediately before and after the current body paragraph (#851).

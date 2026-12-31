@@ -38,6 +38,19 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
             if level_row(ui, "Direct formatting", &txt, empty, "Clear Paragraph Formatting", empty) {
                 clear = Some("paragraphFormatting");
             }
+            for (key, label) in
+                [("sectionBreakBefore", tl!("Section break before — {kind}")), ("sectionBreakAfter", tl!("Section break after — {kind}"))]
+            {
+                let kind = match para[key].as_str() {
+                    Some("nextPage") => tl!("Next Page"),
+                    Some("continuous") => tl!("Continuous"),
+                    Some("evenPage") => tl!("Even Page"),
+                    Some("oddPage") => tl!("Odd Page"),
+                    Some("nextColumn") => tl!("Next Column"),
+                    _ => continue,
+                };
+                Text::new(crate::i18n::fmt(label, &[("kind", kind)]).to_string()).show(ui);
+            }
         });
         GroupBox::new(tl!("Characters").to_owned(), None).show(ui, |ui, _| {
             let (txt, empty) = match &cstyle_shown {
