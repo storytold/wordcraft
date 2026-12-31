@@ -461,3 +461,107 @@ fn turned_line_does_not_cross_pages_in_a_header_text_box() {
         assert!(l.turned_line(&at(0, 1), None, false, page).is_none(), "previous from the first column on page {page}");
     }
 }
+
+/// #12798: body lines, cells, fills, and rules that overlap a floating text box's unturned box
+/// on a vertical page still turn with the page instead of staying unrotated.
+#[test]
+fn vertical_page_turns_body_items_overlapping_floating_text_box() {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+    use wordcraft_doc::props::{Border, BorderStyle, Borders, Rgb};
+    use wordcraft_doc::{PartKind, Table, para_block};
+    let mut d = Document::new();
+    d.last_section.text_direction = TextDirection::Down;
+    let box_id = d.add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text("Box", Default::default()))]);
+    let mut p = Paragraph::with_text("Body", Default::default());
+    let tb = InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 300.0,
+        h: 300.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Margin, v_rel: Anchor::Margin, x: 0.0, y: 0.0, ..Default::default() },
+        story: Some(box_id),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
+    p.insert_object(0, tb, &Default::default()).unwrap();
+    let mut tbl = Table::new(1, 1, 100.0);
+    tbl.rows[0].props.height = Some(40.0);
+    tbl.rows[0].cells[0].props.shading = Some(Rgb(0xEE, 0xEE, 0xEE));
+    let b = Some(Border { style: BorderStyle::Single, width: 1.0, color: Some(Rgb(0, 0, 0)), space: 0.0 });
+    tbl.rows[0].cells[0].props.borders = Some(Borders { top: b, left: b, bottom: b, right: b, ..Default::default() });
+    tbl.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Cell", Default::default()))];
+    d.body = vec![para_block(p), Arc::new(Block::Table(tbl))];
+    let l = lay(&d);
+    let items = &l.pages[0].items;
+    assert!(
+        items.iter().all(|it| !matches!(it, Placed::Lines { story: StoryRef::Body, turn: TextDirection::Horizontal, .. })),
+        "every body line turned: {items:?}"
+    );
+    let fill = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Fill { rect, color } if *color == Rgb(0xEE, 0xEE, 0xEE) => Some(*rect),
+            _ => None,
+        })
+        .unwrap();
+    assert!((fill.w - 42.0).abs() < 1.0 && (fill.h - 100.0).abs() < 1.0, "cell fill turned ~42x100, got {fill:?}");
+    let rules_turn_h = items.iter().any(|it| matches!(it, Placed::Rule { x0, x1, y0, y1, .. } if (x1 - x0).abs() < 0.5 && (y1 - y0).abs() > 90.0));
+    assert!(rules_turn_h, "100pt horizontal cell border should turn into 100pt vertical rule");
+    assert!(items.iter().any(|it| matches!(it, Placed::Lines { story: StoryRef::Part(id), turn: TextDirection::Horizontal, .. } if *id == box_id)));
+}
+
+/// #12798: a Drawing Canvas (`Placed::Clip`) and its child shapes/images stay upright on a vertical page.
+#[test]
+fn vertical_page_keeps_placed_clip_canvas_and_children_upright() {
+    use wordcraft_doc::fill::Fill;
+    use wordcraft_doc::para::{Anchor, CanvasStyle, Float, GroupChild, ShapeKind, Wrap};
+    use wordcraft_doc::para_block;
+    use wordcraft_doc::props::Rgb;
+    let mut d = Document::new();
+    d.last_section.text_direction = TextDirection::Down;
+    let member = InlineObject::Shape {
+        kind: ShapeKind::Rectangle,
+        w: 60.0,
+        h: 20.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    let canvas = InlineObject::Group {
+        w: 120.0,
+        h: 40.0,
+        float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Margin, v_rel: Anchor::Margin, x: 10.0, y: 10.0, ..Default::default() },
+        ch_w: 120.0,
+        ch_h: 40.0,
+        children: vec![GroupChild { x: 10.0, y: 10.0, obj: member }],
+        canvas: Some(CanvasStyle { fill: Some(Fill::solid(Rgb(0xF0, 0xF4, 0xFF))), stroke: None, stroke_width: 0.0 }),
+    };
+    let mut p = Paragraph::with_text("A", Default::default());
+    p.insert_object(0, canvas, &Default::default()).unwrap();
+    d.body = vec![para_block(p)];
+    let l = lay(&d);
+    let (clip_rect, child_rect) = l.pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Clip { rect, items, .. } => {
+                let child = items.iter().find_map(|c| match c {
+                    Placed::Shape { rect, .. } => Some(*rect),
+                    _ => None,
+                })?;
+                Some((*rect, child))
+            }
+            _ => None,
+        })
+        .expect("Placed::Clip canvas placed");
+    assert!((clip_rect.w - 120.0).abs() < 0.01 && (clip_rect.h - 40.0).abs() < 0.01, "canvas clip stays 120x40: {clip_rect:?}");
+    assert!((child_rect.w - 60.0).abs() < 0.01 && (child_rect.h - 20.0).abs() < 0.01, "canvas child stays 60x20: {child_rect:?}");
+}
