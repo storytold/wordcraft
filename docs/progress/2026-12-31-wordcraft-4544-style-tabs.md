@@ -1,0 +1,1 @@
+- 2026-12-31 · Modify Style can set, move and clear paragraph tab stops with alignments and leaders. Untouched inherited stops still follow the base style (#4544).

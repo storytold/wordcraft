@@ -3243,6 +3243,68 @@ fn manage_styles_opens_on_caret_style() {
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
 
+/// #4544: the child edits the style draft. Clear an inherited stop and add a new
+/// leader without pinning the other inherited stop or changing the caret paragraph.
+#[test]
+fn modify_style_tab_stops_wait_for_parent_ok_and_preserve_inheritance() {
+    use wordcraft_doc::props::{TabAlign, TabLeader};
+    let mut app = app_with("Body text.");
+    app.run("styles.modify", json!({"style":"Normal","para":{"tabs":[{"pos":36},{"pos":72}]}})).unwrap();
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    let own = |app: &WordApp| app.session.doc.styles.get("FootnoteText").unwrap().para.tabs.clone();
+    let before = own(h.state());
+    let undo = h.state().session.undo_labels().len();
+    for apply in [false, true] {
+        let parent = open_named(&mut h, "modifyStyle", json!({"style":"FootnoteText"}));
+        set_field(&mut h, "modifyStyle", "tab", json!(1));
+        press(&mut h, "Tabs…");
+        let child = id_of(h.state(), "tabs");
+        let mut stops = fields_of(h.state(), "tabs")["stops"].clone();
+        assert_eq!(stops[0]["position"], 36.0);
+        stops[0] = json!({"position":108.0,"align":"decimal","leader":"dot"});
+        set_field(&mut h, "tabs", "stops", stops);
+        confirm(&mut h, child);
+        assert_eq!(own(h.state()), before);
+        assert_eq!(h.state().session.undo_labels().len(), undo);
+        if apply {
+            confirm(&mut h, parent);
+        } else {
+            cancel(&mut h, parent);
+            assert_eq!(own(h.state()), before);
+        }
+    }
+    let changes = own(h.state()).unwrap();
+    assert!(changes.iter().any(|t| t.pos == 36.0 && t.align == TabAlign::Clear));
+    assert!(!changes.iter().any(|t| t.pos == 72.0), "the unchanged stop still follows Normal");
+    assert!(changes.iter().any(|t| t.pos == 108.0 && t.align == TabAlign::Decimal && t.leader == TabLeader::Dot));
+    let s = &h.state().session;
+    assert!(s.doc.para_at(&s.sel.focus).unwrap().props.tabs.is_none());
+    let bytes = wordcraft_engine::io::save_bytes("styles.docx", &s.doc).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes("styles.docx", &bytes).unwrap();
+    assert_eq!(reopened.styles.get("FootnoteText").unwrap().para.tabs.as_ref(), Some(&changes));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(own(h.state()), before);
+}
+
+/// A style has individual stops, but the default interval is a document setting.
+#[test]
+fn modify_style_tab_stops_refuse_a_document_wide_interval_change() {
+    let mut h = app_harness(app_with("Body text."));
+    crate::test_harness::frames(&mut h, 2);
+    let default = h.state().session.doc.settings.default_tab;
+    let parent = open_named(&mut h, "modifyStyle", json!({"style":"Normal"}));
+    set_field(&mut h, "modifyStyle", "tab", json!(1));
+    press(&mut h, "Tabs…");
+    let child = id_of(h.state(), "tabs");
+    set_field(&mut h, "tabs", "default_interval", json!(default * 2.0));
+    confirm(&mut h, child);
+    assert!(matches!(h.state().dialog_host.held_state(child), Some(HeldOk::Refused(_))));
+    cancel(&mut h, child);
+    confirm(&mut h, parent);
+    assert_eq!(h.state().session.doc.settings.default_tab, default);
+}
+
 /// #5833: Modify Style rejects a tab it does not draw and keeps the previous selection.
 #[test]
 fn modify_style_rejects_unsupported_tab() {
