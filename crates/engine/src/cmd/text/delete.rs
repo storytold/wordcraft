@@ -181,11 +181,7 @@ fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
                 delete_selection(s)?;
                 return sel_result(s);
             }
-            // Joining moves a content control whose start is at the paragraph edge. Check its
-            // contents explicitly: the paragraph-mark range itself ends before those contents.
-            for control in s.doc.control_ranges(f.story).into_iter().filter(|r| r.start.path == f.path && r.start.off == f.off) {
-                crate::cmd::controls::check_edit(s, &control.content_start(), &control.end)?;
-            }
+            check_join_controls(s, &f)?;
             crate::cmd::controls::check_delete(s, &a, &f)?;
             let at = s.doc.delete_range(&a, &f)?;
             s.sel = Selection::caret(at);
@@ -205,6 +201,15 @@ fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
         None => {}
     }
     sel_result(s)
+}
+
+/// Joining moves a content control whose start is at the paragraph edge. Check its
+/// contents explicitly: the paragraph-mark range itself ends before those contents.
+fn check_join_controls(s: &mut Session, edge: &Pos) -> Result<(), crate::cmd::CmdError> {
+    for control in s.doc.control_ranges(edge.story).into_iter().filter(|r| r.start.path == edge.path && r.start.off == edge.off) {
+        crate::cmd::controls::check_edit(s, &control.content_start(), &control.end)?;
+    }
+    Ok(())
 }
 
 pub(super) fn delete(s: &mut Session, v: &Value) -> CmdResult {
@@ -259,6 +264,7 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
     let next = f.path.with_last(f.path.last() + 1);
     if let Some(Block::Para(_)) = s.doc.block(f.story, &next) {
         let b = Pos { story: f.story, path: next, off: 0 };
+        check_join_controls(s, &b)?;
         if s.doc.settings.track_changes {
             // Tracked: the paragraph mark is marked deleted (or removed, when this author
             // inserted it). A mark left in place as a deletion is stepped over, as in Word.
@@ -270,6 +276,7 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
             }
             return sel_result(s);
         }
+        crate::cmd::controls::check_delete(s, &f, &b)?;
         let at = s.doc.delete_range(&f, &b)?;
         s.sel = Selection::caret(at);
     } else if let Some(Block::Table(_)) = s.doc.block(f.story, &next) {
