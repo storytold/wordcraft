@@ -999,3 +999,28 @@ fn a_heading_keeps_its_style_when_paragraphs_are_pasted_in_front_of_it() {
     s.run("edit.paste", &json!({})).unwrap();
     assert_eq!(bullets(&s), [true, true, true, false]);
 }
+
+#[test]
+fn inserted_headers_and_footers_take_their_own_sections_direction() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("layout.break", &json!({"kind":"nextPage"})).unwrap();
+    s.run("text.insert", &json!({"text":"Second"})).unwrap();
+    s.run("layout.sectionRtl", &json!({"value":true})).unwrap();
+    s.run("insert.header", &json!({"text":"تقرير\n2026"})).unwrap();
+    s.run("insert.footer", &json!({"preset":"blankThree"})).unwrap();
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    for doc in [&s.doc, &reopened] {
+        let sections = doc.sections();
+        assert!(!sections[0].1.rtl && sections[1].1.rtl);
+        let last = sections[1].1;
+        let header = doc.story(StoryRef::Part(last.headers.default.unwrap())).unwrap();
+        assert_eq!(header.len(), 2);
+        assert!(header.iter().all(|block| block.as_para().unwrap().props.bidi == Some(true)));
+        let footer = doc.story(StoryRef::Part(last.footers.default.unwrap())).unwrap();
+        let table = footer[0].as_table().unwrap();
+        assert!(table.props.bidi_visual);
+        assert!(table.rows[0].cells.iter().all(|cell| cell.blocks[0].as_para().unwrap().props.bidi == Some(true)));
+        assert_eq!(footer.last().unwrap().as_para().unwrap().props.bidi, Some(true));
+    }
+}

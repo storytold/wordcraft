@@ -1,0 +1,1 @@
+- 2026-12-31 · Inserted header and footer text and presets follow the section’s right-to-left direction, including the three-column layout (#66).
