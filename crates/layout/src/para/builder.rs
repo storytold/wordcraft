@@ -1,7 +1,7 @@
 use super::bidi::{Dir, bidi_levels, strong_rtl, visual_order};
 use super::chars::{
-    SegKey, caps_expands, context_digit_dirs, draws_something, is_khmer, is_mark, is_numeral_digit, ligature_features, lookup_family_in,
-    lookup_script_family_in, remap_range, reported_font_name, thai_run_face_in, upper_char,
+    ScriptFormat, SegKey, caps_expands, context_digit_dirs, draws_something, is_khmer, is_mark, is_numeral_digit, ligature_features,
+    lookup_family_in, lookup_script_family_in, remap_range, reported_font_name, thai_run_face_in, upper_char,
 };
 use super::grid::east_asian;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, ParaEnv, RubyLayout, StyleRun, SymbolRun};
@@ -23,6 +23,7 @@ pub(super) struct Builder<'a> {
     pub(super) levels: Vec<u8>,
     /// Text drawn by clusters that stand for an object, by cluster index (see `ParaLayout::shown`).
     pub(super) shown: Vec<(usize, String, Vec<std::ops::Range<usize>>)>,
+    pub(super) atomic_styles: Vec<(std::ops::Range<u32>, u32)>,
     /// Fonts asked for that aren't installed, and the faces drawn instead (see
     /// `ParaLayout::substituted`).
     pub(super) substituted: Vec<(String, FaceRef)>,
@@ -97,6 +98,8 @@ struct SegmentInput<'a> {
     primary: FaceRef,
     primary_cs: Option<FaceRef>,
     primary_ea: Option<FaceRef>,
+    /// Base face with the East Asian weight and slant, if the script has distinct formatting.
+    ea_base: Option<FaceRef>,
     run_face: Option<FaceRef>,
     ea_face: Option<FaceRef>,
     sym: Option<SymbolRun<'a>>,
@@ -155,7 +158,8 @@ impl<'a> Builder<'a> {
     }
 
     fn segment_keys(&self, input: SegmentInput<'_>) -> Vec<(usize, usize, SegKey)> {
-        let SegmentInput { text, rc, rc_cs, primary, primary_cs, primary_ea, run_face, ea_face, sym, levels, lbase, use_levels, context } = input;
+        let SegmentInput { text, rc, rc_cs, primary, primary_cs, primary_ea, ea_base, run_face, ea_face, sym, levels, lbase, use_levels, context } =
+            input;
         let show = |c: char| sym.map_or(c, |m| m.show(self.db, c));
         let mut seg_start = 0;
         let mut cur: Option<SegKey> = None;
@@ -169,12 +173,18 @@ impl<'a> Builder<'a> {
             let c = show(c);
             let dc = self.numeral_char(context, i, c, rtl);
             let mark = is_mark(c);
-            let complex = match cur {
-                Some(k) if mark => k.complex,
-                _ => rc_cs.is_some() && rc.uses_complex(dc),
+            let script = match cur {
+                Some(k) if mark => k.script,
+                _ if rc_cs.is_some() && rc.uses_complex(dc) => ScriptFormat::Complex,
+                _ if ea_base.is_some() && east_asian(c) => ScriptFormat::EastAsian,
+                _ => ScriptFormat::Western,
             };
-            let primary = if complex { primary_cs.unwrap_or(primary) } else { primary };
-            let (bold, italic) = if complex { (rc.bold_cs, rc.italic_cs) } else { (rc.bold, rc.italic) };
+            let (primary, bold, italic) = match script {
+                ScriptFormat::Complex => (primary_cs.unwrap_or(primary), rc.bold_cs, rc.italic_cs),
+                ScriptFormat::EastAsian => (ea_base.unwrap_or(primary), rc.bold_ea.unwrap_or(rc.bold), rc.italic_ea.unwrap_or(rc.italic)),
+                ScriptFormat::Western => (primary, rc.bold, rc.italic),
+            };
+            let complex = script == ScriptFormat::Complex;
             // A mark stays in the face of the character it belongs to (Arabic harakat with their
             // letter, so the letters join) while that face draws it. When it doesn't, the
             // character and its marks go together to a face that draws them all (CSS Fonts 4
@@ -211,11 +221,11 @@ impl<'a> Builder<'a> {
                                 cur = Some(SegKey { face, twin_height, ..k });
                                 moved = Some((face, twin_height));
                             } else {
-                                with_base = k.complex || k.rtl;
+                                with_base = k.script == ScriptFormat::Complex || k.rtl;
                             }
                             matched = Some((at, with_base || moved.is_some()));
                         }
-                        (None, _) => with_base = k.complex || k.rtl,
+                        (None, _) => with_base = k.script == ScriptFormat::Complex || k.rtl,
                     }
                 }
                 if with_base && k.twin_height && draws_something(dc) && !times_new_roman_covers(dc) {
@@ -237,9 +247,15 @@ impl<'a> Builder<'a> {
                 _ => {
                     let face = match cur {
                         _ if !complex && east_asian(c) && primary_ea.is_some_and(|f| f.covers(c)) => primary_ea,
-                        _ if !c.is_control() && c != SOFT_HYPHEN && run_face.is_some_and(|f| f.covers(dc)) => run_face,
+                        _ if script != ScriptFormat::EastAsian && !c.is_control() && c != SOFT_HYPHEN && run_face.is_some_and(|f| f.covers(dc)) => {
+                            run_face
+                        }
                         _ if primary.covers(dc) || c.is_whitespace() || c.is_control() || c == SOFT_HYPHEN => None,
-                        Some(SegKey { face: Some(face), .. }) if face.covers(dc) => Some(face),
+                        Some(SegKey { face: Some(face), script: previous, .. })
+                            if (previous == ScriptFormat::EastAsian) == (script == ScriptFormat::EastAsian) && face.covers(dc) =>
+                        {
+                            Some(face)
+                        }
                         _ if !complex && ea_face.is_some() && crate::kinsoku::is_east_asian(c) => ea_face,
                         _ => self.db.fallback_styled(dc, primary.id(), bold, italic).map(|f| FaceRef::of(&f)),
                     };
@@ -256,7 +272,7 @@ impl<'a> Builder<'a> {
                 Some(k) if mark => k.small,
                 _ => rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}'),
             };
-            let key = SegKey { face, small, complex, rtl, twin_height };
+            let key = SegKey { face, small, script, rtl, twin_height };
             match cur {
                 Some(previous) if previous.same(&key) => {}
                 Some(previous) => {
@@ -415,8 +431,8 @@ impl<'a> Builder<'a> {
         if (missing.latin.is_none() && missing.complex.is_none() && missing.east_asian.is_none()) || !text.chars().any(draws_something) {
             return 0;
         }
-        let drawn = key.face.unwrap_or(if key.complex { primary_cs.unwrap_or(primary) } else { primary });
-        if key.complex {
+        let drawn = key.face.unwrap_or(if key.script == ScriptFormat::Complex { primary_cs.unwrap_or(primary) } else { primary });
+        if key.script == ScriptFormat::Complex {
             return missing.complex.map_or(0, |cs| self.note_substituted(cs, drawn));
         }
         // The segment's CJK characters drawn in the installed East Asian font ask for nothing
@@ -483,13 +499,19 @@ impl<'a> Builder<'a> {
             (resolved.face, missing, metric_notice(self.db, &r.font, family, resolved, missing))
         });
         let primary_cs = resolved_cs.map(|(face, _, _)| face);
+        // Split a mixed run even when both scripts use the same face. With no
+        // difference, keep the original shaping boundaries and style.
+        let (size, bold, italic) = (rc.size_ea.unwrap_or(rc.size), rc.bold_ea.unwrap_or(rc.bold), rc.italic_ea.unwrap_or(rc.italic));
+        let rc_ea = ((size, bold, italic) != (rc.size, rc.bold, rc.italic) && text.chars().any(east_asian))
+            .then(|| Arc::new(ResolvedChar { size, bold, italic, ..(**rc).clone() }));
+        let ea_base = rc_ea.as_ref().map(|_| wordcraft_fonts::word::resolve_in(self.db, family, bold, italic).face);
         // Chinese, Japanese and Korean characters use the run's East Asian font (`w:eastAsiaTheme`
         // over `w:eastAsia`) when it, or the font table alternate it is drawn in (#2702), is
         // installed and has them.
         let wanted_ea =
             super::chars::east_asian_font(self.env.doc, rc).filter(|f| !f.eq_ignore_ascii_case(&rc.font) && text.chars().any(east_asian)).map(|f| {
                 let family = lookup_script_family_in(self.db, self.env.doc, f);
-                let resolved = wordcraft_fonts::word::resolve_in(self.db, family, rc.bold, rc.italic);
+                let resolved = wordcraft_fonts::word::resolve_in(self.db, family, bold, italic);
                 let missing = resolved.substituted || !family.eq_ignore_ascii_case(f);
                 (f, resolved, missing, metric_notice(self.db, f, family, resolved, missing))
             });
@@ -515,11 +537,12 @@ impl<'a> Builder<'a> {
         // ideographs beside a Simplified-Chinese sans for the rest). Whitespace and characters the
         // primary covers don't constrain the choice. `None` keeps the per-character fallback.
         let ea_face: Option<FaceRef> = {
+            let primary = ea_base.unwrap_or(primary);
             let ea: Vec<char> = text
                 .chars()
                 .filter(|c| crate::kinsoku::is_east_asian(*c) && !primary.covers(*c) && !c.is_whitespace() && !c.is_control() && *c != SOFT_HYPHEN)
                 .collect();
-            if ea.is_empty() { None } else { self.db.fallback_for_run(&ea, primary.id(), rc.bold, rc.italic).map(|f| FaceRef::of(&f)) }
+            if ea.is_empty() { None } else { self.db.fallback_for_run(&ea, primary.id(), bold, italic).map(|f| FaceRef::of(&f)) }
         };
         let segs = self.segment_keys(SegmentInput {
             text,
@@ -528,6 +551,7 @@ impl<'a> Builder<'a> {
             primary,
             primary_cs,
             primary_ea,
+            ea_base,
             run_face,
             ea_face,
             sym,
@@ -552,16 +576,16 @@ impl<'a> Builder<'a> {
         let no_kern = [wordcraft_fonts::feature_value(b"kern", 0)];
         for (a, b, key) in segs {
             let Some(sub) = text.get(a..b) else { continue };
-            let rc = match (&rc_cs, key.complex) {
-                (Some(cs), true) => cs.clone(),
-                _ => rc.clone(),
+            let rc = match key.script {
+                ScriptFormat::Complex => rc_cs.as_ref().unwrap_or(rc),
+                ScriptFormat::EastAsian => rc_ea.as_ref().unwrap_or(rc),
+                ScriptFormat::Western => rc,
             };
-            let rc = &rc;
             let small = key.small;
             // A complex-script segment the run's complex-script face covers is drawn in that face,
             // looked up as a script font ([`lookup_script_family`]): `style` would look its font
             // up as a run font, in Calibri or a core font, which have no Arabic or Hebrew.
-            let face = key.face.or(primary_cs.filter(|_| key.complex));
+            let face = key.face.or(primary_cs.filter(|_| key.script == ScriptFormat::Complex));
             let si = self.style(rc, face, small, key.twin_height);
             let Some(st) = self.styles.get(si as usize).cloned() else { continue };
             let upper = rc.caps || small;
@@ -686,7 +710,8 @@ impl<'a> Builder<'a> {
                 let (cs, ce) = if substituted { remap_range(&map_starts, &orig_of, sub.len(), gs, ge) } else { (gs, ge) };
                 let source = sub.get(cs..ce).unwrap_or("");
                 let substituted_mask = self.note_missing_fonts(source, key, (primary, primary_cs, primary_ea), &missing);
-                let font_notice = self.insert_cluster_font_notice(substituted_mask, metric.as_ref(), source, key.complex, in_ea_font);
+                let font_notice =
+                    self.insert_cluster_font_notice(substituted_mask, metric.as_ref(), source, key.script == ScriptFormat::Complex, in_ea_font);
                 self.clusters.push(Cluster {
                     font_notice,
                     start: base + a + cs,
@@ -842,6 +867,19 @@ impl<'a> Builder<'a> {
         let obj_h = if max_a > first_a { (max_a - shift).max(0.0) } else { 0.0 };
         let obj_d = if max_d > first_d { max_d } else { 0.0 };
         let run_h = if obj_h > 0.0 || obj_d > 0.0 { max_h } else { 0.0 };
+        // Preserve the shaping face and size without adding a caret or line
+        // break inside the field, or a style index to every ordinary glyph.
+        for c in added.iter().filter(|c| c.style != style && c.g0 < c.g1) {
+            if let Some((span, previous)) = self.atomic_styles.last_mut()
+                && span.end == c.g0
+                && *previous == c.style
+                && span.start >= g0
+            {
+                span.end = c.g1;
+            } else {
+                self.atomic_styles.push((c.g0..c.g1, c.style));
+            }
+        }
         self.shown.push((self.clusters.len(), text.to_string(), ranges));
         let font_notice = self.merge_font_notices(added.iter().map(|cluster| cluster.font_notice));
         self.clusters.push(Cluster {
@@ -1090,6 +1128,7 @@ pub(super) fn overstrike(
     let w0 = b.clusters.get(c0..).map(|cs| cs.iter().map(|c| c.adv).fold(0.0f32, f32::max)).unwrap_or(0.0).max(0.0);
     b.clusters.truncate(c0);
     b.glyphs.truncate(g0);
+    b.atomic_styles.truncate(b.atomic_styles.partition_point(|(span, _)| (span.start as usize) < g0));
     b.shown.truncate(s0);
     // The shape's box (`bw` × `bh`, centred `cy` above the baseline) and the text's size.
     let cy = s * 0.34;
@@ -1125,6 +1164,7 @@ pub(super) fn overstrike(
     let trc = if (size - rc.size).abs() > 0.01 {
         let mut r = (**rc).clone();
         r.size = size;
+        r.size_ea = None;
         Arc::new(r)
     } else {
         rc.clone()

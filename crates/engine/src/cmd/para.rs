@@ -251,7 +251,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .pure(),
         CommandSpec::new("styles.create", "Create a Style", "Home › Styles", create_style).params(r#"{"name": string, "basedOn"?: string (existing style name or ID, default Normal), "fromSelection"?: bool}"#),
-        CommandSpec::new("styles.modify", "Modify Style", "Home › Styles", modify_style).params(r#"{"style": string, "chr"?: CharProps, "para"?: ParaProps (camelCase fields, e.g. "spaceBefore" in points and "pageBreakBefore"), "name"?: string, "next"?: string (paragraph style name or ID)}"#),
+        CommandSpec::new("styles.modify", "Modify Style", "Home › Styles", modify_style).params(r#"{"style": string, "chr"?: CharProps (including sizeEa, boldEa and italicEa), "para"?: ParaProps (camelCase fields, e.g. "spaceBefore" in points and "pageBreakBefore"), "name"?: string, "next"?: string (paragraph style name or ID)}"#),
         CommandSpec::new("styles.updateToMatch", "Update Style to Match Selection", "Home › Styles", update_to_match).params(r#"{"style"?: string}"#),
         CommandSpec::new("styles.delete", "Delete Style", "Home › Styles", delete_style).params(r#"{"style": string (name or id; custom styles only)}"#),
         CommandSpec::new("styles.manage", "Manage Styles", "Home › Styles", |s, v| {

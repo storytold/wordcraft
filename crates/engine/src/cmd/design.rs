@@ -270,11 +270,12 @@ fn scale_font_sizes(s: &mut Session, v: &Value) -> CmdResult {
     let scale_chr = |c: &mut CharProps| {
         c.size = c.size.map(scale);
         c.size_cs = c.size_cs.map(scale);
+        c.size_ea = c.size_ea.map(scale);
     };
     let st = Arc::make_mut(&mut s.doc.styles);
     // An unset document default resolves to the fallback size; make it explicit so inheriting styles follow.
-    st.default_chr.size = Some(scale(st.default_chr.size.unwrap_or(wordcraft_doc::props::DEFAULT_FONT_SIZE)));
-    st.default_chr.size_cs = st.default_chr.size_cs.map(scale);
+    st.default_chr.size.get_or_insert(wordcraft_doc::props::DEFAULT_FONT_SIZE);
+    scale_chr(&mut st.default_chr);
     for style in &mut st.styles {
         scale_chr(&mut style.chr);
         if let Some(t) = style.table.as_mut() {

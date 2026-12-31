@@ -78,13 +78,26 @@ fn min_para_font_size(
         if matches!(resolved.vert_align, wordcraft_doc::props::VertAlign::Superscript | wordcraft_doc::props::VertAlign::Subscript) {
             continue;
         }
-        let uses_cs = resolved.cs || resolved.rtl || run_text.chars().any(|c| resolved.uses_complex(c));
-        if uses_cs {
-            min_size = min_size.min(resolved.size_cs);
-        }
-        let has_standard = run_text.is_empty() || run_text.chars().any(|c| !resolved.uses_complex(c));
-        if has_standard {
+        if run_text.is_empty() {
             min_size = min_size.min(resolved.size);
+            if resolved.cs || resolved.rtl {
+                min_size = min_size.min(resolved.size_cs);
+            }
+        }
+        // Shaping gives a combining mark its base's script. That size was
+        // already counted, except for a mark at the beginning of a run.
+        for (i, c) in run_text.char_indices() {
+            if i != 0 && wordcraft_layout::para::is_mark(c) {
+                continue;
+            }
+            let size = if resolved.uses_complex(c) {
+                resolved.size_cs
+            } else if wordcraft_layout::para::uses_east_asian_font(c) {
+                resolved.size_ea.unwrap_or(resolved.size)
+            } else {
+                resolved.size
+            };
+            min_size = min_size.min(size);
         }
     }
     min_size
@@ -354,6 +367,7 @@ fn collect_blocks_font_sizes(doc: &Document, blocks: &[Arc<wordcraft_doc::Block>
                 if !matches!(resolved.vert_align, wordcraft_doc::props::VertAlign::Superscript | wordcraft_doc::props::VertAlign::Subscript) {
                     out.push(resolved.size);
                     out.push(resolved.size_cs);
+                    out.extend(resolved.size_ea);
                 }
             }
         } else if let Some(tbl) = b.as_table() {
@@ -497,6 +511,9 @@ fn collect_blocks_font_locations(
                 if !matches!(resolved.vert_align, wordcraft_doc::props::VertAlign::Superscript | wordcraft_doc::props::VertAlign::Subscript) {
                     out.insert(format!("{block_prefix}/r{ri}/size"), resolved.size);
                     out.insert(format!("{block_prefix}/r{ri}/size_cs"), resolved.size_cs);
+                    if let Some(size) = resolved.size_ea {
+                        out.insert(format!("{block_prefix}/r{ri}/size_ea"), size);
+                    }
                 }
             }
         } else if let Some(tbl) = b.as_table() {
@@ -1132,6 +1149,23 @@ pub fn fit_one_page(s: &mut Session, v: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitting_a_page_checks_the_size_of_the_script_actually_drawn() {
+        let unreadable = |text, size, size_ea| {
+            let mut s = Session::new(Document::from_text(text));
+            s.run("select.all", &serde_json::json!({})).unwrap();
+            s.run("format.set", &serde_json::json!({"props": {"size": size, "sizeEa": size_ea}})).unwrap();
+            doc_has_unreadable_body_font(&s.doc, &LayoutOptions::default())
+        };
+        let small = MIN_COMFORTABLE_BODY_FONT_SIZE - 1.0;
+        let large = MIN_COMFORTABLE_BODY_FONT_SIZE + 1.0;
+        assert!(unreadable("A漢", large, small));
+        assert!(!unreadable("A", large, small));
+        assert!(!unreadable("한", small, large));
+        assert!(!unreadable("か\u{3099}", small, large));
+        assert!(!unreadable("\u{a960}\u{d7b0}", small, large));
+    }
 
     #[test]
     fn candidate_steps_bounded_by_max_fine_steps() {
