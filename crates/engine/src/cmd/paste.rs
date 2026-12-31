@@ -899,7 +899,9 @@ pub(crate) fn unlink_sections(blocks: &mut [Block]) {
 }
 
 /// Turn an imported document into a fragment of the session's document: bring over the media,
-/// lists and styles it refers to (renumbered so they can't collide with ours).
+/// lists and styles it refers to (renumbered so they can't collide with ours). HTML and RTF only
+/// give a link its address, so its text gets the Hyperlink style, as in Word: the formatting it
+/// came with is direct and still wins over the style's.
 fn adopt(s: &mut Session, src: Document) -> Fragment {
     let mut frag = s.doc.adopt(src);
     // Pasted pictures fit the room where they go, like Insert › Pictures: the table cell, the
@@ -925,6 +927,9 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
         each_para(b, 0, &mut |p| {
             for run in &mut p.runs {
                 bold_face_to_flag(&mut run.props);
+                if run.props.link.is_some() && run.props.style.is_none() {
+                    run.props.style = Some("Hyperlink".into());
+                }
             }
         });
     }
