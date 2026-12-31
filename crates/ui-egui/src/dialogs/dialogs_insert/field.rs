@@ -167,7 +167,7 @@ pub fn field_kind(name: &str) -> FieldKind {
 pub struct FieldForm {
     pub category: String,
     pub name: String,
-    /// `\@` picture for date fields.
+    /// `\@` picture for date fields. Empty uses the field language's default.
     pub date_format: String,
     /// `\*` value for number fields (empty = none).
     pub number_format: String,
@@ -206,7 +206,7 @@ impl FieldForm {
         let mut f = FieldForm {
             category: FIELD_CATEGORIES.first().copied().unwrap_or("(All)").to_string(),
             name: "DATE".into(),
-            date_format: DATE_FORMATS.first().copied().unwrap_or("M/d/yyyy").to_string(),
+            date_format: String::new(),
             number_format: String::new(),
             text_format: String::new(),
             typed_text_formats: Vec::new(),
@@ -257,7 +257,7 @@ impl FieldForm {
         };
         self.style_switches.clear();
         if field_kind(name) == FieldKind::Date {
-            self.date_format = if name == "TIME" { "h:mm am/pm" } else { "M/d/yyyy" }.into();
+            self.date_format.clear();
         }
         self.code = self.instruction();
     }
@@ -377,10 +377,14 @@ impl FieldForm {
         match field_kind(&self.name) {
             FieldKind::Date => {
                 text_field(ui, "field_date", &word("Date formats:"), &mut self.date_format);
-                let samples: Vec<String> = DATE_FORMATS.iter().map(|p| wordcraft_engine::cmd::insert::format_date(p)).collect();
-                let current = DATE_FORMATS.iter().position(|p| *p == self.date_format);
+                let formats: Vec<_> = std::iter::once("").chain(DATE_FORMATS.iter().copied()).collect();
+                let samples = formats
+                    .iter()
+                    .map(|p| if p.is_empty() { tl!("Default (field language)").to_string() } else { wordcraft_engine::cmd::insert::format_date(p) })
+                    .collect::<Vec<_>>();
+                let current = formats.iter().position(|p| *p == self.date_format.trim());
                 if let Some(at) = list_index(ui, &word("Date formats:"), &samples, current).selected
-                    && let Some(p) = DATE_FORMATS.get(at)
+                    && let Some(p) = formats.get(at)
                 {
                     self.date_format = (*p).to_string();
                 }

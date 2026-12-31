@@ -106,7 +106,7 @@ impl ImeSpot {
                     input.keys = true;
                     self.pending_commit = false;
                 }
-                EditorInput::Move(..) | EditorInput::Newline | EditorInput::Tab => {
+                EditorInput::Move(..) | EditorInput::Newline { .. } | EditorInput::Tab => {
                     input.move_caret = true;
                 }
                 _ => {}

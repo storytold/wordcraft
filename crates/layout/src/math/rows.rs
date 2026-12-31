@@ -171,18 +171,29 @@ impl Ctx {
     }
 
     /// A display equation, broken into lines where it is wider than `avail` or a run asks for a
-    /// manual break (`m:brk`). Breaks fall only at top-level binary operators and relations (never
-    /// inside a fraction, radical, script or matrix), before or after the operator as `m:brkBin`
+    /// manual break (`m:brk`). Breaks fall at binary operators and relations, including inside an
+    /// oversized simple fence, before or after the operator as `m:brkBin`
     /// says; lines are filled greedily and a term wider than the line overflows it. The first line
     /// starts at the left; the rest are indented by `m:wrapIndent`, set flush right with
     /// `m:wrapRight`, or aligned at an operator of the first line (`m:alnAt`).
     pub(super) fn wrapped(&mut self, a: &[MNode], st: St, avail: f32, mp: &MathProps) -> Bx {
         let em = self.em(st);
-        let atoms: Vec<Bx> = self.row(a, st, 0, 0).into_iter().map(|(b, _)| b).collect();
-        let gaps = gaps_between(&atoms, st, em);
+        let mut fences = Vec::new();
+        let mut atoms: Vec<Bx> = self.row_with_fences(a, st, 0, 0, Some(&mut fences)).into_iter().map(|(b, _)| b).collect();
+        let mut gaps = gaps_between(&atoms, st, em);
         let total: f32 = atoms.iter().map(|b| b.w).sum::<f32>() + gaps.iter().sum::<f32>();
         let manual = atoms.iter().skip(1).any(|b| b.brk.is_some());
-        if atoms.len() < 2 || (!manual && total <= avail + 0.01) {
+        if !manual && total <= avail + 0.01 {
+            let mut b = compose(atoms, st, em);
+            finalize(&mut b, &self.path, em);
+            return b;
+        }
+        let indent = if mp.wrap_indent.is_finite() { mp.wrap_indent.clamp(0.0, 1584.0) } else { 0.0 }.min(avail * 0.5);
+        let continuation = if mp.wrap_right { avail } else { avail - indent };
+        if st.display && !manual && self.open_display_fences(a, st, &mut atoms, fences, continuation) {
+            gaps = gaps_between(&atoms, st, em);
+        }
+        if atoms.len() < 2 {
             let mut b = compose(atoms, st, em);
             finalize(&mut b, &self.path, em);
             return b;
@@ -241,7 +252,6 @@ impl Ctx {
                 Some((i, (end, self.op_glyph(b, start, st)?)))
             })
             .collect();
-        let indent = if mp.wrap_indent.is_finite() { mp.wrap_indent.clamp(0.0, 1584.0) } else { 0.0 }.min(avail * 0.5);
         // Greedy fill: lines as lists of chunks (index into `bounds`).
         let mut lines: Vec<(usize, usize)> = Vec::new();
         let mut cur_w = 0.0f32;
@@ -252,7 +262,7 @@ impl Ctx {
             let lead = gaps.get(s).copied().unwrap_or(0.0);
             let info = starts.get(&s).copied();
             let copy_w = info.and_then(|v| v.1).and_then(|i| repeats.get(&i)).map_or(0.0, |r| r.1.w + lead);
-            let line_avail = if lines.len() <= 1 || mp.wrap_right { avail } else { avail - indent };
+            let line_avail = if lines.len() <= 1 { avail } else { continuation };
             match lines.last_mut() {
                 Some(l) if info.is_some_and(|v| v.0.is_none()) && cur_w + lead + w <= line_avail + 0.01 => {
                     l.1 = c + 1;

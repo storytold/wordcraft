@@ -340,6 +340,11 @@ pub struct Tokens {
     pub close_hover: Color32,
     pub close_pressed: Color32,
     pub on_close: Color32,
+    /// A small page picture in a menu or gallery (a list-level tile): white in the light theme,
+    /// dimmed in the dark one as [`crate::previews::dim`] dims the galleries' pages, and the grey
+    /// line of text drawn on it.
+    pub page: Color32,
+    pub page_line: Color32,
 }
 
 impl Tokens {
@@ -406,6 +411,8 @@ impl Tokens {
             close_hover: Color32::from_rgb(0xC4, 0x2B, 0x1C),
             close_pressed: Color32::from_rgb(0xA6, 0x23, 0x16),
             on_close: Color32::WHITE,
+            page: Color32::WHITE,
+            page_line: Color32::from_rgb(0x76, 0x76, 0x76),
         }
     }
     pub fn dark() -> Self {
@@ -474,10 +481,10 @@ impl Tokens {
             close_hover: Color32::from_rgb(0xD6, 0x3C, 0x2C),
             close_pressed: Color32::from_rgb(0xB3, 0x30, 0x23),
             on_close: Color32::WHITE,
+            // `previews::dim` takes white to this.
+            page: Color32::from_rgb(0xC8, 0xC8, 0xC8),
+            page_line: Color32::from_rgb(0x6E, 0x6E, 0x6E),
         }
-    }
-    pub fn get(ctx: &egui::Context) -> Tokens {
-        if ctx.global_style().visuals.dark_mode { Tokens::dark() } else { Tokens::light() }
     }
 }
 
@@ -712,6 +719,16 @@ pub fn apply_animations(ctx: &egui::Context, on: bool) {
 /// Coverage exponent for light-on-dark interface text on Linux and the BSDs (see [`visuals`]).
 const DARK_TEXT_GAMMA: f32 = 0.8;
 
+/// Gives egui's dark style our lighter light-on-dark text curve on Linux and the BSDs (see [`visuals`]). The craft
+/// runtime's mode sync keeps an app's own curve for each mode (craft-libs#3589), so setting it once is enough (#7841).
+pub fn set_dark_text_curve(ctx: &egui::Context) {
+    if cfg!(all(unix, not(target_os = "macos"))) {
+        ctx.style_mut_of(egui::Theme::Dark, |s| {
+            s.visuals.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(DARK_TEXT_GAMMA);
+        });
+    }
+}
+
 /// egui's visuals for one of our palettes.
 fn visuals(t: &Tokens) -> Visuals {
     let mut v = if t.dark { Visuals::dark() } else { Visuals::light() };
@@ -783,6 +800,12 @@ mod tests {
             },
             false,
         );
+        // Give the craft runtime the test's mode (#3589 keeps the curve `super::apply` set on that mode's style).
+        let mode = if dark { craft::theme::ModeChoice::Dark } else { craft::theme::ModeChoice::Light };
+        craft::ui::shell::embed::before_input(&h.ctx, |_| {
+            craft::ui::runtime::frame::FrameInput::new(craft::ui::runtime::env::RootEnv::new().mode(mode))
+        });
+        h.step();
         h.run();
         let img = h.render().unwrap();
         // Ink: how far each pixel, laid over the background (the window outside the frame is

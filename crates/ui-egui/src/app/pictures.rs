@@ -77,6 +77,10 @@ impl WordApp {
         if !ClipboardHandle::of(ctx).arrived() {
             return;
         }
+        if std::mem::take(&mut self.canvas.ignore_next_paste) {
+            self.canvas.paste_wait_since = None;
+            return;
+        }
         // PLAN(canvas-w9): cv.A10 `CanvasState::focused(&self, &egui::Context) -> bool`
         if paste_target(self.canvas.focused(ctx), self.ui.backstage, self.modal_open()) {
             let _ = self.run("edit.paste", json!({}));
