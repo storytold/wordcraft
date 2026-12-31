@@ -248,6 +248,13 @@ pub(crate) struct RunArgs {
     /// The scale of a PNG save (default 2)
     #[arg(long, value_name = "S", allow_negative_numbers = true, value_parser = scale)]
     pub(crate) scale: Option<f64>,
+    /// Preview in-memory edits, print results and check save targets without writing files
+    ///
+    /// Supports text editing, selection, formatting and references as listed in the README. Every command
+    /// is checked before execution. Use --save or the script's save list for planned outputs, never file.save.
+    /// A preview cannot check write permissions.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
     /// Print each command's result
     #[arg(long)]
     pub(crate) print: bool,

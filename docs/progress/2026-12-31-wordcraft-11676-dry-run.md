@@ -1,0 +1,1 @@
+- 2026-12-31 · The CLI can preview supported editing scripts and their save targets with `run --dry-run` without writing output files (#11676).

@@ -696,6 +696,37 @@ fn flattens_radios(a: &RunArgs, out: &str) -> bool {
     a.flatten_radio_controls && is_word_output(out)
 }
 
+// Opt in by exact id. A command marked pure can still write a file (for example an export).
+// Check the entire job first so a later unsupported command cannot leave a partial preview.
+const PREVIEW_COMMANDS: &[&str] = &[
+    "caret.docStart",
+    "caret.docEnd",
+    "caret.set",
+    "select.all",
+    "select.range",
+    "select.text",
+    "text.insert",
+    "text.newParagraph",
+    "text.lineBreak",
+    "text.backspace",
+    "text.delete",
+    "edit.find",
+    "edit.replace",
+    "edit.replaceAll",
+    "edit.undo",
+    "edit.redo",
+    "format.bold",
+    "format.italic",
+    "format.underline",
+    "format.set",
+    "para.style",
+    "insert.crossReference",
+    "insert.field",
+    "references.updateFields",
+    "review.trackChanges",
+    "document.inspect",
+];
+
 fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     // Each --save is checked before any command runs, as convert checks its output: it must name a file, and its name
     // must be valid Unicode (only the opened file may not be, #1440).
@@ -704,6 +735,13 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     }
     let cli_saves = a.save.iter().map(|p| unicode(p).map(str::to_owned)).collect::<Result<Vec<String>>>()?;
     let script = load_run_script(a.script.as_deref())?;
+    if a.dry_run {
+        let scripted = script.iter().flat_map(|job| job.commands.iter().map(|(id, _)| id.as_str()));
+        let flags = a.cmds.iter().map(|cmd| cmd.id.as_str());
+        if let Some(id) = scripted.chain(flags).find(|id| !PREVIEW_COMMANDS.contains(id)) {
+            return Err(CliError::Failed(format!("--dry-run does not support command {}", escape_text(id, false))));
+        }
+    }
     if let Some(t) = script.as_ref().and_then(|loaded| loaded.template.as_deref())
         && !args::TEMPLATES.contains(&t)
     {
@@ -737,11 +775,11 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     let mut stdout = RunOutput::default();
     for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
         let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
-        report_run_result(io, &mut stdout, id, &r, a.print);
+        report_run_result(io, &mut stdout, id, &r, a.print || a.dry_run);
     }
     for args::Cmd { id, params } in &a.cmds {
         let r = s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
-        report_run_result(io, &mut stdout, id, &r, a.print);
+        report_run_result(io, &mut stdout, id, &r, a.print || a.dry_run);
     }
     // The script's saves come first, then the command line's, in the order given.
     let mut outputs: Vec<String> = script.iter().flat_map(|c| c.save.iter().cloned()).collect();
@@ -779,6 +817,13 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             let options = wordcraft_engine::io::ExportOptions { flatten_radio_controls: flatten, ..Default::default() };
             wordcraft_engine::io::save_bytes_opts(out, &s.doc, &options).map_err(engine_error)?;
         }
+    }
+    if a.dry_run {
+        for out in outputs {
+            stdout.write(io, |w| writeln!(w, "would write {}", escape_output_path(&out)));
+        }
+        stdout.write(io, |w| writeln!(w, "dry run complete, no files written"));
+        return stdout.failure.map_or(Ok(()), Err);
     }
     for out in outputs {
         let r = if out.to_ascii_lowercase().ends_with(".png") {

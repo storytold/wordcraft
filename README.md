@@ -166,6 +166,20 @@ wordcraft-cli run --template sample \
 wordcraft-cli run --script job.json                 # the same from a file: commands, then save to docx and pdf
 ```
 
+`wordcraft-cli run --dry-run --script job.json` previews edits in memory. It prints each command's result, checks
+the script's saves and any `--save` paths, then lists what it would write. Add `--cmd document.inspect` to see the
+edited text. The preview checks folders and output formats, including an explicit PNG page number, but cannot check
+write permission or guarantee that a later save will succeed.
+
+The preview accepts the following commands. It checks the entire list before running the first command and rejects
+anything else, including `file.save` and `file.exportPng`.
+
+- `caret.docStart`, `caret.docEnd`, `caret.set`, `select.all`, `select.range`, `select.text`
+- `text.insert`, `text.newParagraph`, `text.lineBreak`, `text.backspace`, `text.delete`
+- `edit.find`, `edit.replace`, `edit.replaceAll`, `edit.undo`, `edit.redo`
+- `format.bold`, `format.italic`, `format.underline`, `format.set`, `para.style`
+- `insert.crossReference`, `insert.field`, `references.updateFields`, `review.trackChanges`, `document.inspect`
+
 `wordcraft-cli` follows [RFC-0018](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md)
 (command-line conventions); `wordcraft-cli --help` and `<subcommand> --help` are the reference for every flag. Exit status:
 0 success, 1 the command failed, 2 a usage error (an unknown or repeated flag, a bad value, flags that conflict or that a

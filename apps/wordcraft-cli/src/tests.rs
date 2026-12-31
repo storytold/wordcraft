@@ -1040,3 +1040,53 @@ fn headless_region_takes_the_system_mark_only_from_the_platform() {
     assert_eq!(o["region"]["decimal"], ",");
     assert_eq!(s.format_length(72.0), "2,54 cm");
 }
+
+#[test]
+fn dry_run_edits_in_memory_and_checks_both_sets_of_saves_without_writing() {
+    let dir = script_dir("dry-run");
+    let script = write_script(&dir, r#"{"commands":[{"command":"text.insert","params":{"text":"First"}}],"save":["existing.txt"]}"#);
+    let existing = dir.join("existing.txt");
+    std::fs::write(&existing, "original").unwrap();
+    let output = dir.join("planned.docx");
+    let (code, out, err) = exec(&[
+        "run",
+        "--dry-run",
+        "--script",
+        &script,
+        "--cmd",
+        r#"text.insert={"text":" second"}"#,
+        "--cmd",
+        "document.inspect",
+        "--save",
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("First second"), "{out}");
+    assert!(out.contains("existing.txt") && out.contains("planned.docx") && !out.contains("wrote "), "{out}");
+    assert_eq!(std::fs::read_to_string(existing).unwrap(), "original");
+    assert!(!output.exists());
+
+    let error = run(&["run", "--dry-run", "--script", &script, "--save", dir.join("missing/new.txt").to_str().unwrap()]).unwrap_err();
+    assert!(error.text.contains("missing"), "{error}");
+    let error = run(&["run", "--dry-run", "--cmd", "text.insert"]).unwrap_err();
+    assert_eq!(error.code, 1);
+    assert!(error.text.contains("text.insert"), "{error}");
+}
+
+#[test]
+fn dry_run_rejects_embedded_file_commands_before_running_any_edits() {
+    let dir = script_dir("dry-run-writes");
+    let path = dir.join("unexpected.txt");
+    let params = serde_json::json!({"path":path});
+    let script = write_script(&dir, &serde_json::json!({"commands":["caret.docEnd",{"command":"file.save","params":params}]}).to_string());
+    let export = format!("file.exportPng={params}");
+    for (argv, command) in [
+        (vec!["run", "--dry-run", "--script", &script], "file.save"),
+        (vec!["run", "--dry-run", "--cmd", "caret.docEnd", "--cmd", &export], "file.exportPng"),
+    ] {
+        let (code, out, err) = exec(&argv);
+        assert_ne!(code, 0);
+        assert!(out.is_empty() && err.contains(command) && err.contains("--dry-run"), "{out} {err}");
+        assert!(!path.exists());
+    }
+}
