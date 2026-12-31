@@ -165,7 +165,7 @@ pub fn import_on(ext: &str, bytes: &[u8], page: &wordcraft_doc::SectionProps) ->
 pub fn export(ext: &str, doc: &Document) -> Option<Result<Vec<u8>, String>> {
     let ext = ext.trim_start_matches('.').to_ascii_lowercase();
     let out: Result<Vec<u8>, String> = match ext.as_str() {
-        "txt" | "text" => Ok(txt::export(doc)),
+        "txt" | "text" => txt::export(doc),
         "md" | "markdown" => markdown::export(doc).map(String::into_bytes),
         "html" | "htm" | "xhtml" => html::export(doc).map(String::into_bytes),
         "rtf" => rtf::export(doc).map(String::into_bytes),
