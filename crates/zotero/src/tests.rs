@@ -613,6 +613,28 @@ fn a_note_with_other_text_stays_when_its_citation_leaves() {
 }
 
 #[test]
+fn document_convert_moves_multiple_citations_out_of_the_same_note_preserving_ids() {
+    let mut z = Z::new("Text.", 5);
+    z.begin();
+    let a = z.cite(1, "(Doe 2020)");
+    let pid = *z.s.doc.parts.keys().next().unwrap();
+    let end = z.s.doc.para(StoryRef::Part(pid), &Path::top(0)).unwrap().len();
+    z.s.sel = Selection::caret(Pos { story: StoryRef::Part(pid), path: Path::top(0), off: end });
+    let b = z.cite(1, "(Roe 2019)");
+    z.ok("Document_complete", json!([1]));
+
+    z.begin();
+    z.ok("Document_convert", json!([1, [a, b], ["ReferenceMark", "ReferenceMark"], [0, 0], 2]));
+    z.ok("Document_complete", json!([1]));
+
+    assert!(z.s.doc.parts.is_empty(), "empty note should be removed after both citations move");
+    assert_eq!(z.ok("Field_getText", json!([1, a])), "(Doe 2020)");
+    assert_eq!(z.ok("Field_getText", json!([1, b])), "(Roe 2019)");
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f[2], json!([0, 0]));
+}
+
+#[test]
 fn a_note_with_a_picture_stays_when_its_citation_leaves() {
     let mut z = Z::new("Text.", 5);
     z.begin();

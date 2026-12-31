@@ -423,10 +423,10 @@ impl Bridge {
         Ok(())
     }
 
-    /// Move a citation to the text (`note` 0), a footnote (1) or an endnote (2). The field keeps
-    /// its place in document order, so its id stays valid.
+    /// Move a citation to the text (`note` 0), a footnote (1) or an endnote (2), keeping
+    /// `self.ids` aligned with document order when the move reorders fields.
     fn convert_field(&mut self, s: &mut Session, id: u64, note: i64) -> Result<(), String> {
-        let (_, f) = self.field(s, id)?;
+        let (old_idx, f) = self.field(s, id)?;
         let target = match note {
             1 => Some(PartKind::Footnote),
             2 => Some(PartKind::Endnote),
@@ -457,9 +457,10 @@ impl Bridge {
                 }
             },
         };
-        match target {
+        let new_start = match target {
             None => {
                 s.doc.insert_fragment(&at, &frag).map_err(|e| e.to_string())?;
+                at
             }
             Some(kind) => {
                 s.sel = Selection::caret(at.clone());
@@ -474,7 +475,15 @@ impl Bridge {
                 }
                 let c = s.sel.focus.clone();
                 s.doc.insert_fragment(&c, &frag).map_err(|e| e.to_string())?;
+                c
             }
+        };
+        let list = fields::list(&s.doc);
+        if self.ids.len() == list.len()
+            && let Some(new_idx) = list.iter().position(|nf| nf.start == new_start)
+        {
+            self.ids.remove(old_idx);
+            self.ids.insert(new_idx, id);
         }
         s.sel = saved;
         Self::end_edit(s);
