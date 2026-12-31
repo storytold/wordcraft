@@ -273,7 +273,23 @@ fn cut(s: &mut Session, _: &Value) -> CmdResult {
     if !s.doc.settings.track_changes
         && let Some(tp) = &whole
     {
-        super::table::delete_table_at(s, tp)?;
+        // A column through a merged cell can reach both ends of the text without selecting
+        // every cell. We copied the whole table, so clear all its cells but keep the grid.
+        if let Some(range) = s.cell_range()
+            && let Some(t) = s.doc.table(range.story, tp)
+            && (range.table != *tp || range.cells(t).len() != t.rows.iter().map(|row| row.cells.len()).sum::<usize>())
+        {
+            let all = crate::CellRange {
+                story: range.story,
+                table: tp.clone(),
+                rows: (0, t.rows.len().saturating_sub(1)),
+                cols: (0, t.cols().saturating_sub(1)),
+                stream: true,
+            };
+            super::table::clear_range_cells(s, &all)?;
+        } else {
+            super::table::delete_table_at(s, tp)?;
+        }
         super::controls::restore_placeholder(s)?;
         return Ok(r);
     }
@@ -328,21 +344,19 @@ fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
 /// else another program's HTML or RTF (#687). The system clipboard's text has none, so it pastes
 /// as Keep Text Only does.
 fn paste(s: &mut Session, v: &Value) -> CmdResult {
-    let pasted = super::paste::paste_content(s, v)?;
-    insert_pasted(s, pasted)
+    let (pasted, external) = super::paste::paste_content_with_source(s, v)?;
+    insert_pasted(s, pasted, external)
 }
 
-fn insert_pasted(s: &mut Session, pasted: super::paste::Pasted) -> CmdResult {
+fn insert_pasted(s: &mut Session, pasted: super::paste::Pasted, external: bool) -> CmdResult {
     if let super::paste::Pasted::Fragment(frag) = &pasted
-        && super::paste_cells::paste_over_selection(s, frag)?
+        && super::paste_cells::paste_over_selection(s, frag, external)?
     {
         return sel_result(s);
     }
     super::column::delete_cell_segments(s)?;
     match pasted {
-        super::paste::Pasted::Fragment(frag) => {
-            super::paste::insert_spaced(s, frag)?;
-        }
+        super::paste::Pasted::Fragment(frag) => super::paste::insert_with(s, frag, true, external)?,
         super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
     }
     sel_result(s)
@@ -351,10 +365,9 @@ fn insert_pasted(s: &mut Session, pasted: super::paste::Pasted) -> CmdResult {
 /// Paste as Nested Table: like Paste, but a copied table goes inside the cell the caret is in
 /// instead of laying its rows or cells over the table (#6739).
 fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
-    match super::paste::paste_content(s, v)? {
-        super::paste::Pasted::Fragment(frag) => {
-            super::paste::insert_as_is_spaced(s, frag)?;
-        }
+    let (pasted, external) = super::paste::paste_content_with_source(s, v)?;
+    match pasted {
+        super::paste::Pasted::Fragment(frag) => super::paste::insert_fragment(s, frag, true, external)?,
         super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
     }
     sel_result(s)
@@ -484,7 +497,7 @@ fn clip_index(s: &Session, v: &Value) -> Result<usize, CmdError> {
 fn paste_clip(s: &mut Session, mut f: Fragment) -> CmdResult {
     s.remap_pasted_radio_forms(&mut f)?;
     s.forget_carried();
-    insert_pasted(s, super::paste::Pasted::Fragment(f))
+    insert_pasted(s, super::paste::Pasted::Fragment(f), false)
 }
 
 fn paste_clip_item(s: &mut Session, v: &Value) -> CmdResult {
@@ -933,6 +946,9 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
         let parts_count = rep.split(['\r', '\u{2029}']).count();
         super::paste_text(s, &rep)?;
         restore_spanned_para_state(&mut s.doc, &f.a, parts_count, &spanned);
+        if parts_count > 1 && spanned.len() > 1 {
+            direct_new_paras(s, &f.a);
+        }
         s.edit_after = Some(crate::Selection { anchor: f.a, focus: s.sel.focus.clone() });
         replaced = 1;
     }
@@ -1092,6 +1108,27 @@ fn restore_spanned_para_state(
         if let Ok(p) = doc.para_mut(start.story, &wordcraft_doc::Path(path)) {
             p.props = src.0.clone();
             p.mark = src.1.clone();
+            p.touch();
+        }
+    }
+}
+
+/// The properties put back over a replacement from `start` to the caret also undo the direction
+/// [`super::paste_text`] took from its letters (#12279). Give it again to the paragraphs that have
+/// no other letters and no direction of their own.
+fn direct_new_paras(s: &mut Session, start: &Pos) {
+    let end = s.sel.focus.clone();
+    let letters = |text: Option<&str>| text.is_some_and(|t| t.chars().any(char::is_alphabetic));
+    for i in start.path.last()..=end.path.last() {
+        let path = start.path.with_last(i);
+        let Some(p) = s.doc.para(start.story, &path) else { continue };
+        let kept = (path == start.path && letters(p.text.get(..start.off))) || (path == end.path && letters(p.text.get(end.off..)));
+        if !kept
+            && super::no_direction_set(s, p)
+            && wordcraft_doc::bidi::first_strong_is_rtl(&p.text)
+            && let Ok(p) = s.doc.para_mut(start.story, &path)
+        {
+            p.props.bidi = Some(true);
             p.touch();
         }
     }

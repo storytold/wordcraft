@@ -1518,6 +1518,36 @@ fn a_table_nested_deeper_than_the_paragraph_walk_is_never_removed_whole() {
     assert!(d.body.get(1).is_some_and(|b| b.as_table().is_some()), "a table with paragraphs the walk never saw was removed");
 }
 
+/// #12289: a leading bookmark moves the split back to zero. A new paragraph joined
+/// to the original words must not get a second copy of the destination drop cap.
+#[test]
+fn pasting_before_a_bookmark_does_not_repeat_the_drop_cap() {
+    let source = doc(&["First", "Second"]);
+    for end in [0, "Second".len()] {
+        let fragment = source.copy_range(&Pos::body(0, 0), &Pos::body(1, end));
+        let mut d = doc(&["original"]);
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.drop_cap = Some(3);
+        p.props.drop_cap_margin = Some(true);
+        p.props.drop_cap_distance = Some(4.0);
+        p.props.drop_cap_font = Some("Serif".into());
+        p.props.keep_next = Some(true);
+        let cap = p.props.clone();
+        let caret = d.insert_object(&Pos::body(0, 0), InlineObject::BookmarkStart { name: "start".into() }, &CharProps::default()).unwrap();
+        d.insert_fragment(&caret, &fragment).unwrap();
+
+        assert_eq!(d.para_at(&Pos::body(0, 0)).unwrap().props, cap);
+        let joined = d.para_at(&Pos::body(1, 0)).unwrap();
+        assert_eq!(joined.text, format!("{}{}original", &"Second"[..end], crate::para::OBJ));
+        if end == 0 {
+            // A trailing paragraph break leaves the bookmarked paragraph untouched.
+            assert_eq!(joined.props, cap);
+        } else {
+            assert_eq!(joined.props, ParaProps { keep_next: Some(true), ..Default::default() });
+        }
+    }
+}
+
 /// Whole paragraphs pasted at a caret with only bookmark starts before it go in front of them,
 /// so the bookmarks stay with the paragraph's text; past any other mark or text, the paste goes
 /// at the caret as before.

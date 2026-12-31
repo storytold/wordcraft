@@ -37,6 +37,7 @@ mod paste_table_in_cell;
 mod read_line_breaks;
 mod replace_all_caret;
 mod revision_checks;
+mod run_guard;
 mod similar;
 mod table_sort;
 mod typing;
@@ -1568,6 +1569,34 @@ fn find_replace() {
     assert_eq!(text(&s), "fox dog fox\nCat bird");
     let r = run(&mut s, "edit.find", json!({"text": "\\b\\w{3}\\b", "regex": true, "matchCase": false}));
     assert_eq!(r["count"], 4);
+}
+
+#[test]
+fn inserting_text_rejects_mistyped_options_before_replacing_a_selection() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("keep this"));
+    run(&mut s, "select.all", json!({}));
+    let selection = s.sel.clone();
+    let undo = s.undo_mark();
+    for (key, value) in [("paragraph", json!(true)), ("raw", json!("yes")), ("paragraphs", json!(1))] {
+        let err = s.run("text.insert", &json!({"text": "replacement", (key): value})).unwrap_err();
+        assert!(matches!(err, crate::CmdError::Params(msg) if msg.contains(key)));
+        assert_eq!(text(&s), "keep this");
+        assert_eq!(s.sel, selection);
+        assert_eq!(s.undo_mark(), undo);
+    }
+}
+
+#[test]
+fn paragraph_shortcuts_reject_unexpected_arguments_before_changing_style() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("leave this paragraph alone"));
+    let undo = s.undo_mark();
+    let before = s.doc.para_at(&s.sel.focus).unwrap().props.clone();
+    let err = s.run("para.heading1", &json!({"level": 2})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Params(msg) if msg.contains("level")));
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props, before);
+    assert_eq!(s.undo_mark(), undo);
+    run(&mut s, "para.heading1", json!(null));
+    assert_ne!(s.doc.para_at(&s.sel.focus).unwrap().props, before);
 }
 
 #[test]
@@ -3174,6 +3203,764 @@ fn tracked_paste_reject_restores_destination_paragraph_shading() {
     assert_eq!(p2_after.props.shading, None, "rejecting paste into empty paragraph clears paragraph shading");
 }
 
+/// Text copied from Dark Mode websites (e.g. Safari/ChatGPT) carries white or very light
+/// foreground colours without a dark background; pasting onto a light page clears those
+/// unreadable colours to automatic while keeping emphasis and intentional accents (#8207).
+#[test]
+fn pasting_dark_mode_html_without_background_clears_unreadable_text_color() {
+    for (html, plain) in [
+        (r#"<p style="color: rgb(255, 255, 255)"><b>Bold</b> and <i>italic</i></p>"#, "Bold and italic"),
+        (r#"<span style="color: rgb(236, 236, 236)">ChatGPT response</span>"#, "ChatGPT response"),
+        (
+            r#"<body style="background-color: rgb(33, 33, 33); color: rgb(255, 255, 255)"><p style="color: rgb(236, 236, 236)">Nested white</p></body>"#,
+            "Nested white",
+        ),
+        (r#"<span style="background-color: rgba(255, 255, 255, 0.1); color: rgb(236, 236, 236)">Inline code</span>"#, "Inline code"),
+    ] {
+        let mut s = self::s();
+        run(&mut s, "edit.paste", json!({"text": plain, "html": html}));
+        assert_eq!(text(&s), plain, "{html}");
+        let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
+        assert!(p.runs.iter().all(|r| r.props.color.is_none()), "unreadable dark-mode colour cleared: {html}");
+        assert_eq!(p.mark.color, None, "paragraph mark colour cleared: {html}");
+        let issues = crate::cmd::accessibility::check(&s.doc);
+        assert!(!issues.iter().any(|i| i["rule"] == "contrast"), "no contrast warning after paste: {issues:?}");
+    }
+    // Emphasis survives alongside the colour normalisation.
+    let mut s = self::s();
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Bold and italic",
+            "html": r#"<p style="color: rgb(255, 255, 255)"><b>Bold</b> and <i>italic</i></p>"#,
+        }),
+    );
+    let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
+    assert_eq!(p.props_of_char(0).bold, Some(true));
+    assert_eq!(p.props_of_char(9).italic, Some(true));
+}
+
+/// Muted Dark Mode greys are only cleared when the pasted content shows a dark source, such as a
+/// dark background elsewhere in the fragment; plain light-page greys such as `#999999` (2.85 on
+/// white) and Office's `#A6A6A6` (2.43) are intentional and kept (#8207 review).
+#[test]
+fn paste_grey_text_is_cleared_only_with_a_dark_source_in_the_fragment() {
+    use wordcraft_doc::{Rgb, TextColor};
+    let dark_div = r#"<div style="background-color:#1e1e1e;color:#ffffff"><p>dark</p></div>"#;
+    for grey in ["#999999", "#A6A6A6"] {
+        let mut s = self::s();
+        let html = format!(r#"<p><span style="color:{grey}">Grey</span></p>"#);
+        run(&mut s, "edit.paste", json!({"text": "Grey", "html": html}));
+        let c = s.doc.body[0].as_para().unwrap().props_of_char(0).color;
+        assert!(matches!(c, Some(TextColor::Rgb(_))), "light-page grey {grey} is kept: {c:?}");
+    }
+    // Same greys next to a dark background in the fragment: Dark Mode theme text, cleared.
+    for grey in ["#9CA3AF", "#B4B4B4", "#A9B1D6", "rgba(235, 235, 245, 0.6)"] {
+        let mut s = self::s();
+        let html = format!(r#"<p><span style="color:{grey}">Grey</span></p>{dark_div}"#);
+        run(&mut s, "edit.paste", json!({"text": "Grey\ndark", "html": html}));
+        let c = s.doc.body[0].as_para().unwrap().props_of_char(0).color;
+        assert_eq!(c, None, "dark-source grey {grey} is cleared on a white page");
+    }
+    // Whites below the 1.8 limit are cleared with or without a dark source.
+    for white in ["#FFFFFF", "#ECECEC", "#D4D4D4"] {
+        let mut s = self::s();
+        let html = format!(r#"<p><span style="color:{white}">Pale</span></p>"#);
+        run(&mut s, "edit.paste", json!({"text": "Pale", "html": html}));
+        assert_eq!(s.doc.body[0].as_para().unwrap().props_of_char(0).color, None, "{white}");
+    }
+    // Light-page grey inside a pasted table's cell on a white page is kept too.
+    let mut s = self::s();
+    run(&mut s, "edit.paste", json!({"text": "Cell", "html": r#"<table><tr><td><span style="color:#999999">Cell</span></td></tr></table>"#}));
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    let c = t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color;
+    assert_eq!(c, Some(TextColor::Rgb(Rgb(0x99, 0x99, 0x99))));
+}
+
+/// White text on its own coloured fill keeps its colour (the fill came with the text), whether
+/// the fill is a table cell, a run shading or the pasted paragraph's own shading; black on a dark
+/// source fill is still fixed (#8207 review).
+#[test]
+fn paste_keeps_white_text_on_its_own_coloured_fill() {
+    use wordcraft_doc::{Rgb, TextColor};
+    let white = Some(TextColor::Rgb(Rgb::WHITE));
+    for fill in ["#4CAF50", "#ED7D31", "#70AD47", "#5B9BD5"] {
+        let hex = u32::from_str_radix(&fill[1..], 16).unwrap();
+        // Table header cell, pasted into the body.
+        let mut s = self::s();
+        let html = format!(r#"<table><tr><td style="background-color:{fill};color:#ffffff">Head</td></tr></table>"#);
+        run(&mut s, "edit.paste", json!({"text": "Head", "html": html}));
+        let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+        assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, white, "cell {fill}");
+
+        // Same table pasted over the cell of an existing table (paste_cells path).
+        let mut s = self::s();
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+        let html = format!(r#"<table><tr><td style="background-color:{fill};color:#ffffff">Head</td></tr></table>"#);
+        run(&mut s, "edit.paste", json!({"text": "Head", "html": html}));
+        let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+        assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, white, "cell overwrite {fill}");
+
+        // Run shading.
+        let mut s = self::s();
+        let html = format!(r#"<p><span style="background-color:{fill};color:#ffffff">Chip</span></p>"#);
+        run(&mut s, "edit.paste", json!({"text": "Chip", "html": html}));
+        assert_eq!(s.doc.body[0].as_para().unwrap().props_of_char(0).color, white, "run shading {fill}");
+
+        // The pasted paragraph's own shading (two blocks so the paragraph keeps its properties).
+        let mut s = self::s();
+        let html = format!(r#"<p style="background-color:{fill};color:#ffffff">one</p><p style="background-color:{fill};color:#ffffff">two</p>"#);
+        run(&mut s, "edit.paste", json!({"text": "one\ntwo", "html": html}));
+        for (i, b) in s.doc.body.iter().take(2).enumerate() {
+            let p = b.as_para().unwrap();
+            assert_eq!(p.props.shading, Some(Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)), "paragraph {i} keeps its shading");
+            assert_eq!(p.props_of_char(0).color, white, "paragraph shading {fill}");
+        }
+    }
+    // The 1.8 limit still applies to source fills: black on a near-black cell is fixed.
+    let mut s = self::s();
+    run(
+        &mut s,
+        "edit.paste",
+        json!({"text": "Hidden", "html": r#"<table><tr><td style="background-color:#111111;color:#000000">Hidden</td></tr></table>"#}),
+    );
+    let t = s.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, white, "black on black fixed");
+}
+
+/// Paste Special › Keep formatting adds the space after sentence punctuation that a plain paste
+/// adds (#8207 review).
+#[test]
+fn paste_special_keep_formatting_adds_the_space_after_sentence_punctuation() {
+    let mut texts = Vec::new();
+    for cmd in ["edit.paste", "edit.pasteSpecial"] {
+        let mut s = self::s();
+        run(&mut s, "document.setText", json!({"text": "alpha"}));
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "document.setText", json!({"text": "alpha Done."}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, cmd, if cmd == "edit.paste" { json!({}) } else { json!({"as": "formatted"}) });
+        texts.push(text(&s));
+    }
+    assert_eq!(texts[0], "alpha Done. alpha");
+    assert_eq!(texts[1], texts[0], "Keep formatting spaces the paste like Paste does");
+}
+
+/// Intentional colours with adequate contrast and dark-mode text inside a preserved dark
+/// container are kept, while white text merged into an existing unshaded paragraph is cleared (#8207).
+#[test]
+fn paste_preserves_intentional_colors_and_checks_effective_destination_background() {
+    // Saturated accent colours and medium greys stay intact on white pages.
+    let mut s = self::s();
+    let html = concat!(
+        r#"<p>"#,
+        r#"<span style="color: #ff0000">red</span> "#,
+        r#"<span style="color: #58a6ff">link</span> "#,
+        r#"<span style="color: #ffa500">orange</span> "#,
+        r#"<span style="color: #808080">grey</span>"#,
+        r#"</p>"#,
+    );
+    run(&mut s, "edit.paste", json!({"text": "red link orange grey", "html": html}));
+    let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
+    assert_eq!(p.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb(0xff, 0x00, 0x00))));
+    assert_eq!(p.props_of_char(4).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb(0x58, 0xa6, 0xff))));
+    assert_eq!(p.props_of_char(9).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb(0xff, 0xa5, 0x00))));
+    assert_eq!(p.props_of_char(16).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb(0x80, 0x80, 0x80))));
+
+    // Multi-block dark container pasted into an existing non-empty unshaded paragraph with its
+    // own properties: multi-paragraph paste adopts the first paragraph's formatting (#3319), so
+    // both paragraphs keep the dark shading and white text.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "Prefix "}));
+    run(&mut s, "para.align", json!({"value": "left"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "one\ntwo",
+            "html": r#"<div style="background-color:#1e1e1e;color:#ffffff"><p>one</p><p>two</p></div>"#,
+        }),
+    );
+    assert_eq!(text(&s), "Prefix one\ntwo");
+    let first = s.doc.body[0].as_para().unwrap();
+    let second = s.doc.body[1].as_para().unwrap();
+    assert_eq!(first.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
+    assert_eq!(first.props_of_char(7).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+    assert_eq!(second.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
+    assert_eq!(second.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+
+    // Single-paragraph dark container pasted into a non-empty paragraph (even with empty props)
+    // leaves destination unshaded and clears white text.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "Prefix "}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "one",
+            "html": r#"<div style="background-color:#1e1e1e;color:#ffffff">one</div>"#,
+        }),
+    );
+    assert_eq!(text(&s), "Prefix one");
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.props.shading, None);
+    assert_eq!(p.props_of_char(7).color, None);
+
+    // Selecting the entire paragraph before pasting leaves the destination empty, so the dark
+    // container shading and white text are both kept.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "Replace me"}));
+    run(&mut s, "select.all", json!({}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "dark",
+            "html": r#"<div style="background-color:#1e1e1e;color:#ffffff">dark</div>"#,
+        }),
+    );
+    let p = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p.props.shading, Some(wordcraft_doc::Rgb(0x1e, 0x1e, 0x1e)));
+    assert_eq!(p.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+}
+
+/// RTF payloads and Paste Special (HTML/RTF) also normalise unreadable foreground colours, while
+/// dark document pages, dark text boxes, and WordCraft's own internal copy keep white text (#8207).
+#[test]
+fn rtf_paste_special_dark_destinations_and_internal_copy_contrast() {
+    // RTF with white foreground and no background.
+    let mut s = self::s();
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "White RTF",
+            "rtf": r"{\rtf1\ansi{\colortbl;\red255\green255\blue255;}\cf1 White RTF}",
+        }),
+    );
+    assert_eq!(text(&s), "White RTF");
+    assert_eq!(props_at(&s, 0).color, None);
+
+    // Paste Special as HTML.
+    let mut s = self::s();
+    run(
+        &mut s,
+        "edit.pasteSpecial",
+        json!({
+            "as": "html",
+            "text": "Special",
+            "html": r#"<span style="color:#ffffff">Special</span>"#,
+        }),
+    );
+    assert_eq!(props_at(&s, 0).color, None);
+
+    // Dark document page keeps white text and replaces unreadable black-on-black text with an
+    // explicit contrasting colour (because Auto draws black without run shading).
+    let mut s = self::s();
+    s.doc.settings.page_color = Some(wordcraft_doc::Rgb::BLACK);
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "White Black",
+            "html": r#"<p><span style="color:#ffffff">White</span> <span style="color:#000000">Black</span></p>"#,
+        }),
+    );
+    assert_eq!(props_at(&s, 0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+    let Some(wordcraft_doc::TextColor::Rgb(replaced)) = props_at(&s, 6).color else {
+        panic!("black text on black page gets an explicit contrasting colour: {:?}", props_at(&s, 6).color);
+    };
+    let ratio = cmd::accessibility::contrast_ratio(replaced, wordcraft_doc::Rgb::BLACK);
+    assert!(ratio >= 4.5, "replacement {replaced:?} on the black page: {ratio:.2}:1");
+    let layout = s.layout();
+    let draws = wordcraft_layout::display::page_display(&s.doc, &layout.pages[0], &Default::default());
+    let drawn_colors: Vec<(&str, wordcraft_doc::Rgb)> = draws
+        .iter()
+        .filter_map(|d| match d {
+            wordcraft_layout::display::Draw::Glyphs { text, color, .. } if !text.trim().is_empty() => Some((text.as_str(), *color)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drawn_colors.iter().map(|(t, _)| *t).collect::<Vec<_>>(), ["White", "Black"]);
+    for (word, color) in &drawn_colors {
+        let ratio = cmd::accessibility::contrast_ratio(*color, wordcraft_doc::Rgb::BLACK);
+        assert!(ratio >= 4.5, "{word} is drawn {color:?} on the black page: {ratio:.2}:1");
+    }
+
+    // Unshaded white page keeps automatic (`None`) drawing black for cleared white text.
+    let mut s = self::s();
+    run(&mut s, "edit.paste", json!({"text": "Auto", "html": r#"<span style="color:#ffffff">Auto</span>"#}));
+    assert_eq!(props_at(&s, 0).color, None);
+    let layout = s.layout();
+    let draws = wordcraft_layout::display::page_display(&s.doc, &layout.pages[0], &Default::default());
+    let white_page_colors: Vec<wordcraft_doc::Rgb> = draws
+        .iter()
+        .filter_map(|d| match d {
+            wordcraft_layout::display::Draw::Glyphs { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert!(!white_page_colors.is_empty());
+    for color in white_page_colors {
+        let ratio = cmd::accessibility::contrast_ratio(color, wordcraft_doc::Rgb::WHITE);
+        assert!(ratio >= 4.5, "the pasted text is drawn {color:?} on the white page: {ratio:.2}:1");
+    }
+
+    // Dark-filled text box preserves white text.
+    let mut s = self::s();
+    let tb = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    let obj = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().objects.last_mut().unwrap();
+    let wordcraft_doc::para::InlineObject::Shape { fill, .. } = obj else { panic!("expected shape") };
+    *fill = Some(wordcraft_doc::fill::Fill::solid(wordcraft_doc::Rgb(0x18, 0x18, 0x18)));
+    run(&mut s, "caret.set", json!({"pos": {"story": {"part": tb}, "path": [0], "off": 0}}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Box",
+            "html": r#"<span style="color:#ffffff">Box</span>"#,
+        }),
+    );
+    let tb_para = s.doc.para(wordcraft_doc::StoryRef::Part(tb), &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(tb_para.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+
+    // Solid-white text box clears white text so the inserted glyphs draw black.
+    let mut s = self::s();
+    let tb_white = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    let obj = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().objects.last_mut().unwrap();
+    let wordcraft_doc::para::InlineObject::Shape { fill, .. } = obj else { panic!("expected shape") };
+    *fill = Some(wordcraft_doc::fill::Fill::solid(wordcraft_doc::Rgb::WHITE));
+    run(&mut s, "caret.set", json!({"pos": {"story": {"part": tb_white}, "path": [0], "off": 0}}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Box",
+            "html": r#"<span style="color:#ffffff">Box</span>"#,
+        }),
+    );
+    let tb_para = s.doc.para(wordcraft_doc::StoryRef::Part(tb_white), &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(tb_para.props_of_char(0).color, None);
+    let layout = s.layout();
+    let draws = wordcraft_layout::display::page_display(&s.doc, &layout.pages[0], &Default::default());
+    let box_colors: Vec<wordcraft_doc::Rgb> = draws
+        .iter()
+        .filter_map(|d| match d {
+            wordcraft_layout::display::Draw::Glyphs { text, color, .. } if text.contains("Box") => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert!(!box_colors.is_empty());
+    for color in box_colors {
+        let ratio = cmd::accessibility::contrast_ratio(color, wordcraft_doc::Rgb::WHITE);
+        assert!(ratio >= 4.5, "the pasted text is drawn {color:?} in the white text box: {ratio:.2}:1");
+    }
+
+    // Pasting a dark HTML table into an unshaded WordCraft table keeps the copied cell's dark shading
+    // (#10266), so its white text stays readable on the fill it lands on; Paste as Nested Table keeps both too.
+    for cmd in ["edit.paste", "edit.pasteNestedTable"] {
+        let mut s = self::s();
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+        run(
+            &mut s,
+            cmd,
+            json!({
+                "text": "Cell",
+                "html": r#"<table><tr><td style="background-color:#111111;color:#ffffff">Cell</td></tr></table>"#,
+            }),
+        );
+        let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let (cell, cell_para) = match cmd {
+            "edit.paste" => (&t.rows[0].cells[0], t.rows[0].cells[0].blocks[0].as_para().unwrap()),
+            _ => {
+                let inner = t.rows[0].cells[0].blocks.iter().find_map(|b| b.as_table()).unwrap();
+                (&inner.rows[0].cells[0], inner.rows[0].cells[0].blocks[0].as_para().unwrap())
+            }
+        };
+        assert_eq!(cell.props.shading, Some(wordcraft_doc::Rgb(0x11, 0x11, 0x11)), "{cmd}");
+        assert_eq!(cell_para.props_of_char(0).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)), "{cmd}");
+    }
+
+    // WordCraft's own internal copy preserves intentionally white text.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "Mine"}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.color", json!({"color": "FFFFFF"}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    assert_eq!(props_at(&s, 4).color, Some(wordcraft_doc::TextColor::Rgb(wordcraft_doc::Rgb::WHITE)));
+}
+
+/// Every glyph run on the first page that contains `word` is drawn with at least 4.5:1 contrast
+/// against `backdrop`.
+fn assert_drawn_readable(s: &mut Session, word: &str, backdrop: wordcraft_doc::Rgb) {
+    let layout = s.layout();
+    let draws = wordcraft_layout::display::page_display(&s.doc, &layout.pages[0], &Default::default());
+    let colors: Vec<wordcraft_doc::Rgb> = draws
+        .iter()
+        .filter_map(|d| match d {
+            wordcraft_layout::display::Draw::Glyphs { text, color, .. } if text.contains(word) => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert!(!colors.is_empty(), "{word} is drawn");
+    for color in colors {
+        let ratio = cmd::accessibility::contrast_ratio(color, backdrop);
+        assert!(ratio >= 4.5, "{word} is drawn {color:?} on {backdrop:?}: {ratio:.2}:1");
+    }
+}
+
+/// Edge cases for paste contrast normalisation (#8207 review):
+/// - inherited character shading from destination paragraph style keeps white text readable;
+/// - linked text boxes with disagreeing fills do not clear white text using only the first box;
+/// - non-collapsed selection resolves destination paragraph properties after deleting selection;
+/// - per-cell table-region style keeps direct white text from drawing white on an unshaded cell;
+/// - a table pasted over a cell (cell overwrite) is normalised after the destination cells are kept;
+/// - table-wide `t.props.shading` (not drawn by layout) is ignored so dark text stays intact.
+#[test]
+fn paste_contrast_edge_cases_match_layout_and_selection_deletion() {
+    use wordcraft_doc::props::{CharProps, Rgb, TextColor};
+    use wordcraft_doc::styles::{PartFormat, Style, StyleKind, TablePart};
+
+    // 1. Inherited character shading on destination paragraph style keeps white text readable.
+    let mut s = self::s();
+    let mut dark_style = Style {
+        id: "DarkCharShade".into(),
+        name: "DarkCharShade".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        ..Default::default()
+    };
+    dark_style.chr.shading = Some(Rgb::BLACK);
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(dark_style);
+    s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("DarkCharShade".into());
+    run(&mut s, "edit.paste", json!({"text": "White", "html": r#"<span style="color:#ffffff">White</span>"#}));
+    assert_eq!(props_at(&s, 0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 2. Linked text boxes: white box linked to black box treats story fill as unknown and keeps white.
+    let mut s = self::s();
+    let tb1 = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": 0}}));
+    let tb2 = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    {
+        let p = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        for obj in &mut p.objects {
+            if let wordcraft_doc::para::InlineObject::Shape { story: Some(id), fill, .. } = obj {
+                if *id == tb1 {
+                    *fill = Some(wordcraft_doc::fill::Fill::solid(Rgb::WHITE));
+                } else if *id == tb2 {
+                    *fill = Some(wordcraft_doc::fill::Fill::solid(Rgb::BLACK));
+                }
+            }
+        }
+        s.doc.parts.get_mut(&tb1).unwrap().body.next = Some(tb2);
+    }
+    run(&mut s, "caret.set", json!({"pos": {"story": {"part": tb1}, "path": [0], "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "Linked", "html": r#"<span style="color:#ffffff">Linked</span>"#}));
+    let tb1_para = s.doc.para(wordcraft_doc::StoryRef::Part(tb1), &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(tb1_para.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 3. Selection from empty unshaded paragraph through end of black-shaded paragraph preserves white.
+    let mut s = self::s();
+    run(&mut s, "document.setText", json!({"text": "\nDark"}));
+    s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.shading = Some(Rgb::BLACK);
+    run(
+        &mut s,
+        "select.range",
+        json!({
+            "anchor": {"block": 0, "off": 0},
+            "focus": {"block": 1, "off": 4},
+        }),
+    );
+    run(&mut s, "edit.paste", json!({"text": "White", "html": r#"<span style="color:#ffffff">White</span>"#}));
+    let p0 = s.doc.body[0].as_para().unwrap();
+    assert_eq!(p0.props.shading, Some(Rgb::BLACK));
+    assert_eq!(p0.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 4. FirstRow table style with white text on unshaded cell forces `Some(TextColor::Auto)` instead of `None`.
+    let mut s = self::s();
+    let mut white_hdr = Style { id: "WhiteHeader".into(), name: "WhiteHeader".into(), kind: StyleKind::Table, ..Default::default() };
+    white_hdr.set_table_part(
+        TablePart::FirstRow,
+        PartFormat { chr: CharProps { color: Some(TextColor::Rgb(Rgb::WHITE)), ..Default::default() }, ..Default::default() },
+    );
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(white_hdr);
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 1}));
+    {
+        let t = s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        t.props.style = Some("WhiteHeader".into());
+        t.props.look.header_row = true;
+    }
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "Hdr", "html": r#"<span style="color:#ffffff">Hdr</span>"#}));
+    assert_drawn_readable(&mut s, "Hdr", Rgb::WHITE);
+
+    // 4b. Post-overwrite pass also uses FirstRow conditional style when overwriting a table cell.
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Over",
+            "html": r#"<table><tr><td style="color:#ffffff">Over</td></tr></table>"#,
+        }),
+    );
+    assert_drawn_readable(&mut s, "Over", Rgb::WHITE);
+
+    // 5a/5b. A pasted cell keeps the copied cell's shading (#10266), so contrast is judged against that fill,
+    // not against the destination cell's old shading.
+    // 5a. White text in a black HTML cell pasted into a white WordCraft cell: the cell turns black and the text stays.
+    let mut s = self::s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().rows[0].cells[0].props.shading = Some(Rgb::WHITE);
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Cell",
+            "html": r#"<table><tr><td style="background-color:#000000;color:#ffffff">Cell</td></tr></table>"#,
+        }),
+    );
+    let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(t.rows[0].cells[0].props.shading, Some(Rgb::BLACK), "pasted cell keeps the copied cell's shading");
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 5b. White text in a white HTML cell pasted into a black WordCraft cell: the cell turns white, so the text is cleared.
+    let mut s = self::s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().rows[0].cells[0].props.shading = Some(Rgb::BLACK);
+    run(
+        &mut s,
+        "edit.paste",
+        json!({
+            "text": "Cell",
+            "html": r#"<table><tr><td style="background-color:#ffffff;color:#ffffff">Cell</td></tr></table>"#,
+        }),
+    );
+    let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(t.rows[0].cells[0].props.shading, Some(Rgb::WHITE), "pasted cell keeps the copied cell's shading");
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, None, "white on the white fill it lands on is unreadable");
+
+    // 6. Table-wide `t.props.shading` is not drawn by layout, so dark text in an unshaded cell stays intact.
+    let mut s = self::s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.shading = Some(Rgb::BLACK);
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "Dark", "html": r#"<span style="color:#1a1a2e">Dark</span>"#}));
+    let t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(t.rows[0].cells[0].blocks[0].as_para().unwrap().props_of_char(0).color, Some(TextColor::Rgb(Rgb(0x1a, 0x1a, 0x2e))));
+
+    // 7. No-fill text box anchored inside a black-filled table cell inherits cell shading as background.
+    let mut s = self::s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().rows[0].cells[0].props.shading = Some(Rgb::BLACK);
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    let tb_in_cell = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    {
+        let t = s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        if let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) {
+            for obj in &mut p.objects {
+                if let wordcraft_doc::para::InlineObject::Shape { story: Some(id), fill, .. } = obj
+                    && *id == tb_in_cell
+                {
+                    *fill = None;
+                }
+            }
+        }
+    }
+    run(&mut s, "caret.set", json!({"pos": {"story": {"part": tb_in_cell}, "path": [0], "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "InCell", "html": r#"<span style="color:#ffffff">InCell</span>"#}));
+    let tb_para = s.doc.para(wordcraft_doc::StoryRef::Part(tb_in_cell), &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(tb_para.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 8. Destination paragraph style with white underline_color gets a readable dark override on paste.
+    let mut s = self::s();
+    let mut white_ul_style =
+        Style { id: "WhiteUl".into(), name: "WhiteUl".into(), kind: StyleKind::Paragraph, based_on: Some("Normal".into()), ..Default::default() };
+    white_ul_style.chr.underline_color = Some(Rgb::WHITE);
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(white_ul_style);
+    s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("WhiteUl".into());
+    run(&mut s, "edit.paste", json!({"text": "UL", "html": r#"<span style="text-decoration:underline">UL</span>"#}));
+    let ul = props_at(&s, 0).underline_color;
+    let ul = ul.expect("inherited white underline colour must be overridden by an explicit colour");
+    let ratio = cmd::accessibility::contrast_ratio(ul, Rgb::WHITE);
+    assert!(ratio >= 4.5, "underline {ul:?} on the white page: {ratio:.2}:1");
+
+    // 9. Paste as Nested Table at MAX_TABLE_DEPTH flattens the table before contrast normalization.
+    let mut s = self::s();
+    let max_depth = wordcraft_doc::table::MAX_TABLE_DEPTH;
+    for depth in 0..max_depth {
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+        let path: Vec<usize> = std::iter::repeat_n([0usize, 0, 0], depth + 1).flatten().chain([0]).collect();
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": path, "off": 0}}));
+    }
+    run(
+        &mut s,
+        "edit.pasteNestedTable",
+        json!({
+            "text": "Deep",
+            "html": r#"<table><tr><td style="background-color:#000000;color:#ffffff">Deep</td></tr></table>"#,
+        }),
+    );
+    let mut leaf = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    for _ in 0..max_depth - 1 {
+        leaf = leaf.rows[0].cells[0].blocks[0].as_table().unwrap();
+    }
+    let flat_p = leaf.rows[0].cells[0].blocks[0].as_para().unwrap();
+    assert_eq!(flat_p.props_of_char(0).color, None, "flattened cell text on white page clears white color");
+}
+
+/// A copied table too deep to nest becomes its paragraphs; as one pasted block it still leaves the
+/// destination paragraph's own formatting alone, as an internal copy does (#8207 review).
+#[test]
+fn pasting_a_table_too_deep_to_nest_keeps_the_destination_paragraph_formatting() {
+    let mut s = self::s();
+    let max_depth = wordcraft_doc::table::MAX_TABLE_DEPTH;
+    for depth in 0..max_depth {
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+        let path: Vec<usize> = std::iter::repeat_n([0usize, 0, 0], depth + 1).flatten().chain([0]).collect();
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": path, "off": 0}}));
+    }
+    let leaf_align = |s: &Session| {
+        let mut t = s.doc.table(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        for _ in 0..max_depth - 1 {
+            t = t.rows[0].cells[0].blocks[0].as_table().unwrap();
+        }
+        t.rows[0].cells[0].blocks[0].as_para().unwrap().props.align
+    };
+    // A destination paragraph with formatting of its own keeps it; an empty one would adopt the
+    // pasted paragraph's.
+    {
+        let mut t = s.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        for _ in 0..max_depth - 1 {
+            t = match std::sync::Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) {
+                wordcraft_doc::Block::Table(inner) => inner,
+                _ => panic!("expected a nested table"),
+            };
+        }
+        let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut t.rows[0].cells[0].blocks[0]) else { panic!("expected a paragraph") };
+        p.props.align = Some(wordcraft_doc::Align::Right);
+    }
+    let before = leaf_align(&s);
+    assert!(before.is_some());
+    run(
+        &mut s,
+        "edit.pasteNestedTable",
+        json!({"text": "Deep", "html": r#"<table><tr><td><p style="text-align:center">Deep</p></td></tr></table>"#}),
+    );
+    assert_eq!(leaf_align(&s), before, "the destination paragraph keeps its alignment");
+}
+
+/// Drawing Canvas fills propagate to no-fill members, inline nested text boxes inherit their
+/// parent box's backdrop, and cyclic text box anchors skip color normalization (#8207).
+#[test]
+fn paste_contrast_canvas_and_nested_text_boxes() {
+    use wordcraft_doc::fill::{Fill, Gradient, GradientKind};
+    use wordcraft_doc::para::{CanvasStyle, GroupChild, InlineObject, Wrap};
+    use wordcraft_doc::props::{CharProps, Rgb, TextColor};
+    use wordcraft_doc::wordart::GradStop;
+
+    // 1. Drawing Canvas passes a uniform fill to no-fill members, treats gradient canvas as unknown,
+    // and still respects each member's own opaque fill.
+    let make_canvas_case = |canvas_fill: Option<Fill>, member_fill: Option<Fill>| {
+        let mut s = self::s();
+        let tb = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+        let p = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        let mut member = p.objects.pop().unwrap();
+        if let InlineObject::Shape { fill, .. } = &mut member {
+            *fill = member_fill;
+        }
+        p.objects.push(InlineObject::Group {
+            w: 200.0,
+            h: 120.0,
+            float: Default::default(),
+            ch_w: 200.0,
+            ch_h: 120.0,
+            children: vec![GroupChild { x: 10.0, y: 10.0, obj: member }],
+            canvas: Some(CanvasStyle { fill: canvas_fill, ..Default::default() }),
+        });
+        run(&mut s, "caret.set", json!({"pos": {"story": {"part": tb}, "path": [0], "off": 0}}));
+        run(&mut s, "edit.paste", json!({"text": "Canvas", "html": r#"<span style="color:#ffffff">Canvas</span>"#}));
+        s.doc.para(wordcraft_doc::StoryRef::Part(tb), &wordcraft_doc::Path::top(0)).unwrap().props_of_char(0).color
+    };
+
+    assert_eq!(make_canvas_case(Some(Fill::solid(Rgb::BLACK)), None), Some(TextColor::Rgb(Rgb::WHITE)));
+    assert_eq!(make_canvas_case(Some(Fill::solid(Rgb::BLACK)), Some(Fill::solid(Rgb::WHITE))), None);
+    let grad = Fill::Gradient(std::sync::Arc::new(Gradient {
+        stops: vec![GradStop { pos: 0.0, color: Rgb::BLACK, transparency: 0.0 }, GradStop { pos: 100.0, color: Rgb::WHITE, transparency: 0.0 }],
+        kind: GradientKind::Linear { angle: 0.0, scaled: false },
+        tile: None,
+        rot_with_shape: false,
+        flip: Default::default(),
+    }));
+    assert_eq!(make_canvas_case(Some(grad), None), Some(TextColor::Rgb(Rgb::WHITE)));
+
+    // 2. Inline no-fill text box inside a parent text box inherits the parent's backdrop: white
+    // text is kept in a black parent and cleared in a white one, so a black parent that was not
+    // found (unknown backdrop, text kept) cannot pass for a resolved one.
+    let nested_inline_case = |parent_fill: Rgb| {
+        let mut s = self::s();
+        let outer = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+        s.doc.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("", CharProps::default())));
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1], "off": 0}}));
+        let inner = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+        let mut inner_obj = s.doc.body.pop().unwrap().as_para().unwrap().objects[0].clone();
+        let body_p = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        if let InlineObject::Shape { fill, .. } = &mut body_p.objects[0] {
+            *fill = Some(Fill::solid(parent_fill));
+        }
+        if let InlineObject::Shape { fill, float, .. } = &mut inner_obj {
+            *fill = None;
+            float.wrap = Wrap::Inline;
+        }
+        let outer_end = s.doc.end_of(wordcraft_doc::StoryRef::Part(outer));
+        s.doc.insert_object(&outer_end, inner_obj, &CharProps::default()).unwrap();
+        run(&mut s, "caret.set", json!({"pos": {"story": {"part": inner}, "path": [0], "off": 0}}));
+        run(&mut s, "edit.paste", json!({"text": "Inner", "html": r#"<span style="color:#ffffff">Inner</span>"#}));
+        s.doc.para(wordcraft_doc::StoryRef::Part(inner), &wordcraft_doc::Path::top(0)).unwrap().props_of_char(0).color
+    };
+    assert_eq!(nested_inline_case(Rgb::BLACK), Some(TextColor::Rgb(Rgb::WHITE)));
+    assert_eq!(nested_inline_case(Rgb::WHITE), None);
+
+    // 3. Cyclic pair of no-fill text boxes (`cyc_a` inside white `outer` and `cyc_b`, `cyc_b` inside `cyc_a`)
+    // cannot establish a backdrop and skips clearing white without infinite recursion.
+    let mut s = self::s();
+    let outer = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    s.doc.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("", CharProps::default())));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1], "off": 0}}));
+    let cyc_a = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    s.doc.body.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("", CharProps::default())));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [2], "off": 0}}));
+    let cyc_b = run(&mut s, "insert.textBox", json!({"text": ""}))["story"].as_u64().unwrap() as u32;
+    let mut obj_b = s.doc.body.pop().unwrap().as_para().unwrap().objects[0].clone();
+    let mut obj_a = s.doc.body.pop().unwrap().as_para().unwrap().objects[0].clone();
+    let body_p = s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    if let InlineObject::Shape { fill, .. } = &mut body_p.objects[0] {
+        *fill = Some(Fill::solid(Rgb::WHITE));
+    }
+    for obj in [&mut obj_a, &mut obj_b] {
+        if let InlineObject::Shape { fill, float, .. } = obj {
+            *fill = None;
+            float.wrap = Wrap::Inline;
+        }
+    }
+    let end_outer = s.doc.end_of(wordcraft_doc::StoryRef::Part(outer));
+    s.doc.insert_object(&end_outer, obj_a.clone(), &CharProps::default()).unwrap();
+    let end_a = s.doc.end_of(wordcraft_doc::StoryRef::Part(cyc_a));
+    s.doc.insert_object(&end_a, obj_b, &CharProps::default()).unwrap();
+    let end_b = s.doc.end_of(wordcraft_doc::StoryRef::Part(cyc_b));
+    s.doc.insert_object(&end_b, obj_a, &CharProps::default()).unwrap();
+    run(&mut s, "caret.set", json!({"pos": {"story": {"part": cyc_b}, "path": [0], "off": 0}}));
+    run(&mut s, "edit.paste", json!({"text": "Cycle", "html": r#"<span style="color:#ffffff">Cycle</span>"#}));
+    let cyc_p = s.doc.para(wordcraft_doc::StoryRef::Part(cyc_b), &wordcraft_doc::Path::top(0)).unwrap();
+    assert_eq!(cyc_p.props_of_char(0).color, Some(TextColor::Rgb(Rgb::WHITE)));
+}
+
 /// A CF_HTML ("HTML Format") clipboard payload around `html`, with the byte offsets Windows writes.
 fn cf_html(html: &str) -> String {
     let n = "Version:1.0\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n".len();
@@ -3811,6 +4598,46 @@ fn cut_clears_the_cells_a_merged_cell_widens_the_copy_to() {
     assert_eq!(cells[4..], ["C2", "A3", "B3", "C3"], "the rest stays");
 }
 
+/// A column with a cell merged across the table is not the whole table: Backspace and Delete Columns take that column alone,
+/// as without a merged cell, and Cut leaves the table.
+#[test]
+fn a_column_with_a_cell_merged_across_is_not_the_whole_table() {
+    let cells = |s: &Session| body_table_cells(s).concat();
+    for merged in [None, Some(0), Some(1), Some(2)] {
+        let mut s = table3_doc();
+        if let Some(row) = merged {
+            select_table_cells(&mut s, (row, row), (0, 2));
+            run(&mut s, "table.merge", json!({}));
+        }
+        let before = cells(&s);
+        for (col, letter) in ["A", "B", "C"].into_iter().enumerate() {
+            // The merged cell holds the text of its three cells.
+            let is_merged = |cell: &String| cell.len() > 2;
+            let kept: Vec<String> = before.iter().filter(|cell| is_merged(cell) || !cell.starts_with(letter)).cloned().collect();
+            let emptied: Vec<String> =
+                before.iter().map(|cell| if is_merged(cell) || cell.starts_with(letter) { String::new() } else { cell.clone() }).collect();
+            // The merged cell widens what Cut takes to every column.
+            let cut = if merged.is_some() { vec![String::new(); before.len()] } else { emptied.clone() };
+            for (command, left) in [("text.backspace", &kept), ("table.deleteColumn", &kept), ("text.delete", &emptied), ("edit.cut", &cut)] {
+                select_table_cells(&mut s, (0, 2), (col, col));
+                run(&mut s, command, json!({}));
+                assert_eq!(cells(&s), *left, "{command}, column {letter}, merged row {merged:?}");
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(cells(&s), before, "one undo step: {command}, column {letter}, merged row {merged:?}");
+            }
+        }
+    }
+    // Every row one cell: the selected column has every cell, and is the table.
+    let mut s = table3_doc();
+    for row in 0..3 {
+        select_table_cells(&mut s, (row, row), (0, 2));
+        run(&mut s, "table.merge", json!({}));
+    }
+    select_table_cells(&mut s, (0, 2), (0, 0));
+    run(&mut s, "edit.cut", json!({}));
+    assert_eq!(body_table_cells(&s), Vec::<Vec<String>>::new());
+}
+
 /// #1744 review: an empty cell's selection enables Cut but not the Spike, which takes text only.
 #[test]
 fn spike_stays_disabled_on_an_empty_cell_selection() {
@@ -3931,6 +4758,78 @@ fn cut_and_copy_are_disabled_without_a_selection() {
     run(&mut s, "select.text", json!({"text": "Hello"}));
     for id in ["edit.cut", "edit.copy"] {
         assert!(s.why_disabled(id).is_none(), "{id} with a selection");
+    }
+}
+
+/// Merge A1 and B1, then remove C3 without shrinking the grid. Start in B3.
+fn table_with_a_short_last_row() -> Session {
+    let mut s = table3_doc();
+    select_table_cells(&mut s, (0, 0), (0, 1));
+    run(&mut s, "table.merge", json!({}));
+    select_table_cells(&mut s, (2, 2), (2, 2));
+    run(&mut s, "table.deleteCells", json!({}));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1, 2, 1, 0], "off": 0}}));
+    s
+}
+
+#[test]
+fn deleting_columns_from_a_short_row_keeps_the_column_beyond_it() {
+    let mut s = table_with_a_short_last_row();
+    run(&mut s, "table.selectRow", json!({}));
+    let before = s.doc.clone();
+    run(&mut s, "table.deleteColumn", json!({}));
+    assert_eq!(table_texts(&s), [["C1"], ["C2"]]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn cutting_the_column_ending_in_a_short_row_clears_every_cell_it_copies() {
+    let mut s = table_with_a_short_last_row();
+    run(&mut s, "table.selectColumn", json!({}));
+    let before = s.doc.clone();
+    let copied = body_table_cells(&s).remove(0);
+    let cleared = vec![String::new(); copied.len()];
+    run(&mut s, "edit.cut", json!({}));
+    let cut = s.doc.clone();
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    // The endpoints take the whole table, including C1 and C2 outside the widened slice.
+    assert_eq!(body_table_cells(&s), [copied, cleared]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, cut);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn cutting_a_column_checks_the_lock_beyond_the_merged_cells() {
+    let mut s = table_with_a_short_last_row();
+    let b3 = s.sel.focus.clone();
+    // The merge widens B to A and B. Only the whole-table copy takes C2.
+    let c2 = Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![1, 1, 2, 0]), 0);
+    run(&mut s, "caret.set", json!({"pos": c2}));
+    run(&mut s, "developer.checkBox", json!({"tag": "keep"}));
+    assert!(s.doc.control_ranges(StoryRef::Body).iter().any(|r| r.start == c2 && !r.control.block));
+    for locked in [true, false] {
+        run(&mut s, "developer.properties", json!({"control": "keep", "lockDelete": locked}));
+        run(&mut s, "caret.set", json!({"pos": b3}));
+        run(&mut s, "table.selectColumn", json!({}));
+        let before = s.doc.clone();
+        let cut = s.run("edit.cut", &json!({}));
+        let clip = s.clipboard.as_ref().unwrap();
+        assert_eq!(clip.blocks.as_slice(), std::slice::from_ref(before.body[1].as_ref()));
+        if locked {
+            assert!(cut.is_err());
+            assert!(s.status.contains("can't be deleted"), "{}", s.status);
+            assert_eq!(s.doc, before);
+            assert_eq!(cells(&s), Some(((0, 2), (1, 1))));
+        } else {
+            cut.unwrap();
+            assert!(s.doc.para_at(&c2).is_some_and(|p| p.is_empty()), "C2 stays but its contents go");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, before);
+        }
     }
 }
 
@@ -7723,6 +8622,222 @@ fn typed_paragraphs_are_capped_for_every_caller() {
     assert!(!body_texts(&s).iter().any(|p| p.contains('y')));
 }
 
+/// A panic in the checks and hooks after a successful command is an error, and the document,
+/// selection, undo and redo history and unsaved-changes flag are as they were before the command
+/// (#3721).
+#[test]
+fn panic_after_a_command_is_an_error_and_restores_the_document() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Kept "}));
+    // Caret movement ends the typing group, so Undo takes back only the second insert.
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text": "undone"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.can_redo());
+    let (text_before, sel_before, undo_before, dirty_before) = (text(&s), s.sel.clone(), s.undo_labels(), s.dirty);
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    let e = s.run("text.insert", &json!({"text": "Lost"})).unwrap_err().to_string();
+    assert!(e.contains("text.insert panicked: injected after-command panic"), "{e}");
+    assert_eq!(text(&s), text_before);
+    assert_eq!(s.sel, sel_before);
+    assert_eq!(s.undo_labels(), undo_before);
+    assert!(s.can_redo(), "the redo step survives");
+    assert_eq!(s.dirty, dirty_before);
+    run(&mut s, "text.insert", json!({"text": "again"}));
+    assert_eq!(text(&s), "Kept again");
+}
+
+/// A command that doesn't change the document (caret movement) has no document snapshot: a panic
+/// in its hooks puts the selection back where it was (#3721).
+#[test]
+fn panic_after_a_caret_move_puts_the_selection_back() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Some words"}));
+    let sel_before = s.sel.clone();
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    let e = s.run("caret.docStart", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("caret.docStart panicked"), "{e}");
+    assert_eq!(s.sel, sel_before);
+    run(&mut s, "caret.docStart", json!({}));
+    assert_eq!(s.sel.focus.off, 0);
+}
+
+/// Bold at a collapsed caret only sets the formatting waiting there; when a hook after it panics,
+/// that formatting is what it was, so later typing isn't bold (#3721).
+#[test]
+fn panic_after_formatting_at_the_caret_keeps_the_waiting_formatting() {
+    let mut s = s();
+    // After a space, not inside a word (where Bold would format the word).
+    run(&mut s, "text.insert", json!({"text": "Some words "}));
+    let pending_before = s.pending.clone();
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    let e = s.run("format.bold", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("format.bold panicked"), "{e}");
+    assert_eq!(s.pending, pending_before);
+    run(&mut s, "format.bold", json!({}));
+    assert_ne!(s.pending, pending_before, "without the panic Bold waits at the caret");
+}
+
+/// The hooks after a caret move drop a picked Drawing Canvas member; when one of them panics, the
+/// member stays picked with the selection it was picked in (#3721).
+#[test]
+fn panic_after_a_caret_move_keeps_the_picked_canvas_member() {
+    let mut s = s();
+    run(&mut s, "insert.canvas", json!({}));
+    run(&mut s, "insert.shape", json!({"kind": "ellipse", "width": 100, "height": 50}));
+    run(&mut s, "select.member", json!({"index": 0}));
+    assert!(crate::cmd::canvas::selected_member(&s).is_some());
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    let e = s.run("caret.right", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("caret.right panicked"), "{e}");
+    assert_eq!(crate::cmd::canvas::selected_member(&s).map(|(_, i, _)| i), Some(0));
+}
+
+/// A failed `select.member` leaves the member that was picked before it, not the one it picked
+/// before a hook panicked (#3721).
+#[test]
+fn panic_after_picking_a_canvas_member_keeps_the_one_picked_before() {
+    let mut s = s();
+    run(&mut s, "insert.canvas", json!({}));
+    run(&mut s, "insert.shape", json!({"kind": "rectangle", "width": 100, "height": 40}));
+    run(&mut s, "insert.shape", json!({"kind": "ellipse", "width": 50, "height": 50}));
+    run(&mut s, "select.member", json!({"index": 0}));
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    let e = s.run("select.member", &json!({"index": 1})).unwrap_err().to_string();
+    assert!(e.contains("select.member panicked"), "{e}");
+    assert_eq!(crate::cmd::canvas::selected_member(&s).map(|(_, i, _)| i), Some(0));
+}
+
+/// A failed caret move keeps the typing group open: typing after it joins the same undo step,
+/// although the move closes the group before it runs (#3721).
+#[test]
+fn panic_after_a_caret_move_keeps_the_typing_group() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Some words"}));
+    assert!(s.typing_open());
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    assert!(s.run("caret.docStart", &json!({})).is_err());
+    assert!(s.typing_open(), "the typing group is still open");
+}
+
+/// Placing the caret ends column selection mode with the block; when a hook after it panics,
+/// both are back, so the arrow keys still extend the block (#3721).
+#[test]
+fn panic_after_placing_the_caret_keeps_column_mode() {
+    let mut s = column_doc();
+    run(&mut s, "caret.set", json!({"pos": {"block": 0, "off": 1}}));
+    run(&mut s, "select.column", json!({}));
+    run(&mut s, "caret.right", json!({}));
+    run(&mut s, "caret.down", json!({}));
+    let rows = s.column_segments().map(|c| c.len());
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    assert!(s.run("caret.set", &json!({"pos": {"block": 2, "off": 0}})).is_err());
+    assert!(s.column_mode, "column mode is still on");
+    assert_eq!(s.column_segments().map(|c| c.len()), rows);
+    let r = run(&mut s, "caret.right", json!({}));
+    assert_eq!(r["rows"], json!(["bc", "bc"]));
+}
+
+/// A command that opens a document and leaves the first one active, then fails in a hook after
+/// it, closes the document it opened again (#3721).
+#[test]
+fn panic_after_a_command_that_opens_a_document_behind_closes_it() {
+    let mut s = s();
+    let open_behind = crate::CommandSpec::new("test.openBehind", "Open Behind", "Test", |s, _| {
+        let home = s.document_id();
+        s.add_document(wordcraft_doc::Document::from_text("Other"));
+        s.activate(home)?;
+        Ok(json!({}))
+    })
+    .pure();
+    let mut specs = s.registry.all().to_vec();
+    specs.push(open_behind);
+    s.registry = std::sync::Arc::new(crate::Registry::new(specs));
+    let (home, docs_before) = (s.document_id(), s.documents().len());
+    crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+    assert!(s.run("test.openBehind", &json!({})).is_err());
+    assert_eq!(s.document_id(), home);
+    assert_eq!(s.documents().len(), docs_before, "the document it opened is closed");
+}
+
+/// A command that ends in another document (File › New) settles there under the guard too: a
+/// panic while settling closes the document it opened and leaves the first one shown, with its
+/// text, selection and undo and redo history as they were (#3721).
+#[test]
+fn panic_settling_in_a_new_document_closes_it_and_restores_the_first() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Kept "}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text": "undone"}));
+    run(&mut s, "edit.undo", json!({}));
+    let home = s.document_id();
+    let (docs_before, text_before, sel_before, undo_before) = (s.documents().len(), text(&s), s.sel.clone(), s.undo_labels());
+    assert!(s.can_redo());
+    crate::session::PANIC_SETTLING_ELSEWHERE.with(|f| f.set(true));
+    let e = s.run("file.new", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("file.new panicked: injected settle-elsewhere panic"), "{e}");
+    assert_eq!(s.document_id(), home, "the first document is shown");
+    assert_eq!(s.documents().len(), docs_before, "the new document is closed");
+    assert_eq!(text(&s), text_before);
+    assert_eq!(s.sel, sel_before);
+    assert_eq!(s.undo_labels(), undo_before);
+    assert!(s.can_redo(), "the redo step survives");
+    run(&mut s, "file.new", json!({}));
+    assert_eq!(s.documents().len(), docs_before + 1);
+}
+
+/// A command that edits the first document and then opens another, panicking while settling
+/// there, leaves the first document with its text, revision, unsaved-changes flag and undo and
+/// redo history as they were.
+#[test]
+fn panic_settling_after_an_edit_and_a_new_document_restores_the_edit() {
+    let mut s = s();
+    let edit_then_new = crate::CommandSpec::new("test.editThenNew", "Edit Then New", "Test", |s, _| {
+        s.run("text.insert", &json!({"text": " lost"}))?;
+        s.add_document(wordcraft_doc::Document::from_text("Other"));
+        Ok(json!({}))
+    });
+    let mut specs = s.registry.all().to_vec();
+    specs.push(edit_then_new);
+    s.registry = std::sync::Arc::new(crate::Registry::new(specs));
+    run(&mut s, "text.insert", json!({"text": "Kept"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.insert", json!({"text": " undone"}));
+    run(&mut s, "edit.undo", json!({}));
+    // As if just saved: the failed edit must not leave it marked unsaved.
+    s.dirty = false;
+    let (home, docs_before, text_before, undo_before, rev_before) = (s.document_id(), s.documents().len(), text(&s), s.undo_labels(), s.rev());
+    crate::session::PANIC_SETTLING_ELSEWHERE.with(|f| f.set(true));
+    assert!(s.run("test.editThenNew", &json!({})).is_err());
+    assert_eq!(s.document_id(), home);
+    assert_eq!(s.rev(), rev_before, "no layout of the edit is kept for the restored text");
+    assert!(!s.dirty, "the first document is still saved");
+    assert_eq!(s.documents().len(), docs_before);
+    assert_eq!(text(&s), text_before);
+    assert_eq!(s.undo_labels(), undo_before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(text(&s), "Kept undone");
+}
+
+/// A panic in a command's `enabled` check, before anything ran, is an error too, and the session
+/// carries on as before (#3721).
+#[test]
+fn panic_in_a_commands_enabled_check_is_an_error() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Kept"}));
+    let (text_before, undo_before) = (text(&s), s.undo_labels());
+    let boom = crate::CommandSpec::new("test.boom", "Boom", "Test", |_, _| Ok(json!({}))).when(|_| panic!("enabled check"));
+    let mut specs = s.registry.all().to_vec();
+    specs.push(boom);
+    s.registry = std::sync::Arc::new(crate::Registry::new(specs));
+    let e = s.run("test.boom", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("test.boom panicked: enabled check"), "{e}");
+    assert_eq!(text(&s), text_before);
+    assert_eq!(s.undo_labels(), undo_before);
+    run(&mut s, "text.insert", json!({"text": " too"}));
+    assert_eq!(text(&s), "Kept too");
+}
+
 fn hostile_junk() -> [serde_json::Value; 10] {
     [
         json!(null),
@@ -7758,8 +8873,11 @@ fn hostile_params_never_panic() {
         for j in &junk {
             let mut s = Session::new(crate::sample::sample_document());
             assert_ne!(s.read_aloud.backend, crate::speech::Backend::System, "tests must never start real speech");
+            // `run` turns a panic into an error, so the test counts the panics it caught (#3721).
+            crate::session::PANICS_CAUGHT.with(|n| n.set(0));
             let r = s.run(spec.id, j);
             assert!(!caught_panic(&reg, &r), "{} panicked on {j}: {r:?}", spec.id);
+            assert_eq!(crate::session::PANICS_CAUGHT.with(std::cell::Cell::get), 0, "{} with {j}: {r:?}", spec.id);
             s.clamp_selection();
             let _ = s.layout();
         }
@@ -9945,6 +11063,49 @@ fn props_reader_refuses_unknown_keys() {
     // The renamed paragraph fields round-trip under their wire names.
     let read: ParaProps = p::props(&json!({"props": {"autoSpaceDE": true, "autoSpaceDN": false}}), "props").unwrap().unwrap();
     assert_eq!((read.auto_space_de, read.auto_space_dn), (Some(true), Some(false)));
+}
+
+#[test]
+fn styles_create_refuses_an_unknown_parent_without_applying_a_new_style() {
+    let mut s = s();
+    let before = s.doc.clone();
+    for parent in [json!("Heding 1"), json!(""), json!(42)] {
+        let result = s.run("styles.create", &json!({"name":"Callout","basedOn":parent}));
+        let Err(crate::CmdError::Params(message)) = result else { panic!("unexpected result for {parent}: {result:?}") };
+        if let Some(name) = parent.as_str().filter(|n| !n.is_empty()) {
+            assert!(message.contains(name), "{message}");
+        }
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_depth(), 0);
+    }
+    let result = s.run("styles.create", &json!({"name":"Callout","basedOn":"   "}));
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
+    assert_eq!(s.doc, before);
+    assert_eq!(s.undo_depth(), 0);
+    let result = s.run("styles.create", &json!({"name":"Callout","basedOn":""}));
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
+    run(&mut s, "styles.create", json!({"name":"Callout","basedOn":" heading 1 "}));
+    assert_eq!(s.doc.styles.find("Callout").unwrap().based_on.as_deref(), Some("Heading1"));
+}
+
+#[test]
+fn styles_create_finds_a_parent_whose_stored_name_has_padding_as_written() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+    let mut s = s();
+    Arc::make_mut(&mut s.doc.styles).upsert(Style {
+        id: "Padded".into(),
+        name: " Heading 1 ".into(),
+        kind: StyleKind::Paragraph,
+        ..Default::default()
+    });
+    run(&mut s, "styles.create", json!({"name":"Callout","basedOn":" Heading 1 "}));
+    assert_eq!(s.doc.styles.find("Callout").unwrap().based_on.as_deref(), Some("Padded"));
+    // A stored style with a blank name is not a parent a blank `basedOn` can pick.
+    Arc::make_mut(&mut s.doc.styles).upsert(Style { id: "Blank".into(), name: "  ".into(), kind: StyleKind::Paragraph, ..Default::default() });
+    let before = s.doc.clone();
+    let result = s.run("styles.create", &json!({"name":"Other","basedOn":"  "}));
+    assert!(matches!(&result, Err(crate::CmdError::Params(m)) if m.contains("basedOn")), "{result:?}");
+    assert_eq!(s.doc, before);
 }
 
 /// #12137: Enter follows the paragraph style ID, even when the command named it by its display name.
@@ -17464,6 +18625,29 @@ fn a_body_replacement_ends_equation_editing() {
     assert!(s.math.is_none(), "the old equation's editing session is gone");
 }
 
+/// A command that types into an equation and then opens a document, panicking while settling
+/// there, leaves the equation and its editing session as they were before it (#3721).
+#[test]
+fn panic_settling_after_typing_in_an_equation_restores_the_equation_session() {
+    let mut s = s();
+    let type_then_new = crate::CommandSpec::new("test.typeThenNew", "Type Then New", "Test", |s, _| {
+        s.run("equation.type", &json!({"text": "z"}))?;
+        s.add_document(wordcraft_doc::Document::from_text("Other"));
+        Ok(json!({}))
+    });
+    let mut specs = s.registry.all().to_vec();
+    specs.push(type_then_new);
+    s.registry = std::sync::Arc::new(crate::Registry::new(specs));
+    run(&mut s, "insert.equation", json!({"linear": "x+y"}));
+    let (home, doc_before, math_before) = (s.document_id(), s.doc.clone(), s.math.clone());
+    assert!(math_before.is_some());
+    crate::session::PANIC_SETTLING_ELSEWHERE.with(|f| f.set(true));
+    assert!(s.run("test.typeThenNew", &json!({})).is_err());
+    assert_eq!(s.document_id(), home);
+    assert!(s.doc.same_content(&doc_before));
+    assert_eq!(s.math, math_before, "the editing session is the one before the command");
+}
+
 /// A failed command that cleared the equation session puts it back with the document.
 #[test]
 fn a_failed_replacement_keeps_equation_editing() {
@@ -18310,6 +19494,54 @@ fn page_keys_and_clicks_stay_on_the_target_copy_of_a_repeated_table_heading() {
     // Document Start must still go to the original row, even from the same offset.
     run(&mut s, "caret.docStart", json!({}));
     assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, at.page);
+}
+
+#[test]
+fn down_from_bottom_of_table_page_moves_to_next_page_heading_copy() {
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Table, para_block};
+
+    // One tall body row per page, all under a repeated heading row.
+    let mut table = Table::new(4, 1, 360.0);
+    table.rows[0].props.header = true;
+    table.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Heading", Default::default()))];
+    for (i, row) in table.rows.iter_mut().skip(1).enumerate() {
+        row.props.height = Some(400.0);
+        row.props.height_rule = wordcraft_doc::props::HeightRule::AtLeast;
+        row.cells[0].blocks = vec![para_block(Paragraph::with_text(&format!("Row {}", i + 1), Default::default()))];
+    }
+    let mut doc = Document::new();
+    doc.body.insert(0, Arc::new(Block::Table(table)));
+    let mut s = Session::new(doc);
+    run(&mut s, "caret.docStart", json!({}));
+    let layout = s.layout();
+    assert!(layout.pages.len() >= 3);
+
+    // Down from page 0 heading -> Row 1 on page 0.
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 1, 0, 0]));
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 0);
+
+    // Down from Row 1 on page 0 -> repeated Heading on page 1, not page 0.
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 0, 0, 0]));
+    assert_eq!(s.page_hint, 1);
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 1);
+
+    // Down again -> Row 2 on page 1, then repeated Heading on page 2.
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 2, 0, 0]));
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 1);
+
+    run(&mut s, "caret.down", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 0, 0, 0]));
+    assert_eq!(s.page_hint, 2);
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 2);
+
+    // Up from the repeated Heading on page 2 -> Row 2 on page 1.
+    run(&mut s, "caret.up", json!({}));
+    assert_eq!(s.sel.focus.path, Path(vec![0, 2, 0, 0]));
+    assert_eq!(s.page_hint, 1);
+    assert_eq!(layout.caret_on(&s.sel.focus, s.page_hint).unwrap().page, 1);
 }
 
 #[test]

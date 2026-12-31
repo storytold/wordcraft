@@ -40,7 +40,7 @@ fn navigation_results_follow_edits_without_moving_the_caret() {
     h.run_steps(3);
     let s = &h.state().session;
     assert_eq!(s.find.results.len(), 2);
-    for (a, b) in &s.find.results {
+    for (a, b) in s.find.results.iter() {
         assert_eq!(a.story, StoryRef::Body);
         assert_eq!(s.doc.para_at(a).unwrap().text.get(a.off..b.off), Some("identity"));
     }

@@ -2,6 +2,8 @@
 //! table-style conditional formatting. Rows are laid out as free-standing boxes; pagination
 //! moves whole rows or splits them between lines (`split_row`).
 
+use std::cell::Cell;
+
 use wordcraft_doc::numbering::Counters;
 use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, HeightRule, Rgb, TextDirection, VAlign, VMerge};
 use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
@@ -548,6 +550,82 @@ pub fn cell_borders(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usi
     CellBorders::new(doc, t).of(ri, ci)
 }
 
+/// The background fill colour of cell `ci` of row `ri`: the cell's own shading, else the table
+/// style's conditional part shading (matching what layout draws; a vertically merged continuation
+/// cell takes its restart cell's). For many cells of one table,
+/// [`CellLook`] resolves the table's style and grid width once.
+pub fn cell_fill(doc: &wordcraft_doc::Document, t: &Table, ri: usize, ci: usize) -> Option<Rgb> {
+    CellLook::new(doc, t).fill(ri, ci)
+}
+
+/// Resolved table style and grid width for per-cell fill and character-style lookups on one table.
+pub struct CellLook<'a> {
+    t: &'a Table,
+    style: Option<TableStyleProps>,
+    ncols: Cell<Option<usize>>,
+}
+
+impl<'a> CellLook<'a> {
+    pub fn new(doc: &wordcraft_doc::Document, t: &'a Table) -> Self {
+        let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
+        CellLook { t, style, ncols: Cell::new(None) }
+    }
+
+    fn region(&self, ri: usize, ci: usize) -> Option<Region> {
+        let cell = self.t.rows.get(ri)?.cells.get(ci)?;
+        let st = self.style.as_ref()?;
+        let ncols = self.ncols.get().unwrap_or_else(|| {
+            let ncols = grid_cols(self.t).max(1);
+            self.ncols.set(Some(ncols));
+            ncols
+        });
+        Some(region_of(self.t, Some(st), ri, self.t.grid_col(ri, ci), cell.span(), ncols))
+    }
+
+    /// Background fill colour of cell `ci` of row `ri`, matching the fill layout draws there. A
+    /// vertically merged continuation cell draws the fill of the restart cell above it in its grid
+    /// column, not its own.
+    pub fn fill(&self, ri: usize, ci: usize) -> Option<Rgb> {
+        let cell = self.t.rows.get(ri)?.cells.get(ci)?;
+        if cell.props.vmerge != VMerge::Continue {
+            return self.own_fill(ri, ci);
+        }
+        let g = self.t.grid_col(ri, ci);
+        for k in (0..ri).rev() {
+            let above = self.t.cell_at_grid(k, g).filter(|&c| self.t.grid_col(k, c) == g)?;
+            match self.t.rows.get(k)?.cells.get(above)?.props.vmerge {
+                VMerge::Continue => {}
+                VMerge::Restart => return self.own_fill(k, above),
+                VMerge::None => return None,
+            }
+        }
+        None
+    }
+
+    /// The fill of cell `ci` of row `ri` from its own shading, else its region of the table style.
+    fn own_fill(&self, ri: usize, ci: usize) -> Option<Rgb> {
+        let cell = self.t.rows.get(ri)?.cells.get(ci)?;
+        if let Some(shading) = cell.props.shading {
+            return Some(shading);
+        }
+        let st = self.style.as_ref()?;
+        let region = self.region(ri, ci)?;
+        region_look(st, region).fill
+    }
+
+    /// The table style's base paragraph properties, if any.
+    pub fn para(&self) -> Option<&wordcraft_doc::ParaProps> {
+        self.style.as_ref().map(|s| &s.para)
+    }
+
+    /// The table style's conditional character formatting for cell `ci` of row `ri`, matching layout.
+    pub fn chr(&self, ri: usize, ci: usize) -> Option<wordcraft_doc::CharProps> {
+        let st = self.style.as_ref()?;
+        let region = self.region(ri, ci)?;
+        Some(region_text(st, region).chr)
+    }
+}
+
 /// [`cell_borders`] for the cells of one table: its style, borders and grid width resolved once.
 pub struct CellBorders<'a> {
     t: &'a Table,
@@ -697,7 +775,7 @@ fn preferred_grid(t: &Table, avail: f32) -> Vec<f32> {
     grid
 }
 
-fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool, style: Option<&TableStyleProps>) -> TableFrame {
+fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool, style: Option<&TableStyleProps>, at: Option<&[u32]>) -> TableFrame {
     let ncols = grid_cols(t).max(1);
     let mut grid = preferred_grid(t, avail);
     let mut total: f32 = grid.iter().sum();
@@ -747,7 +825,7 @@ fn table_frame(ctx: &mut Ctx, t: &Table, avail: f32, depth: usize, in_cell: bool
     if !t.props.fixed {
         // Measuring lays paragraphs out once more; it mustn't count their equations twice.
         let eq_count = ctx.eq_count;
-        let (content, any) = column_content(ctx, t, style, depth, &grid);
+        let (content, any) = column_content(ctx, t, style, depth, (&grid, at));
         ctx.eq_count = eq_count;
         if any || asked.is_some() {
             autofit(&mut grid, &content, t, avail, asked.as_deref());
@@ -1010,7 +1088,8 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
     // Cell text formatting and looks per set of style parts, built once per table.
     let mut cell_text: Vec<(Region, CellText)> = Vec::new();
     let mut looks: Vec<(Region, RegionLook)> = Vec::new();
-    let TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x } = table_frame(ctx, t, avail, depth, in_cell, style.as_ref());
+    let TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x } =
+        table_frame(ctx, t, avail, depth, in_cell, style.as_ref(), (story == StoryRef::Body).then_some(path));
     let nrows = t.rows.len();
     let layout_count = match scope {
         RowScope::Prefix(n) => n.min(nrows),
@@ -2200,8 +2279,16 @@ fn region_text(st: &TableStyleProps, region: Region) -> CellText {
 
 /// Each column's narrowest and widest content, cell margins included: its longest word and its
 /// longest line. A cell spanning columns shares what they lack between them; nested tables count
-/// with their own. Also returns whether any cell holds something.
-fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, depth: usize, grid: &[f32]) -> (Vec<(f32, f32)>, bool) {
+/// with their own. Also returns whether any cell holds something. `at` is the body path of the
+/// table, for the page numbers its cells' fields show ([`super::table_flow::with_cell_pages`]).
+fn column_content(
+    ctx: &mut Ctx,
+    t: &Table,
+    style: Option<&TableStyleProps>,
+    depth: usize,
+    (grid, at): (&[f32], Option<&[u32]>),
+) -> (Vec<(f32, f32)>, bool) {
+    let at = at.filter(|_| !ctx.cell_pages.is_empty());
     let margins_def = default_margins(t, style);
     // The grid's width once: counting it walks every row.
     let ncols = grid_cols(t);
@@ -2210,11 +2297,12 @@ fn column_content(ctx: &mut Ctx, t: &Table, style: Option<&TableStyleProps>, dep
     let mut any = false;
     for (ri, row) in t.rows.iter().enumerate() {
         let mut g = row.first_grid();
-        for cell in &row.cells {
+        for (ci, cell) in row.cells.iter().enumerate() {
             let span = cell.span();
             if cell.props.vmerge != VMerge::Continue {
                 let text = style.map(|st| region_text(st, region_of(t, style, ri, g, cell.span(), cols.len())));
-                let (lo, hi) = blocks_content(ctx, &cell.blocks, text.as_ref(), depth);
+                let cell_at = at.map(|a| [a, &[ri as u32, ci as u32]].concat());
+                let (lo, hi) = blocks_content(ctx, &cell.blocks, text.as_ref(), depth, cell_at.as_deref());
                 any |= hi > 0.0;
                 let m = cell.props.resolved_margins(margins_def);
                 let need = (lo + m[1] + m[3], hi + m[1] + m[3]);
@@ -2272,14 +2360,18 @@ fn row_gaps(row: &Row, end: usize) -> impl Iterator<Item = (usize, usize, f32)> 
 }
 
 /// The narrowest and widest a block list can be laid out.
-fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth: usize) -> (f32, f32) {
+fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth: usize, at: Option<&[u32]>) -> (f32, f32) {
     let (mut lo, mut hi) = (0.0f32, 0.0f32);
-    for b in blocks.iter() {
+    for (i, b) in blocks.iter().enumerate() {
+        let here = at.map(|a| [a, &[i as u32]].concat());
         let (l, h) = match &**b {
             Block::Para(p) if empty_unnumbered(p, ctx.doc) => (0.0, 0.0),
             Block::Para(p) => {
                 let label = list_level(ctx, p).map(|l| (String::new(), l));
-                ctx.para_measured(p, UNBOUNDED, text, label, para_content)
+                match &here {
+                    Some(path) => super::table_flow::with_cell_pages(ctx, path, |ctx| ctx.para_measured(p, UNBOUNDED, text, label, para_content)),
+                    None => ctx.para_measured(p, UNBOUNDED, text, label, para_content),
+                }
             }
             // A nested table: its fixed width, else its columns' but at least its preferred width
             // (its own, else its grid's when it has preferred widths at all).
@@ -2291,7 +2383,7 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
                 } else {
                     let style = table_style(ctx, nt);
                     let weights = preferred_grid(nt, width);
-                    let (cols, any) = column_content(ctx, nt, style.as_ref(), depth + 1, &weights);
+                    let (cols, any) = column_content(ctx, nt, style.as_ref(), depth + 1, (&weights, here.as_deref()));
                     let (l, h) = cols.iter().filter(|_| any).fold((0.0, 0.0), |(l, h), c| (l + c.0, h + c.1));
                     (width.max(l), width.max(h))
                 }
@@ -2670,6 +2762,24 @@ mod merged_min_height_tests {
             row.props.height = Some(height);
         }
         table
+    }
+
+    /// Layout paints the restart cell's fill over the whole merge, so a continuation cell's fill
+    /// is the restart's, whatever shading the continuation itself carries.
+    #[test]
+    fn continuation_cell_fill_is_the_restart_cells() {
+        let doc = wordcraft_doc::Document::default();
+        let mut table = three_row_merge();
+        table.rows[0].cells[1].props.shading = Some(Rgb(0x10, 0x20, 0x30));
+        table.rows[1].cells[1].props.shading = Some(Rgb::WHITE);
+        table.rows[3].cells[1].props.shading = Some(Rgb(0x40, 0x50, 0x60));
+        let look = CellLook::new(&doc, &table);
+        assert_eq!(look.fill(0, 1), Some(Rgb(0x10, 0x20, 0x30)));
+        assert_eq!(look.fill(1, 1), Some(Rgb(0x10, 0x20, 0x30)), "continuation shows the restart's fill");
+        assert_eq!(look.fill(2, 1), Some(Rgb(0x10, 0x20, 0x30)), "so does a later continuation");
+        assert_eq!(look.fill(3, 1), Some(Rgb(0x40, 0x50, 0x60)), "a cell outside the merge keeps its own");
+        table.rows[0].cells[1].props.shading = None;
+        assert_eq!(CellLook::new(&doc, &table).fill(2, 1), None, "an unshaded restart leaves the merge unfilled");
     }
 
     #[test]

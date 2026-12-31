@@ -158,17 +158,15 @@ pub fn ref_targets(s: &Session, to: &str) -> Vec<(String, Pos)> {
     targets
 }
 
-/// The offset just past the page breaks at the start of the paragraph at `pos`, skipping bookmark
-/// marks among them (a `_Ref` bookmark may start before the breaks): its text starts there.
+/// The offset just past the paragraph's leading page breaks. Zero-width marks,
+/// such as the start of a comment on the whole heading, can precede them.
 pub(crate) fn leading_breaks(doc: &Document, pos: &Pos) -> usize {
     let Some(p) = doc.para(pos.story, &pos.path) else { return 0 };
     let mut after = 0;
     for (i, c) in p.text.char_indices() {
         if c == '\u{0C}' {
             after = i.saturating_add(c.len_utf8());
-        } else if c != wordcraft_doc::para::OBJ
-            || !matches!(p.object_at(i), Some(InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. }))
-        {
+        } else if c != wordcraft_doc::para::OBJ || !p.object_at(i).is_some_and(InlineObject::is_marker) {
             break;
         }
     }
