@@ -154,6 +154,16 @@ pub fn run_effects(rc: &ResolvedChar, color: Rgb, wordart: bool) -> Option<TextE
     Some(fx)
 }
 
+/// Effects that change nothing but the colour (Word writes them on ordinary text) draw as ordinary
+/// glyphs, in the solid fill's colour when there is one: the effects left to draw, and the colour
+/// of the glyphs.
+pub fn plain_as_glyphs(fx: Option<TextEffects>, color: Rgb) -> (Option<TextEffects>, Rgb) {
+    match fx {
+        Some(fx) if fx.is_plain() => (None, fx.solid_fill_color().unwrap_or(color)),
+        fx => (fx, color),
+    }
+}
+
 /// Synthetic bold for text drawn from its outlines: the letters' outline widened by `size` × 0.03
 /// (the raster glyphs' synthetic-bold stroke), or such an outline in a solid fill's colour and
 /// transparency (`color` for the default fill) when there is none.

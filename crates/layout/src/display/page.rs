@@ -392,9 +392,13 @@ fn warped_text(input: WarpedText<'_, '_, '_, '_, '_, '_>, out: &mut Vec<Draw>) {
     for d in &raw {
         match d {
             Draw::Art { path, fx, color, alpha, .. } => arts.push((path.clone(), fx.clone(), *color, *alpha)),
-            Draw::Glyphs { face, size, glyphs, color, alpha, synth_italic, .. } => {
+            Draw::Glyphs { face, size, glyphs, color, alpha, synth_bold, synth_italic, .. } => {
                 if *alpha > 0.0 {
-                    arts.push((crate::wordart::glyph_path(face, *size, glyphs, *synth_italic), Box::default(), *color, *alpha));
+                    let mut fx = Box::default();
+                    if *synth_bold {
+                        crate::wordart::embolden(&mut fx, *color, *size);
+                    }
+                    arts.push((crate::wordart::glyph_path(face, *size, glyphs, *synth_italic), fx, *color, *alpha));
                 }
                 let mut g = d.clone();
                 if let Draw::Glyphs { alpha, .. } = &mut g {
