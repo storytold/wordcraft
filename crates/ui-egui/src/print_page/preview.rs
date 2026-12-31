@@ -61,6 +61,9 @@ impl ThumbSource<usize> for SheetSource<'_> {
         let w = ((sheet.width * scale).round() as usize).clamp(1, side);
         let h = ((sheet.height * scale).round() as usize).clamp(1, side);
         let mut image = ColorImage::filled([w, h], Color32::WHITE);
+        let settings = &self.app.print.settings;
+        let border =
+            if settings.grid() && settings.page_borders { (wordcraft_engine::print::PAGE_BORDER_PT * scale).round().max(1.0) as usize } else { 0 };
         for slot in &sheet.slots {
             let Some(pg) = self.lay.pages.get(slot.page) else { continue };
             let k = (slot.width / pg.w).min(slot.height / pg.h);
@@ -72,16 +75,17 @@ impl ThumbSource<usize> for SheetSource<'_> {
             let y0 = ((slot.y + (slot.height - pg.h * k) / 2.0) * scale).round() as i64;
             let page = wordcraft_render::render_page(&self.app.session.doc, pg, page_scale, &preview_options(self.app));
             let straight = page.to_straight();
-            composite_page(&mut image, &straight, (page.width as usize).max(1), x0, y0);
+            composite_page(&mut image, &straight, (page.width as usize).max(1), x0, y0, border);
         }
         ThumbRender::Ready(image)
     }
 }
 
 /// Composite straight RGBA page pixels over the paper, clipped to the physical sheet.
-fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i64, y0: i64) {
+fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i64, y0: i64, border: usize) {
     let [sheet_w, sheet_h] = image.size;
     let row_len = page_w * 4;
+    let page_h = straight.len() / row_len;
     for (row, line) in straight.chunks_exact(row_len).enumerate() {
         let y = y0 + row as i64;
         if y < 0 || y >= sheet_h as i64 {
@@ -93,6 +97,10 @@ fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i6
                 continue;
             }
             let Some(dst) = image.pixels.get_mut(y as usize * sheet_w + x as usize) else { continue };
+            if border > 0 && (row < border || col < border || page_h - row <= border || page_w - col <= border) {
+                *dst = Color32::BLACK;
+                continue;
+            }
             let a = u32::from(px[3]);
             let mix = |src: u8, under: u8| ((u32::from(src) * a + u32::from(under) * (255 - a) + 127) / 255) as u8;
             *dst = Color32::from_rgb(mix(px[0], dst.r()), mix(px[1], dst.g()), mix(px[2], dst.b()));
@@ -330,6 +338,30 @@ mod tests {
             assert!(image.pixels[y * w..(y + 1) * w].iter().all(|&pixel| pixel == Color32::WHITE));
         }
         assert!(image.pixels[h / 2 * w..(h / 2 + 1) * w].iter().all(|&pixel| pixel == Color32::from_rgb(200, 10, 20)));
+    }
+
+    #[test]
+    fn print_grid_borders_frame_only_the_occupied_page_and_refresh_preview() {
+        let mut app = WordApp::new(Session::new(preview_document(None)), crate::Services::default());
+        let request = ThumbRequest::for_cell(192.0, 1.0);
+        app.run("ui.printPage", json!({"pagesPerSheet":2})).unwrap();
+        let original = inputs(&app);
+        assert!(render_first_sheet(&app, &request).pixels.iter().all(|&p| p == Color32::WHITE));
+        let state = app.run("ui.printPage", json!({"pageBorders": true})).unwrap();
+        assert_eq!(state["pageBorders"], true);
+        assert_ne!(inputs(&app), original);
+        let image = render_first_sheet(&app, &request);
+        let [w, h] = image.size;
+        let middle = &image.pixels[h / 2 * w..(h / 2 + 1) * w];
+        assert_eq!(middle[0], Color32::BLACK);
+        assert_eq!(middle[w / 2 - 1], Color32::BLACK);
+        assert_eq!(middle[w / 4], Color32::WHITE);
+        assert!(image.pixels.chunks_exact(w).all(|row| row[w / 2..].iter().all(|&p| p == Color32::WHITE)));
+        assert!(app.run("ui.printPage", json!({"pagesPerSheet":1, "pageBorders":true})).is_err());
+        assert_eq!(app.print.settings.params()["pageBorders"], true);
+        let state = app.run("ui.printPage", json!({"pagesPerSheet":"booklet"})).unwrap();
+        assert_eq!(state["pageBorders"], false);
+        assert!(app.print.settings.params().get("pageBorders").is_none());
     }
 
     fn sheet_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], found: &mut Vec<(&'a egui::Shape, Rect)>) {

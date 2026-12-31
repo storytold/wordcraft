@@ -1,0 +1,1 @@
+- 2026-12-31 · File › Print can frame each page of a multi-page grid in the preview, PDF and printer output. Empty cells stay blank (#5342).

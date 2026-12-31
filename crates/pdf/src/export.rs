@@ -139,6 +139,9 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
             surface.push_transform(&Transform::from_row(fit.k, 0.0, 0.0, fit.k, fit.dx, fit.dy));
             ex.page(&mut surface, page, clamp_side(fit.page_w), clamp_side(page.h));
             surface.pop();
+            if opts.page_borders && matches!(opts.imposition, imposition::Imposition::NUp(_)) {
+                ex.page_border(&mut surface, Rect::new(fit.dx, fit.dy, page.w * fit.k, page.h * fit.k));
+            }
             if clip.is_some() {
                 surface.pop();
             }

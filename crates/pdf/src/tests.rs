@@ -5703,3 +5703,20 @@ fn viewer_preferences_update_leaves_unexpected_files_alone() {
         assert_eq!(crate::viewer_prefs::display_doc_title(case.clone()), case);
     }
 }
+
+#[test]
+fn imposed_page_borders_follow_the_fitted_page_and_leave_empty_cells_blank() {
+    use kurbo::Shape as _;
+    let doc = Document::new();
+    let mut opts = PdfOptions { imposition: crate::imposition::Imposition::NUp(2), paper: Some((800.0, 700.0)), ..Default::default() };
+    assert!(filled_paths(&export(&doc, &opts).unwrap()).is_empty());
+    opts.page_borders = true;
+    let paths = filled_paths(&export(&doc, &opts).unwrap());
+    let sides: Vec<_> = paths.iter().map(|p| p.bounding_box()).collect();
+    assert!(sides.iter().all(|r| r.x1 <= 400.01 && r.y0 > 0.0 && r.y1 < 700.0), "the second cell and gutters stay clear");
+    for point in [(0.25, 350.0), (399.75, 350.0)] {
+        assert!(sides.iter().any(|r| r.contains(kurbo::Point::from(point))), "a vertical edge at {point:?}: {sides:?}");
+    }
+    assert!(sides.iter().any(|r| r.width() > r.height() && r.y1 < 350.0));
+    assert!(sides.iter().any(|r| r.width() > r.height() && r.y0 > 350.0));
+}
