@@ -283,9 +283,9 @@ impl WordApp {
             Picked::Cancelled => Some(self.finish_pick(d.after, None)),
             Picked::Unavailable(cause) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                self.status(craft::dialogs::ui::UnavailableWords::default().sentence(&cause));
+                self.status(self.host.words().set::<craft::dialogs::ui::UnavailableWords>().sentence(&cause));
                 #[cfg(target_arch = "wasm32")]
-                self.status(format!("No file dialog can open: {cause}"));
+                self.status(crate::i18n::fmt(tl!("No file dialog can open: {cause}"), &[("cause", &cause)]));
                 Some(self.finish_pick(d.after, None))
             }
             Picked::Failed(reason) => {

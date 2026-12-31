@@ -373,7 +373,7 @@ fn job_of(settings: &Settings, collate: bool, options: Vec<(String, String)>) ->
         grayscale: settings.grayscale,
         grey_pages: false,
         scaling: craft::print::Scaling::ShrinkToFit,
-        title: "WordCraft document".into(),
+        title: tl!("WordCraft document").into(),
         options,
         driver_settings: None,
         windows_route: craft::print::WindowsRoute::Xps,

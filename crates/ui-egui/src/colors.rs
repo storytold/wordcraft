@@ -376,7 +376,7 @@ fn swatch_table(
 ) -> (Option<Rgb>, craft::behavior::Preview<Rgb>, egui::Response) {
     use craft::behavior::Preview;
     let swatches: Vec<(Label, Srgba)> = colors.iter().map(|c| (Label::from(format!("#{}", c.hex())), srgba(*c))).collect();
-    let out = SwatchTable::new(name.to_string(), &swatches)
+    let out = SwatchTable::new(tl!(name).to_string(), &swatches)
         .per_row(per_row)
         .tips(true)
         .marks(|i: &usize| CellMarks::default().edge(colors.get(*i).copied() == current && current.is_some()))
@@ -587,7 +587,7 @@ fn highlight_body(ui: &mut Ui, app: &mut WordApp, cx: &mut BodyCx<'_>) -> (Color
     let in_effect = wordcraft_engine::cmd::format::uniform_highlight(&app.session);
     let shown: Vec<(&Highlight, Rgb)> = Highlight::ALL.iter().skip(1).filter_map(|h| h.rgb().map(|c| (h, c))).collect();
     let swatches: Vec<(Label, Srgba)> = shown.iter().map(|(h, c)| (Label::from(tl!(h.name()).to_string()), srgba(*c))).collect();
-    let out = SwatchTable::new("Highlight Colors".to_string(), &swatches)
+    let out = SwatchTable::new(tl!("Highlight Colors").to_string(), &swatches)
         .per_row(5)
         .tips(true)
         .marks(|i: &usize| CellMarks::default().edge(shown.get(*i).is_some_and(|(_, c)| in_effect == Some(Some(*c)))))

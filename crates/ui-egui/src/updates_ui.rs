@@ -130,7 +130,7 @@ fn refused_check() -> craft::update::updater::CheckSource {
 /// A check whose only answer is that the Launcher owns this build's updates.
 #[cfg(not(target_arch = "wasm32"))]
 fn launcher_check() -> craft::update::updater::CheckSource {
-    let why = "Updates for WordCraft Nightly are managed by ArtCraft Launcher. Open ArtCraft Launcher to update it.".to_string();
+    let why = tl!("Updates for WordCraft Nightly are managed by ArtCraft Launcher. Open ArtCraft Launcher to update it.").to_string();
     std::sync::Arc::new(move || Err(why.clone().into()))
 }
 
