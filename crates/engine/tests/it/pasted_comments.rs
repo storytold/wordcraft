@@ -553,3 +553,28 @@ fn cut_text_does_not_take_a_later_unanchored_comment_with_the_deleted_ones_id() 
     let (on_text, _) = listed(&mut s);
     assert!(on_text.iter().all(|c| c["anchor"].is_null()), "the later comment is still on no text: {on_text:?}");
 }
+
+/// A building block kept in the document has only its markers' ids, which a later comment can
+/// have been given: it comes in without comments, as it does from the saved file, and the later
+/// comment stays on its own text.
+#[test]
+fn a_quick_part_kept_in_the_document_brings_no_comment() {
+    let (mut s, original) = commented();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "insert.quickParts", json!({"save": "Commented", "in": "document"}));
+    run(&mut s, "review.deleteComment", json!({"id": original}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "text.insert", json!({"text": "Other words."}));
+    run(&mut s, "select.text", json!({"text": "Other"}));
+    let later = run(&mut s, "review.newComment", json!({"text": "A later comment."}))["id"].as_u64().unwrap();
+    assert_eq!(later, original, "the id is used again");
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "insert.quickParts", json!({"insert": "Commented"}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body).matches("Beta").count(), 2, "the stored text came in");
+    let marked = marked_paragraphs(&s);
+    assert!(marked.iter().all(|(_, text)| text.starts_with("Other")), "the later comment is on its own text only: {marked:?}");
+    let (on_text, _) = listed(&mut s);
+    assert_eq!((ids(&on_text), on_text.len()), (BTreeSet::from([later]), 1), "{on_text:?}");
+}

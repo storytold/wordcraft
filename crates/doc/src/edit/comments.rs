@@ -138,6 +138,17 @@ pub(super) fn collect_comment_marks(all: &mut Fragment, piece: &mut Fragment) {
     relabel_all(&mut piece.blocks, &mut piece.parts, &new, &gone);
 }
 
+impl Fragment {
+    /// Take out every comment marker: for content that was kept without what tells its comments
+    /// ([`Fragment::comment_marks`]), such as a building block stored in the document. Its
+    /// markers would name whichever comments have their ids when it is put in.
+    pub fn drop_comment_markers(&mut self) {
+        let gone: BTreeSet<u32> = marks_in(&self.blocks, &self.parts).ids().collect();
+        relabel_all(&mut self.blocks, &mut self.parts, &BTreeMap::new(), &gone);
+        self.comment_marks.clear();
+    }
+}
+
 impl Document {
     /// Settle the comment markers of content about to be put into this document (`blocks`, and the
     /// text box stories `parts` that come with it), as Word does for a paste:
