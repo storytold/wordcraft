@@ -1285,3 +1285,61 @@ fn undo_keeps_waiting_bold_in_its_own_equation() {
     let runs = runs_bold(&s.doc, &b);
     assert!(runs.iter().any(|r| r.0.contains('y')) && runs.iter().all(|r| !r.1), "{runs:?}");
 }
+
+#[test]
+fn equation_move_does_not_mutate_protected_equation() {
+    let mut s = session();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "a/b"})).unwrap();
+    let protected_at = s.math.clone().unwrap().at;
+    s.run("equation.exit", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " | "})).unwrap();
+    s.run("insert.equation", &json!({})).unwrap();
+    s.run("equation.type", &json!({"text": "c/d"})).unwrap();
+    let editable_at = s.math.clone().unwrap().at;
+    s.run("equation.exit", &json!({})).unwrap();
+
+    // Mark only the second equation as an editable exception, then enable readOnly protection.
+    s.sel = Selection { anchor: editable_at.clone(), focus: Pos { off: editable_at.off + OBJ.len_utf8(), ..editable_at.clone() } };
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    s.dirty = false;
+
+    // Entering and moving across the protected equation must still navigate without building up.
+    s.sel = Selection::caret(protected_at.clone());
+    s.run("equation.edit", &json!({})).unwrap();
+    for _ in 0..4 {
+        if s.math.is_none() {
+            break;
+        }
+        s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    }
+    let Some(InlineObject::Equation { math: protected_math, .. }) = s.doc.para_at(&protected_at).and_then(|p| p.object_at(protected_at.off)) else {
+        panic!("missing protected equation");
+    };
+    assert!(
+        !protected_math.nodes.iter().any(|n| matches!(n, MNode::Frac { .. })),
+        "protected equation must not build up: {:?}",
+        protected_math.nodes
+    );
+    assert!(!s.dirty, "moving through a protected equation must not dirty the document");
+
+    // Moving across the equation inside the editable exception still builds it up.
+    let editable_pos = s
+        .doc
+        .para_at(&editable_at)
+        .and_then(|p| p.object_offsets().into_iter().rfind(|&o| matches!(p.object_at(o), Some(InlineObject::Equation { .. }))))
+        .map(|off| Pos { off, ..editable_at })
+        .unwrap();
+    s.sel = Selection::caret(editable_pos.clone());
+    s.run("equation.edit", &json!({})).unwrap();
+    s.run("equation.move", &json!({"dir": "right"})).unwrap();
+    let Some(InlineObject::Equation { math: editable_math, .. }) = s.doc.para_at(&editable_pos).and_then(|p| p.object_at(editable_pos.off)) else {
+        panic!("missing editable equation");
+    };
+    assert!(
+        editable_math.nodes.iter().any(|n| matches!(n, MNode::Frac { .. })),
+        "editable equation should still build up: {:?}",
+        editable_math.nodes
+    );
+}

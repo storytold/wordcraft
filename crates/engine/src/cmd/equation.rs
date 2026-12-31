@@ -569,7 +569,11 @@ fn move_caret(s: &mut Session, v: &Value) -> CmdResult {
     let mut nodes = nodes_of(s, &m.at).ok_or_else(|| CmdError::Failed("no equation there".into()))?;
     let mut pos = m.pos.clone();
     let mut built = false;
-    if !s.math_normal_text && !shown_linear {
+    let can_build = match crate::cmd::protect::editable_ranges(s) {
+        None => true,
+        Some(ranges) => ranges.iter().any(|(start, end)| start.story == m.at.story && *start <= m.at && m.at < *end),
+    };
+    if can_build && !s.math_normal_text && !shown_linear {
         let latex = s.math_latex;
         let before = nodes.clone();
         let mut candidate = nodes.clone();
