@@ -1,0 +1,1 @@
+- 2026-12-31 · Style Inspector and styles.inspect show inherited, direct and cleared tab stops with positions, alignment and leaders (#851).

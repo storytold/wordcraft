@@ -21218,3 +21218,44 @@ fn docx_radio_export_refuses_before_writing_and_warns_only_on_flattened_copy() {
     assert!(checkbox_only.is_file());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn style_inspector_distinguishes_inherited_overridden_and_cleared_tabs() {
+    let mut s = s();
+    run(&mut s, "para.style", json!({"style": "Header"}));
+    let before = run(&mut s, "styles.inspect", json!({}))["paragraph"]["tabStops"].clone();
+    assert_eq!(before[0]["source"], "inherited");
+    let left = before[0]["pos"].as_f64().unwrap();
+    let right = before[1]["pos"].as_f64().unwrap();
+    run(&mut s, "para.tabs", json!({"set":[{"pos": left + 0.1, "align":"decimal", "leader":"dot"}], "default":20.0}));
+    let paragraph = &run(&mut s, "styles.inspect", json!({}))["paragraph"];
+    let stops = paragraph["tabStops"].as_array().unwrap();
+    assert_eq!(stops.len(), before.as_array().unwrap().len());
+    assert_eq!(stops[0]["source"], "direct");
+    assert_eq!(stops[0]["leader"], "dot");
+    assert_eq!(stops[0]["align"], "decimal");
+    assert_eq!(stops[1], before[1]);
+    assert_eq!(paragraph["defaultTab"], s.doc.settings.default_tab);
+    run(&mut s, "para.tabs", json!({"clear":[right]}));
+    let cleared = run(&mut s, "styles.inspect", json!({}));
+    assert_eq!(cleared["paragraph"]["tabStops"][1]["align"], "clear");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "styles.inspect", json!({}))["paragraph"], *paragraph);
+}
+
+#[test]
+fn style_inspector_includes_stops_inherited_from_the_enclosing_table() {
+    use wordcraft_doc::{Style, StyleKind, props::TabStop};
+    let mut s = s();
+    let mut style = Style { id: "Prices".into(), name: "Prices".into(), kind: StyleKind::Table, ..Default::default() };
+    style.para.tabs = Some(vec![TabStop { pos: 86.0, align: Default::default(), leader: Default::default() }]);
+    Arc::make_mut(&mut s.doc.styles).upsert(style);
+    run(&mut s, "insert.table", json!({"rows":1,"cols":1}));
+    let at = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+    s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![at])).unwrap().props.style = Some("Prices".into());
+    run(&mut s, "caret.set", json!({"pos":{"story":"body","path":[at,0,0,0],"off":0}}));
+    let result = run(&mut s, "styles.inspect", json!({}));
+    let stop = &result["paragraph"]["tabStops"][0];
+    assert_eq!(stop["source"], "inherited");
+    assert_eq!(stop["pos"], 86.0);
+}

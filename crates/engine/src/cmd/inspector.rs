@@ -4,7 +4,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use wordcraft_doc::props::{CharProps, ParaProps};
+use wordcraft_doc::props::{CharProps, ParaProps, TabAlign};
 
 use super::sel_result;
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
@@ -30,7 +30,9 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"value"?: bool (show/hide the pane)}"#)
         .key("Shift+F1")
         .pure(),
-        CommandSpec::new("styles.inspect", "Inspect Styles at Selection", "Home › Styles › Style Inspector", |s, _| Ok(inspect(s))).pure(),
+        CommandSpec::new("styles.inspect", "Inspect Styles at Selection", "Home › Styles › Style Inspector", |s, _| Ok(inspect(s)))
+            .params("paragraph.tabStops lists positions in points, alignment (clear for a removed stop), leader and source. paragraph.defaultTab is the document interval in points.")
+            .pure(),
         CommandSpec::new("styles.inspectorClear", "Clear Formatting Level", "Home › Styles › Style Inspector", clear)
             .params(r#"{"level": "paragraphStyle|paragraphFormatting|characterStyle|characterFormatting"}"#),
     ]
@@ -77,6 +79,25 @@ fn style_name(s: &Session, id: &str) -> String {
     s.doc.styles.get(id).map(|st| st.name.clone()).unwrap_or_else(|| id.to_string())
 }
 
+/// Use the resolver's merged positions, including near-coincident replacements.
+/// Direct clears are instructions too, even though layout no longer sees them.
+fn tab_stops(s: &Session, props: &ParaProps) -> Vec<Value> {
+    let direct = props.tabs.as_deref().unwrap_or_default();
+    let positions: std::collections::HashSet<_> = direct.iter().map(|t| t.pos.to_bits()).collect();
+    let at = s.sel.ordered().0;
+    let table = super::para::table_style_para(&s.doc, at.story, &at.path);
+    let mut stops = s.doc.styles.resolve_para_in(props, table.as_ref()).tabs;
+    stops.extend(direct.iter().filter(|t| t.align == TabAlign::Clear && t.pos.is_finite()));
+    stops.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+    stops
+        .into_iter()
+        .map(|t| {
+            let source = if positions.contains(&t.pos.to_bits()) { "direct" } else { "inherited" };
+            json!({"pos": t.pos, "align": t.align, "leader": t.leader, "source": source})
+        })
+        .collect()
+}
+
 /// What the Style Inspector shows, as JSON.
 pub fn inspect(s: &Session) -> Value {
     let pp = para_props(s);
@@ -103,6 +124,8 @@ pub fn inspect(s: &Session) -> Value {
             "style": pstyle,
             "styleName": style_name(s, &pstyle),
             "direct": pdiff,
+            "tabStops": tab_stops(s, &pp),
+            "defaultTab": s.doc.settings.default_tab,
         },
         "character": {
             "style": cstyle,
