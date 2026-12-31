@@ -1,0 +1,1 @@
+- 2026-12-31 · New text boxes and decorative text follow the writing direction of the insertion paragraph without copying its style (#66).

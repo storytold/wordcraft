@@ -326,11 +326,26 @@ pub(super) fn shape(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
+/// Text boxes and decorative text start in the writing direction of the paragraph
+/// they replace or sit in. Leave other paragraph formatting to the box's own style.
+pub(in crate::cmd) fn box_paragraph(s: &Session, text: &str, props: CharProps) -> Paragraph {
+    let mut paragraph = Paragraph::with_text(text, props);
+    let (at, _) = s.sel.ordered();
+    if let Some(anchor) = s.doc.para_at(&at) {
+        let rtl = s.doc.styles.resolve_para(&anchor.props).bidi;
+        if rtl != s.doc.styles.resolve_para(&paragraph.props).bidi {
+            paragraph.props.bidi = Some(rtl);
+        }
+    }
+    paragraph
+}
+
 pub(super) fn text_box(s: &mut Session, v: &Value) -> CmdResult {
     let text = p::str(v, "text").unwrap_or("").to_string();
     let w = p::f32(v, "width").unwrap_or(144.0).clamp(18.0, 2000.0);
     let h = p::f32(v, "height").unwrap_or(72.0).clamp(18.0, 2000.0);
-    let id = s.doc.try_add_part(PartKind::TextBox, vec![para_block(Paragraph::with_text(&text, CharProps::default()))])?;
+    let paragraph = box_paragraph(s, &text, CharProps::default());
+    let id = s.doc.try_add_part(PartKind::TextBox, vec![para_block(paragraph)])?;
     let obj = InlineObject::Shape {
         kind: ShapeKind::TextBox,
         w,

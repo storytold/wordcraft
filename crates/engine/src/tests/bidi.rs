@@ -969,3 +969,27 @@ fn arabic_table_header_row_and_modified_styles_carry_complex_script_bold_and_ita
     let normal = s.doc.styles.get("Normal").unwrap();
     assert_eq!(normal.chr.italic_cs, None, "style keeps inheriting document default's distinct complex-script override");
 }
+
+#[test]
+fn new_text_boxes_follow_the_anchor_direction_without_copying_its_style() {
+    for command in ["insert.textBox", "insert.wordArt"] {
+        for rtl in [true, false] {
+            let mut s = session("Title", false);
+            run(&mut s, "styles.apply", json!({"style":"Heading 1"}));
+            let styles = Arc::make_mut(&mut s.doc.styles);
+            styles.get_mut("Normal").unwrap().para.bidi = Some(!rtl);
+            styles.get_mut("Heading1").unwrap().para.bidi = Some(rtl);
+            run(&mut s, command, json!({"text":"2026"}));
+            let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+            for doc in [&s.doc, &reopened] {
+                let part = doc.parts.values().find(|p| p.kind == wordcraft_doc::PartKind::TextBox).unwrap();
+                let p = part.blocks[0].as_para().unwrap();
+                assert_eq!(doc.styles.resolve_para(&p.props).bidi, rtl, "{command}");
+                assert_ne!(p.props.style.as_deref(), Some("Heading1"));
+                if command == "insert.wordArt" {
+                    assert_eq!(p.props.align, Some(Align::Center));
+                }
+            }
+        }
+    }
+}
