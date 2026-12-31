@@ -83,8 +83,7 @@ impl WordApp {
     }
 
     /// The Nightly channel's rule: ArtCraft Launcher installs and replaces the nightly build, so
-    /// this window never checks for, offers or starts one. Nightly-only text is English: it is not
-    /// one of the stable catalogs' strings.
+    /// this window never checks for, offers or starts one.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn use_launcher_updates(&mut self) {
         let rt = &mut self.updates_rt;
@@ -122,7 +121,7 @@ impl WordApp {
 /// for Updates shows.
 #[cfg(not(target_arch = "wasm32"))]
 fn refused_check() -> craft::update::updater::CheckSource {
-    let why = tl!("Updates are off in this window: WordCraft was started with another program's AppImage settings. Start WordCraft from its own menu entry to update it.")
+    let why = "Updates are off in this window: WordCraft was started with another program's AppImage settings. Start WordCraft from its own menu entry to update it."
         .to_string();
     std::sync::Arc::new(move || Err(why.clone().into()))
 }
@@ -130,7 +129,7 @@ fn refused_check() -> craft::update::updater::CheckSource {
 /// A check whose only answer is that the Launcher owns this build's updates.
 #[cfg(not(target_arch = "wasm32"))]
 fn launcher_check() -> craft::update::updater::CheckSource {
-    let why = tl!("Updates for WordCraft Nightly are managed by ArtCraft Launcher. Open ArtCraft Launcher to update it.").to_string();
+    let why = "Updates for WordCraft Nightly are managed by ArtCraft Launcher. Open ArtCraft Launcher to update it.".to_string();
     std::sync::Arc::new(move || Err(why.clone().into()))
 }
 
@@ -227,6 +226,16 @@ fn handle_action(app: &mut WordApp, action: Action) {
     }
 }
 
+/// `status` as the check-result dialog shows it. The updater keeps a failed check's reason in
+/// English, so it is worded on each pass and follows a change of the interface language.
+#[cfg(not(target_arch = "wasm32"))]
+fn shown_status(status: &Status) -> Status {
+    match status {
+        Status::Failed(why) => Status::Failed(tl!(why).to_string()),
+        other => other.clone(),
+    }
+}
+
 /// Shows the check-result dialog while the updater has a status (a manual check, or what the last
 /// update came to), acts on its answer, and withdraws it when an update was found: the prompt
 /// replaces it.
@@ -251,7 +260,7 @@ fn sync_check_dialog(app: &mut WordApp, can_start: bool) {
             _ => {}
         }
     }
-    let status = rt.updater.status().clone();
+    let status = shown_status(rt.updater.status());
     if matches!(status, Status::Idle) {
         if host.is_open::<UpdateCheckDialog>()
             && let Some(ctx) = &ctx
@@ -445,6 +454,22 @@ mod tests {
         let status = app.updates_rt.updater.status();
         assert!(matches!(status, Status::Failed(why) if why.contains("another program's AppImage")), "{status:?}");
         assert!(!app.updates_rt.updater.prompt_open(), "no update offered");
+    }
+
+    /// The updater is built before the interface language is bound, so the reason it holds is
+    /// English and the dialog's copy is in the language of the pass that shows it.
+    #[test]
+    fn a_refused_check_gives_its_reason_in_the_current_language() {
+        use crate::i18n::{Lang, apply_language, fixture_lang};
+
+        for source in [super::refused_check(), super::launcher_check()] {
+            let Err(craft::update::CheckError::Failed(why)) = source() else { panic!("the check is refused") };
+            let status = Status::Failed(why.clone());
+            assert_eq!(super::shown_status(&status), status);
+            apply_language(fixture_lang("fr", Box::leak(format!("\t{why}\tMotif\n").into_boxed_str())));
+            assert_eq!(super::shown_status(&status), Status::Failed("Motif".into()));
+            apply_language(Lang::EN);
+        }
     }
 
     /// The first start after an update reports what it came to without a menu click: the check at
