@@ -81,8 +81,6 @@ pub enum Draw {
     Image {
         rect: Rect,
         media: String,
-        /// Hyperlink carried by a directly placed inline picture.
-        link: Option<String>,
         crop: [f32; 4],
         /// Opacity, the picture's own transparency folded in.
         alpha: f32,
@@ -94,6 +92,9 @@ pub enum Draw {
         /// screen readers skip. Always `false` for a floating or diagram picture, as `alt`.
         decorative: bool,
     },
+    /// Clickable area of a linked inline drawing (picture, shape, group or graphic) in the
+    /// current coordinate frame; paints nothing, emits a PDF link annotation when exported.
+    Link { rect: Rect, target: String },
     Shape {
         rect: Rect,
         kind: ShapeKind,
