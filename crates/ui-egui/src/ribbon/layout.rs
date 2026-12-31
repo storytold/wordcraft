@@ -89,15 +89,15 @@ pub(super) fn layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             let stacked =
                 |label: &'static str, icon: &'static str| Button::new(tl!(label)).icon(crate::icons::spec(icon)).arrangement(Arrangement::Stacked);
             menu_button(ui, stacked("Text\nDirection", "textDirection"), tl!("Text Direction"), Some("layout.textDirection"), |ui, _| {
-                use wordcraft_doc::props::TextDirection;
-                for (label, d) in [
-                    ("Horizontal", TextDirection::Horizontal),
-                    ("Rotate all text 90°", TextDirection::Down),
-                    ("Rotate all text 270°", TextDirection::Up),
-                ] {
+                use wordcraft_doc::props::TextVert;
+                for (label, vert) in
+                    [("Horizontal", TextVert::Horz), ("Rotate all text 90°", TextVert::Vert), ("Rotate all text 270°", TextVert::Vert270)]
+                {
+                    let d = vert.turn();
                     MenuItem::command(CommandRef::with_params("layout.textDirection", json!({"value": d.ooxml()})))
                         .label(tl!(label))
                         .radio_mark(dir == d)
+                        .sample(craft::ui::list::ThumbAspect::SQUARE, super::common::direction_sample(vert))
                         .show(ui);
                 }
             });

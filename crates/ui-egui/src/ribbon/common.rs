@@ -21,6 +21,31 @@ use super::{Ui, WordApp, json};
 use crate::icons;
 use crate::undo_marks::apply_edits;
 
+/// In both Text Direction menus, turn a T with the line of text and point along the line.
+/// A stacked text box reads down the page but keeps its letters upright.
+pub(super) fn direction_sample(vert: wordcraft_doc::props::TextVert) -> FacePaint {
+    use wordcraft_doc::props::TextVert;
+
+    FacePaint::new(vert as u64, move |cx, r| {
+        let forward = match vert {
+            TextVert::Horz => egui::Vec2::RIGHT,
+            TextVert::Vert | TextVert::Stacked => egui::Vec2::DOWN,
+            TextVert::Vert270 => egui::Vec2::UP,
+        };
+        let side = forward.rot90();
+        let size = r.width().min(r.height());
+        let stroke = egui::Stroke::new((size * 0.08).max(1.0), cx.ink());
+        let arrow = r.center() - side * (0.28 * size);
+        cx.painter.arrow(arrow - forward * (0.42 * size), forward * (0.84 * size), stroke);
+        let letter = r.center() + side * (0.16 * size);
+        let up = if vert == TextVert::Stacked { egui::Vec2::UP } else { side };
+        let top = letter + up * (0.23 * size);
+        let bar = up.rot90() * (0.22 * size);
+        cx.painter.line_segment([top - bar, top + bar], stroke);
+        cx.painter.line_segment([top, letter - up * (0.23 * size)], stroke);
+    })
+}
+
 /// The arrow after the label of a ribbon menu button: the small filled triangle of the old ribbon.
 pub(crate) static MENU_ARROW: DisclosureGlyph = DisclosureGlyph::new(1.0);
 

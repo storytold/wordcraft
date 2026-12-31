@@ -182,6 +182,7 @@ fn shape_text_group(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     MenuItem::command(CommandRef::with_params("shape.textDirection", json!({"dir": vert.ooxml()})))
                         .label(tl!(label))
                         .radio_mark(body.vert == vert)
+                        .sample(craft::ui::list::ThumbAspect::SQUARE, super::common::direction_sample(vert))
                         .show(ui);
                 }
             });
