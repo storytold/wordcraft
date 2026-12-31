@@ -240,12 +240,19 @@ fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w,
     Ok(at)
 }
 
+/// Whether the text is laid out on pages.
+fn on_pages(s: &Session) -> bool {
+    s.view.read_mode || matches!(s.view.mode, wordcraft_layout::ViewMode::Print | wordcraft_layout::ViewMode::Read)
+}
+
 /// Whether layout would move the object drawn at `hit` up if it were placed from its paragraph: one
-/// that text wraps around never runs off the foot of the paper then.
+/// that text wraps around never runs off the foot of the paper then, unless it is taller. Only on
+/// pages: the other views have no paper to run off.
 fn moved_up_from_paragraph(s: &mut Session, hit: &wordcraft_layout::hit::ObjectHit) -> bool {
     let foot = s.layout().pages.get(hit.page).map_or(f32::MAX, |p| p.h);
     let wraps = !matches!(hit.wrap, Wrap::Inline | Wrap::BehindText | Wrap::InFrontOfText);
-    wraps && s.doc.settings.odf.is_none() && hit.spin.bounds(hit.rect).bottom() > foot + 0.01
+    let drawn = hit.spin.bounds(hit.rect);
+    on_pages(s) && wraps && s.doc.settings.odf.is_none() && drawn.h <= foot && drawn.bottom() > foot + 0.01
 }
 
 /// A page-to-paragraph conversion can make a float move from the unpushed paragraph top to
@@ -253,11 +260,7 @@ fn moved_up_from_paragraph(s: &mut Session, hit: &wordcraft_layout::hit::ObjectH
 /// Leave other layout effects, such as wrapping settlement or a change of page, to the caller.
 pub(crate) fn shifted_float_offset(s: &mut Session, at: &Pos, page: usize, y: f32, old_origin: f32) -> Option<f32> {
     let offset = y - old_origin;
-    if offset >= 0.0
-        || at.story != StoryRef::Body
-        || at.path.depth() != 0
-        || (!s.view.read_mode && !matches!(s.view.mode, wordcraft_layout::ViewMode::Print | wordcraft_layout::ViewMode::Read))
-    {
+    if offset >= 0.0 || at.story != StoryRef::Body || at.path.depth() != 0 || !on_pages(s) {
         return None;
     }
     s.touch();
