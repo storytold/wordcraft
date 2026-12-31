@@ -101,6 +101,72 @@ fn copy_paste_keeps_pictures_in_deeply_nested_groups() {
     }
 }
 
+/// #12803: adopting a document when `u32::MAX` is already used for abstracts, nums, or comments
+/// allocates distinct free IDs via `free_id` instead of collapsing onto `u32::MAX`.
+#[test]
+fn adopt_blocks_allocates_free_numbering_and_comment_ids_past_u32_max() {
+    use crate::numbering::{AbstractNum, Num};
+    let mut dst = doc(&["dst"]);
+    let dst_cpart = dst.add_part(PartKind::Comment, vec![crate::para_block(Paragraph::with_text("existing", Default::default()))]);
+    Arc::make_mut(&mut dst.numbering).abstracts.push(AbstractNum { id: u32::MAX, ..Default::default() });
+    Arc::make_mut(&mut dst.numbering).nums.push(Num { id: u32::MAX, abstract_id: u32::MAX, ..Default::default() });
+    dst.comments.insert(
+        u32::MAX,
+        crate::Comment {
+            author: "a".into(),
+            initials: String::new(),
+            date: String::new(),
+            date_utc: None,
+            parent: None,
+            resolved: false,
+            part: dst_cpart,
+            durable_id: None,
+        },
+    );
+
+    let mut src = doc(&["src"]);
+    Arc::make_mut(&mut src.numbering).abstracts.push(AbstractNum { id: 10, ..Default::default() });
+    Arc::make_mut(&mut src.numbering).abstracts.push(AbstractNum { id: 11, ..Default::default() });
+    Arc::make_mut(&mut src.numbering).nums.push(Num { id: 20, abstract_id: 10, ..Default::default() });
+    Arc::make_mut(&mut src.numbering).nums.push(Num { id: 21, abstract_id: 11, ..Default::default() });
+    let cp1 = src.add_part(PartKind::Comment, vec![crate::para_block(Paragraph::with_text("c1", Default::default()))]);
+    let cp2 = src.add_part(PartKind::Comment, vec![crate::para_block(Paragraph::with_text("c2", Default::default()))]);
+    src.comments.insert(
+        1,
+        crate::Comment {
+            author: "b".into(),
+            initials: String::new(),
+            date: String::new(),
+            date_utc: None,
+            parent: None,
+            resolved: false,
+            part: cp1,
+            durable_id: None,
+        },
+    );
+    src.comments.insert(
+        2,
+        crate::Comment {
+            author: "c".into(),
+            initials: String::new(),
+            date: String::new(),
+            date_utc: None,
+            parent: None,
+            resolved: false,
+            part: cp2,
+            durable_id: None,
+        },
+    );
+
+    let _ = dst.adopt_blocks(src, false, &mut 1);
+    let abs_ids: std::collections::BTreeSet<u32> = dst.numbering.abstracts.iter().map(|a| a.id).collect();
+    let num_ids: std::collections::BTreeSet<u32> = dst.numbering.nums.iter().map(|n| n.id).collect();
+    assert_eq!(abs_ids.len(), 3, "abstract IDs collided: {:?}", dst.numbering.abstracts.iter().map(|a| a.id).collect::<Vec<_>>());
+    assert_eq!(num_ids.len(), 3, "num IDs collided: {:?}", dst.numbering.nums.iter().map(|n| n.id).collect::<Vec<_>>());
+    assert_eq!(dst.comments.len(), 3, "comments overwrote u32::MAX or each other: {:?}", dst.comments.keys().collect::<Vec<_>>());
+    assert_eq!(dst.comments.get(&u32::MAX).map(|c| c.author.as_str()), Some("a"));
+}
+
 #[test]
 fn delete_range_with_bad_end_leaves_document_unchanged() {
     let mut d = doc(&["one", "two", "three"]);

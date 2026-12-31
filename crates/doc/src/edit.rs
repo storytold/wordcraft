@@ -1804,19 +1804,23 @@ impl Document {
             let ext = key.rsplit_once('.').map(|(_, e)| e).unwrap_or("png");
             media.insert(key.clone(), self.add_media(data.to_vec(), ext));
         }
-        let next_abs = self.numbering.abstracts.iter().map(|a| a.id.saturating_add(1)).max().unwrap_or(0);
         let mut abs_map = BTreeMap::new();
-        for (i, a) in src.numbering.abstracts.iter().enumerate() {
-            let id = next_abs.saturating_add(i as u32);
+        for a in &src.numbering.abstracts {
+            let abstracts = &self.numbering.abstracts;
+            let Some(id) = crate::parts::free_id(abstracts.iter().map(|b| b.id).max(), abstracts.iter().map(|b| b.id), 0) else {
+                continue;
+            };
             abs_map.insert(a.id, id);
             let mut a = crate::numbering::AbstractNum { id, ..a.clone() };
             a.levels.iter_mut().for_each(|l| restyle(&mut l.style));
             Arc::make_mut(&mut self.numbering).abstracts.push(a);
         }
-        let next_num = self.numbering.nums.iter().map(|n| n.id.saturating_add(1)).max().unwrap_or(1).max(1);
         let mut nums = BTreeMap::new();
-        for (i, n) in src.numbering.nums.iter().enumerate() {
-            let id = next_num.saturating_add(i as u32);
+        for n in &src.numbering.nums {
+            let list_nums = &self.numbering.nums;
+            let Some(id) = crate::parts::free_id(list_nums.iter().map(|m| m.id).max(), list_nums.iter().map(|m| m.id), 1) else {
+                continue;
+            };
             nums.insert(n.id, id);
             let abstract_id = abs_map.get(&n.abstract_id).copied().unwrap_or(n.abstract_id);
             let mut n = crate::numbering::Num { id, abstract_id, ..n.clone() };
@@ -1903,12 +1907,16 @@ impl Document {
             notes.insert(*id, self.add_part(part.kind, Vec::new()));
         }
         let mut comments = BTreeMap::new();
-        let mut next_comment = self.comments.keys().next_back().map_or(0, |k| k.saturating_add(1));
+        let mut comment_ids: Vec<u32> = self.comments.keys().copied().collect();
+        let mut max_comment = self.comments.keys().next_back().copied();
         for (id, c) in &src.comments {
-            if src.parts.get(&c.part).is_some_and(|p| p.kind == PartKind::Comment) {
+            if src.parts.get(&c.part).is_some_and(|p| p.kind == PartKind::Comment)
+                && let Some(fresh) = crate::parts::free_id(max_comment, comment_ids.iter().copied(), 0)
+            {
                 notes.insert(c.part, self.add_part(PartKind::Comment, Vec::new()));
-                comments.insert(*id, next_comment);
-                next_comment = next_comment.saturating_add(1);
+                comments.insert(*id, fresh);
+                comment_ids.push(fresh);
+                max_comment = Some(max_comment.map_or(fresh, |m| m.max(fresh)));
             }
         }
         let boxes: BTreeMap<u32, Part> = src.parts.iter().filter(|(_, p)| p.kind == PartKind::TextBox).map(|(k, p)| (*k, p.clone())).collect();
