@@ -520,6 +520,36 @@ fn native_booklet_uses_landscape_sheets_without_multiplying_copies() {
     assert!(job.options.contains(&("orientation-requested".into(), "4".into())));
 }
 
+/// The preview reports document page numbers, including a partially occupied last sheet.
+#[test]
+fn print_preview_numbers_follow_the_selected_range() {
+    use egui_kittest::kittest::{By, Queryable};
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("1\u{c}2\u{c}3\u{c}4\u{c}5")), Services::default());
+    app.ui.language = "en".into();
+    app.run("file.print", json!({})).unwrap();
+    app.run("ui.printPage", json!({"range":"custom","pages":"2,4-5","pagesPerSheet":2})).unwrap();
+    let mut h = crate::harness::builder().with_size(egui::vec2(1440.0, 1000.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    before_frames(&mut h, 4);
+    let toggle = || By::new().role(egui::accesskit::Role::CheckBox).label("Show page numbers in preview");
+    let pane = |name: &'static str| By::new().role(egui::accesskit::Role::Group).label(name);
+    h.get(pane("Sheet 1 of 2"));
+    h.get(toggle()).click();
+    h.run_steps(4);
+    h.get(pane("Sheet 1 of 2. Pages: 2, 4"));
+    h.get_by_label("Next sheet").click();
+    h.run_steps(4);
+    h.get(pane("Sheet 2 of 2. Pages: 5"));
+    h.get(toggle()).click();
+    h.run_steps(3);
+    h.get(pane("Sheet 2 of 2"));
+}
+
 /// The booklet choice changes both the submitted parameters and the physical preview's sheet count.
 #[test]
 fn print_booklet_choice_updates_sheet_preview() {
