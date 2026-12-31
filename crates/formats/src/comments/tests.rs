@@ -79,3 +79,28 @@ fn comment_export_discovery_scales_with_unrelated_markers() {
     assert!(s > 0, "no steps counted, so the walk this test watches no longer counts them (wordcraft_doc::work)");
     assert!(ratio <= 12.0, "8x the markers cost {ratio:.1}x the steps ({s} -> {b})");
 }
+
+#[test]
+fn print_markup_redacts_authors_when_remove_personal_info_is_set() {
+    let mut doc = Document::from_text("Body");
+    comment(&mut doc, 1, "Alice Example", None, "Top comment");
+    comment(&mut doc, 2, "Bob Example", Some(1), "Reply comment");
+    doc.settings.remove_personal_info = true;
+
+    assert_eq!(
+        notes(&doc),
+        vec![Note {
+            author: "Author".into(),
+            quote: "".into(),
+            text: "Top comment".into(),
+            replies: vec![("Author".into(), "Reply comment".into())]
+        }]
+    );
+
+    let opts = crate::ExportOptions { comments: true };
+    for ext in ["html", "md", "txt"] {
+        let out = String::from_utf8(crate::export_with(ext, &doc, &opts).unwrap().unwrap()).unwrap();
+        assert!(!out.contains("Alice Example") && !out.contains("Bob Example"), "{ext}: {out}");
+        assert!(out.contains("Author"), "{ext}: {out}");
+    }
+}

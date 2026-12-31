@@ -35,8 +35,8 @@ fn root(doc: &Document, id: u32) -> u32 {
     cur
 }
 
-fn author(a: &str) -> String {
-    if a.trim().is_empty() { "Author".to_string() } else { a.trim().to_string() }
+fn author(a: &str, redact: bool) -> String {
+    if redact || a.trim().is_empty() { "Author".to_string() } else { a.trim().to_string() }
 }
 
 fn text_of(doc: &Document, part: u32) -> String {
@@ -108,9 +108,15 @@ pub fn notes(doc: &Document) -> Vec<Note> {
         }
         let quote = quotes.get(&id).map(|q| q.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
         let quote = if quote.chars().count() > MAX_QUOTE { format!("{}…", quote.chars().take(MAX_QUOTE).collect::<String>()) } else { quote };
-        let replies =
-            replies.get(&id).into_iter().flatten().filter_map(|r| doc.comments.get(r)).map(|r| (author(&r.author), text_of(doc, r.part))).collect();
-        out.push(Note { author: author(&c.author), quote, text: text_of(doc, c.part), replies });
+        let redact = doc.settings.remove_personal_info;
+        let replies = replies
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|r| doc.comments.get(r))
+            .map(|r| (author(&r.author, redact), text_of(doc, r.part)))
+            .collect();
+        out.push(Note { author: author(&c.author, redact), quote, text: text_of(doc, c.part), replies });
         if out.len() >= MAX_COMMENTS {
             break;
         }
