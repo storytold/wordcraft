@@ -1,9 +1,12 @@
 //! Home › Font › Phonetic Guide: ruby text (furigana, pinyin…) over base text, kept as one
 //! [`InlineObject::Ruby`] in the paragraph.
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 use wordcraft_doc::para::{OBJ, RubyAlign, ruby_offset, ruby_raise};
-use wordcraft_doc::{InlineObject, Pos};
+use wordcraft_doc::styles::StyleSheet;
+use wordcraft_doc::{Block, Blocks, Document, InlineObject, Paragraph, Pos};
 
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
@@ -131,6 +134,90 @@ fn default_size(base: f32) -> f32 {
     (base.floor() / 2.0).max(1.0)
 }
 
+/// Tables nested deeper than this keep their guides as they are (hostile documents).
+const MAX_DEPTH: usize = 16;
+
+/// After a command: a guide whose base text changed size (directly, or through a style, a theme or
+/// a rejected formatting change) keeps its proportions, so its reading's size and raise change by
+/// the same factor. The document from `before` the command says what the size was; the sizes a file
+/// gives are never judged on their own, so opening one changes nothing.
+pub(crate) fn follow_font_size(s: &mut Session, id: &str, before: &Document) {
+    if id.starts_with("file.") || matches!(id, "review.compare" | "review.combine" | "edit.undo" | "edit.redo") {
+        return;
+    }
+    let styles = s.doc.styles.clone();
+    let sheets = (&*before.styles, &*styles);
+    let restyled = !Arc::ptr_eq(&before.styles, &styles);
+    follow_in(&before.body, &mut s.doc.body, sheets, restyled, 0);
+    for (part_id, part) in &mut s.doc.parts {
+        if let Some(b) = before.parts.get(part_id) {
+            follow_in(&b.blocks, &mut part.blocks, sheets, restyled, 0);
+        }
+    }
+}
+
+fn follow_in(before: &Blocks, after: &mut Blocks, sheets: (&StyleSheet, &StyleSheet), restyled: bool, depth: usize) {
+    if before.len() != after.len() || depth > MAX_DEPTH {
+        return;
+    }
+    for (b, a) in before.iter().zip(after.iter_mut()) {
+        if (!restyled && Arc::ptr_eq(b, a)) || !has_ruby(a, depth) {
+            continue;
+        }
+        match (&**b, &**a) {
+            (Block::Para(pb), Block::Para(pa)) => {
+                let factors = size_factors(pb, pa, sheets);
+                if !factors.is_empty()
+                    && let Block::Para(pa) = Arc::make_mut(a)
+                {
+                    scale_rubies(pa, &factors);
+                }
+            }
+            (Block::Table(tb), Block::Table(ta)) if tb.rows.len() == ta.rows.len() => {
+                let Block::Table(ta) = Arc::make_mut(a) else { continue };
+                for (rb, ra) in tb.rows.iter().zip(ta.rows.iter_mut()).filter(|(rb, ra)| rb.cells.len() == ra.cells.len()) {
+                    for (cb, ca) in rb.cells.iter().zip(ra.cells.iter_mut()) {
+                        follow_in(&cb.blocks, &mut ca.blocks, sheets, restyled, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn has_ruby(b: &Block, depth: usize) -> bool {
+    match b {
+        Block::Para(p) => p.objects.iter().any(|o| matches!(o, InlineObject::Ruby { .. })),
+        Block::Table(t) => depth < MAX_DEPTH && t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).any(|b| has_ruby(b, depth + 1)),
+    }
+}
+
+/// The guides (by object index) the command left alone while their base text changed size, and by
+/// what factor it did.
+fn size_factors(before: &Paragraph, after: &Paragraph, (old, new): (&StyleSheet, &StyleSheet)) -> Vec<(usize, f32)> {
+    if before.text != after.text {
+        return Vec::new();
+    }
+    let size = |sheet: &StyleSheet, p: &Paragraph, off: usize| sheet.resolve_char(p.props.style.as_deref(), p.props_of_char(off)).size;
+    (before.objects_with_offsets().zip(&after.objects).enumerate())
+        .filter(|(_, ((_, b), a))| matches!(a, InlineObject::Ruby { .. }) && b == a)
+        .map(|(k, ((off, _), _))| (k, size(new, after, off) / size(old, before, off)))
+        .filter(|(_, factor)| factor.is_finite() && *factor > 0.0 && *factor != 1.0)
+        .collect()
+}
+
+fn scale_rubies(p: &mut Paragraph, factors: &[(usize, f32)]) {
+    for (k, factor) in factors {
+        if let Some(InlineObject::Ruby { size, raise, base_size, .. }) = p.objects.get_mut(*k) {
+            *size = (*size * factor).clamp(1.0, 1584.0);
+            *raise = (*raise * factor).clamp(0.0, 1584.0);
+            *base_size *= factor;
+        }
+    }
+    p.touch();
+}
+
 /// What the Phonetic Guide shows for the selection: its ruby, or the selected text with defaults.
 pub fn state(s: &Session) -> Value {
     if let Some(at) = ruby_at(s)
@@ -138,7 +225,8 @@ pub fn state(s: &Session) -> Value {
     {
         let bs = if *bs > 0.0 { *bs } else { base_size(s, &at) };
         // `+ 0.0` turns a rounded -0 into 0.
-        let offset = (ruby_offset(*raise, bs, *size) * 10.0).round() / 10.0 + 0.0;
+        let tenths = |x: f32| (x * 10.0).round() / 10.0 + 0.0;
+        let (size, offset) = (tenths(*size), tenths(ruby_offset(*raise, bs, *size)));
         return json!({"base": base, "ruby": ruby, "align": align.ooxml(), "size": size, "offset": offset, "existing": true});
     }
     let (a, b) = s.sel.ordered();
@@ -211,5 +299,78 @@ mod tests {
         let r = s.run("format.phonetic", &json!({})).unwrap();
         assert_eq!((r["base"].as_str(), r["existing"].as_bool()), (Some("read"), Some(false)));
         assert!(s.run("format.phonetic", &json!({"ruby": "x", "align": "sideways"})).is_err());
+    }
+
+    /// The guide's (base text size, reading size, raise) in body paragraph 0.
+    fn sizes(s: &Session) -> (f32, f32, f32) {
+        let p = para(s);
+        let Some((off, InlineObject::Ruby { size, raise, .. })) = p.objects_with_offsets().next() else { panic!("{:?}", p.objects) };
+        (s.doc.styles.resolve_char(p.props.style.as_deref(), p.props_of_char(off)).size, *size, *raise)
+    }
+
+    fn assert_in_proportion(before: (f32, f32, f32), after: (f32, f32, f32), what: &str) {
+        let factor = after.0 / before.0;
+        assert!((factor - 1.0).abs() > 0.01, "{what}: the base text changed size: {before:?} {after:?}");
+        assert!((after.1 / before.1 - factor).abs() < 0.01, "{what}: the reading follows: {before:?} {after:?}");
+        assert!((after.2 / before.2 - factor).abs() < 0.01, "{what}: the raise follows: {before:?} {after:?}");
+    }
+
+    /// A guide keeps its proportions however its base text changes size, in one undo step.
+    #[test]
+    fn a_phonetic_guide_follows_its_base_text_size() {
+        for (id, params) in [
+            ("format.size", json!({"size": 96})),
+            ("format.growFont", json!({})),
+            ("format.shrinkFont", json!({})),
+            ("para.style", json!({"style": "Title"})),
+            ("styles.modify", json!({"style": "Normal", "chr": {"size": 40}})),
+        ] {
+            let mut s = session("漢字");
+            s.run("select.all", &json!({})).unwrap();
+            // A size and offset of the user's own, not the defaults.
+            s.run("format.phonetic", &json!({"ruby": "かんじ", "size": 4, "offset": 3})).unwrap();
+            let before = sizes(&s);
+            s.run(id, &params).unwrap();
+            assert_in_proportion(before, sizes(&s), id);
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(sizes(&s), before, "{id}: one undo restores both");
+        }
+    }
+
+    /// Rejecting a tracked size change takes the reading back with the base text.
+    #[test]
+    fn rejecting_a_tracked_size_change_restores_the_phonetic_guide() {
+        let mut s = session("漢字");
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.phonetic", &json!({"ruby": "かんじ"})).unwrap();
+        let before = sizes(&s);
+        s.doc.settings.track_changes = true;
+        s.run("format.size", &json!({"size": 48})).unwrap();
+        assert_in_proportion(before, sizes(&s), "tracked");
+        s.run("review.rejectAll", &json!({})).unwrap();
+        let after = sizes(&s);
+        assert_eq!(after.0, before.0);
+        assert!((after.1 - before.1).abs() < 0.01 && (after.2 - before.2).abs() < 0.01, "{before:?} {after:?}");
+    }
+
+    /// In a table cell too; formatting that leaves the size alone leaves the guide alone.
+    #[test]
+    fn a_phonetic_guide_in_a_table_follows_and_other_formatting_leaves_it() {
+        let mut s = session("漢字");
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.phonetic", &json!({"ruby": "かんじ"})).unwrap();
+        let before = sizes(&s);
+        s.run("format.bold", &json!({})).unwrap();
+        assert_eq!(sizes(&s), before);
+        let mut table = wordcraft_doc::Table::new(1, 1, 200.0);
+        table.rows[0].cells[0].blocks = s.doc.body.clone();
+        s.doc.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(table)));
+        let mut s = Session::new(s.doc.clone());
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.size", &json!({"size": 48})).unwrap();
+        let wordcraft_doc::Block::Table(t) = &*s.doc.body[0] else { panic!("no table") };
+        let wordcraft_doc::Block::Para(p) = &*t.rows[0].cells[0].blocks[0] else { panic!("no paragraph") };
+        let Some(InlineObject::Ruby { size, raise, .. }) = p.objects.first() else { panic!("{:?}", p.objects) };
+        assert_in_proportion(before, (p.props_of_char(0).size.unwrap(), *size, *raise), "table cell");
     }
 }

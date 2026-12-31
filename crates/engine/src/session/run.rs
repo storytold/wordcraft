@@ -544,8 +544,11 @@ impl Session {
         } = context;
         let mut no_op = false;
         if spec.mutates {
-            // Formatting changed while tracking becomes a formatting revision.
             if let Some((before, ..)) = before_doc {
+                if !replaces_document && self.document_id == document_id_before {
+                    crate::cmd::phonetic::follow_font_size(self, id, before);
+                }
+                // Formatting changed while tracking becomes a formatting revision.
                 crate::cmd::fmt_revisions::record(self, id, before);
             }
             self.doc.ensure_nonempty();
