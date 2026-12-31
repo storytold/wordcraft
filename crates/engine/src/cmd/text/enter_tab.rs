@@ -174,7 +174,29 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
             s.push_undo("AutoFormat", plain_doc, plain_sel);
             return Ok(());
         }
+        let typed = undo_step.then(|| (s.doc.clone(), s.sel.clone()));
         crate::cmd::tools::autocorrect_word(s, true)?;
+        let corrected = typed.filter(|(doc, sel)| s.doc.para_at(&sel.focus) != doc.para_at(&sel.focus));
+        if let Some((doc, sel)) = corrected {
+            // Undo right after Enter reverts only the AutoCorrect: the word comes back as typed
+            // and the paragraph break stays, as after a space.
+            let (done_doc, done_sel) = (std::mem::replace(&mut s.doc, doc), std::mem::replace(&mut s.sel, sel.clone()));
+            let new = split_para(s, &sel.focus)?;
+            s.sel = Selection::caret(new);
+            let (plain_doc, plain_sel) = (std::mem::replace(&mut s.doc, done_doc), std::mem::replace(&mut s.sel, done_sel));
+            let at = s.sel.focus.clone();
+            let new = split_para(s, &at)?;
+            s.sel = Selection::caret(new);
+            s.goal_x = None;
+            s.push_undo("AutoFormat", plain_doc, plain_sel);
+            // Undo right after it makes the capitalised word an exception.
+            let depth = s.undo_steps_so_far();
+            if let Some(c) = s.autocap.as_mut() {
+                c.commit_depth(depth);
+            }
+            crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
+            return Ok(());
+        }
         crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
         at = s.sel.focus.clone();
     }

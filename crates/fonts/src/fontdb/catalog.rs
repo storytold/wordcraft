@@ -6,6 +6,12 @@ use super::names::{CatalogEntry, file_face_names, style_italic, style_weight};
 use super::names::{LocalName, MAX_FAMILY_NAME, MAX_FILE_FACES, enumerate_faces, make_face, name_language_matches};
 use super::{Arc, FontDb, HashMap};
 
+/// [`FontDb::family_set`]'s answer and the (generation, face count, font folder scans) it was built at.
+pub(super) struct FamilySetMemo {
+    key: (u64, usize, u32),
+    set: Arc<std::collections::HashSet<String>>,
+}
+
 impl FontDb {
     /// Family names available (loaded plus cataloged system fonts), sorted and deduplicated. Like
     /// Word's font list, this holds each face's legacy family name too ("Roboto Light", "Inter
@@ -17,6 +23,37 @@ impl FontDb {
         v.sort_by_key(|a| a.to_lowercase());
         v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         v
+    }
+
+    /// Every name [`FontDb::has_family`] accepts, lowercased: [`FontDb::families`] plus the
+    /// localized family names and the full and PostScript face names of loaded and cataloged
+    /// faces. Kept until the generation, the loaded face count or the font folder scan changes,
+    /// so a fallback-list lookup doesn't rebuild it or scan the catalog per candidate (#11435).
+    pub(crate) fn family_set(&self) -> Arc<std::collections::HashSet<String>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let scans = self.catalog_gen.load(Ordering::Acquire);
+        #[cfg(target_arch = "wasm32")]
+        let scans = 0;
+        // Read before the families, so a change in between only costs one more rebuild.
+        let key = (self.generation(), self.read_faces().len(), scans);
+        let mut memo = self.family_set.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(m) = memo.as_ref().filter(|m| m.key == key) {
+            return Arc::clone(&m.set);
+        }
+        let mut set: std::collections::HashSet<String> = self.families().into_iter().map(|f| f.to_ascii_lowercase()).collect();
+        let mut add_aliases = |full: &Option<String>, postscript: &Option<String>, local: &[LocalName]| {
+            set.extend(full.iter().chain(postscript).chain(local.iter().map(|n| &n.name)).map(|n| n.to_ascii_lowercase()));
+        };
+        for f in self.read_faces().iter() {
+            add_aliases(&f.full_name, &f.postscript, &f.local_names);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        for c in self.read_catalog().iter() {
+            add_aliases(&c.full_name, &c.postscript, &c.local);
+        }
+        let set = Arc::new(set);
+        *memo = Some(FamilySetMemo { key, set: Arc::clone(&set) });
+        set
     }
 
     /// The installed Chinese, Japanese and Korean families (English names), for the Font dialog's

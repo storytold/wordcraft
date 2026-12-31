@@ -57,7 +57,7 @@ fn failed_run_commands_still_exit_with_an_error() {
         assert_eq!(out.status.code(), Some(1));
         assert!(out.stdout.is_empty(), "{out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.starts_with("wordcraft-cli: ") && stderr.contains(expected), "{stderr}");
+        assert!(stderr.starts_with("error: ") && stderr.contains(expected), "{stderr}");
         assert!(!stderr.contains("wordcraft-cli: warning:"), "{stderr}");
     }
 }

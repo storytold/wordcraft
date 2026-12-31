@@ -8,6 +8,7 @@
 //! program's HTML or RTF; Merge Formatting keeps only its emphasis (#687).
 //! Plain text has no formatting to keep, so Paste inserts it as Keep Text Only does.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -16,8 +17,9 @@ use wordcraft_doc::para::OBJ;
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_doc::styles::{StyleKind, StyleSheet};
 use wordcraft_doc::{Block, CharProps, Document, InlineObject, Paragraph, Pos};
+use wordcraft_layout::fields::FieldCtx;
 
-use super::{delete_selection, sel_result};
+use super::sel_result;
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 /// Largest clipboard payload Paste Special accepts, in bytes.
@@ -157,8 +159,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         if let Some(own) = p::bool(v, "privateClipboard") {
             req["privateClipboard"] = json!(own);
         }
-        // Only the newest dialog request matters; older ones would pin their payloads.
-        s.ui_requests.retain(|r| r["open"] != "pasteSpecial");
+        // Only the newest dialog request matters (`push_ui_request` drops the older ones).
         s.push_ui_request(req);
         return Ok(json!({"formats": formats_json(&ids)}));
     };
@@ -177,7 +178,14 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             format!("the clipboard has no {fmt} content (available: {})", ids.join(", "))
         }));
     };
-    let frag = match fmt {
+    // This document's own copy as HTML or RTF, which can be what a tracked cut took away.
+    let own = owns_clipboard(v)
+        && match fmt {
+            "html" => html_matches_clipboard(&src, &s.clipboard_html),
+            "rtf" => src == s.clipboard_rtf,
+            _ => false,
+        };
+    let mut frag = match fmt {
         "text" => {
             super::paste_text_spaced(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
             let mut r = sel_result(s)?;
@@ -189,7 +197,13 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
-        "formatted" => s.clipboard.clone().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?,
+        "formatted" => {
+            let frag = copied_fragment(s, s.clipboard.as_ref().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?)?;
+            insert_with(s, frag, true, false)?;
+            let mut r = sel_result(s)?;
+            r["pastedAs"] = json!(fmt);
+            return Ok(r);
+        }
         "html" => {
             // Without an HTML flavour `src` is the text itself, which says nothing about its line feeds.
             let text = p::str(v, "html").and(p::str(v, "text"));
@@ -197,7 +211,11 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         }
         _ => adopt(s, wordcraft_formats::rtf::import(src.as_bytes()).map_err(|e| CmdError::Failed(format!("bad RTF: {e}")))?),
     };
-    insert_spaced(s, frag)?;
+    // Not with text boxes: read from HTML or RTF, they have lost what their links are found by.
+    if own && frag.parts.is_empty() {
+        frag.source = s.clipboard.as_ref().and_then(|copy| copy.source);
+    }
+    insert_with(s, frag, true, true)?;
     let mut r = sel_result(s)?;
     r["pastedAs"] = json!(fmt);
     Ok(r)
@@ -310,7 +328,14 @@ pub fn rich_fragment(s: &mut Session, v: &Value) -> Option<Fragment> {
 fn rich_document(v: &Value) -> Option<Document> {
     let fits = |k: &str| p::str(v, k).filter(|t| !t.trim().is_empty() && t.len() <= MAX_PASTE_BYTES);
     let text = p::str(v, "text").filter(|t| t.len() <= MAX_PASTE_BYTES);
-    let doc = fits("html").and_then(|html| import_html(html, text).ok());
+    let doc = fits("html").and_then(|html| match import_html(html, text) {
+        Ok(d) => Some(d),
+        Err(_) => {
+            // The error can quote the clipboard's content, so it is not logged.
+            log::warn!("paste: html import failed");
+            None
+        }
+    });
     let doc = match doc.filter(has_content) {
         Some(d) => d,
         None => {
@@ -343,27 +368,37 @@ impl Pasted {
 /// that knows another program owns the clipboard passes `privateClipboard: false`, which keeps
 /// the fragment out even when the text matches.
 pub fn paste_content(s: &mut Session, v: &Value) -> Result<Pasted, CmdError> {
-    let (pasted, _) = clipboard_content(s, v)?;
+    paste_content_with_source(s, v).map(|(pasted, _)| pasted)
+}
+
+pub(super) fn paste_content_with_source(s: &mut Session, v: &Value) -> Result<(Pasted, bool), CmdError> {
+    let (pasted, _, external) = clipboard_content(s, v)?;
     // Formatting Backspace carried over is for typing, not for what is pasted (#6518). An empty
     // clipboard pastes nothing, so it stays.
     s.forget_carried();
-    Ok(pasted)
+    Ok((pasted, external))
 }
 
-fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>), CmdError> {
+fn copied_fragment(s: &Session, source: &Fragment) -> Result<Fragment, CmdError> {
+    let mut fragment = source.clone();
+    s.remap_pasted_radio_forms(&mut fragment)?;
+    Ok(fragment)
+}
+
+fn clipboard_content(s: &mut Session, v: &Value) -> Result<(Pasted, Arc<StyleSheet>, bool), CmdError> {
     if matches_session_clipboard(s, v)
         && let Some(f) = &s.clipboard
     {
         let styles = s.clipboard_styles.as_ref().unwrap_or(&s.doc.styles).clone();
-        return Ok((Pasted::Fragment(f.clone()), styles));
+        return Ok((Pasted::Fragment(copied_fragment(s, f)?), styles, false));
     }
     if let Some(doc) = rich_document(v) {
         let styles = doc.styles.clone();
-        return Ok((Pasted::Fragment(adopt(s, doc)), styles));
+        return Ok((Pasted::Fragment(adopt(s, doc)), styles, true));
     }
     let text = p::str(v, "text").map(|t| t.replace("\r\n", "\n"));
     match text {
-        Some(t) if !t.is_empty() => Ok((Pasted::Text(t), s.doc.styles.clone())),
+        Some(t) if !t.is_empty() => Ok((Pasted::Text(t), s.doc.styles.clone(), false)),
         _ => Err(CmdError::ClipboardEmpty),
     }
 }
@@ -374,7 +409,7 @@ pub fn paste_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> 
 }
 
 pub(super) fn merge_fragment(s: &mut Session, v: &Value) -> Result<Fragment, CmdError> {
-    let (pasted, source_styles) = clipboard_content(s, v)?;
+    let (pasted, source_styles, _) = clipboard_content(s, v)?;
     s.forget_carried();
     let mut fragment = pasted.into_fragment();
     merge_formatting_from(s, &mut fragment, &source_styles);
@@ -404,6 +439,14 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
     base.fmt_change = None;
     let (start, _) = s.sel.ordered();
     let para = s.doc.para_at(&start).map(|p| p.props.clone()).unwrap_or_default();
+    let (filename, filepath) = s.resolved_filenames();
+    let fields = FieldCtx {
+        title: s.doc.core.title.as_str().into(),
+        author: s.doc.core.creator.as_str().into(),
+        filename: filename.into(),
+        filepath: filepath.into(),
+        ..Default::default()
+    };
     for b in &mut frag.blocks {
         each_para(b, 0, &mut |p| {
             let (_, source_para) = source_styles.para_style_props(p.props.style.as_deref().unwrap_or("Normal"));
@@ -421,7 +464,7 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
                 objects = rest;
                 let src = std::mem::replace(&mut run.props, base.clone());
                 let e = emphasis_of(source_styles, &src);
-                let (bold, italic) = shown_emphasis(text, run_objects, &e, &source_para);
+                let (bold, italic) = shown_emphasis(text, run_objects, &e, &source_para, &fields);
                 // Apply visible emphasis to both scripts, as the Bold and Italic buttons do.
                 if bold {
                     run.props.bold = Some(true);
@@ -461,10 +504,10 @@ fn emphasis_of(styles: &StyleSheet, src: &CharProps) -> CharProps {
     e
 }
 
-/// Which of the run's own bold and italic its source text and stored field results show.
+/// Which of the run's own bold and italic its source text and inline objects show.
 /// Paragraph properties can choose the complex-script channel or provide its own toggle,
-/// which prevents borrowing Latin.
-fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &CharProps) -> (bool, bool) {
+/// which prevents borrowing Latin. `fields` gives the document's title, author and file name.
+fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &CharProps, fields: &FieldCtx) -> (bool, bool) {
     let shown = ResolvedChar::from(&CharProps {
         cs: run.cs.or(para.cs),
         rtl: run.rtl.or(para.rtl),
@@ -475,8 +518,8 @@ fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &
         ..Default::default()
     });
     let (mut bold, mut italic) = (false, false);
-    let field_chars = objects.iter().filter_map(stored_field_text).flat_map(str::chars);
-    for ch in text.chars().chain(field_chars).filter(|c| wordcraft_layout::para::draws_something(*c)) {
+    let field_text: String = objects.iter().filter_map(|o| drawn_text(o, fields)).collect();
+    for ch in text.chars().chain(field_text.chars()).filter(|c| wordcraft_layout::para::draws_something(*c)) {
         if shown.uses_complex(ch) {
             bold |= shown.bold_cs;
             italic |= shown.italic_cs;
@@ -491,16 +534,24 @@ fn shown_emphasis(text: &str, objects: &[InlineObject], run: &CharProps, para: &
     (bold, italic)
 }
 
-/// A field whose text comes from its stored result. The fragment cannot reproduce the source's
-/// pagination, field-code view, or generated labels.
-fn stored_field_text(object: &InlineObject) -> Option<&str> {
-    let InlineObject::Field { instr, result, code: false, form, .. } = object else { return None };
-    if result.is_empty() || !form.is_empty() {
-        return None;
-    }
-    match wordcraft_layout::fields::field_name(instr).as_str() {
-        "ASK" | "SET" | "PAGE" | "NUMPAGES" | "SECTION" | "SECTIONPAGES" | "PAGEREF" | "STYLEREF" | "EQ" => None,
-        _ => Some(result),
+/// The text an inline object draws in the run's font, as far as the fragment can know it: a
+/// field's stored result, or one digit standing for a mark or a number that layout generates (a
+/// note reference's mark, PAGE, an EQ result), which the fragment cannot reproduce but which
+/// shows the run's emphasis. Other fields draw what layout shows for them with the document's
+/// properties in `fields` (TITLE, AUTHOR and FILENAME with no stored result show the document's
+/// title, author and file name); ASK and SET draw nothing. Fields shown as their code and legacy
+/// form fields are left out: the fragment cannot reproduce how they are displayed.
+fn drawn_text<'a>(object: &'a InlineObject, fields: &FieldCtx) -> Option<Cow<'a, str>> {
+    match object {
+        InlineObject::NoteRef { custom, .. } => Some(Cow::Borrowed(if custom.is_empty() { "1" } else { custom })),
+        InlineObject::Field { instr, result, code: false, form, .. } if form.is_empty() => {
+            match wordcraft_layout::fields::field_name(instr).as_str() {
+                "STYLEREF" if !result.is_empty() => Some(Cow::Borrowed(result.as_str())),
+                "PAGE" | "NUMPAGES" | "SECTION" | "SECTIONPAGES" | "PAGEREF" | "STYLEREF" | "EQ" => Some(Cow::Borrowed("1")),
+                _ => Some(wordcraft_layout::fields::field_text(instr, result, fields).0).filter(|t| !t.is_empty()).map(Cow::Owned),
+            }
+        }
+        _ => None,
     }
 }
 
@@ -695,42 +746,64 @@ pub(super) fn first_char(frag: &Fragment) -> Option<char> {
 /// Word's Paste does it (rows inserted or cells overwritten, #6739; see [`super::paste_cells`]);
 /// anything else is [`insert_as_is`].
 pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
-    if super::paste_cells::paste_cells(s, &frag)? {
-        return Ok(());
-    }
-    insert_as_is(s, frag)
+    insert_with(s, frag, false, false)
 }
 
 /// [`insert`] for a paste: the pasted words get the space that sentence punctuation before them
 /// is missing (see [`wants_space`]).
 pub fn insert_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
-    if super::paste_cells::paste_cells(s, &frag)? {
+    insert_with(s, frag, true, false)
+}
+
+pub(super) fn insert_with(s: &mut Session, frag: Fragment, spaced: bool, normalize_contrast: bool) -> Result<(), CmdError> {
+    if super::paste_cells::paste_cells_with_contrast(s, &frag, normalize_contrast)? {
         return Ok(());
     }
-    insert_as_is_spaced(s, frag)
+    insert_fragment(s, frag, spaced, normalize_contrast)
 }
 
 /// Replace the selection with `frag`, marking it as an insertion under Track Changes. A table pasted
 /// with the caret in a cell nests in that cell (Word's Paste as Nested Table).
 pub fn insert_as_is(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
-    insert_fragment(s, frag, false)
+    insert_fragment(s, frag, false, false)
 }
 
 /// [`insert_as_is`] for a paste that may need the space after sentence punctuation (see [`wants_space`]).
 pub fn insert_as_is_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
-    insert_fragment(s, frag, true)
+    insert_fragment(s, frag, true, false)
 }
 
 /// [`insert_as_is`]; `spaced` = add the space a paste right after sentence punctuation is missing.
 /// The space is added once the control placeholder is gone and the selection deleted, and gets the
 /// revision of the pasted text (also when that is a tracked move), so it is rejected, accepted and
 /// undone with it.
-fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<(), CmdError> {
+pub(super) fn insert_fragment(s: &mut Session, frag: Fragment, spaced: bool, normalize_contrast: bool) -> Result<(), CmdError> {
+    // Repaired once the new content is in, not by the deletion: a copy of a linked text box
+    // pasted over that box takes its place in the chain (#11477).
+    let before = super::anchored_text_boxes_before_delete(s);
+    replace_with_fragment(s, frag, spaced, normalize_contrast)?;
+    if let Some(before) = before {
+        super::repair_deleted_text_boxes(s, &before);
+    }
+    Ok(())
+}
+
+/// [`insert_fragment`], leaving the chains of the linked text boxes it removes to its caller.
+fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool, normalize_contrast: bool) -> Result<(), CmdError> {
     // The pasted text keeps its own formatting; what Backspace carried over is not for after it (#6518).
     s.forget_carried();
     super::controls::prepare_edit(s)?;
     let space = spaced && wants_space(s, first_char(&frag));
-    let mut at = delete_selection(s)?;
+    let mut at = super::delete_selection_effect(s)?.at;
+    // Normalizing flattens tables that nest too deep, which must not turn a single copied table
+    // into several paragraphs for the check below: read the first paragraph's properties first.
+    let first_props = match frag.blocks.first() {
+        Some(Block::Para(first)) if frag.blocks.len() > 1 => Some(first.props.clone()),
+        _ => None,
+    };
+    if normalize_contrast {
+        super::paste_contrast::normalize_fragment(&s.doc, &at, &mut frag);
+    }
     let track = s.doc.settings.track_changes;
     let mut rid = None;
     if track {
@@ -760,11 +833,9 @@ fn insert_fragment(s: &mut Session, mut frag: Fragment, spaced: bool) -> Result<
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
     let end = if frag.source == Some(s.document_id()) { s.doc.insert_fragment_linked(&at, &frag)? } else { s.doc.insert_fragment(&at, &frag)? };
     // The first of several pasted paragraphs brings its paragraph mark and formatting.
-    if frag.blocks.len() > 1
-        && let Some(Block::Para(first)) = frag.blocks.first()
-    {
+    if let Some(first_props) = first_props {
         let p = s.doc.para_mut(at.story, &at.path)?;
-        p.props = first.props.clone();
+        p.props = first_props;
         if let Some(before) = &before_props {
             // Tracked: the destination's own revisions stay, and the change below records the rest.
             p.props.fmt_change = before.fmt_change.clone();
@@ -862,7 +933,8 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
 
 /// Another program's bold face named as a font ("Arial-BoldMT", "LiberationSans-BoldItalic")
 /// becomes the face's family with the bold (and italic) flags, so the Bold button turns it off
-/// (#7724). Only when the family with those flags draws in the very face the name picked.
+/// (#7724). Only when the family has a lighter regular face (#10993) and with those flags draws
+/// in the very face the name picked.
 fn bold_face_to_flag(c: &mut CharProps) {
     const BOLD: [&str; 3] = ["-boldmt", "-bold", " bold"];
     const BOLD_ITALIC: [&str; 7] = ["-bolditalicmt", "-bolditalic", "-boldobliquemt", "-boldoblique", "-boldit", " bold italic", " bold oblique"];
@@ -877,6 +949,11 @@ fn bold_face_to_flag(c: &mut CharProps) {
         return;
     }
     let family = named.face.family.to_string();
+    // The face Bold off would draw in (#10993; the italic one for a bold italic name, #11449).
+    let unbolded = wordcraft_fonts::word::resolve(&family, false, italic).face;
+    if unbolded.weight >= 600.0 {
+        return;
+    }
     let with_flags = wordcraft_fonts::word::resolve(&family, true, italic).face;
     if with_flags.id() == named.face.id() {
         c.font = Some(family);

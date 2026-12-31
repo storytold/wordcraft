@@ -1,3 +1,13 @@
+/// Shows the selected printer's driver dialog, owned by the requesting viewport.
+pub type PrintProperties = Box<dyn Fn(&mut craft::print::Job, &egui::Context, egui::ViewportId) -> Result<bool, String>>;
+
+/// A physical form advertised by a system queue. CUPS also supplies its exact submission key.
+pub struct PrintPaper {
+    pub name: String,
+    pub size: (f32, f32),
+    pub media: Option<String>,
+}
+
 /// Platform services injected by the host. Files, the clipboard, animations and preferences
 /// reach the app through the framework's host, not through here.
 #[derive(Default)]
@@ -5,6 +15,10 @@ pub struct Services {
     /// Printing: the print job layer over the host's jobs (desktop printers, the browser's print
     /// dialog on the web).
     pub print: Option<craft::print::spool::Spool>,
+    /// Windows: per-job printer properties. The host resolves the viewport's native owner.
+    pub print_properties: Option<PrintProperties>,
+    /// Reads the selected queue's forms on a worker. Browser hosts leave this unset.
+    pub print_papers: Option<fn(&str) -> Vec<PrintPaper>>,
     /// Web: told whether the document has unsaved changes after each pass, for the browser's
     /// leave-page guard (`beforeunload` runs between frames and can't ask the app).
     pub on_dirty: Option<Box<dyn Fn(bool)>>,

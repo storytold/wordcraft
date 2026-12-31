@@ -166,7 +166,13 @@ fn band_with_pixel(min: f32, max: f32, clip_min: f32, clip_max: f32, scale: f32,
 /// The preview (#1156): the sheet fills the pane, a bar below pages through the sheets and zooms; zoomed in,
 /// the sheet pans.
 pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
-    let params = app.print.settings.params();
+    let params = match app.print.pdf_params(crate::printing::printer_name(&app.printing.settings)) {
+        Ok(params) => params,
+        Err(error) => {
+            Text::new(error).show(ui);
+            return;
+        }
+    };
     let sheets = match wordcraft_engine::print::sheets(&params, lay, app.session.current_pages(lay)) {
         Ok(sheets) => sheets,
         Err(error) => {
