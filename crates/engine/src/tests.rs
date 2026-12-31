@@ -21218,3 +21218,31 @@ fn docx_radio_export_refuses_before_writing_and_warns_only_on_flattened_copy() {
     assert!(checkbox_only.is_file());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn table_style_para_is_used_by_selection_para_set_props_indent_and_outdent() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    let r = crate::cmd::para::selection_para(&s);
+    assert_eq!(r.space_after, 0.0, "TableGrid sets space_after to 0");
+    assert_eq!(r.line_spacing, wordcraft_doc::props::LineSpacing::Multiple(1.0), "TableGrid sets single line spacing");
+
+    let (tp, _, _) = s.sel.focus.path.cell().unwrap();
+    let mut style = s.doc.styles.get("TableGrid").unwrap().clone();
+    style.id = "TableRtlIndent".into();
+    style.name = "Table Rtl Indent".into();
+    style.builtin = false;
+    style.para.bidi = Some(true);
+    style.para.indent_left = Some(36.0);
+    Arc::make_mut(&mut s.doc.styles).styles.push(style);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().props.style = Some("TableRtlIndent".into());
+
+    run(&mut s, "para.set", json!({"props": {}, "onPage": {"align": "left"}}));
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props.align, Some(wordcraft_doc::Align::Right));
+
+    run(&mut s, "para.indent", json!({}));
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props.indent_left, Some(72.0));
+
+    run(&mut s, "para.outdent", json!({}));
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props.indent_left, Some(36.0));
+}
