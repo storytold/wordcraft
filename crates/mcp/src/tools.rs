@@ -211,6 +211,17 @@ fn listed_tools() -> Value {
     ])
 }
 
+fn normalize_cmd_modifier(a: &Value) -> Value {
+    let mut params = a.clone();
+    if let Some(obj) = params.as_object_mut()
+        && let Some(cmd) = obj.remove("cmd")
+        && !obj.contains_key("command")
+    {
+        obj.insert("command".into(), cmd);
+    }
+    params
+}
+
 fn exec(b: &mut dyn Backend, id: &str, params: Value, doc: Option<&Value>) -> Result<Value, String> {
     b.call("engine.execute", addressed(json!({"command": id, "params": params}), doc))
 }
@@ -362,8 +373,8 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
             Ok(v) => png_result(&v, &json!({"width": v["width"], "height": v["height"]})),
             Err(e) => ToolResult::error(e),
         },
-        "click" => wrap(b.call("ui.click", a.clone())),
-        "key" => wrap(b.call("ui.key", a.clone())),
+        "click" => wrap(b.call("ui.click", normalize_cmd_modifier(a))),
+        "key" => wrap(b.call("ui.key", normalize_cmd_modifier(a))),
         "ui_inspect" => wrap(b.call("ui.inspect", json!({}))),
         "agent_folders" => wrap(b.agent_folders()),
         other => ToolResult::error(format!("unknown tool `{other}`")),
@@ -462,5 +473,21 @@ mod tests {
         let schema = &open["inputSchema"];
         assert!(schema["properties"]["password"].is_object(), "the schema offers no password");
         assert_eq!(schema["required"], json!(["path"]), "the password stays optional");
+    }
+
+    #[test]
+    fn click_and_key_translate_cmd_modifier_to_command() {
+        let mut b = Recording { seen: None };
+        call_tool(&mut b, "key", &json!({"key": "B", "cmd": true}));
+        let (method, params) = b.seen.take().expect("key called backend");
+        assert_eq!(method, "ui.key");
+        assert!(params.get("cmd").is_none(), "{params}");
+        assert_eq!(params["command"], json!(true));
+
+        call_tool(&mut b, "click", &json!({"x": 10, "y": 20, "cmd": true}));
+        let (method, params) = b.seen.take().expect("click called backend");
+        assert_eq!(method, "ui.click");
+        assert!(params.get("cmd").is_none(), "{params}");
+        assert_eq!(params["command"], json!(true));
     }
 }
