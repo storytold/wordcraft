@@ -625,11 +625,12 @@ impl WordApp {
     pub(crate) fn autosave_tick(&mut self, now: f64) {
         if self.autosaves() && self.session.dirty && now - self.last_autosave > 2500.0 && self.canvas.glide.since_restart_ms(now) > 1500.0 {
             self.last_autosave = now;
-            if self.session.changed_on_disk() {
-                self.notice_disk_change(self.session.document_id(), crate::disk_change::DiskNotice::Unsaved);
-                return;
-            }
             if let Err(e) = self.session.run("file.save", &json!({})) {
+                // The save itself looks at the file, so a change is caught up to the write.
+                if wordcraft_engine::io::refused_for_disk_change(&e.to_string()) {
+                    self.notice_disk_change(self.session.document_id(), crate::disk_change::DiskNotice::Unsaved);
+                    return;
+                }
                 log::warn!("AutoSave failed: {e}");
                 self.autosave_path = None;
                 self.status(i18n::fmt(tl!("AutoSave failed: {error}. Save the document to turn AutoSave back on."), &[("error", &e.to_string())]));

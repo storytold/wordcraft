@@ -155,9 +155,23 @@ impl WordApp {
             let notice = self.disk_notices.iter().position(|(d, _)| *d == id);
             // A comment or reply still being typed is unsaved work too (#1348): the bar asks.
             if self.session.document_dirty(id) || self.document_has_comment_drafts(id) {
-                if notice.is_none() {
-                    self.disk_notices.push((id, DiskNotice::Unsaved));
-                    did.push((id, DiskChange::Asked));
+                match notice.map(|at| &mut self.disk_notices[at].1) {
+                    None => {
+                        self.disk_notices.push((id, DiskNotice::Unsaved));
+                        did.push((id, DiskChange::Asked));
+                    }
+                    Some(why) => {
+                        if let DiskNotice::Unreadable(_, seen) = why {
+                            if seen.is_none() {
+                                // The bar's Reload just failed: the error is about the file as it is now.
+                                *seen = now;
+                            } else if *seen != now {
+                                // The error was about the file as it was before this change.
+                                *why = DiskNotice::Unsaved;
+                                did.push((id, DiskChange::Asked));
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -233,12 +247,15 @@ impl WordApp {
     /// being typed is written into the content as it was (#1348), which the reload keeps one
     /// Undo away: the shown document's drafts, or the parked ones of the document the reload
     /// names. Returns that document's id, for [`WordApp::drafts_after_reload`]; `None` for any
-    /// other command.
+    /// other command, and for an `id` the engine will refuse, which reloads nothing.
     pub(crate) fn drafts_before_reload(&mut self, id: &str, params: &serde_json::Value) -> Option<u64> {
         if id != "file.reload" {
             return None;
         }
-        let target = params.get("id").and_then(serde_json::Value::as_u64).unwrap_or(self.session.document_id());
+        let target = match params.get("id").filter(|id| !id.is_null()) {
+            None => self.session.document_id(),
+            Some(id) => id.as_u64()?,
+        };
         let _ = if target == self.session.document_id() {
             crate::panes::flush_comment_drafts(self)
         } else {
@@ -447,6 +464,10 @@ mod tests {
         std::fs::write(&path, b"not a document yet, but more of it").unwrap();
         assert_eq!(app.check_disk_change(), vec![(id, DiskChange::Failed)], "written again: tried again, not latched");
         std::fs::write(&path, &good).unwrap();
+        // The size is the saved one again, so the time has to tell them apart: set it, as the
+        // test may be quicker than the file system's clock.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
         assert_eq!(app.check_disk_change(), vec![(id, DiskChange::Reloaded)]);
         assert!(app.disk_notices.is_empty(), "read: the bar comes down");
         let _ = std::fs::remove_dir_all(&dir);
@@ -679,5 +700,86 @@ mod tests {
         assert_eq!(text(&app), "alpha");
         assert!(app.session.doc.comments.values().any(|c| c.parent.is_some()), "with the reply in it");
         let _ = std::fs::remove_dir_all(a_path.parent().unwrap());
+    }
+
+    /// The engine refuses a save to the document's own file however its path is spelled, and so
+    /// does Save As onto it: the bar goes up and the person is told what it offers, not which
+    /// parameter an agent would pass.
+    #[test]
+    fn a_refused_save_to_the_own_file_under_another_spelling_asks_too() {
+        let (mut app, path) = app_with_file("spelling", "alpha");
+        app.run("text.insert", json!({"text": "X"})).unwrap();
+        std::fs::write(&path, "alpha beta").unwrap();
+        let dir = path.parent().unwrap();
+        let spelled = dir.join("..").join(dir.file_name().unwrap()).join("notes.txt");
+        for (id, to) in [("file.save", &spelled), ("file.saveAs", &spelled), ("file.saveAs", &path)] {
+            app.disk_notices.clear();
+            let e = app.execute_user(id, json!({"path": to.to_string_lossy()})).unwrap_err();
+            assert!(!e.contains("overwrite"), "{id}: {e}");
+            assert_eq!(app.disk_notice(), Some(&DiskNotice::Unsaved), "{id} {}", to.display());
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha beta");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A refused Save of a clean document whose file can't be read doesn't say it was read again,
+    /// also when an earlier look has already failed on that same file.
+    #[test]
+    fn a_refused_save_does_not_claim_an_unreadable_file_was_read() {
+        let dir = temp_dir("refused-unreadable");
+        let path = dir.join("notes.docx");
+        let mut app = app();
+        app.run("text.insert", json!({"text": "alpha"})).unwrap();
+        app.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+        std::fs::write(&path, b"not a document yet").unwrap();
+        for _ in 0..2 {
+            let e = app.execute_user("file.save", json!({})).unwrap_err();
+            assert!(!e.contains("read again") && e.contains("Keep mine"), "{e}");
+            assert!(matches!(app.disk_notice(), Some(DiskNotice::Unreadable(..))));
+        }
+        assert_eq!(text(&app), "alpha");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The error of a failed read is about the file as it was then: once the document has unsaved
+    /// changes and the file changes again, the bar asks about those instead.
+    #[test]
+    fn a_stale_read_error_gives_way_to_the_question_about_unsaved_changes() {
+        let dir = temp_dir("stale-error");
+        let path = dir.join("notes.docx");
+        let mut app = app();
+        app.run("text.insert", json!({"text": "alpha"})).unwrap();
+        app.run("file.save", json!({"path": path.to_string_lossy()})).unwrap();
+        let id = app.session.document_id();
+        let good = std::fs::read(&path).unwrap();
+        std::fs::write(&path, b"not a document yet").unwrap();
+        app.check_disk_change();
+        app.run("text.insert", json!({"text": "X"})).unwrap();
+        assert!(app.check_disk_change().is_empty());
+        assert!(matches!(app.disk_notice(), Some(DiskNotice::Unreadable(..))), "still that file: the error holds");
+        // The bar's own Reload failing keeps its error up as well.
+        app.reload_from_disk();
+        assert!(app.check_disk_change().is_empty());
+        assert!(matches!(app.disk_notice(), Some(DiskNotice::Unreadable(..))));
+        std::fs::write(&path, [good.as_slice(), b"\0"].concat()).unwrap();
+        assert_eq!(app.check_disk_change(), vec![(id, DiskChange::Asked)]);
+        assert_eq!(app.disk_notice(), Some(&DiskNotice::Unsaved));
+        assert!(text(&app).contains('X'), "nothing was lost");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reload the engine refuses for its `id` touches no document: the draft being typed stays
+    /// a draft.
+    #[test]
+    fn a_reload_with_an_invalid_id_leaves_the_draft_alone() {
+        let (mut app, path) = app_with_file("bad-id", "alpha");
+        app.run("select.all", json!({})).unwrap();
+        let comment = app.run("review.newComment", json!({"text": "note"})).unwrap()["id"].as_u64().unwrap() as u32;
+        crate::panes::draft_reply(&mut app, comment, "still typing");
+        for id in [json!("1"), json!(-1), json!(1.5), json!(u64::MAX)] {
+            assert!(app.execute("file.reload", json!({"id": id})).is_err(), "{id}");
+            assert!(crate::panes::has_comment_drafts(&app), "{id}: the draft is still being typed");
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

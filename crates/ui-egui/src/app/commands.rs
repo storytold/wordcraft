@@ -363,29 +363,30 @@ impl WordApp {
         let retry_path = retry.clone();
         // A Save of the document's own file refused because another program changed it (#5623):
         // with unsaved work the bar goes up, so the answer (Reload / Keep mine) is at hand with
-        // the reason on the status line; a document with nothing to lose is read again now.
-        let own_file_save = id == "file.save"
-            && params.get("path").and_then(Value::as_str).is_none_or(|p| Some(std::path::Path::new(p)) == self.session.path.as_deref());
+        // the reason on the status line; a document with nothing to lose is read again now. Only
+        // a save to the own file is refused so, however its path is spelled.
         let r = self.execute(id, params);
-        if own_file_save
+        if matches!(id, "file.save" | "file.saveAs")
             && let Err(e) = &r
             && wordcraft_engine::io::refused_for_disk_change(e)
         {
             // The engine's message tells an agent which parameter to pass: the person is told
             // what the bar offers instead.
             let name = self.session.path.as_ref().and_then(|p| p.file_name()).map_or_else(|| self.title_stem(), |n| n.to_string_lossy().to_string());
-            if self.document_unsaved() || panes::has_comment_drafts(self) {
-                self.notice_disk_change(self.session.document_id(), crate::disk_change::DiskNotice::Unsaved);
-                return Err(crate::i18n::fmt(
-                    tl!("Not saved: {name} was changed on disk by another program. Choose Reload or Keep mine."),
-                    &[("name", &name)],
-                ));
-            }
-            self.check_disk_change();
-            return Err(crate::i18n::fmt(
-                tl!("Not saved: {name} was changed on disk by another program and has been read again."),
-                &[("name", &name)],
-            ));
+            let document = self.session.document_id();
+            let message = if self.document_unsaved() || panes::has_comment_drafts(self) {
+                self.notice_disk_change(document, crate::disk_change::DiskNotice::Unsaved);
+                tl!("Not saved: {name} was changed on disk by another program. Choose Reload or Keep mine.")
+            } else if self.check_disk_change().contains(&(document, crate::disk_change::DiskChange::Reloaded)) {
+                tl!("Not saved: {name} was changed on disk by another program and has been read again.")
+            } else if self.disk_notice().is_some() {
+                // It could not be read: the bar is up and says why.
+                tl!("Not saved: {name} was changed on disk by another program. Choose Reload or Keep mine.")
+            } else {
+                // Put back as it was, or gone, since the refusal: nothing was read, nothing to ask.
+                tl!("Not saved: {name} was being changed by another program. Save it again.")
+            };
+            return Err(crate::i18n::fmt(message, &[("name", &name)]));
         }
         if let (Err(e), Some(params)) = (&r, retry)
             && wordcraft_engine::io::needs_password(e)
