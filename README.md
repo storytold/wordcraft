@@ -153,6 +153,18 @@ git -C ../craft-i18n checkout "$(cat craft-i18n.rev)"
 CRAFT_I18N_DIR="$PWD/../craft-i18n" cargo run --release -p wordcraft -- --sample
 ```
 
+To preview local translations in the desktop app without rebuilding, start
+`wordcraft --i18n-dir ../craft-i18n --sample` with a checkout you trust. Choose the
+language in File › Options › Interface language. Edit its `locales/<code>/wordcraft.tsv`
+or `common.tsv`, then quit and start again with the same option.
+
+Each folder with a `wordcraft.tsv` supplies that language for this run, even if it is
+still in development. Use lowercase folder names such as `nb` or `pt-br`. A missing
+`common.tsv` keeps the embedded shared catalog. A missing row follows the usual fallback
+to the parent locale or English. Other languages keep their embedded catalogs.
+The option does not install fonts or change proofing data. The usual language preference
+still applies, so switch back to Auto after previewing if you follow the system language.
+
 Command line:
 
 ```sh
