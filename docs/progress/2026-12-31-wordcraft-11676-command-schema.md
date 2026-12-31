@@ -1,0 +1,1 @@
+- 2026-12-31 · `commands --json-schema` describes text editing, selection and inspection script steps with UTF-8 byte offsets and runnable examples (#11676).

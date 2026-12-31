@@ -5,6 +5,7 @@
 mod args;
 mod commands;
 mod error;
+mod schema;
 mod script;
 
 use std::ffi::OsString;

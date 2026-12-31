@@ -1040,3 +1040,16 @@ fn headless_region_takes_the_system_mark_only_from_the_platform() {
     assert_eq!(o["region"]["decimal"], ",");
     assert_eq!(s.format_length(72.0), "2,54 cm");
 }
+
+#[test]
+fn command_schema_examples_make_a_runnable_script_with_utf8_positions() {
+    let (code, out, err) = exec(&["commands", "--json-schema"]);
+    assert_eq!(code, 0, "{err}");
+    let schema: Value = serde_json::from_str(&out).unwrap();
+    let dir = script_dir("command-schema");
+    let script = write_script(&dir, &json!({"commands":schema["examples"]}).to_string());
+    let output = dir.join("edited.txt");
+    run(&["run", "--script", &script, "--save", output.to_str().unwrap()]).unwrap();
+    assert_eq!(std::fs::read_to_string(output).unwrap().trim(), "文B");
+    usage(&["commands", "--json", "--json-schema"]);
+}

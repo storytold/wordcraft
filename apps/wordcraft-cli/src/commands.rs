@@ -809,6 +809,10 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
 }
 
 fn commands(a: JsonArgs, io: &mut Io) -> Result<()> {
+    if a.json_schema {
+        let schema = crate::schema::command_schema();
+        return write_stdout(io, |o| writeln!(o, "{schema:#}"));
+    }
     let s = session(wordcraft_doc::Document::new());
     if a.json {
         let list = serde_json::to_string_pretty(&s.registry.describe()).unwrap_or_default();

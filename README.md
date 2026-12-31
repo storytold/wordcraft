@@ -166,6 +166,18 @@ wordcraft-cli run --template sample \
 wordcraft-cli run --script job.json                 # the same from a file: commands, then save to docx and pdf
 ```
 
+`wordcraft-cli commands --json` lists the full registry. For a smaller set of commands,
+`wordcraft-cli commands --json-schema` prints a JSON Schema (Draft 2020-12) for **one object** in a run
+script's `commands` array. The alternatives in `oneOf` cover text edits, selections, position-based caret
+moves, paragraph style and inspection. The schema deliberately excludes string shorthand, page-coordinate
+caret moves and commands outside this set. To try the examples on a blank document, put the schema's
+`examples` array under `commands` and use `wordcraft-cli run --script job.json --print`.
+
+Positions use zero-based block indices and **UTF-8 byte offsets** within a paragraph. In `文A`, the position
+before `A` is `{"block":0,"off":3}` in the first body paragraph. A full position there is
+`{"story":"body","path":[0],"off":3}`. The schema checks the shape of the input. Check character boundaries,
+paths and selection results against the current document, and read positions again after edits.
+
 `wordcraft-cli` follows [RFC-0018](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md)
 (command-line conventions); `wordcraft-cli --help` and `<subcommand> --help` are the reference for every flag. Exit status:
 0 success, 1 the command failed, 2 a usage error (an unknown or repeated flag, a bad value, flags that conflict or that a
