@@ -63,6 +63,45 @@ fn navigation_table_doc(headers: usize) -> Document {
     doc
 }
 
+/// A second paragraph closer to goal x must not win over the entry line of the cell.
+#[test]
+fn vertical_table_page_break_enters_first_paragraph() {
+    let mut doc = navigation_table_doc(0);
+    let original = lay(&doc);
+    let row = crate::hit::page_lines(&original.pages[1], StoryRef::Body).iter().find_map(|l| l.path.cell()).unwrap().1;
+    let cell = &mut doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap().rows[row].cells[1];
+    cell.blocks.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("second", Default::default())));
+    let pos = |r| Pos::new(StoryRef::Body, Path(vec![1, r, 1, 0]), 0);
+    let target = pos(row as u32);
+    doc.format_paragraphs(&target, &target, &|p| p.indent_left = Some(36.0)).unwrap();
+    let layout = lay(&doc);
+    let from = pos(row as u32 - 1);
+    let (to, _, page) = layout.vertical(&from, None, 1, 0).unwrap();
+    assert_eq!((to, page), (target, 1));
+}
+
+/// Across distinct tables, the cell containing the goal wins over a neighbour with closer text.
+#[test]
+fn vertical_table_page_break_enters_another_table() {
+    let mut doc = navigation_table_doc(0);
+    let original = lay(&doc);
+    let row = crate::hit::page_lines(&original.pages[1], StoryRef::Body).iter().find_map(|l| l.path.cell()).unwrap().1;
+    let table = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    table.rows.truncate(row);
+    let mut next = Table::new(2, 3, 468.0);
+    next.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("x", Default::default()))];
+    doc.insert_block(StoryRef::Body, &Path::top(2), wordcraft_doc::Block::Table(next)).unwrap();
+    let first = Pos::new(StoryRef::Body, Path(vec![2, 0, 0, 0]), 0);
+    doc.format_paragraphs(&first, &first, &|p| p.indent_right = Some(100.0)).unwrap();
+    let layout = lay(&doc);
+    let from = Pos::new(StoryRef::Body, Path(vec![1, row as u32 - 1, 0, 0]), 0);
+
+    let goal = layout.caret(&first).unwrap().x + 130.0;
+    let target = Pos::new(StoryRef::Body, first.path, 1);
+    let (to, _, page) = layout.vertical(&from, Some(goal), 1, 0).unwrap();
+    assert_eq!((to, page), (target, 1));
+}
+
 /// Shift arrows starting in a heading copy move within that copy before leaving it.
 #[test]
 fn vertical_table_page_break_selection_inside_heading_copy() {

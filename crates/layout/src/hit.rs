@@ -911,13 +911,13 @@ impl DocLayout {
         dir: i32,
     ) -> Option<(LineHit<'a>, usize)> {
         let (table, source_row, _) = from.path.cell()?;
-        let (target_table, target_row, target_column) = target.path.cell()?;
-        if table != target_table || source_row == target_row {
+        let (target_table, target_row, _) = target.path.cell()?;
+        if table == target_table && source_row == target_row {
             return None;
         }
         // Spans change cell indices between rows. Follow the goal x in the destination row.
         let (hit_table, hit_row, column) = story_cell_at(self.pages.get(page)?, from.story, gx, (target.top + target.bottom) * 0.5)?;
-        if *hit_table != table || hit_row != target_row || column == target_column {
+        if *hit_table != target_table || hit_row != target_row {
             return None;
         }
         let row = &target.path.0[..target.path.0.len() - 2];
@@ -1008,9 +1008,9 @@ impl DocLayout {
             None => in_row(&cands, gx, dir),
         };
         let land = |page, lines: &[LineHit<'_>], line: &LineHit<'_>| {
-            // Keep a line spanning gx. Otherwise use the destination cell's bounds
-            // even when its text starts farther right or on a continuation page.
-            let on_split_row = if spans_gx(line) { None } else { self.split_row_column(pos, line, gx, lines, page, dir) };
+            // On a new page, a later paragraph can span gx even when the entry line
+            // is indented. Choose the cell and its entry line before computing the offset.
+            let on_split_row = if page == c.page && spans_gx(line) { None } else { self.split_row_column(pos, line, gx, lines, page, dir) };
             let (line, page) = on_split_row.as_ref().map_or((line, page), |(hit, p)| (hit, *p));
             let off = line.para.off_at_x(line.li, gx - line.x);
             (Pos { story: line.story, path: line.path.clone(), off }, gx, page)
