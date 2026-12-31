@@ -766,3 +766,25 @@ fn the_source_manager_imports_a_word_sources_file() {
     assert!(status.contains("Imported 2 sources"), "{status:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hiding_extra_source_fields_preserves_the_translator_on_edit() {
+    let mut a = app("");
+    let mut f = SourceForm::new(false);
+    assert!(!f.fields().iter().any(|(key, _)| *key == "translator"));
+    f.show_all = true;
+    let (key, _) = f.fields().into_iter().find(|(key, _)| *key == "translator").unwrap();
+    *field_mut(&mut f.source, key).unwrap() = "Chen, Mei".into();
+    f.source.title = "Shared Spaces".into();
+    for (id, params) in f.commands() {
+        a.run(&id, params).unwrap();
+    }
+    let mut edit = SourceForm::of(a.session.doc.sources[0].clone(), true, false);
+    edit.source.year = "2021".into();
+    for (id, params) in edit.commands() {
+        a.run(&id, params).unwrap();
+    }
+    assert_eq!(a.session.doc.sources.len(), 1);
+    assert_eq!(a.session.doc.sources[0].year, "2021");
+    assert_eq!(a.session.doc.sources[0].translator, "Chen, Mei");
+}

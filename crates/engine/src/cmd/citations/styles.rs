@@ -56,7 +56,8 @@ pub enum Cite {
 
 /// A citation and bibliography style, as data. Entry templates fill `{n}`, `{names}`, `{year}`,
 /// `{title}`, `{city}`, `{publisher}`, `{pub}` (city: publisher), `{journal}`, `{volume}`,
-/// `{pages}`, `{url}` and `{type}` (GB/T 7714 document type code); text between `⟦` and `⟧` is
+/// `{pages}`, `{url}`, `{type}` (GB/T 7714 document type code), `{translators}` (given names first)
+/// and `{translatorInitials}` (initials first). Text between `⟦` and `⟧` is
 /// left out when a field in it is empty, and a full stop never doubles up.
 #[derive(Debug)]
 pub struct CiteStyle {
@@ -90,6 +91,9 @@ const fn names(first: Name, rest: Name, sep: &'static str, two: &'static str, la
     Names { first, rest, sep, two, last, max: 0, et_al: "" }
 }
 
+pub(super) const TRANSLATORS: Names = names(Name::FirstLast, Name::FirstLast, ", ", " and ", ", and ");
+pub(super) const TRANSLATOR_INITIALS: Names = names(Name::InitialsLast, Name::InitialsLast, ", ", " & ", ", & ");
+
 const AUTHOR_DATE: Cite = Cite::AuthorDate { year_sep: " ", pages_sep: ", p. " };
 
 /// Every style, in picker order (alphabetical). Formats follow the published style guides'
@@ -105,7 +109,7 @@ pub static STYLES: [CiteStyle; 12] = [
         names: names(Name::LastInitials, Name::LastInitials, ", ", ", & ", ", & "),
         // The names end with a full stop: an initial's, or one added after a group author or a
         // name without initials ("World Health Organization. (2021).", #4848).
-        book: "⟦{names}. ⟧({year}). {title}.⟦ {publisher}.⟧⟦ {url}⟧",
+        book: "⟦{names}. ⟧({year}). {title}⟦ ({translatorInitials}, Trans.)⟧.⟦ {publisher}.⟧⟦ {url}⟧",
         article: "⟦{names}. ⟧({year}). {title}. {journal}⟦, {volume}⟧⟦, {pages}⟧.⟦ {url}⟧",
         bib_title: "References",
     },
@@ -117,7 +121,7 @@ pub static STYLES: [CiteStyle; 12] = [
         et_al_from: 3,
         order: Order::Author,
         names: names(Name::LastFirst, Name::FirstLast, ", ", ", and ", ", and "),
-        book: "⟦{names}. ⟧{year}. {title}.⟦ {pub}.⟧⟦ {url}⟧",
+        book: "⟦{names}. ⟧{year}. {title}.⟦ Translated by {translators}.⟧⟦ {pub}.⟧⟦ {url}⟧",
         article: "⟦{names}. ⟧{year}. {title}. {journal}⟦, {volume}⟧⟦, {pages}⟧.⟦ {url}⟧",
         bib_title: "References",
     },
@@ -220,7 +224,7 @@ pub static STYLES: [CiteStyle; 12] = [
         et_al_from: 3,
         order: Order::Author,
         names: Names { max: 1, et_al: ", et al.", ..names(Name::LastFirst, Name::LastFirst, ", ", ", ", ", ") },
-        book: "⟦{names}. ⟧“{title}.”⟦ {publisher},⟧ {year}.⟦ {url}⟧",
+        book: "⟦{names}. ⟧“{title}.”⟦ Translated by {translators},⟧⟦ {publisher},⟧ {year}.⟦ {url}⟧",
         article: "⟦{names}. ⟧“{title}.” {journal}⟦, {volume}⟧⟦, {pages}⟧, {year}.⟦ {url}⟧",
         bib_title: "Works Cited",
     },
@@ -246,7 +250,7 @@ pub static STYLES: [CiteStyle; 12] = [
         et_al_from: 4,
         order: Order::Author,
         names: names(Name::LastFirst, Name::FirstLast, ", ", ", and ", ", and "),
-        book: "⟦{names}. ⟧{title}.⟦ {pub},⟧ {year}.⟦ {url}.⟧",
+        book: "⟦{names}. ⟧{title}.⟦ Translated by {translators}.⟧⟦ {pub},⟧ {year}.⟦ {url}.⟧",
         article: "⟦{names}. ⟧“{title}.” {journal}⟦ {volume}⟧ ({year})⟦: {pages}⟧.⟦ {url}.⟧",
         bib_title: "Bibliography",
     },

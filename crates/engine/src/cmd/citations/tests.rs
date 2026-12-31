@@ -1208,3 +1208,30 @@ fn heading_page_follows_a_break_inside_a_comment_or_editable_range() {
         }
     }
 }
+
+#[test]
+fn book_translators_survive_docx_and_follow_the_bibliography_style() {
+    let mut s = Session::new(Document::new());
+    let translators = "Chen, Mei; Okafor, Ada";
+    let source = json!({"tag":"book", "kind":"book", "author":"Rivera, Alex", "year":"2021",
+                        "title":"Shared Spaces", "translator":translators, "publisher":"Harbor Books"});
+    let added = s.run("references.sources", &json!({"add":source})).unwrap();
+    assert_eq!(added[0]["translator"], translators);
+    s.run("references.citation", &json!({"tag":"book"})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.bibliography", &json!({})).unwrap();
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    let mut s = Session::new(wordcraft_docx::read(&bytes).unwrap());
+    assert_eq!(s.run("references.sources", &json!({})).unwrap()[0]["translator"], translators);
+    for (style, credit) in [
+        ("APA", "Shared Spaces (M. Chen & A. Okafor, Trans.). Harbor Books"),
+        ("Chicago", "Shared Spaces. Translated by Mei Chen and Ada Okafor. Harbor Books"),
+        ("Turabian", "Shared Spaces. Translated by Mei Chen and Ada Okafor. Harbor Books"),
+        ("MLA", "Translated by Mei Chen and Ada Okafor, Harbor Books"),
+    ] {
+        s.run("references.citationStyle", &json!({"style":style})).unwrap();
+        let text = s.doc.plain_text(StoryRef::Body);
+        assert!(text.contains(credit), "{style}: {text}");
+        assert_eq!(text.matches("Chen").count(), 1, "translator only in the bibliography: {text}");
+    }
+}
