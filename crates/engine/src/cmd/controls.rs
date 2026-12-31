@@ -483,8 +483,13 @@ pub fn check_edit(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
 /// that content, so the edges count. A selection being replaced is also checked by its deletion.
 pub fn check_insert(s: &mut Session) -> Result<(), CmdError> {
     let (a, _) = s.sel.ordered();
-    let refused = s.doc.insertion_locked(&a);
-    if refused { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
+    check_object_at(s, &a)
+}
+
+/// An existing picture occupies one object character. Checking its position also covers
+/// enclosing table, row and cell controls that have no paragraph range.
+pub(super) fn check_object_at(s: &mut Session, pos: &Pos) -> Result<(), CmdError> {
+    if s.doc.insertion_locked(pos) { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
 }
 
 /// After the user deleted something: a control left empty shows its placeholder again.
@@ -1657,6 +1662,32 @@ mod editing_tests {
             };
             assert!(result.is_ok(), "{result:?}");
         }
+    }
+
+    #[test]
+    fn change_picture_checks_the_picture_even_when_the_selection_starts_outside_its_control() {
+        use crate::cmd::insert::base64_encode;
+
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        run(&mut s, "insert.picture", json!({"data": base64_encode(&crate::tests::tiny_png())}));
+        let end = s.sel.focus.off;
+        select(&mut s, 0, end);
+        run(&mut s, "developer.picture", json!({"tag": "photo"}));
+        run(&mut s, "developer.properties", json!({"control": "photo", "lockEdit": true}));
+        let range = s.doc.control_ranges(StoryRef::Body)[0].clone();
+        let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::new_rgba8(3, 1), image::ImageFormat::Png).unwrap();
+        let replacement = json!({"data": base64_encode(&png)});
+        let media = s.doc.media.len();
+        for start in [range.content_start().off, 0] {
+            select(&mut s, start, range.end.off);
+            refused(&mut s, "picture.change", replacement.clone(), "can't be edited");
+            assert_eq!(s.doc.media.len(), media);
+        }
+
+        run(&mut s, "developer.properties", json!({"control": "photo", "lockEdit": false, "lockDelete": true}));
+        select(&mut s, range.content_start().off, range.end.off);
+        run(&mut s, "picture.change", replacement);
+        assert!(s.doc.media.values().any(|bytes| bytes.as_slice() == png));
     }
 
     #[test]
