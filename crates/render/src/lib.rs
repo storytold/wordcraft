@@ -863,7 +863,8 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
     let (view, visible, opts) = (fr.view, fr.visible, fr.opts);
     let db = FontDb::global();
     let k = *size as f64 / face.upem.max(1.0);
-    ctx.set_paint(color(opts.ink_text(*c, *text_bg), *alpha));
+    let fg = opts.ink_text(*c, *text_bg);
+    ctx.set_paint(color(fg, *alpha));
     let skew = if *synth_italic { Affine::new([1.0, 0.0, -0.21, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
     // Scaled letters (`w:w`): each glyph stretched across from its pen position.
     let sx = if x_scale.is_finite() && *x_scale > 0.0 { f64::from(*x_scale) } else { 1.0 };
@@ -899,8 +900,8 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         }
         if colour && let Some(d) = color_glyph::drawable(face, *gid, ppem, true) {
             let at = view * Affine::translate((gx, gy)) * skew * Affine::scale(k);
-            color_glyph::draw(ctx, &d, at, face.upem, color(opts.ink(*c), 1.0), *alpha);
-            ctx.set_paint(color(opts.ink(*c), *alpha));
+            color_glyph::draw(ctx, &d, at, face.upem, color(fg, 1.0), *alpha);
+            ctx.set_paint(color(fg, *alpha));
             continue;
         }
         let pen = view * kurbo::Point::new(gx, gy);
