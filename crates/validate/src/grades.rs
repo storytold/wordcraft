@@ -653,10 +653,12 @@ const fn doctype_unmeasured(role: DoctypeRole, form: DoctypeFormKey) -> DoctypeC
 /// s2b refused on Mac and Windows `0x800A1401`) and `CustomXmlItem` (WO-2026-GATING-mac,
 /// WO-2026-10832C-win; s2a Mac repair declined x2 and Windows `0x800A16A0`) — each gated on its
 /// own per-role M1 matched-control grid clearing before shipping, and restricted at runtime to
-/// plain-text literals (no `<`, `&`, `%`), completely read parts with no named general entity
-/// reference in any attribute value, and positive reachability from `_rels/.rels` through
-/// completely read DOCTYPE-free `.rels` parts whose final link assigns the role. The other 33
-/// roles are unmeasured interim (`Warning` / `ByConstruction`) pending M3/M4.
+/// non-predefined general entity names (not `amp`, `lt`, `gt`, `quot`, `apos`), plain-text
+/// literals (no `<`, `&`, `%`), completely read parts with no named general entity reference in
+/// any attribute value (attribute-only and mixed uses remain ungraded; M12 is closed), and
+/// positive reachability from `_rels/.rels` through completely read DOCTYPE-free `.rels` parts
+/// whose final link assigns the role. The other 33 roles are unmeasured interim (`Warning` /
+/// `ByConstruction`) pending M3/M4.
 pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
     // Main document (4/4 earlier forms adverse; EntityThenParameterEntity refused in WO-2026-GATING-mac / WO-2026-10832C-win, gated on MainDocument M1 grid)
     doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::InternalEntity),
@@ -1318,7 +1320,7 @@ impl Acc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Acc, classify_doctype_entry, package, resolve_doctype_cell, scan};
+    use crate::{Acc, SelectedDoctypeGrade, classify_doctype_entry, package, resolve_doctype_cell, scan, select_doctype_grade};
 
     #[test]
     fn repeated_overflow_leaves_room_for_other_rules_and_later_notes() {
@@ -1522,5 +1524,137 @@ mod tests {
             resolve_doctype_cell(&one_role_flipped, Some(DoctypeRole::CustomXmlItem), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
         assert_eq!((kept_main.severity(), kept_main.evidence()), (Severity::Error, Evidence::ByConstruction));
         assert_eq!((withdrawn_item.severity(), withdrawn_item.evidence()), (Severity::Warning, Evidence::ByConstruction));
+    }
+
+    /// Amendment 3(b): when one `EntityThenParameterEntity` role cell is inactive (`UnmeasuredInterim`),
+    /// that role's positive cases — including `cdend-unused` and `T6` when `CustomXmlItem` is inactive —
+    /// emit `Warning`/`ByConstruction` (without the measured-adverse suffix) while the other role keeps
+    /// its active `Error`/`ByConstruction` grade.
+    #[test]
+    fn entity_then_pe_inactive_role_warns_including_t6() {
+        let zip_pkg = |files: &[(&str, &str)]| -> Vec<u8> {
+            let mut buf = std::io::Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut buf);
+                let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+                for &(name, body) in files {
+                    z.start_file(name, opts).unwrap();
+                    std::io::Write::write_all(&mut z, body.as_bytes()).unwrap();
+                }
+                z.finish().unwrap();
+            }
+            buf.into_inner()
+        };
+        let ct_base = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            r#"</Types>"#,
+        );
+        let ct_t6 = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#,
+            r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            r#"<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>"#,
+            r#"</Types>"#,
+        );
+        let root_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+        let clean_main = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>hello</w:t></w:r></w:p></w:body></w:document>"#;
+        let main_cdend_unused = r#"<!DOCTYPE w:document [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>hello</w:t></w:r></w:p></w:body></w:document>"#;
+        let item_cdend_unused = r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r>hello</r>"#;
+        let item_s2a = r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+        let custom_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+        let t6_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#,
+            r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes" Target="footnotes.xml"/>"#,
+            r#"<Relationship Id="rC1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>"#,
+            r#"</Relationships>"#,
+        );
+        let footnotes_xml = r#"<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
+        let s3_fn_rels = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<!DOCTYPE Relationships [<!ENTITY txt "]]>">]>"#,
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">&txt;</Relationships>"#,
+        );
+
+        let main_bytes = zip_pkg(&[("[Content_Types].xml", ct_base), ("_rels/.rels", root_rels), ("word/document.xml", main_cdend_unused)]);
+        let item_bytes = zip_pkg(&[
+            ("[Content_Types].xml", ct_base),
+            ("_rels/.rels", root_rels),
+            ("word/document.xml", clean_main),
+            ("word/_rels/document.xml.rels", custom_rels),
+            ("customXml/item1.xml", item_cdend_unused),
+        ]);
+        let t6_bytes = zip_pkg(&[
+            ("[Content_Types].xml", ct_t6),
+            ("_rels/.rels", root_rels),
+            ("word/document.xml", clean_main),
+            ("word/_rels/document.xml.rels", t6_rels),
+            ("word/footnotes.xml", footnotes_xml),
+            ("word/_rels/footnotes.xml.rels", s3_fn_rels),
+            ("customXml/item1.xml", item_s2a),
+        ]);
+
+        let grade_part = |table: &[DoctypeCell], bytes: &[u8], part: &str| -> (Severity, Evidence, bool) {
+            let mut acc = Acc::default();
+            let pkg = package::load(bytes, &mut acc).unwrap();
+            let entry = pkg.entries.iter().find(|e| e.name == part).unwrap();
+            let form = scan::doctype_in_prolog(entry.decoded.as_deref().unwrap()).unwrap();
+            let mut roles = None;
+            let mut alt_chunk = None;
+            let mut custom_xml = None;
+            let mut incomplete = None;
+            let role = classify_doctype_entry(&pkg, &entry.name, form, &mut roles, &mut alt_chunk, &mut custom_xml);
+            match select_doctype_grade(table, &pkg, entry, form, role, &mut incomplete, Limits::default()) {
+                SelectedDoctypeGrade::Cell(cell, suffix) => (cell.severity(), cell.evidence(), suffix),
+                SelectedDoctypeGrade::Unmeasured => (XML_DOCTYPE_UNMEASURED.severity(), XML_DOCTYPE_UNMEASURED.evidence(), false),
+            }
+        };
+
+        let table_with_inactive = |inactive_role: DoctypeRole| -> Vec<DoctypeCell> {
+            DOCTYPE_CELLS
+                .iter()
+                .map(|cell| {
+                    if cell.role == inactive_role && cell.form == DoctypeFormKey::EntityThenParameterEntity {
+                        doctype_unmeasured(cell.role, cell.form)
+                    } else {
+                        DoctypeCell {
+                            role: cell.role,
+                            form: cell.form,
+                            disposition: cell.disposition,
+                            severity: cell.severity,
+                            evidence: cell.evidence,
+                        }
+                    }
+                })
+                .collect()
+        };
+
+        // CustomXmlItem inactive, MainDocument active: main stays Error; item-cdend-unused and T6 become Warning.
+        let custom_inactive = table_with_inactive(DoctypeRole::CustomXmlItem);
+        assert_eq!(grade_part(&custom_inactive, &main_bytes, "word/document.xml"), (Severity::Error, Evidence::ByConstruction, true));
+        assert_eq!(grade_part(&custom_inactive, &item_bytes, "customXml/item1.xml"), (Severity::Warning, Evidence::ByConstruction, false));
+        assert_eq!(grade_part(&custom_inactive, &t6_bytes, "customXml/item1.xml"), (Severity::Warning, Evidence::ByConstruction, false));
+
+        // MainDocument inactive, CustomXmlItem active: main becomes Warning; item-cdend-unused and T6 stay Error.
+        let main_inactive = table_with_inactive(DoctypeRole::MainDocument);
+        assert_eq!(grade_part(&main_inactive, &main_bytes, "word/document.xml"), (Severity::Warning, Evidence::ByConstruction, false));
+        assert_eq!(grade_part(&main_inactive, &item_bytes, "customXml/item1.xml"), (Severity::Error, Evidence::ByConstruction, true));
+        assert_eq!(grade_part(&main_inactive, &t6_bytes, "customXml/item1.xml"), (Severity::Error, Evidence::ByConstruction, true));
     }
 }

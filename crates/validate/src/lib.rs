@@ -297,7 +297,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of profile; for the four existing forms, measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete every part counts as established and keeps the cell grade; for EntityThenParameterEntity (issue #10832), the refusal cell applies only when the role is MainDocument or CustomXmlItem (each gated on its own per-role M1 matched-control grid clearing before shipping), both entity literals are plain text (no '<', '&', or '%'), the whole part was read with no attribute value referencing a named general entity (five predefined entities and numeric character references excluded), and the part is positively reached from _rels/.rels through completely read, DOCTYPE-free relationships parts whose final link assigns the role (incomplete discovery never satisfies this); unmet or undeterminable conditions route to XML_DOCTYPE_UNMEASURED Warning/ByConstruction; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
+        scope: "original prolog of every XML and relationships part, independent of profile; for the four existing forms, measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete every part counts as established and keeps the cell grade; for EntityThenParameterEntity (issue #10832), the refusal cell applies only when the role is MainDocument or CustomXmlItem (each gated on its own per-role M1 matched-control grid clearing before shipping), the declared general entity does not bear one of the five predefined XML names (amp, lt, gt, quot, apos), both entity literals are plain text (no '<', '&', or '%'), the whole part was read with no attribute value referencing a named general entity (ordinary five-predefined references alongside a distinctly-named declaration and numeric character references excluded; attribute-only and mixed uses remain ungraded and M12 is closed), and the part is positively reached from _rels/.rels through completely read, DOCTYPE-free relationships parts whose final link assigns the role (incomplete discovery never satisfies this); unmet or undeterminable conditions route to XML_DOCTYPE_UNMEASURED Warning/ByConstruction; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
         loss: "unavailable part bytes, undecidable or unsupported encoding, unreadable prolog, truncated/budgeted part scan, or incomplete/DOCTYPE-bearing relationships chain";
         fallback: "The matrix in DOCTYPE_CELLS covers 35 roles × 5 forms (175 cells): 135 probed combinations across the earlier series, #7735 batches 1–4, and #10832-C (WO-2026-GATING-mac and WO-2026-10832C-win, with the per-role M1 matched-control grid pending before each role's refusal cell ships), comprising 121 measured-adverse cells (119 from earlier series/#7735 plus MainDocument and CustomXmlItem for EntityThenParameterEntity, each shipping only when its own M1 grid clears) and 14 measured-tolerated cells (corpus/EVIDENCE.md), plus 40 unmeasured interim cells (7 under #7735 and 33 unmeasured roles for EntityThenParameterEntity pending M3/M4). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). Measured adverse combinations meeting their grading gate retain Error severity with ByConstruction evidence pending complete attestations; unmet conditions or unestablished parts route through XML_DOCTYPE_UNMEASURED as Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending #7735 and #10832 follow-up measurements. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
@@ -319,27 +319,49 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
         if let Some(form) = declared {
             let role = classify_doctype_entry(pkg, &entry.name, form, &mut roles, &mut alt_chunk_targets, &mut custom_xml_targets);
             let message = format!("{} contains a DOCTYPE declaration", entry.name);
-            match resolve_doctype_cell(DOCTYPE_CELLS, role, form) {
-                Some(cell) if cell.disposition() == DoctypeDisposition::MeasuredAdverse => {
-                    let eligible = if form == scan::DoctypeForm::EntityThenParameterEntity {
-                        entity_then_pe_eligible(pkg, entry, cell.role(), acc.limits)
-                    } else {
-                        doctype_part_established(pkg, *incomplete.get_or_insert_with(|| discovery_incomplete(pkg)), &entry.name)
-                    };
-                    if eligible {
-                        acc.add_doctype_cell(cell, Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
-                    } else {
-                        acc.add_graded(&XML_DOCTYPE_UNMEASURED, Some(entry.name.clone()), message);
-                    }
+            match select_doctype_grade(DOCTYPE_CELLS, pkg, entry, form, role, &mut incomplete, acc.limits) {
+                SelectedDoctypeGrade::Cell(cell, true) => {
+                    acc.add_doctype_cell(cell, Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
                 }
-                Some(cell) => {
+                SelectedDoctypeGrade::Cell(cell, false) => {
                     acc.add_doctype_cell(cell, Some(entry.name.clone()), message);
                 }
-                None => {
+                SelectedDoctypeGrade::Unmeasured => {
                     acc.add_graded(&XML_DOCTYPE_UNMEASURED, Some(entry.name.clone()), message);
                 }
             }
         }
+    }
+}
+
+pub(crate) enum SelectedDoctypeGrade<'a> {
+    Cell(&'a DoctypeCell, bool),
+    Unmeasured,
+}
+
+/// Select the `XML-DOCTYPE` grade for one DOCTYPE-bearing entry from `table`, applying
+/// establishment gating to the four existing forms and DESIGN-v2 §2 (as amended) eligibility
+/// checks to `EntityThenParameterEntity`.
+pub(crate) fn select_doctype_grade<'a>(
+    table: &'a [DoctypeCell],
+    pkg: &Package,
+    entry: &package::Entry,
+    form: scan::DoctypeForm,
+    role: Option<DoctypeRole>,
+    incomplete: &mut Option<bool>,
+    limits: Limits,
+) -> SelectedDoctypeGrade<'a> {
+    match resolve_doctype_cell(table, role, form) {
+        Some(cell) if cell.disposition() == DoctypeDisposition::MeasuredAdverse => {
+            let eligible = if form == scan::DoctypeForm::EntityThenParameterEntity {
+                entity_then_pe_eligible(pkg, entry, cell.role(), limits)
+            } else {
+                doctype_part_established(pkg, *incomplete.get_or_insert_with(|| discovery_incomplete(pkg)), &entry.name)
+            };
+            if eligible { SelectedDoctypeGrade::Cell(cell, true) } else { SelectedDoctypeGrade::Unmeasured }
+        }
+        Some(cell) => SelectedDoctypeGrade::Cell(cell, false),
+        None => SelectedDoctypeGrade::Unmeasured,
     }
 }
 
@@ -475,7 +497,7 @@ fn entity_then_pe_eligible(pkg: &Package, entry: &package::Entry, role: DoctypeR
     let Some(text) = entry.decoded.as_deref() else {
         return false;
     };
-    scan::doctype_entity_then_pe_plain_literals(text)
+    scan::doctype_entity_then_pe_eligible_subset(text)
         && positively_reached_with_role(pkg, &entry.name, role)
         && scan::part_clean_of_attr_named_entity_refs(text, limits.events, limits.depth)
 }

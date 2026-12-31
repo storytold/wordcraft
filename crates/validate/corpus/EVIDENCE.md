@@ -449,17 +449,28 @@ The refusal cell applies only when ALL hold; otherwise the part keeps today's
 
 1. The role is `MainDocument` or `CustomXmlItem` (and that role's M1 grid has
    cleared before shipping).
-2. Both entity literals are plain text: neither contains `<`, `&`, or `%`.
-3. The whole part was read to `EOF` without error or budget exhaustion, and no
+2. The declared general entity's own name is **not** one of the five predefined
+   XML entity names (`amp`, `lt`, `gt`, `quot`, `apos`), pending matched Word
+   measurement (so the attribute scan's five-name exemption cannot discard a
+   reference to the declared entity). Ordinary predefined references alongside a
+   distinctly-named declaration remain allowed.
+3. Both entity literals are plain text: neither contains `<`, `&`, or `%`.
+4. The whole part was read to `EOF` without error or budget exhaustion, and no
    attribute value anywhere in the part references a named general entity (the
-   five XML 1.0 predefined entities and numeric character references do not
-   count). Attribute-only use and mixed content+attribute use both remain
-   ungraded pending M12.
-4. The part is positively reached from `_rels/.rels` by a chain of
+   five XML 1.0 predefined entities alongside a distinctly-named declaration and
+   numeric character references do not count). Attribute-only use and mixed
+   content+attribute use both remain **ungraded entirely**: the M12 extension
+   path in `DESIGN-v2.md` is **CLOSED** (its mixed-use table is internally
+   contradictory and is not authority for any mixed grade) until a future design
+   corrects the table and adds mixed `]]>` twins.
+5. The part is positively reached from `_rels/.rels` by a chain of
    relationships whose final link assigns the role, where every `.rels` part in
    the chain is unique, read in full as a complete OPC relationships inventory,
    and carries no DOCTYPE in its original prolog. Incomplete discovery never
-   satisfies this condition.
+   satisfies this condition. (In the `T6` combination — `s3` plus a normally
+   linked `customXml` `[G P]` part — the validator grades the `customXml` item
+   cell alone; the combined-package Word outcome is a prediction pending M10,
+   not a Word-measured combined grade.)
 
 The four opened files (`s1a-header`, `s1a-orphan`, `s1b`, `s3`) keep `Pass`
 with their existing `XML-DOCTYPE` `Warning`. Existing matrix cells,

@@ -417,7 +417,11 @@ fn reachability_positive_chain_gates_entity_then_pe() {
     assert_eq!(r.verdict, Verdict::Pass, "T3: {r:?}");
     assert_doctype_warning(&r, "customXml/item1.xml", "T3");
 
-    // T6: s3 + item linked normally from the main part's clean .rels -> follows CustomXmlItem cell.
+    // T6: s3 + item linked normally from the main part's clean .rels.
+    // Per Amendment 3(c), T6 asserts the `customXml/item1.xml` item cell only (Error when the
+    // CustomXmlItem cell is active, Warning when inactive) plus the `footnotes.xml.rels` Warning;
+    // the combined-package Word outcome is recorded as a prediction pending M10, not a measured
+    // combined grade.
     let doc_rels_fn_and_custom =
         doc_rels(&format!("<Relationship Id=\"rId1\" Type=\"{R_NS}/footnotes\" Target=\"footnotes.xml\"/>\n{custom_rel_entry}"));
     let t6 = zip_parts(&[
@@ -430,7 +434,12 @@ fn reachability_positive_chain_gates_entity_then_pe() {
         ("customXml/item1.xml", item_gp),
     ]);
     let r = validate_bytes(&t6);
-    assert_role_cell_outcome(CUSTOM_XML_ITEM_CELL_SHIPPED, &r, "customXml/item1.xml", "T6");
+    if CUSTOM_XML_ITEM_CELL_SHIPPED {
+        assert_doctype_error(&r, "customXml/item1.xml", "T6 item cell (active)");
+    } else {
+        assert_eq!(r.verdict, Verdict::Pass, "T6 item cell (inactive): {r:?}");
+        assert_doctype_warning(&r, "customXml/item1.xml", "T6 item cell (inactive)");
+    }
     assert_doctype_warning(&r, "word/_rels/footnotes.xml.rels", "T6 footnotes.xml.rels");
 
     // T7 (Minor 1): s3 + item linked ONLY from inside s3's own DOCTYPE-bearing footnotes.xml.rels -> Warning.
@@ -475,6 +484,49 @@ fn reachability_positive_chain_gates_entity_then_pe() {
     let r = validate_bytes(&main_via_dtd_root);
     assert_doctype_warning(&r, "word/document.xml", "main via DOCTYPE _rels/.rels");
     assert_doctype_error(&r, "_rels/.rels", "_rels/.rels own InternalEntity cell");
+}
+
+/// Amendment 1 (delta Major 1): when the declared general entity's own name is one of the five
+/// predefined XML entity names (`amp`, `lt`, `gt`, `quot`, `apos`), the eligibility rule withholds
+/// the `EntityThenParameterEntity` refusal grade in BOTH `MainDocument` and `CustomXmlItem` —
+/// whether referenced in an attribute, referenced in content, or unused — so the five-name
+/// predefined exemption in the attribute scan cannot bypass attribute withholding.
+#[test]
+fn predefined_entity_name_declarations_withhold_in_both_roles() {
+    for name in ["amp", "lt", "gt", "quot", "apos"] {
+        let dtd_main = format!(r#"<!DOCTYPE w:document [<!ENTITY {name} "hello"><!ENTITY % pe "x">]>"#);
+        let dtd_item = format!(r#"<!DOCTYPE r [<!ENTITY {name} "hello"><!ENTITY % pe "x">]>"#);
+
+        let main_cases = [
+            (
+                "attr-ref",
+                format!(
+                    r#"{dtd_main}<w:document xmlns:w="{W_NS}"><w:body><w:sdt><w:sdtPr><w:tag w:val="&{name};"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>hello</w:t></w:r></w:p></w:sdtContent></w:sdt></w:body></w:document>"#
+                ),
+            ),
+            (
+                "content-ref",
+                format!(r#"{dtd_main}<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>&{name};</w:t></w:r></w:p></w:body></w:document>"#),
+            ),
+            ("unused", format!(r#"{dtd_main}<w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>hello</w:t></w:r></w:p></w:body></w:document>"#)),
+        ];
+        for (kind, xml) in main_cases {
+            let report = validate_bytes(&main_pkg(&xml));
+            assert_eq!(report.verdict, Verdict::Pass, "main predefined `{name}` ({kind}): {report:?}");
+            assert_doctype_warning(&report, "word/document.xml", &format!("main predefined `{name}` ({kind})"));
+        }
+
+        let item_cases = [
+            ("attr-ref", format!(r#"{dtd_item}<r a="&{name};">hello</r>"#)),
+            ("content-ref", format!(r#"{dtd_item}<r>&{name};</r>"#)),
+            ("unused", format!(r#"{dtd_item}<r>hello</r>"#)),
+        ];
+        for (kind, xml) in item_cases {
+            let report = validate_bytes(&custom_xml_pkg(&xml));
+            assert_eq!(report.verdict, Verdict::Pass, "item predefined `{name}` ({kind}): {report:?}");
+            assert_doctype_warning(&report, "customXml/item1.xml", &format!("item predefined `{name}` ({kind})"));
+        }
+    }
 }
 
 /// Unmeasured roles (the other 33) and internal-form precedence (`DiagramLayout` before

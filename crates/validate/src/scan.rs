@@ -1248,7 +1248,8 @@ fn split_leading_entity_decl(subset: &str) -> Option<(&str, &str)> {
 /// Parse one literal internal general entity declaration (`<!ENTITY name "lit">`) for the
 /// `EntityThenParameterEntity` form: XML whitespace only, valid XML Name, no `%` prefix,
 /// quoted literal containing no `%`, and only XML whitespace before `>`.
-fn strict_literal_general_entity(tail: &str) -> Option<&str> {
+/// Returns `(name, literal)` on a match.
+fn strict_literal_general_entity(tail: &str) -> Option<(&str, &str)> {
     let tail = tail.trim_start_matches(xml_space);
     if tail.starts_with('%') {
         return None;
@@ -1261,7 +1262,7 @@ fn strict_literal_general_entity(tail: &str) -> Option<&str> {
     if !trailing.trim_matches(xml_space).is_empty() || literal.find('%').is_some() {
         return None;
     }
-    Some(literal)
+    Some((name, literal))
 }
 
 /// Parse one literal internal parameter entity declaration (`<!ENTITY % name "lit">`) for the
@@ -1287,18 +1288,21 @@ fn strict_literal_parameter_entity(tail: &str) -> Option<&str> {
 /// Recognize the exact `EntityThenParameterEntity` internal subset: one literal general entity
 /// declaration followed by one literal internal parameter entity declaration, only XML whitespace
 /// around them, no comments or processing instructions, no parameter references (including `%`
-/// inside either literal), and nothing trailing. Returns both quoted literals on a match.
-fn entity_then_parameter_entity_literals(subset: &str) -> Option<(&str, &str)> {
+/// inside either literal), and nothing trailing. Returns `(general_name, general_lit, param_lit)`.
+fn entity_then_parameter_entity_literals(subset: &str) -> Option<(&str, &str, &str)> {
     let (first_tail, after_first) = split_leading_entity_decl(subset)?;
-    let general_lit = strict_literal_general_entity(first_tail)?;
+    let (general_name, general_lit) = strict_literal_general_entity(first_tail)?;
     let (second_tail, after_second) = split_leading_entity_decl(after_first)?;
     let param_lit = strict_literal_parameter_entity(second_tail)?;
-    after_second.trim_matches(xml_space).is_empty().then_some((general_lit, param_lit))
+    after_second.trim_matches(xml_space).is_empty().then_some((general_name, general_lit, param_lit))
 }
 
-/// Whether `text`'s prolog DOCTYPE is an `EntityThenParameterEntity` declaration whose two
-/// literals are both plain text (containing no `<`, `&`, or `%`).
-pub(crate) fn doctype_entity_then_pe_plain_literals(text: &str) -> bool {
+/// Whether `text`'s prolog DOCTYPE is an `EntityThenParameterEntity` declaration eligible for the
+/// refusal grade: the declared general entity's name is not one of the five predefined XML names
+/// (`amp`, `lt`, `gt`, `quot`, `apos`) — preventing the attribute scan's predefined-name exemption
+/// from discarding a reference to the declared entity — and both literals are plain text
+/// (containing no `<`, `&`, or `%`).
+pub(crate) fn doctype_entity_then_pe_eligible_subset(text: &str) -> bool {
     let counted = reader_counted_bytes(text);
     let mut reader = quick_xml::Reader::from_str(text);
     loop {
@@ -1319,9 +1323,12 @@ pub(crate) fn doctype_entity_then_pe_plain_literals(text: &str) -> bool {
                 let Some(subset) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
                     return false;
                 };
-                let Some((g_lit, p_lit)) = entity_then_parameter_entity_literals(subset) else {
+                let Some((g_name, g_lit, p_lit)) = entity_then_parameter_entity_literals(subset) else {
                     return false;
                 };
+                if matches!(g_name, "amp" | "lt" | "gt" | "quot" | "apos") {
+                    return false;
+                }
                 return g_lit.find(['<', '&', '%']).is_none() && p_lit.find(['<', '&', '%']).is_none();
             }
             _ => return false,
@@ -8077,20 +8084,25 @@ mod tests {
         ];
         for xml in valid_cases {
             assert!(matches!(doctype_in_prolog(xml), Some(DoctypeForm::EntityThenParameterEntity)), "should match: {xml}");
-            assert!(doctype_entity_then_pe_plain_literals(xml), "plain literals expected: {xml}");
+            assert!(doctype_entity_then_pe_eligible_subset(xml), "eligible subset expected: {xml}");
         }
 
-        // Markup / character ref in either literal is recognized as the form syntactically
-        // (no `%`) but fails the plain-literals condition.
-        for non_plain in [
+        // Markup / character ref in either literal, or a predefined XML general entity name,
+        // is recognized as the form syntactically (no `%`) but fails the eligibility check.
+        for ineligible in [
             r#"<!DOCTYPE r [<!ENTITY txt "<x/>"><!ENTITY % pe "x">]><r/>"#,
             r#"<!DOCTYPE r [<!ENTITY txt "&#65;"><!ENTITY % pe "x">]><r/>"#,
             r#"<!DOCTYPE r [<!ENTITY txt "&amp;"><!ENTITY % pe "x">]><r/>"#,
             r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "<x/>">]><r/>"#,
             r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "&amp;">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY amp "hello"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY lt "hello"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY gt "hello"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY quot "hello"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY apos "hello"><!ENTITY % pe "x">]><r/>"#,
         ] {
-            assert!(matches!(doctype_in_prolog(non_plain), Some(DoctypeForm::EntityThenParameterEntity)), "{non_plain}");
-            assert!(!doctype_entity_then_pe_plain_literals(non_plain), "non-plain literal must be rejected: {non_plain}");
+            assert!(matches!(doctype_in_prolog(ineligible), Some(DoctypeForm::EntityThenParameterEntity)), "{ineligible}");
+            assert!(!doctype_entity_then_pe_eligible_subset(ineligible), "ineligible subset must be withheld: {ineligible}");
         }
 
         // Excluded shapes stay DoctypeForm::Other.
@@ -8116,7 +8128,7 @@ mod tests {
         ];
         for xml in excluded {
             assert!(matches!(doctype_in_prolog(xml), Some(DoctypeForm::Other)), "must stay Other: {xml}");
-            assert!(!doctype_entity_then_pe_plain_literals(xml), "excluded must fail plain check: {xml}");
+            assert!(!doctype_entity_then_pe_eligible_subset(xml), "excluded must fail eligibility check: {xml}");
         }
     }
 
