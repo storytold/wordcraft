@@ -21,6 +21,8 @@ mod footer_legacy_float;
 mod grid;
 mod header_legacy_float;
 mod inline_table_wrap;
+mod item_display_clip;
+mod item_display_warp;
 mod joined;
 mod keep_next_section;
 mod ligature;
