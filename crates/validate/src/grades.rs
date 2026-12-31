@@ -1329,8 +1329,8 @@ impl Acc {
 mod tests {
     use super::*;
     use crate::{
-        Acc, DoctypeScanCache, SelectedDoctypeGrade, check_document, classify_doctype_entry, package, resolve_doctype_cell, scan,
-        select_doctype_grade,
+        Acc, DoctypeScanCache, EntityThenPeReachability, SelectedDoctypeGrade, check_document, classify_doctype_entry, entity_then_pe_reach_probe,
+        package, resolve_doctype_cell, scan, select_doctype_grade,
     };
 
     /// Independently written per-role production expectations for the two M1-gated
@@ -2611,13 +2611,39 @@ mod tests {
         assert_eq!(doctype_grade_in_report(&ok_item_rep, "customXml/item1.xml"), GRADE_ERROR);
     }
 
-    /// Build-review Minor 4 (item g): many directly linked customXml items (ordinary and encoded)
-    /// alongside non-direct items are classified and graded cleanly from the single once-per-package
-    /// `EntityThenPeReachability` set.
+    /// Build-review Minor 4 + delta Minor 1 (item c): count actual `EntityThenPeReachability::compute`
+    /// invocations across classification and Active selection — zero for all four earlier forms and
+    /// strictly one for `MainDocument` plus 120 directly linked customXml items (ordinary and encoded)
+    /// alongside non-direct items; an unconditional recomputation fails the test.
     #[test]
     fn entity_then_pe_grades_many_direct_custom_xml_items_from_single_set() {
-        let custom_active = test_entity_pe_table(false, true);
+        let both_active = test_entity_pe_table(true, true);
         let item_gp = r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+        let main_gp = format!(
+            r#"<!DOCTYPE w:document [<!ENTITY txt "hello"><!ENTITY % pe "x">]><w:document xmlns:w="{TEST_W_NS}"><w:body><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#
+        );
+
+        // Zero computations for all four earlier DOCTYPE forms under the Active table.
+        let earlier_rels = test_rels_xml(&format!(
+            r#"<Relationship Id="rC1" Type="{TEST_R_NS}/customXml" Target="../customXml/item1.xml"/><Relationship Id="rC2" Type="{TEST_R_NS}/customXml" Target="../customXml/item2.xml"/><Relationship Id="rC3" Type="{TEST_R_NS}/customXml" Target="../customXml/item3.xml"/>"#
+        ));
+        let earlier_main = format!(
+            r#"<!DOCTYPE w:document [<!ENTITY txt "hello">]><w:document xmlns:w="{TEST_W_NS}"><w:body><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let earlier_zip = test_zip_pkg(&[
+            ("[Content_Types].xml", TEST_CT_BASE),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", &earlier_main),
+            ("word/_rels/document.xml.rels", &earlier_rels),
+            ("customXml/item1.xml", r#"<!DOCTYPE r [<!ATTLIST r a CDATA "v">]><r/>"#),
+            ("customXml/item2.xml", r#"<!DOCTYPE r SYSTEM "ext.dtd"><r/>"#),
+            ("customXml/item3.xml", r#"<!DOCTYPE r PUBLIC "-//X//Y//EN" "ext.dtd"><r/>"#),
+        ]);
+        let (earlier_rep, earlier_computes) =
+            entity_then_pe_reach_probe::count(|| validate_bytes_with_doctype_table(&earlier_zip, Limits::default(), &both_active));
+        assert_eq!(earlier_computes, 0, "earlier forms must perform zero EntityThenPeReachability computations");
+        assert_eq!(doctype_grade_in_report(&earlier_rep, "word/document.xml"), GRADE_ERROR);
+
         let count = 120usize;
         let mut rel_entries = String::from(TEST_FOOTNOTES_REL);
         let mut part_names: Vec<String> = Vec::with_capacity(count);
@@ -2631,7 +2657,7 @@ mod tests {
         let mut files: Vec<(&str, &str)> = vec![
             ("[Content_Types].xml", TEST_CT_FOOTNOTES),
             ("_rels/.rels", TEST_ROOT_RELS),
-            ("word/document.xml", TEST_CLEAN_MAIN),
+            ("word/document.xml", &main_gp),
             ("word/_rels/document.xml.rels", &doc_rels),
             ("word/footnotes.xml", TEST_FOOTNOTES_XML),
             ("word/_rels/footnotes.xml.rels", &fn_rels),
@@ -2642,12 +2668,278 @@ mod tests {
             files.push((name.as_str(), item_gp));
         }
         let zip = test_zip_pkg(&files);
-        let rep = validate_bytes_with_doctype_table(&zip, Limits::default(), &custom_active);
+
+        // Full Active pipeline: strictly one EntityThenPeReachability computation across MainDocument
+        // and all 120 CustomXmlItem entries (classification + Active eligibility selection).
+        let (rep, pipeline_computes) = entity_then_pe_reach_probe::count(|| validate_bytes_with_doctype_table(&zip, Limits::default(), &both_active));
+        assert_eq!(pipeline_computes, 1, "full Active pipeline must compute EntityThenPeReachability exactly once");
         assert_eq!(rep.verdict, Verdict::Fail);
+        assert_eq!(doctype_grade_in_report(&rep, "word/document.xml"), GRADE_ERROR);
         for name in &part_names {
             assert_eq!(doctype_grade_in_report(&rep, name), GRADE_ERROR, "direct item {name}");
         }
         assert_eq!(doctype_grade_in_report(&rep, "customXml/fn_only.xml"), GRADE_WARN);
         assert_eq!(doctype_grade_in_report(&rep, "customXml/unlinked.xml"), GRADE_WARN);
+
+        // Direct classification + Active selection loop on one DoctypeScanCache: also strictly 1.
+        let mut acc = Acc::default();
+        let pkg = package::load(&zip, &mut acc).unwrap();
+        let (_, direct_computes) = entity_then_pe_reach_probe::count(|| {
+            let mut cache = DoctypeScanCache::default();
+            for entry in pkg.entries.iter().filter(|e| !e.is_dir && package::is_xml_part(&pkg, &e.name)) {
+                if let Some(form) = entry.decoded.as_deref().and_then(scan::doctype_in_prolog) {
+                    let role = classify_doctype_entry(&pkg, &entry.name, form, &mut cache);
+                    let _ = select_doctype_grade(&both_active, &pkg, entry, form, role, &mut cache, Limits::default());
+                }
+            }
+        });
+        assert_eq!(direct_computes, 1, "classification + Active selection with one cache must compute exactly once");
+
+        // Production `validate_bytes` (shipped Held table) must also compute 0 times on earlier forms
+        // and strictly 1 time across all 122 customXml items in `zip`.
+        let (_, prod_earlier_computes) = entity_then_pe_reach_probe::count(|| crate::validate_bytes(&earlier_zip));
+        assert_eq!(prod_earlier_computes, 0, "production check_doctypes must perform zero reachability computations for earlier forms");
+        let (_, prod_computes) = entity_then_pe_reach_probe::count(|| crate::validate_bytes(&zip));
+        assert_eq!(prod_computes, 1, "production check_doctypes must compute EntityThenPeReachability once per package");
+
+        // Self-check the probe: direct recomputation increments the count.
+        let (_, probe_check) = entity_then_pe_reach_probe::count(|| {
+            let _ = EntityThenPeReachability::compute(&pkg);
+        });
+        assert_eq!(probe_check, 1, "probe must observe an actual recomputation");
+    }
+
+    fn manifest_with_defaults_and_override(extra_defaults: usize, part_override: Option<(&str, &str)>) -> String {
+        let mut extra = String::from(r#"<Default Extension="jpg" ContentType="image/jpeg"/><Default Extension="png" ContentType="image/png"/>"#);
+        for i in 0..extra_defaults {
+            use std::fmt::Write;
+            let _ = write!(&mut extra, r#"<Default Extension="e{i}" ContentType="application/octet-stream"/>"#);
+        }
+        if let Some((part, ct)) = part_override {
+            extra.push_str(&format!(r#"<Override PartName="{part}" ContentType="{ct}"/>"#));
+        }
+        TEST_CT_BASE.replace("</Types>", &format!("{extra}</Types>"))
+    }
+
+    fn assert_complete_archive_and_direct_item_link(pkg: &package::Package, label: &str) {
+        assert!(!pkg.entries_truncated && !pkg.identity_incomplete && !pkg.directory_truncated, "{label}: archive identity must be complete");
+        assert_eq!(pkg.entries.len(), 5, "{label}: expected five-entry base package");
+        assert!(package::is_xml_part(pkg, "customXml/item1.xml"), "{label}: customXml/item1.xml must stay XML-classified");
+        let rp = package::rels_part(pkg, "word/_rels/document.xml.rels").expect("main rels");
+        assert!(rp.inventory_complete && !rp.incomplete, "{label}: main rels must be completely read");
+        let has_link = rp.rels.iter().any(|r| {
+            r.target_mode == package::TargetMode::Internal
+                && r.role.kind() == Some("customXml")
+                && r.target_abs
+                    .as_deref()
+                    .is_some_and(|t| matches!(package::canonical_entry(pkg, t), crate::Resolution::One(s) if s == "customXml/item1.xml"))
+        });
+        assert!(has_link, "{label}: direct customXml link to customXml/item1.xml must be retained");
+    }
+
+    fn assert_manifest_truncation_repro_pair(
+        ct: &str,
+        item_gp: &str,
+        custom_active: &[DoctypeCell],
+        complete_limit: usize,
+        capped_limit: usize,
+        target: &str,
+        label: &str,
+    ) {
+        let doc_rels = test_rels_xml(&format!(r#"<Relationship Id="rC1" Type="{TEST_R_NS}/customXml" Target="{target}"/>"#));
+        let zip = test_zip_pkg(&[
+            ("[Content_Types].xml", ct),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", TEST_CLEAN_MAIN),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("customXml/item1.xml", item_gp),
+        ]);
+
+        // Higher limit: complete manifest resolves Header override -> XML-DOCTYPE Warning (CT-MISMATCH drives Fail).
+        let lim_complete = Limits { entries: complete_limit, ..Limits::default() };
+        let mut acc_complete = Acc::with_limits(lim_complete);
+        let pkg_complete = package::load(&zip, &mut acc_complete).unwrap();
+        assert_complete_archive_and_direct_item_link(&pkg_complete, &format!("{label} lim={complete_limit}"));
+        assert!(pkg_complete.content_types_present && !pkg_complete.content_types.incomplete, "{label} lim={complete_limit}: manifest complete");
+        assert_eq!(pkg_complete.content_types.of("customXml/item1.xml"), Some(package::HEADER_CONTENT_TYPE));
+        let rep_complete = validate_bytes_with_doctype_table(&zip, lim_complete, custom_active);
+        assert_eq!(doctype_grade_in_report(&rep_complete, "customXml/item1.xml"), GRADE_WARN, "{label} lim={complete_limit}: {rep_complete:?}");
+        assert!(
+            rep_complete
+                .findings
+                .iter()
+                .any(|f| f.rule == "CT-MISMATCH" && f.severity == Severity::Error && f.part.as_deref() == Some("customXml/item1.xml")),
+            "{label} lim={complete_limit}: expected CT-MISMATCH Error: {rep_complete:?}"
+        );
+
+        // Lower limit: manifest cap drops the Header override -> archive stays complete, direct link stays retained,
+        // manifest is incomplete, and XML-DOCTYPE withholds to Warning (no refusal created by manifest truncation).
+        let lim_capped = Limits { entries: capped_limit, ..Limits::default() };
+        let mut acc_capped = Acc::with_limits(lim_capped);
+        let pkg_capped = package::load(&zip, &mut acc_capped).unwrap();
+        assert_complete_archive_and_direct_item_link(&pkg_capped, &format!("{label} lim={capped_limit}"));
+        assert!(pkg_capped.content_types_present && pkg_capped.content_types.incomplete, "{label} lim={capped_limit}: manifest incomplete");
+        assert!(pkg_capped.content_types.of("customXml/item1.xml").is_none(), "{label} lim={capped_limit}: effective content type unknown");
+        let rep_capped = validate_bytes_with_doctype_table(&zip, lim_capped, custom_active);
+        assert_eq!(doctype_grade_in_report(&rep_capped, "customXml/item1.xml"), GRADE_WARN, "{label} lim={capped_limit}: {rep_capped:?}");
+        assert_eq!(rep_capped.verdict, Verdict::Incomplete, "{label} lim={capped_limit}: must not fail from XML-DOCTYPE alone: {rep_capped:?}");
+        assert!(
+            !rep_capped.findings.iter().any(|f| matches!(f.severity, Severity::Error | Severity::Corrupt)),
+            "{label} lim={capped_limit}: no Error/Corrupt finding allowed: {rep_capped:?}"
+        );
+        let rep_capped_shipped = crate::validate_bytes_limited(&zip, lim_capped);
+        assert_eq!(doctype_grade_in_report(&rep_capped_shipped, "customXml/item1.xml"), GRADE_WARN, "{label} shipped lim={capped_limit}");
+        assert_eq!(rep_capped_shipped.verdict, Verdict::Incomplete, "{label} shipped lim={capped_limit}");
+    }
+
+    /// Delta Major 1 (items a & b): incomplete `[Content_Types].xml` manifest coverage must not
+    /// hide a higher-priority role override (`Header`) and promote `EntityThenParameterEntity` into
+    /// an Active `CustomXmlItem` refusal — tested at both small (6 vs 5) and production (20,001 vs
+    /// 20,000) limits and both target spellings, with a complete ordinary item as positive control.
+    #[test]
+    fn entity_then_pe_withholds_when_manifest_truncation_hides_higher_priority_role() {
+        let custom_active = test_entity_pe_table(false, true);
+        let item_gp = r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+        let targets = ["../customXml/item1.xml", "/%2FcustomXml/item1.xml"];
+
+        let ct_small = manifest_with_defaults_and_override(0, Some(("/customXml/item1.xml", package::HEADER_CONTENT_TYPE)));
+        let ct_prod = manifest_with_defaults_and_override(19_995, Some(("/customXml/item1.xml", package::HEADER_CONTENT_TYPE)));
+        assert_eq!(Limits::default().entries, 20_000, "production entry limit must match 20,000");
+
+        for target in targets {
+            assert_manifest_truncation_repro_pair(&ct_small, item_gp, &custom_active, 6, 5, target, &format!("small target={target}"));
+            assert_manifest_truncation_repro_pair(&ct_prod, item_gp, &custom_active, 20_001, 20_000, target, &format!("prod target={target}"));
+
+            // Positive control: complete five-entry manifest for an ordinary customXml item (no Header override)
+            // grades Error when CustomXmlItem is Active and stays Warning under shipped Held DOCTYPE_CELLS.
+            let ct_ordinary = manifest_with_defaults_and_override(0, None);
+            let doc_rels = test_rels_xml(&format!(r#"<Relationship Id="rC1" Type="{TEST_R_NS}/customXml" Target="{target}"/>"#));
+            let ordinary_zip = test_zip_pkg(&[
+                ("[Content_Types].xml", &ct_ordinary),
+                ("_rels/.rels", TEST_ROOT_RELS),
+                ("word/document.xml", TEST_CLEAN_MAIN),
+                ("word/_rels/document.xml.rels", &doc_rels),
+                ("customXml/item1.xml", item_gp),
+            ]);
+            for limit_entries in [5usize, Limits::default().entries] {
+                let lim = Limits { entries: limit_entries, ..Limits::default() };
+                let mut acc = Acc::with_limits(lim);
+                let pkg = package::load(&ordinary_zip, &mut acc).unwrap();
+                assert_complete_archive_and_direct_item_link(&pkg, &format!("ordinary target={target} lim={limit_entries}"));
+                assert!(pkg.content_types_present && !pkg.content_types.incomplete);
+                assert_eq!(pkg.content_types.of("customXml/item1.xml"), Some(package::XML_CONTENT_TYPE));
+                let active_rep = validate_bytes_with_doctype_table(&ordinary_zip, lim, &custom_active);
+                assert_eq!(active_rep.verdict, Verdict::Fail, "ordinary target={target} lim={limit_entries}");
+                assert_eq!(doctype_grade_in_report(&active_rep, "customXml/item1.xml"), GRADE_ERROR);
+                let held_rep = validate_bytes_with_doctype_table(&ordinary_zip, lim, DOCTYPE_CELLS);
+                assert_eq!(held_rep.verdict, Verdict::Pass, "ordinary held target={target} lim={limit_entries}");
+                assert_eq!(doctype_grade_in_report(&held_rep, "customXml/item1.xml"), expected_entity_pe_grade(CUSTOM_XML_ITEM_CELL_EXPECTED_ACTIVE));
+            }
+        }
+    }
+
+    /// Delta Major 1 companion checks: truncated/duplicated/case-colliding/DOCTYPE-bearing/conflicting
+    /// manifests also withhold `EntityThenParameterEntity` for `MainDocument` and `CustomXmlItem` even
+    /// when Active, while earlier forms (`InternalEntity`) preserve their existing behavior (Invariant 2).
+    #[test]
+    fn entity_then_pe_withholds_on_incomplete_or_conflicting_manifest_for_both_roles() {
+        let both_active = test_entity_pe_table(true, true);
+        let item_gp = r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+        let main_gp = format!(
+            r#"<!DOCTYPE w:document [<!ENTITY txt "hello"><!ENTITY % pe "x">]><w:document xmlns:w="{TEST_W_NS}"><w:body><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let doc_rels = test_rels_xml(TEST_CUSTOM_XML_REL);
+
+        // MainDocument with 6th manifest entry overriding `/word/document.xml` as Header:
+        // complete (limit 6) selects Header -> Warning; capped (limit 5) must also stay Warning.
+        let ct_main_repro = manifest_with_defaults_and_override(0, Some(("/word/document.xml", package::HEADER_CONTENT_TYPE)));
+        let main_repro_zip =
+            test_zip_pkg(&[("[Content_Types].xml", &ct_main_repro), ("_rels/.rels", TEST_ROOT_RELS), ("word/document.xml", &main_gp)]);
+        for limit_entries in [6usize, 5usize] {
+            let rep = validate_bytes_with_doctype_table(&main_repro_zip, Limits { entries: limit_entries, ..Limits::default() }, &both_active);
+            assert_eq!(doctype_grade_in_report(&rep, "word/document.xml"), GRADE_WARN, "main repro lim={limit_entries}: {rep:?}");
+        }
+        assert_eq!(
+            doctype_grade_in_report(
+                &validate_bytes_with_doctype_table(&test_main_pkg(&main_gp), Limits::default(), &both_active),
+                "word/document.xml"
+            ),
+            GRADE_ERROR
+        );
+
+        // Case-colliding `[CONTENT_TYPES].XML`, collapsed duplicate `[Content_Types].xml`, DOCTYPE-bearing
+        // manifest, and conflicting Override values all withhold both roles even when Active.
+        let ct_header_item = manifest_with_defaults_and_override(0, Some(("/customXml/item1.xml", package::HEADER_CONTENT_TYPE)));
+        let case_ct_zip = test_zip_pkg(&[
+            ("[Content_Types].xml", TEST_CT_BASE),
+            ("[CONTENT_TYPES].XML", &ct_header_item),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", &main_gp),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("customXml/item1.xml", item_gp),
+        ]);
+        let case_rep = validate_bytes_with_doctype_table(&case_ct_zip, Limits::default(), &both_active);
+        assert_eq!(doctype_grade_in_report(&case_rep, "word/document.xml"), GRADE_WARN);
+        assert_eq!(doctype_grade_in_report(&case_rep, "customXml/item1.xml"), GRADE_WARN);
+
+        let collapsed_ct_zip = replace_same_len(
+            &test_zip_pkg(&[
+                ("[Content_Types].xml", TEST_CT_BASE),
+                ("[Xontent_Types].xml", &ct_header_item),
+                ("_rels/.rels", TEST_ROOT_RELS),
+                ("word/document.xml", &main_gp),
+                ("word/_rels/document.xml.rels", &doc_rels),
+                ("customXml/item1.xml", item_gp),
+            ]),
+            b"[Xontent_Types].xml",
+            b"[Content_Types].xml",
+        );
+        let collapsed_rep = validate_bytes_with_doctype_table(&collapsed_ct_zip, Limits::default(), &both_active);
+        assert_eq!(doctype_grade_in_report(&collapsed_rep, "word/document.xml"), GRADE_WARN);
+        assert_eq!(doctype_grade_in_report(&collapsed_rep, "customXml/item1.xml"), GRADE_WARN);
+
+        let dtd_ct = TEST_CT_BASE.replace("<Types ", r#"<!DOCTYPE Types [<!ENTITY note "ok">]><Types "#);
+        let dtd_ct_zip = test_zip_pkg(&[
+            ("[Content_Types].xml", &dtd_ct),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", &main_gp),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("customXml/item1.xml", item_gp),
+        ]);
+        let dtd_ct_rep = validate_bytes_with_doctype_table(&dtd_ct_zip, Limits::default(), &both_active);
+        assert_eq!(doctype_grade_in_report(&dtd_ct_rep, "word/document.xml"), GRADE_WARN);
+        assert_eq!(doctype_grade_in_report(&dtd_ct_rep, "customXml/item1.xml"), GRADE_WARN);
+
+        let conflict_ct = TEST_CT_BASE.replace(
+            "</Types>",
+            &format!(
+                r#"<Override PartName="/customXml/item1.xml" ContentType="{}"/><Override PartName="/customXml/item1.xml" ContentType="{}"/></Types>"#,
+                package::HEADER_CONTENT_TYPE,
+                package::XML_CONTENT_TYPE
+            ),
+        );
+        let conflict_zip = test_zip_pkg(&[
+            ("[Content_Types].xml", &conflict_ct),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", TEST_CLEAN_MAIN),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("customXml/item1.xml", item_gp),
+        ]);
+        let conflict_rep = validate_bytes_with_doctype_table(&conflict_zip, Limits::default(), &both_active);
+        assert_eq!(doctype_grade_in_report(&conflict_rep, "customXml/item1.xml"), GRADE_WARN);
+
+        // Invariant 2: earlier InternalEntity `[G]` keeps its prior behavior unchanged on the capped reproducer.
+        let item_g = r#"<!DOCTYPE r [<!ENTITY txt "hello">]><r>&txt;</r>"#;
+        let earlier_repro = test_zip_pkg(&[
+            ("[Content_Types].xml", &ct_header_item),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", TEST_CLEAN_MAIN),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("customXml/item1.xml", item_g),
+        ]);
+        for limit_entries in [6usize, 5usize] {
+            let rep = validate_bytes_with_doctype_table(&earlier_repro, Limits { entries: limit_entries, ..Limits::default() }, DOCTYPE_CELLS);
+            assert_eq!(doctype_grade_in_report(&rep, "customXml/item1.xml"), GRADE_ERROR, "earlier [G] lim={limit_entries}");
+        }
     }
 }

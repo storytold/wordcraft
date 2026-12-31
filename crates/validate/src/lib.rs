@@ -297,8 +297,8 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of profile; for the four existing forms, measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete every part counts as established and keeps the cell grade; for EntityThenParameterEntity (issue #10832, DESIGN-v4), the refusal cell applies only when the role is MainDocument or CustomXmlItem and that role is Active after clearing its per-role M1 matched-control grid and B2 (both roles are Held today), the declared general entity does not bear one of the five predefined XML names (amp, lt, gt, quot, apos), both entity literals are plain text (no '<', '&', or '%'), the whole part was read with every attribute value parsing cleanly through xml::attr_value into an operative XML 1.0 value (rejecting named general entity references and malformed/illegal numeric references such as &#0;; ordinary five-predefined references alongside a distinctly-named declaration and legal numeric character references accepted; attribute-only and mixed uses remain ungraded pending M12), and the part meets the A6 direct-link condition computed once per package under complete archive entry-identity and duplicate coverage (entries_truncated, identity_incomplete, and directory_truncated all clear; _rels/.rels unique, non-collapsed, read in full, and DOCTYPE-free holding a TargetMode::Internal officeDocument link whose unique canonical archive entry matches the resolved non-collapsed main part; and for CustomXmlItem the main part's own .rels unique, non-collapsed, read in full, and DOCTYPE-free holding a direct TargetMode::Internal customXml link whose unique canonical archive entry matches the graded item — shared with role assignment for EntityThenParameterEntity only; incomplete discovery never satisfies this); unmet or undeterminable conditions route to XML_DOCTYPE_UNMEASURED Warning/ByConstruction; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
-        loss: "unavailable part bytes, undecidable or unsupported encoding, unreadable prolog, truncated/budgeted part scan, malformed attribute value, incomplete archive entry-identity or central-directory duplicate coverage, non-Internal TargetMode, non-unique target identity, or incomplete/DOCTYPE-bearing root or main relationships part";
+        scope: "original prolog of every XML and relationships part, independent of profile; for the four existing forms, measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete every part counts as established and keeps the cell grade; for EntityThenParameterEntity (issue #10832, DESIGN-v4), the refusal cell applies only when the role is MainDocument or CustomXmlItem and that role is Active after clearing its per-role M1 matched-control grid and B2 (both roles are Held today), the declared general entity does not bear one of the five predefined XML names (amp, lt, gt, quot, apos), both entity literals are plain text (no '<', '&', or '%'), the whole part was read with every attribute value parsing cleanly through xml::attr_value into an operative XML 1.0 value (rejecting named general entity references and malformed/illegal numeric references such as &#0;; ordinary five-predefined references alongside a distinctly-named declaration and legal numeric character references accepted; attribute-only and mixed uses remain ungraded pending M12), the package carries a complete unique non-collapsed cleanly-decoded DOCTYPE-free [Content_Types].xml manifest with an unambiguous effective content type for the graded entry so role precedence is decidable, and the part meets the A6 direct-link condition computed once per package under complete archive entry-identity and duplicate coverage (entries_truncated, identity_incomplete, and directory_truncated all clear; _rels/.rels unique, non-collapsed, read in full, and DOCTYPE-free holding a TargetMode::Internal officeDocument link whose unique canonical archive entry matches the resolved non-collapsed main part; and for CustomXmlItem the main part's own .rels unique, non-collapsed, read in full, and DOCTYPE-free holding a direct TargetMode::Internal customXml link whose unique canonical archive entry matches the graded item — shared with role assignment for EntityThenParameterEntity only; incomplete discovery never satisfies this); unmet or undeterminable conditions route to XML_DOCTYPE_UNMEASURED Warning/ByConstruction; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
+        loss: "unavailable part bytes, undecidable or unsupported encoding, unreadable prolog, truncated/budgeted part scan, malformed attribute value, incomplete archive entry-identity or central-directory duplicate coverage, incomplete/absent/duplicated/collapsed/DOCTYPE-bearing/conflicting [Content_Types].xml manifest, non-Internal TargetMode, non-unique target identity, or incomplete/DOCTYPE-bearing root or main relationships part";
         fallback: "The matrix in DOCTYPE_CELLS covers 35 roles × 5 forms (175 cells): 133 probed combinations across the earlier series and #7735 batches 1–4 comprising 119 measured-adverse cells and 14 measured-tolerated cells (corpus/EVIDENCE.md), plus 42 unmeasured interim cells (7 under #7735 and all 35 roles for EntityThenParameterEntity under #10832: MainDocument and CustomXmlItem are Held pending their independent per-role M1 matched-control grids with file-level refusal observations of s2b and s2a retained from WO-2026-GATING-mac and WO-2026-10832C-win, and the other 33 roles are unmeasured pending M3/M4). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). Measured adverse combinations meeting their grading gate retain Error severity with ByConstruction evidence pending complete attestations; unmet conditions or unestablished parts route through XML_DOCTYPE_UNMEASURED as Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending #7735 and #10832 follow-up measurements. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
@@ -332,7 +332,7 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
 }
 
 /// Lazily populated package-level caches shared across all DOCTYPE-bearing entries in one
-/// [`check_doctypes_with_table`] pass so story roles, relationship targets, discovery
+/// [`check_doctypes`] pass so story roles, relationship targets, discovery
 /// completeness, and `EntityThenParameterEntity` A6 reachability are each computed at most once.
 #[derive(Default)]
 pub(crate) struct DoctypeScanCache {
@@ -437,6 +437,41 @@ fn archive_identity_complete(pkg: &Package) -> bool {
     !pkg.entries_truncated && !pkg.identity_incomplete && !pkg.directory_truncated
 }
 
+/// Whether `[Content_Types].xml` is present as a unique, non-collapsed, cleanly decoded,
+/// DOCTYPE-free archive entry whose declarations were read in full under complete archive
+/// entry-identity and duplicate coverage.
+///
+/// Required for `EntityThenParameterEntity` role-dependent grading so incomplete manifest
+/// coverage (such as an entry cap reached before an `Override` declaring a higher-priority role
+/// like `Header`) cannot drop a part's effective content type and promote it into `CustomXmlItem`
+/// or certify a `MainDocument` role whose overriding declaration was unread.
+fn manifest_complete(pkg: &Package) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.bytes*1,field.content_types*1,field.incomplete*1,lookup.entry_by_name*1";
+        scope: "positive verification that [Content_Types].xml is unique under complete archive coverage, cleanly decoded, DOCTYPE-free, and completely parsed";
+        loss: "incomplete archive entry-identity or central-directory duplicate coverage, or absent, unavailable, malformed, truncated, duplicated, collapsed, encoding-disagreeing, or DOCTYPE-bearing [Content_Types].xml";
+        fallback: "returns false on any archive or manifest coverage loss; withholds role-dependent EntityThenParameterEntity grading to Warning";
+        package_loss: "independent";
+    }
+
+    if !archive_identity_complete(pkg)
+        || !pkg.content_types_present
+        || pkg.content_types.incomplete
+        || !package::has_unique_entry(pkg, "[Content_Types].xml")
+        || package::has_collapsed_name(pkg, "[Content_Types].xml")
+    {
+        return false;
+    }
+    let Resolution::One(entry) = package::entry_by_name(pkg, "[Content_Types].xml") else {
+        return false;
+    };
+    if entry.content_unavailable || entry.decode_error.is_some() || entry.bytes.as_deref().is_some_and(scan::utf8_declares_utf16) {
+        return false;
+    }
+    entry.decoded.as_deref().is_some_and(|text| !scan::has_prolog_doctype(text))
+}
+
 /// Resolve an internal relationship target to its exact stored archive entry name only when
 /// archive entry identities and duplicate coverage are complete and the target uniquely
 /// identifies one non-directory, non-collapsed entry in `pkg`.
@@ -500,16 +535,36 @@ fn clean_rels_part<'a>(pkg: &'a Package, rels_name: &str) -> Option<&'a package:
     Some(rp)
 }
 
+#[cfg(test)]
+mod entity_then_pe_reach_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COMPUTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn record() {
+        COMPUTES.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn count<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        let before = COMPUTES.with(Cell::get);
+        let out = f();
+        let after = COMPUTES.with(Cell::get);
+        (out, after - before)
+    }
+}
+
 /// Once-per-package positive reachability for `EntityThenParameterEntity` (DESIGN-v4 §2 / A6),
 /// shared between role assignment and grading eligibility.
 ///
-/// Populated only when archive entry identities and duplicate coverage are complete, `_rels/.rels`
-/// is clean and DOCTYPE-free, and `_rels/.rels` holds a `TargetMode::Internal` `officeDocument`
-/// link whose canonical archive entry uniquely identifies the resolved non-collapsed `pkg.main`.
-/// `custom_xml_entries` holds the exact stored archive entry names of items reached through a
-/// direct `TargetMode::Internal` `customXml` relationship in `main`'s own clean, DOCTYPE-free
-/// `.rels` part. No other link source qualifies pending M14, and incomplete archive/list discovery
-/// never satisfies this check.
+/// Populated only when archive entry identities, central-directory duplicate coverage, and
+/// `[Content_Types].xml` manifest coverage are complete, `_rels/.rels` is clean and DOCTYPE-free,
+/// and `_rels/.rels` holds a `TargetMode::Internal` `officeDocument` link whose canonical archive
+/// entry uniquely identifies the resolved non-collapsed `pkg.main`. `custom_xml_entries` holds the
+/// exact stored archive entry names of items reached through a direct `TargetMode::Internal`
+/// `customXml` relationship in `main`'s own clean, DOCTYPE-free `.rels` part. No other link source
+/// qualifies pending M14, and incomplete archive/manifest/list discovery never satisfies this check.
 #[derive(Default)]
 pub(crate) struct EntityThenPeReachability {
     main_entry: Option<String>,
@@ -521,13 +576,16 @@ impl EntityThenPeReachability {
         observation_contract! {
             rules: "-";
             collections: "field.rels*2,type.HashSet*1";
-            scope: "once-per-package DESIGN-v4 A6 direct-link reachability from _rels/.rels to resolved main and main's own .rels under complete archive entry-identity and duplicate coverage, TargetMode::Internal links, completely read DOCTYPE-free relationships parts, and unique canonical target identities";
-            loss: "incomplete archive entry-identity or duplicate coverage, unreadable/incomplete/duplicated/collapsed/DOCTYPE-bearing root or main relationships part, non-Internal TargetMode, or unresolved/non-unique target entry";
-            fallback: "returns empty reachability when the clean root/main direct link is not proven; withholds the refusal grade to Warning";
+            scope: "once-per-package DESIGN-v4 A6 direct-link reachability from _rels/.rels to resolved main and main's own .rels under complete archive entry-identity, duplicate, and [Content_Types].xml manifest coverage, TargetMode::Internal links, completely read DOCTYPE-free relationships parts, and unique canonical target identities";
+            loss: "incomplete archive entry-identity, duplicate, or [Content_Types].xml manifest coverage, unreadable/incomplete/duplicated/collapsed/DOCTYPE-bearing root or main relationships part, non-Internal TargetMode, or unresolved/non-unique target entry";
+            fallback: "returns empty reachability when complete manifest coverage or the clean root/main direct link is not proven; withholds the refusal grade to Warning";
             package_loss: "independent";
         }
 
-        if !archive_identity_complete(pkg) {
+        #[cfg(test)]
+        entity_then_pe_reach_probe::record();
+
+        if !archive_identity_complete(pkg) || !manifest_complete(pkg) {
             return Self::default();
         }
         let Some(root_rels) = clean_rels_part(pkg, "_rels/.rels") else {
@@ -601,14 +659,15 @@ fn custom_xml_entry_reached(entries: &HashSet<String>, entry_name: &str) -> bool
 
 /// Whether an `EntityThenParameterEntity` DOCTYPE on `entry` satisfies all DESIGN-v4 §2 / A1 / A6
 /// grading conditions: non-predefined general entity name, plain-text literals (no `<`, `&`, or
-/// `%`), clean root/main direct-link reachability for `role` (from the once-per-package cache),
-/// and a full-part scan confirming every attribute value parses as an operative XML 1.0 value.
+/// `%`), complete manifest coverage with unambiguous effective content type for `entry`, clean
+/// root/main direct-link reachability for `role` (from the once-per-package cache), and a
+/// full-part scan confirming every attribute value parses as an operative XML 1.0 value.
 fn entity_then_pe_eligible(pkg: &Package, entry: &package::Entry, role: DoctypeRole, cache: &mut DoctypeScanCache, limits: Limits) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "field.bytes*1";
-        scope: "DESIGN-v4 §2 / A1 / A6 eligibility check for EntityThenParameterEntity refusal grading";
-        loss: "unreadable, undecodable, truncated, malformed, or budget-exceeded part, malformed attribute value, incomplete archive coverage, non-Internal TargetMode, non-unique target identity, or incomplete/DOCTYPE-bearing root or main relationships part";
+        collections: "field.bytes*1,field.content_types*1";
+        scope: "DESIGN-v4 §2 / A1 / A6 eligibility check for EntityThenParameterEntity refusal grading under complete archive and manifest coverage";
+        loss: "unreadable, undecodable, truncated, malformed, or budget-exceeded part, malformed attribute value, incomplete archive or manifest coverage, conflicting content-type declarations for the graded entry, non-Internal TargetMode, non-unique target identity, or incomplete/DOCTYPE-bearing root or main relationships part";
         fallback: "returns false whenever any condition fails or cannot be determined, withholding the grade to XML_DOCTYPE_UNMEASURED Warning";
         package_loss: "independent";
     }
@@ -619,6 +678,10 @@ fn entity_then_pe_eligible(pkg: &Package, entry: &package::Entry, role: DoctypeR
     let Some(text) = entry.decoded.as_deref() else {
         return false;
     };
+    let ct = &pkg.content_types;
+    if ct.of(&entry.name).is_some_and(|ty| !ct.established(&entry.name, ty)) {
+        return false;
+    }
     scan::doctype_entity_then_pe_eligible_subset(text)
         && cache.get_entity_then_pe_reach(pkg).reaches_entry(role, &entry.name)
         && scan::part_clean_of_attr_named_entity_refs(text, limits.events, limits.depth)
@@ -762,8 +825,8 @@ fn classify_doctype_entry(pkg: &Package, entry_name: &str, form: scan::DoctypeFo
     observation_contract! {
         rules: "-";
         collections: "field.content_types*2";
-        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, customXml targets (shared canonical A6 identity for EntityThenParameterEntity only; existing relationship_targets lookup preserved for the four earlier forms), or uniquely resolved relationships owners";
-        loss: "incomplete archive discovery or non-unique relationships owner withholds observed owner roles";
+        scope: "form-dependent part-role classification for XML-DOCTYPE matrix lookup; preserves base precedence when an entry matches multiple roles: internal forms check diagram definition paths and canonical footnotes relationships first, external forms check XHTML altChunk relationship and content-type evidence first, and otherwise adverse roles take precedence over non-adverse roles for that form using resolved main-document ownership, part content types, customXml targets (shared canonical A6 identity under complete manifest coverage for EntityThenParameterEntity only; existing relationship_targets lookup preserved for the four earlier forms), or uniquely resolved relationships owners";
+        loss: "incomplete archive or manifest discovery or non-unique relationships owner withholds observed owner or EntityThenParameterEntity CustomXmlItem roles";
         fallback: "unclassified parts, Other declaration forms, and non-unique relationships owners return None and route through XML_DOCTYPE_UNMEASURED";
         package_loss: "independent";
     }
@@ -12543,9 +12606,10 @@ mod budget_tests {
         }
     }
 
-    /// Build-review Minor 4 (item g): `DoctypeScanCache::entity_then_pe_reach` stays `None` for
-    /// non-`EntityThenParameterEntity` forms, populates lazily on the first new-form entry, and
-    /// reuses the exact same allocation across every subsequent item in the package.
+    /// Build-review Minor 4 + delta Minor 1 (item c): count actual `EntityThenPeReachability::compute`
+    /// invocations via `entity_then_pe_reach_probe` across classification and selection — zero for
+    /// all four earlier forms and strictly one across every eligible item in the package (so an
+    /// unconditional recomputation fails the test).
     #[test]
     fn entity_then_pe_reachability_cached_once_lazily_per_package() {
         let item_gp = br#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r>&txt;</r>"#.to_vec();
@@ -12561,24 +12625,56 @@ mod budget_tests {
         let zip = tiny_zip(&refs);
         let mut acc = Acc::default();
         let pkg = package::load(&zip, &mut acc).unwrap();
+        let main_entry = pkg.entries.iter().find(|e| e.name == "word/document.xml").unwrap();
+        let first_item = pkg.entries.iter().find(|e| e.name == "customXml/item1.xml").unwrap();
 
         let mut cache = DoctypeScanCache::default();
-        // Existing form does not eagerly compute EntityThenPeReachability.
-        let _ = classify_doctype_entry(&pkg, "word/document.xml", scan::DoctypeForm::InternalEntity, &mut cache);
+        // None of the four earlier forms compute EntityThenPeReachability during classification or selection.
+        let (_, earlier_computes) = entity_then_pe_reach_probe::count(|| {
+            for form in [
+                scan::DoctypeForm::InternalEntity,
+                scan::DoctypeForm::InternalAttlist,
+                scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::System),
+                scan::DoctypeForm::ExternalOnly(scan::ExternalIdSyntax::Public),
+            ] {
+                for entry in [main_entry, first_item] {
+                    let role = classify_doctype_entry(&pkg, &entry.name, form, &mut cache);
+                    let _ = select_doctype_grade(DOCTYPE_CELLS, &pkg, entry, form, role, &mut cache, Limits::default());
+                }
+            }
+        });
+        assert_eq!(earlier_computes, 0, "earlier forms must trigger zero EntityThenPeReachability computations");
         assert!(cache.entity_then_pe_reach.is_none());
 
-        // First EntityThenParameterEntity item populates the cache; all later items reuse the same allocation.
-        let role1 = classify_doctype_entry(&pkg, "customXml/item1.xml", scan::DoctypeForm::EntityThenParameterEntity, &mut cache);
-        assert!(role1 == Some(DoctypeRole::CustomXmlItem));
-        let first_ptr: *const EntityThenPeReachability = cache.entity_then_pe_reach.as_ref().expect("cached");
-        for i in 2..=25usize {
-            let name = format!("customXml/item{i}.xml");
-            let role = classify_doctype_entry(&pkg, &name, scan::DoctypeForm::EntityThenParameterEntity, &mut cache);
-            assert!(role == Some(DoctypeRole::CustomXmlItem));
-            let ptr: *const EntityThenPeReachability = cache.entity_then_pe_reach.as_ref().expect("still cached");
-            assert!(std::ptr::eq(first_ptr, ptr), "reachability cache must not be recomputed for {name}");
-        }
+        // First EntityThenParameterEntity item populates the cache once; all 25 items reuse it across
+        // classification and selection (any unconditional recomputation raises computes above 1).
+        let (_, new_form_computes) = entity_then_pe_reach_probe::count(|| {
+            for i in 1..=25usize {
+                let name = format!("customXml/item{i}.xml");
+                let entry = pkg.entries.iter().find(|e| e.name == name).unwrap();
+                let role = classify_doctype_entry(&pkg, &name, scan::DoctypeForm::EntityThenParameterEntity, &mut cache);
+                assert!(role == Some(DoctypeRole::CustomXmlItem));
+                let _ = select_doctype_grade(
+                    DOCTYPE_CELLS,
+                    &pkg,
+                    entry,
+                    scan::DoctypeForm::EntityThenParameterEntity,
+                    role,
+                    &mut cache,
+                    Limits::default(),
+                );
+            }
+        });
+        assert_eq!(new_form_computes, 1, "all 25 items in one package must trigger exactly one reachability computation");
         assert_eq!(cache.entity_then_pe_reach.as_ref().unwrap().custom_xml_entries.len(), 25);
+
+        // Self-check the probe: a fresh cache computes once more, proving recomputation is observed.
+        let (_, fresh_computes) = entity_then_pe_reach_probe::count(|| {
+            let mut fresh = DoctypeScanCache::default();
+            let role = classify_doctype_entry(&pkg, "customXml/item1.xml", scan::DoctypeForm::EntityThenParameterEntity, &mut fresh);
+            assert!(role == Some(DoctypeRole::CustomXmlItem));
+        });
+        assert_eq!(fresh_computes, 1, "probe must observe an actual computation on a fresh cache");
     }
 }
 

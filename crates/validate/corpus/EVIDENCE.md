@@ -475,6 +475,13 @@ when ALL hold; otherwise the part keeps today's `XML_DOCTYPE_UNMEASURED`
    - Archive entry identities and central-directory duplicate coverage are
      complete (`entries_truncated`, `identity_incomplete`, and
      `directory_truncated` all clear).
+   - `[Content_Types].xml` manifest coverage is complete: `[Content_Types].xml`
+     is present as a unique, non-collapsed, cleanly decoded, DOCTYPE-free
+     archive entry parsed in full (`!content_types.incomplete`), and the graded
+     part's effective content type (when declared) is unambiguous
+     (`content_types.established`), so incomplete or conflicting manifest
+     coverage cannot hide a higher-priority role override and promote an entry
+     into `CustomXmlItem` or `MainDocument`.
    - For `MainDocument`: `_rels/.rels` is unique, non-collapsed, read in full as
      a complete OPC relationships inventory, carries no DOCTYPE in its original
      prolog, and holds a `TargetMode::Internal` `officeDocument` relationship
