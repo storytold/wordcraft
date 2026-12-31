@@ -79,17 +79,22 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .map(crate::i18n::style_name)
         .unwrap_or_else(|| st.get("styleName").and_then(Value::as_str).unwrap_or("").to_string());
     // Formatting of the selection's own, over its style: the style is marked, and one click updates it to match.
-    let differs = wordcraft_engine::cmd::inspector::inspect(&app.session).get("differs").and_then(Value::as_bool).unwrap_or(false);
+    // The style is the inspector's (the paragraph at the selection's start), the one Update to Match updates.
+    let inspected = wordcraft_engine::cmd::inspector::inspect(&app.session);
+    let differs = inspected.get("differs").and_then(Value::as_bool).unwrap_or(false);
+    let changed_id = inspected.pointer("/paragraph/style").and_then(Value::as_str).unwrap_or("Normal").to_string();
+    let changed_name = app.session.doc.styles.get(&changed_id).map(crate::i18n::style_name).unwrap_or_else(|| changed_id.clone());
     if differs {
-        Text::new(crate::i18n::fmt(tl!("Current style: {style} (changed)"), &[("style", &current_name)])).show(ui);
+        let current_name = &changed_name;
+        Text::new(crate::i18n::fmt(tl!("Current style: {style} (changed)"), &[("style", current_name)])).show(ui);
         Row::new().wrap(true).show(ui, |ui, _| {
             Text::new(tl!("The selection has formatting the style doesn't.").to_owned()).show(ui);
             if Button::new(tl!("Update Style").to_owned())
-                .tooltip(crate::i18n::fmt(tl!("Update {style} to match the selection"), &[("style", &current_name)]))
+                .tooltip(crate::i18n::fmt(tl!("Update {style} to match the selection"), &[("style", current_name)]))
                 .show(ui)
                 .clicked()
             {
-                let _ = app.run("styles.updateToMatch", json!({}));
+                let _ = app.run("styles.updateToMatch", json!({"style": changed_id}));
                 app.canvas.focus_page(&ctx);
             }
         });
@@ -139,7 +144,7 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .show_items(ui, &source, &mut |key, _| {
             let (_, name, is_char, _) = &list[*key];
             // The current style's row says the selection is formatted other than it.
-            let name = if differs && Some(*key) == current { format!("{name} *") } else { name.clone() };
+            let name = if differs && list[*key].0 == changed_id { format!("{name} *") } else { name.clone() };
             // The marker tells a character style from a paragraph style.
             ListRow::new(name).trailing(if *is_char { "a" } else { "¶" })
         });

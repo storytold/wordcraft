@@ -99,8 +99,18 @@ pub fn inspect(s: &Session) -> Value {
     });
 
     // The selection looks other than its paragraph style says: the Styles pane marks the style
-    // and offers to update it to match.
-    let differs = !pdiff.is_empty() || !cdiff.is_empty();
+    // and offers to update it to match. The character read is the one Update to Match reads (the
+    // text's own, not formatting waiting at the caret for typing), so the update ends the mark.
+    let (a, _) = s.sel.ordered();
+    let stored = s.doc.para_at(&a).map(|p| if s.sel.is_collapsed() { p.props_at(a.off) } else { p.props_of_char(a.off) }.clone()).unwrap_or_default();
+    let stored_style = stored.style.clone();
+    let stored_base = serde_json::to_value(styles.resolve_char(Some(&pstyle), &CharProps { style: stored_style.clone(), ..Default::default() }))
+        .unwrap_or(Value::Null);
+    let stored_diff = differences(&stored.without_symbol(), &CHAR_SKIP, &stored_base, &|mut one: CharProps| {
+        one.style = stored_style.clone();
+        serde_json::to_value(styles.resolve_char(Some(&pstyle), &one)).unwrap_or(Value::Null)
+    });
+    let differs = !pdiff.is_empty() || !stored_diff.is_empty();
     json!({
         "differs": differs,
         "paragraph": {

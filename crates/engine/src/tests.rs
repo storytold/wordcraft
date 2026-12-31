@@ -11782,6 +11782,21 @@ fn a_selection_formatted_other_than_its_style_is_marked_until_the_style_matches(
     assert_eq!(run(&mut s, "styles.inspect", json!({}))["differs"], false, "the updated style matches");
     run(&mut s, "para.alignCenter", json!({}));
     assert_eq!(run(&mut s, "styles.inspect", json!({}))["differs"], true, "paragraph formatting differs too");
+    run(&mut s, "styles.updateToMatch", json!({}));
+    // Formatting waiting at a caret for typing is not the text's: no mark, so none that the update can't end.
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "format.bold", json!({"value": false}));
+    assert_eq!(run(&mut s, "styles.inspect", json!({}))["differs"], false, "a caret's pending formatting is not marked");
+    // A selection from a changed heading into a Normal paragraph reports the heading, the style it starts in.
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "para.style", json!({"style": "Normal"}));
+    run(&mut s, "text.insert", json!({"text": "Body"}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "select.word", json!({}));
+    run(&mut s, "format.underline", json!({"value": true}));
+    run(&mut s, "select.all", json!({}));
+    let r = run(&mut s, "styles.inspect", json!({}));
+    assert_eq!((r["differs"].clone(), r["paragraph"]["style"].clone()), (json!(true), json!("Heading1")), "{r}");
 }
 
 #[test]
