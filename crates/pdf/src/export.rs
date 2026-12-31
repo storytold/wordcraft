@@ -29,6 +29,20 @@ pub fn export_layout(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Resu
     write::guard(|| export_layout_inner(doc, lay, opts))
 }
 
+/// The catalog and XMP share one document language. A script-specific default
+/// can supply it when the general default is missing, but two different script
+/// defaults alone do not identify a primary language.
+fn document_language(doc: &Document) -> Option<&str> {
+    fn tag(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+    }
+    let defaults = &doc.styles.default_chr;
+    tag(defaults.lang.as_deref()).or_else(|| match (tag(defaults.lang_bidi.as_deref()), tag(defaults.lang_ea.as_deref())) {
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => None,
+        (bidi, east_asian) => bidi.or(east_asian),
+    })
+}
+
 /// Validate selected pages and retry embedding failures with outlined fonts.
 fn export_layout_inner(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
     let mut adjusted = opts.clone();
@@ -93,7 +107,7 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
         }
     }
     let settings = krilla::SerializeSettings { compress_content_streams: opts.compress, enable_tagging: opts.tagged, ..Default::default() };
-    let language = doc.styles.default_chr.lang.clone().filter(|l| !l.is_empty() && l.is_ascii());
+    let language = document_language(doc).map(str::to_owned);
     let meta = metadata(doc, opts);
     let titled = meta.title.is_some();
     let mut writer = Writer::new_with_language(settings, meta, language);

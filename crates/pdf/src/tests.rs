@@ -3460,6 +3460,33 @@ fn extreme_page_index_returns_an_error() {
 }
 
 #[test]
+fn tagged_pdf_uses_an_unambiguous_script_default_for_the_document_language() {
+    let opts = PdfOptions { tagged: true, compress: false, ..Default::default() };
+    for (defaults, expected) in [
+        ([None, Some("ar-EG"), None], Some("ar-EG")),
+        ([Some("  "), None, Some("ja-JP")], Some("ja-JP")),
+        ([Some("fr-CA"), Some("ar-EG"), Some("ja-JP")], Some("fr-CA")),
+        ([None, Some("he-IL"), Some("ja-JP")], None),
+        ([None, Some("العربية"), None], None),
+    ] {
+        let mut d = Document::from_text("2026");
+        let props = &mut Arc::make_mut(&mut d.styles).default_chr;
+        [props.lang, props.lang_bidi, props.lang_ea] = defaults.map(|tag| tag.map(str::to_owned));
+        let bytes = export(&d, &opts).unwrap();
+        let raw = String::from_utf8_lossy(&bytes);
+        let pdf = hayro_syntax::Pdf::new(bytes.clone()).unwrap();
+        let catalog = pdf.xref().get::<hayro_syntax::object::Dict<'_>>(pdf.xref().root_id()).unwrap();
+        let lang = catalog.get::<hayro_syntax::object::String<'_>>(b"Lang");
+        assert_eq!(lang.as_ref().map(|tag| tag.as_bytes()), expected.map(str::as_bytes), "{defaults:?}");
+        if let Some(tag) = expected {
+            assert!(raw.contains(&format!("<dc:language><rdf:Bag><rdf:li>{tag}</rdf:li>")));
+        } else {
+            assert!(!raw.contains("<dc:language>"));
+        }
+    }
+}
+
+#[test]
 fn metadata_language_overrides_and_fallbacks_are_preserved() {
     let mut d = Document::from_text("Metadata export");
     d.core.created = "2024-05-06T07:08:09Z".into();
