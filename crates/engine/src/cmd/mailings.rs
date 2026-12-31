@@ -22,8 +22,8 @@ pub use filter::{FilterOp, FilterRule, SortKey, select_records};
 use filter::{apply_filter, filter_result, parse_rules, parse_sort, rules_json, sort_json};
 pub use labels::{ENVELOPE_SIZES, LABEL_PRODUCTS, LabelProduct};
 use labels::{envelopes, labels};
-use merge::{address_map, field_column, finish, go_to, merge_fields, step};
-pub use merge::{merge_range, refresh};
+use merge::{address_map, finish, go_to, merge_fields, step};
+pub use merge::{field_column, merge_range, refresh};
 #[cfg(test)]
 use merge::{mergefield_name, placeholder};
 use recipients::recipients;

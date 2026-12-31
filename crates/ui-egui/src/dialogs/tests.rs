@@ -547,6 +547,29 @@ fn paragraph_dialog_leaves_what_the_selected_paragraphs_differ_in() {
     assert_eq!((0..3).map(|i| para_props(h.state(), i)).collect::<Vec<_>>(), was, "undo takes all of it back");
 }
 
+#[test]
+fn merge_field_preview_follows_the_recipient_list_without_replacing_a_custom_name() {
+    let mut app = app_with("");
+    app.run("mailings.recipients", json!({"csv":"Sample,折光率\nA,1.2"})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let id = open_named(&mut h, "insertMergeField", json!({}));
+    h.get_by_label("折光率").click();
+    h.run_steps(3);
+    h.get_by_label("Placeholder: «折光率»");
+
+    h.state_mut().run("mailings.recipients", json!({"csv":"Sample,First Name\nB,Test"})).unwrap();
+    h.run_steps(3);
+    h.get_by_label("«折光率» has no matching recipient column.");
+    set_field(&mut h, "insertMergeField", "field", json!("first_name"));
+    h.get_by_label("Placeholder: «first_name»");
+    set_field(&mut h, "insertMergeField", "field", json!("折光率"));
+    confirm(&mut h, id);
+    let p = h.state().session.doc.body[0].as_para().unwrap();
+    assert!(matches!(&p.objects[0], wordcraft_doc::para::InlineObject::Field { instr, result, .. }
+        if instr == "MERGEFIELD 折光率" && result == "«折光率»"));
+}
+
 /// #3028: the records dialog refuses a range with no records itself; a good range merges into
 /// a new document beside the unsaved one, asking nothing.
 #[test]
