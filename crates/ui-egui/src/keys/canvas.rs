@@ -578,12 +578,10 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
         }
         EditorInput::Move(mv, m) => move_input(app, *mv, *m),
         // Shift+Delete alone cuts the selection and does nothing without one, as in Word for Windows
-        // (#1669); Shift+Backspace erases (#707).
+        // (#1669); Shift+Backspace erases (#707). `WordApp::execute_command` writes the clipboard.
         EditorInput::Delete { forward: true, by: Granularity::Unit, shift: true, .. } => {
-            if !app.session.sel.is_collapsed()
-                && let Ok(r) = app.run("edit.cut", json!({}))
-            {
-                crate::system_clipboard::put_result(app, ctx, &r);
+            if !app.session.sel.is_collapsed() {
+                let _ = app.run("edit.cut", json!({}));
             }
         }
         EditorInput::Delete { forward, by, .. } => {
@@ -616,7 +614,7 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
             }
         }
         EditorInput::Cancel => cancel(app, ctx),
-        EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd, pass.pasted.as_deref()),
+        EditorInput::Edit(cmd) => edit_command(app, *cmd, pass.pasted.as_deref()),
         _ => {}
     }
 }
@@ -637,16 +635,14 @@ fn move_input(app: &mut WordApp, mv: NavMove, m: MoveMods) {
 /// internal `pasteEventText` key, only so `fill` can tell a clipboard changed since the event (X11
 /// external-tool paste) from the one it captured (#6940); it is not explicit paste content, so pictures
 /// and rich formats on a matching clipboard still win over the text.
-fn edit_command(app: &mut WordApp, ctx: &egui::Context, cmd: EditCommand, pasted: Option<&str>) {
+fn edit_command(app: &mut WordApp, cmd: EditCommand, pasted: Option<&str>) {
     match cmd {
         // The chord runs only what the greyed button would (`command_enabled`): with nothing selected, and for Cut
         // also where protection or Markdown Source greys the button, it does nothing, silently, rather than put
-        // "not available" on the status bar.
+        // "not available" on the status bar. `WordApp::execute_command` writes the clipboard.
         EditCommand::Cut => {
-            if crate::app::command_board::command_enabled(app, "edit.cut")
-                && let Ok(r) = app.run("edit.cut", json!({}))
-            {
-                crate::system_clipboard::put_result(app, ctx, &r);
+            if crate::app::command_board::command_enabled(app, "edit.cut") {
+                let _ = app.run("edit.cut", json!({}));
             }
         }
         EditCommand::Copy => {
@@ -859,11 +855,74 @@ mod tests {
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
         app.run("text.insert", json!({"text": "Kilns fire clay"})).unwrap();
         assert!(app.session.sel.is_collapsed());
-        let ctx = egui::Context::default();
         for cmd in [EditCommand::Copy, EditCommand::Cut] {
-            edit_command(&mut app, &ctx, cmd, None);
+            edit_command(&mut app, cmd, None);
             assert!(app.status.is_none(), "{cmd:?}: nothing selected, nothing said");
             assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Kilns fire clay", "{cmd:?}: the text is untouched");
         }
+    }
+
+    #[test]
+    fn keyboard_cut_writes_system_clipboard_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, Flavor, MemoryClipboard};
+
+        struct CountingClipboard(MemoryClipboard, Arc<AtomicUsize>);
+
+        impl ClipboardBackend for CountingClipboard {
+            fn write(&mut self, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.write(flavors)
+            }
+
+            fn read(&mut self, mimes: &[&str], limit: u64) -> Result<Option<Flavor>, ClipboardError> {
+                self.0.read(mimes, limit)
+            }
+
+            fn read_image(&mut self, limit: u64) -> Result<Option<ClipboardImage>, ClipboardError> {
+                self.0.read_image(limit)
+            }
+
+            fn read_files(&mut self, limit: usize) -> Result<Option<Vec<std::path::PathBuf>>, ClipboardError> {
+                self.0.read_files(limit)
+            }
+
+            fn has(&mut self, mimes: &[&str]) -> bool {
+                self.0.has(mimes)
+            }
+
+            fn formats(&mut self) -> Vec<String> {
+                self.0.formats()
+            }
+        }
+
+        let writes = Arc::new(AtomicUsize::new(0));
+        let writes_handle = Arc::clone(&writes);
+        let app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        let mut h = crate::test_harness::builder_with(move || {
+            crate::test_harness::install_spec().clipboard(Clipboard::new(CountingClipboard(MemoryClipboard::default(), Arc::clone(&writes_handle))))
+        })
+        .with_size(egui::vec2(1440.0, 900.0))
+        .build_eframe(|_| app);
+        for _ in 0..6 {
+            h.step();
+        }
+        assert!(h.state().canvas.focused(&h.ctx));
+
+        h.state_mut().run("text.insert", json!({"text": "Kilns"})).unwrap();
+        h.state_mut().run("select.all", json!({})).unwrap();
+        h.input_mut().events.push(egui::Event::Cut);
+        h.run_steps(2);
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "");
+        assert_eq!(writes.load(Ordering::SeqCst), 1, "Cut chord writes clipboard once");
+
+        h.state_mut().run("text.insert", json!({"text": "Glaze"})).unwrap();
+        h.state_mut().run("select.all", json!({})).unwrap();
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Delete);
+        h.run_steps(2);
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "");
+        assert_eq!(writes.load(Ordering::SeqCst), 2, "Shift+Delete writes clipboard once");
     }
 }
