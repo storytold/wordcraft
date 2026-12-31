@@ -612,7 +612,9 @@ fn run_save_refuses_radio_groups_in_a_word_file_unless_flattened() {
     assert!(e.text.contains(".rtf file cannot keep editable radio groups"), "{e}");
     assert!(!rtf.exists() && !odt.exists(), "a refusal writes nothing");
 
-    run(&args(&["run", "--file", &input_path, "--flatten-radio-controls", "--save", &odt_path, "--save", &docx_path])).unwrap();
+    let (code, _, err) = exec(&args(&["run", "--file", &input_path, "--flatten-radio-controls", "--save", &odt_path, "--save", &docx_path]));
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("warning:") && err.contains("locked labels"), "expected radio flattening warning on stderr, got: {err}");
     assert!(docx.is_file() && odt.is_file());
 }
 

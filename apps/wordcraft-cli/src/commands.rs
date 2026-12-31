@@ -798,7 +798,8 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
             }
             s.run("file.save", &v)
         };
-        r.map_err(|e| engine_error(format!("{out}: {e}")))?;
+        let saved = r.map_err(|e| engine_error(format!("{out}: {e}")))?;
+        report_run_result(io, &mut stdout, "file.save", &saved, false);
         // The confirmation is a result, so it goes to stdout. A reader that hung up only loses it; the remaining saves run.
         stdout.write(io, |w| writeln!(w, "wrote {}", escape_output_path(&out)));
     }
