@@ -132,6 +132,9 @@ pub fn start() {
                     let requests = crate::api::install(ctx.clone());
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
+                    if app_bridge.is_some() && query_param("ribbon").as_deref() == Some("hidden") {
+                        app = app.with_hidden_ribbon();
+                    }
                     app.autosave = false;
                     app.tell_about_font_downloads();
                     // The first blank document, like every other: the Normal template's formatting

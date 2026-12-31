@@ -98,7 +98,7 @@ impl WordApp {
         let window = self.windows.shown();
         let stale = |app: &WordApp| app.windows.shown() != window;
         let mode = self.screen_mode();
-        let dropped = self.ribbon_dropped;
+        let dropped = !self.host_hides_ribbon && self.ribbon_dropped;
         let key = self.windows.window_key();
         let ribbon_out = std::cell::RefCell::new(None);
         let shell = AppShell::new(key)
@@ -121,15 +121,19 @@ impl WordApp {
                     }
                 }
             })
-            .top(Slot::new("ribbon").size(SlotSize::Content), WordApp::ribbon_slot_version, |ui, _cx, app: &mut WordApp| {
-                if !stale(app) {
-                    let shown = ribbon::show(app, ui);
-                    // A measuring run lays out no tabs; when the real run then replays, keep the last real output.
-                    if !ui.is_sizing_pass() {
-                        *ribbon_out.borrow_mut() = Some(shown);
+            .top(
+                Slot::new("ribbon").size(SlotSize::Content).visible(!self.host_hides_ribbon),
+                WordApp::ribbon_slot_version,
+                |ui, _cx, app: &mut WordApp| {
+                    if !stale(app) {
+                        let shown = ribbon::show(app, ui);
+                        // A measuring run lays out no tabs; when the real run then replays, keep the last real output.
+                        if !ui.is_sizing_pass() {
+                            *ribbon_out.borrow_mut() = Some(shown);
+                        }
                     }
-                }
-            })
+                },
+            )
             // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
             // the default size (one options bar high) clips it, so a press on it reached nothing.
             .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), |_| None, language_packs::pack_bar)
@@ -177,8 +181,10 @@ impl WordApp {
         self.canvas.page_has_keys = self.canvas.focused(ui.ctx());
         // Keytips run outside the ribbon slots so legacy sequences and their hint still work when
         // no ribbon shows (Focus, Full Screen View) and anchor under the slim screen bar.
-        let ribbon_visible =
-            !self.ui.backstage && (out.screen_mode == craft::ui::shell::ScreenMode::Standard || self.ribbon_dropped) && !out.panels_hidden;
+        let ribbon_visible = !self.host_hides_ribbon
+            && !self.ui.backstage
+            && (out.screen_mode == craft::ui::shell::ScreenMode::Standard || self.ribbon_dropped)
+            && !out.panels_hidden;
         let ribbon = match ribbon_out.into_inner() {
             Some(r) => {
                 self.chrome.last_ribbon = Some(craft::menu::RibbonOutput {

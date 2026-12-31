@@ -84,6 +84,19 @@ Local test: `python3 -m http.server 8765` inside the folder, then open http://lo
   downloads) are blocked.
 - Don't send `X-Frame-Options: DENY` or a `frame-ancestors` CSP that excludes the embedding page.
 
+## Hiding the ribbon in an embedded editor
+
+Use `?host=parent&ribbon=hidden` on a same-origin iframe or `?ribbon=hidden` on a page
+whose canvas has `data-host="page"`. The editor reads this option at startup. Without
+an active host bridge, or with any other value, the usual ribbon settings apply.
+
+This hides the tab strip and command groups, including the drop-down ribbon in Focus.
+The user's saved layout and collapse preference are unchanged. Commands that select a
+ribbon tab, collapse the ribbon or show it in Focus report that the host has hidden it.
+The File page is still available through `ui.tab` with `{"tab":"File"}`. Editing,
+keyboard shortcuts and file operations remain available. This display option provides
+no access control.
+
 ## The parent bridge (`?host=parent`)
 
 A page framing WordCraft in a **same-origin** iframe can add `?host=parent` to the iframe's URL

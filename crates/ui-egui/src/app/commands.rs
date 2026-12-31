@@ -860,9 +860,23 @@ impl WordApp {
         Ok(json!({"answered": answer}))
     }
 
+    /// Focus's “…” button (#1678) toggles the drop-down. Outside Focus it stays closed.
+    fn focus_ribbon(&mut self, p: &Value) -> Result<Value, String> {
+        let show = match p.get("value") {
+            None => !self.ribbon_dropped,
+            Some(Value::Bool(on)) => *on,
+            Some(_) => return Err("`value` must be true or false".into()),
+        };
+        self.ribbon_dropped = show && chrome::Screen::of(&self.session.view) == chrome::Screen::Focus;
+        Ok(json!({"focusRibbon": self.ribbon_dropped}))
+    }
+
     /// Commands that live in the UI layer.
     pub(crate) fn ui_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let s = |k: &str| p.get(k).and_then(Value::as_str);
+        if self.host_hides_ribbon && (matches!(id, "ui.collapseRibbon" | "ui.focusRibbon") || (id == "ui.tab" && s("tab") != Some("File"))) {
+            return Some(Err(tl!("The host has hidden the ribbon.").to_string()));
+        }
         Some(Ok(match id {
             "ui.checkForUpdates" | "help.checkForUpdates" => {
                 crate::updates_ui::check(self);
@@ -941,18 +955,7 @@ impl WordApp {
                 self.ui.ribbon_collapsed = !self.ui.ribbon_collapsed;
                 json!({"collapsed": self.ui.ribbon_collapsed})
             }
-            "ui.focusRibbon" => {
-                // Focus's "⋯" (#1678): `value` true drops the ribbon down over the page, false
-                // puts it away; no value toggles it. Outside Focus there is no ribbon to drop:
-                // it stays put away.
-                let focus = chrome::Screen::of(&self.session.view) == chrome::Screen::Focus;
-                match p.get("value") {
-                    None => self.ribbon_dropped = focus && !self.ribbon_dropped,
-                    Some(Value::Bool(on)) => self.ribbon_dropped = focus && *on,
-                    Some(_) => return Some(Err("`value` must be true or false".into())),
-                }
-                json!({"focusRibbon": self.ribbon_dropped})
-            }
+            "ui.focusRibbon" => return Some(self.focus_ribbon(p)),
             "ui.quickAccessToolbar" => {
                 // Hide Quick Access Toolbar (its menu) and Show Quick Access Toolbar (the ribbon's
                 // right-click menu, Customize Ribbon), #1945: `value` true shows the toolbar in

@@ -484,6 +484,8 @@ pub struct WordApp {
     /// the host's system fonts.
     #[cfg(test)]
     pub(crate) font_catalog: Option<std::sync::Arc<craft::font_manager::Catalog>>,
+    /// A presentation choice of this host, shared by its windows and never saved.
+    host_hides_ribbon: bool,
     /// Focus (#1678): the ribbon is dropped down from the Focus bar, over the page. The shell
     /// owns the flag while it draws; the app reads it back after each pass.
     pub(crate) ribbon_dropped: bool,

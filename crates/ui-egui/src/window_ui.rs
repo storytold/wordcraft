@@ -150,6 +150,7 @@ impl WordApp {
             closing: _,
             session: _,
             recent_details: _,
+            host_hides_ribbon: _,
             services: _,
             host: _,
             settings: _,
