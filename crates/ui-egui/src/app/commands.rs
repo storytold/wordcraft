@@ -860,6 +860,16 @@ impl WordApp {
         Ok(json!({"answered": answer}))
     }
 
+    fn apply_str_value(p: &Value, set: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
+        match p.get("value") {
+            None => Ok(()),
+            Some(v) => match v.as_str() {
+                Some(s) => set(s),
+                None => Err("`value` must be a string".into()),
+            },
+        }
+    }
+
     /// Commands that live in the UI layer.
     pub(crate) fn ui_command(&mut self, id: &str, p: &Value) -> Option<Result<Value, String>> {
         let s = |k: &str| p.get(k).and_then(Value::as_str);
@@ -979,11 +989,11 @@ impl WordApp {
             }
             "ui.theme" => {
                 // `light`, `dark` or `system` (follow the OS appearance); no value reads it.
-                if let Some(v) = s("value") {
-                    match theme::Appearance::from_code(v) {
-                        Some(a) => self.ui.theme = a,
-                        None => return Some(Err(format!("unknown theme {v:?}; use light, dark or system"))),
-                    }
+                if let Err(e) = Self::apply_str_value(p, |v| {
+                    self.ui.theme = theme::Appearance::from_code(v).ok_or_else(|| format!("unknown theme {v:?}; use light, dark or system"))?;
+                    Ok(())
+                }) {
+                    return Some(Err(e));
                 }
                 json!({"theme": self.ui.theme.code(), "dark": self.ui_is_dark()})
             }
@@ -1019,58 +1029,63 @@ impl WordApp {
             "ui.animations" => {
                 // `system` (follow the system's animation setting), `on` or `off`; no value reads
                 // it. `enabled` is what that comes to now, `system` what the system reports.
-                if let Some(v) = s("value") {
-                    match theme::Animations::from_code(v) {
-                        Some(a) => self.ui.animations = a,
-                        None => return Some(Err(format!("unknown animations setting {v:?}; use system, on or off"))),
-                    }
+                if let Err(e) = Self::apply_str_value(p, |v| {
+                    self.ui.animations =
+                        theme::Animations::from_code(v).ok_or_else(|| format!("unknown animations setting {v:?}; use system, on or off"))?;
+                    Ok(())
+                }) {
+                    return Some(Err(e));
                 }
                 json!({"animations": self.ui.animations.code(), "enabled": self.animations_on(), "system": self.system_animations()})
             }
             "ui.statusCount" => {
                 // `words` (the default), `characters` or `charactersNoSpaces`: what the status
                 // bar's live count shows; no value reads it (#2797).
-                if let Some(v) = s("value") {
-                    match crate::StatusCount::from_code(v) {
-                        Some(c) => self.ui.status_count = c,
-                        None => return Some(Err(format!("unknown status count {v:?}; use words, characters or charactersNoSpaces"))),
-                    }
+                if let Err(e) = Self::apply_str_value(p, |v| {
+                    self.ui.status_count = crate::StatusCount::from_code(v)
+                        .ok_or_else(|| format!("unknown status count {v:?}; use words, characters or charactersNoSpaces"))?;
+                    Ok(())
+                }) {
+                    return Some(Err(e));
                 }
                 json!({"statusCount": self.ui.status_count.code()})
             }
             "ui.scrollSpeed" => {
                 // `slow`, `normal` (the default) or `fast`: mouse-wheel scroll speed (#6146);
                 // no value reads it.
-                if let Some(v) = s("value") {
-                    match crate::scroll::ScrollSpeed::from_code(v) {
-                        Some(s) => self.ui.scroll_speed = s,
-                        None => return Some(Err(format!("unknown scroll speed {v:?}; use slow, normal or fast"))),
-                    }
+                if let Err(e) = Self::apply_str_value(p, |v| {
+                    self.ui.scroll_speed =
+                        crate::scroll::ScrollSpeed::from_code(v).ok_or_else(|| format!("unknown scroll speed {v:?}; use slow, normal or fast"))?;
+                    Ok(())
+                }) {
+                    return Some(Err(e));
                 }
                 json!({"scrollSpeed": self.ui.scroll_speed.code(), "factor": self.ui.scroll_speed.wheel_factor()})
             }
             "ui.touchpadScrollSpeed" => {
                 // `slow`, `normal` (the default) or `fast`: touchpad scroll speed on Wayland (#6146);
                 // no value reads it.
-                if let Some(v) = s("value") {
-                    match crate::scroll::ScrollSpeed::from_code(v) {
-                        Some(s) => self.ui.touchpad_scroll_speed = s,
-                        None => return Some(Err(format!("unknown touchpad scroll speed {v:?}; use slow, normal or fast"))),
-                    }
+                if let Err(e) = Self::apply_str_value(p, |v| {
+                    self.ui.touchpad_scroll_speed = crate::scroll::ScrollSpeed::from_code(v)
+                        .ok_or_else(|| format!("unknown touchpad scroll speed {v:?}; use slow, normal or fast"))?;
+                    Ok(())
+                }) {
+                    return Some(Err(e));
                 }
                 json!({"touchpadScrollSpeed": self.ui.touchpad_scroll_speed.code(), "factor": self.ui.touchpad_scroll_speed.touchpad_factor()})
             }
             "ui.language" => {
                 // `auto` (follow the system) or a language code; anything else is an error.
-                if let Some(v) = s("value") {
-                    match i18n::normalize_pref(v) {
-                        // `frame_input` applies the preference at the next frame.
-                        Some(code) => self.ui.language = code.to_string(),
-                        None => {
-                            let codes: Vec<&str> = i18n::Lang::all().map(i18n::Lang::code).collect();
-                            return Some(Err(format!("unknown language `{v}`; use auto or one of {}", codes.join(", "))));
-                        }
-                    }
+                if let Err(e) = Self::apply_str_value(p, |v| {
+                    // `frame_input` applies the preference at the next frame.
+                    let code = i18n::normalize_pref(v).ok_or_else(|| {
+                        let codes: Vec<&str> = i18n::Lang::all().map(i18n::Lang::code).collect();
+                        format!("unknown language `{v}`; use auto or one of {}", codes.join(", "))
+                    })?;
+                    self.ui.language = code.to_string();
+                    Ok(())
+                }) {
+                    return Some(Err(e));
                 }
                 let lang = i18n::Lang::from_pref(&self.ui.language);
                 json!({"language": self.ui.language, "effective": lang.code(), "available": i18n::Lang::all().map(|l| json!({"code": l.code(), "name": l.name()})).collect::<Vec<_>>()})
