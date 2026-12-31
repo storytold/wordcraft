@@ -188,6 +188,73 @@ pub fn resume() -> Document {
     d
 }
 
+/// A dated CV entry. The right tab follows the text area on both A4 and Letter.
+fn dated(width: f32, role: &str, dates: &str) -> Paragraph {
+    let mut p = Paragraph::with_text(role, bold());
+    p.props.tabs = Some(vec![TabStop { pos: width, align: TabAlign::Right, leader: TabLeader::None }]);
+    p.props.keep_next = Some(true);
+    add(&mut p, &format!("\t{dates}"), italic());
+    p
+}
+
+/// Original example for a researcher applying for a teaching position.
+pub(crate) fn academic_cv(mut d: Document) -> Document {
+    let width = d.last_section.text_width();
+    let mut publication = para("Your Name. “Mapping the night garden.” ");
+    add(&mut publication, "Field Notes on Urban Ecology", italic());
+    add(&mut publication, " 8 (2025), 14–22.", CharProps::default());
+    d.body = [
+        styled("Your Name", "Title"),
+        para("Urban ecology · Department of Biology · name@example.org"),
+        styled("Education", "Heading1"),
+        dated(width, "PhD in Ecology, Riverbend University", "2024"),
+        para("Thesis on the effects of street lighting on moth pollination in city gardens."),
+        styled("Research appointments", "Heading1"),
+        dated(width, "Research fellow, Night Garden Lab", "2024–present"),
+        para("Lead a survey of 24 gardens and train volunteers to identify nocturnal pollinators."),
+        styled("Selected publications", "Heading1"),
+        publication,
+        styled("Teaching", "Heading1"),
+        dated(width, "Instructor, Field Methods in Biology", "2025–2026"),
+        para("Designed a field course in which students compare plant visits at dusk and dawn."),
+    ]
+    .into_iter()
+    .map(para_block)
+    .collect();
+    d
+}
+
+/// A skills-led CV for a first job, with space for projects and volunteer work.
+pub(crate) fn first_job_cv(mut d: Document) -> Document {
+    let width = d.last_section.text_width();
+    let mut name = styled("Your Name", "Title");
+    name.props.align = Some(Align::Center);
+    let mut contact = para("Your town · name@example.org · portfolio.example.org");
+    contact.props.align = Some(Align::Center);
+    let mut skills = Paragraph::with_text("Tools and materials. ", bold());
+    add(&mut skills, "Hand tools, sheet metal, wood finishes and basic technical drawing.", CharProps::default());
+    d.body = [
+        name,
+        contact,
+        styled("Profile", "Heading1"),
+        para("Design student seeking a workshop apprenticeship. I enjoy repairing everyday objects and teaching others how to use tools safely."),
+        styled("Practical skills", "Heading1"),
+        skills,
+        styled("Project work", "Heading1"),
+        dated(width, "Portable tool rack, final project", "Spring 2026"),
+        para("Built and tested a folding rack that lets two people set up a repair station in five minutes."),
+        styled("Community experience", "Heading1"),
+        dated(width, "Volunteer, neighbourhood repair café", "2025–present"),
+        para("Welcome visitors, record repairs and maintain the tool inventory after each session."),
+        styled("Education", "Heading1"),
+        para("Certificate in Design and Technology, North Quay College, 2026"),
+    ]
+    .into_iter()
+    .map(para_block)
+    .collect();
+    d
+}
+
 /// A report with a cover heading and sections.
 pub fn report() -> Document {
     let mut d = Document::new();
@@ -211,6 +278,30 @@ pub fn report() -> Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cv_templates_fit_local_paper_and_keep_their_structure_on_reopen() {
+        for tag in ["en-US", "en-GB"] {
+            for (id, heading) in [("academic-cv", "Selected publications"), ("first-job-cv", "Community experience")] {
+                let mut s = crate::Session::new(Document::new());
+                s.system_region = wordcraft_geom::Region::from_tag(tag);
+                let paper = s.region().paper();
+                s.run("file.new", &serde_json::json!({"template": id})).unwrap();
+                let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+                for doc in [&s.doc, &reopened] {
+                    let section = &doc.last_section;
+                    assert!((section.page_w - paper.1).abs() < 0.1 && (section.page_h - paper.2).abs() < 0.1, "{tag} {id}");
+                    let paragraphs = || doc.body.iter().filter_map(|b| b.as_para());
+                    assert!(paragraphs().any(|p| p.text == heading && p.props.style.as_deref() == Some("Heading1")), "{id}");
+                    let dated = paragraphs().find(|p| p.text.contains('\t')).unwrap();
+                    let stops = doc.styles.resolve_para(&dated.props).tabs;
+                    assert!(stops.iter().any(|t| t.align == TabAlign::Right && (t.pos - section.text_width()).abs() < 0.1));
+                    let layout = wordcraft_layout::layout(doc, &mut wordcraft_layout::LayoutCache::new(), &Default::default());
+                    assert_eq!(layout.pages.len(), 1, "{tag} {id}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn samples_are_valid() {
