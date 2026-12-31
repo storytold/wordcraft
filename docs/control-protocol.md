@@ -249,6 +249,12 @@ The `CharProps` and `ParaProps` that `format.set`, `para.set` and `styles.modify
 `para` of `table.newStyle` / `table.modifyStyle`, are listed in
 [MCP server](mcp.md#character-and-paragraph-properties).
 
+In the `modifyStyle` dialog, `ui.inspect` reports the effective `strikethrough` and
+`capitalization` choices. Set them with `ui.dialog.set`. Strikethrough accepts `none`,
+`single` or `double`. Capitalization accepts `normal`, `smallCaps` or `allCaps`. OK applies
+only the choices you changed. In a headless session, use `styles.modify` with the corresponding
+`chr` flags, for example `{"style":"Strong","chr":{"strike":false,"doubleStrike":true}}`.
+
 Positions are `{"story": "body" | {"part": n}, "path": [block, row, cell, block, …], "off": byteOffset}`.
 
 ### Keyboard and text input
