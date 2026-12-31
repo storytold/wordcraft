@@ -546,6 +546,12 @@ impl ObjectGesture {
         // A Behind Text object reached only for dragging lies under the text: text over it keeps its click.
         let hit = front.is_some();
         let object = front.or_else(|| behind_drag_at(app, layout, body, at))?;
+        // A second plain click on the same chart uses Chart Design's Edit Data.
+        // Leave modified clicks to links and multiple selection.
+        if p.clicks == 2 && mods == Mods::NONE && on_selected && app.command_enabled("chart.editData") {
+            let _ = app.run("chart.editData", json!({}));
+            return Some(Self::inert());
+        }
         // Double-click a SmartArt graphic (selected by the first click) to edit its text.
         if p.clicks >= 2 && wordcraft_engine::cmd::smart_art::selected_smart_art(&app.session).is_some() {
             let _ = app.run("smartArt.textPane", json!({"value": true}));

@@ -2003,3 +2003,30 @@ fn clicking_and_dragging_inside_a_canvas_works_on_its_members() {
     let is_box = matches!(story, StoryRef::Part(id) if h.state().session.doc.parts.get(&id).is_some_and(|p| p.kind == PartKind::TextBox));
     assert!(is_box, "the caret is in the text box's text: {story:?}");
 }
+
+#[test]
+fn double_clicking_an_editable_chart_opens_its_data_grid_without_an_edit() {
+    use crate::table_resize::tests::{H, button, steps};
+    let mut app = WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+    app.run("insert.chart", json!({"type":"column","title":"Rainfall"})).unwrap();
+    let at = selected(&app).unwrap().0;
+    app.run("caret.docStart", json!({})).unwrap();
+    let depth = app.session.undo_depth();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| app);
+    steps(&mut h, 5);
+    let rect = h.state_mut().session.layout().object(&at, 0).unwrap().rect;
+    let center = crate::canvas::page_to_screen(h.state_mut(), 0, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0).unwrap();
+    let grid_open = |h: &H| h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("chartData"));
+    h.event(egui::Event::PointerMoved(center));
+    for double in [false, true] {
+        button(&h, center, true);
+        button(&h, center, false);
+        steps(&mut h, 3);
+        assert_eq!(selected(h.state()).unwrap().0, at);
+        assert_eq!(grid_open(&h), double);
+    }
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    assert!(!grid_open(&h));
+    assert_eq!(h.state().session.undo_depth(), depth);
+}
