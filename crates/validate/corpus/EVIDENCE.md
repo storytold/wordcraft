@@ -462,25 +462,39 @@ when ALL hold; otherwise the part keeps today's `XML_DOCTYPE_UNMEASURED`
    discard a reference to the declared entity). Ordinary predefined references
    alongside a distinctly-named declaration remain allowed.
 3. Both entity literals are plain text: neither contains `<`, `&`, or `%`.
-4. The whole part was read to `EOF` without error or budget exhaustion, and no
-   attribute value anywhere in the part references a named general entity (the
-   five XML 1.0 predefined entities alongside a distinctly-named declaration and
-   numeric character references do not count). Attribute-only use and mixed
-   content+attribute use both remain **ungraded** pending M12 (DESIGN-v2's M12
-   table is not authority for any grade; see DESIGN-v4 A2 / §6.2).
-5. **Direct-link reachability (DESIGN-v4 A6):**
-   - For `MainDocument`: `_rels/.rels` is unique, read in full as a complete OPC
-     relationships inventory, carries no DOCTYPE in its original prolog, and
-     leads to the resolved main document part (`pkg.main`).
+4. The whole part was read to `EOF` without error or budget exhaustion, and
+   every attribute value anywhere in the part parses cleanly through
+   `xml::attr_value` into an operative XML 1.0 value (rejecting named general
+   entity references as well as malformed attributes and illegal numeric
+   character references such as `&#0;`; the five XML 1.0 predefined entities
+   alongside a distinctly-named declaration and legal numeric character
+   references remain operative). Attribute-only use and mixed content+attribute
+   use both remain **ungraded** pending M12 (DESIGN-v2's M12 table is not
+   authority for any grade; see DESIGN-v4 A2 / §6.2).
+5. **Direct-link reachability (DESIGN-v4 A6, computed once per package):**
+   - Archive entry identities and central-directory duplicate coverage are
+     complete (`entries_truncated`, `identity_incomplete`, and
+     `directory_truncated` all clear).
+   - For `MainDocument`: `_rels/.rels` is unique, non-collapsed, read in full as
+     a complete OPC relationships inventory, carries no DOCTYPE in its original
+     prolog, and holds a `TargetMode::Internal` `officeDocument` relationship
+     whose unique, non-collapsed canonical archive entry matches the resolved
+     main document part (`pkg.main`).
    - For `CustomXmlItem`: the main part meets the condition above, the main
-     part's own `.rels` is unique, read in full as a complete OPC relationships
-     inventory, carries no DOCTYPE in its original prolog, and holds a direct
-     internal `customXml` relationship to the item.
+     part's own `.rels` is unique, non-collapsed, read in full as a complete OPC
+     relationships inventory, carries no DOCTYPE in its original prolog, and
+     holds a direct `TargetMode::Internal` `customXml` relationship whose
+     unique, non-collapsed canonical archive entry matches the graded item
+     (shared between role assignment and positive reachability for
+     `EntityThenParameterEntity` only, so ordinary and percent-encoded target
+     spellings agree while existing forms keep their prior lookup and
+     precedence).
    - No other link source (footnotes, headers, `_rels/.rels`, another customXml
-     item, or longer chains) qualifies pending M14, and incomplete discovery
-     never satisfies this condition. (Once a role is Active, packages such as
-     `T6`, `T6-main`, and assembled text under `[G P]` inherit the role's cell
-     as predictions pending M10 / M8 group C; see DESIGN-v4 A7 / A9 / B5.)
+     item, or longer chains) qualifies pending M14, and incomplete archive or
+     list discovery never satisfies this condition. (Once a role is Active,
+     packages such as `T6`, `T6-main`, and assembled text under `[G P]` inherit
+     the role's cell as predictions pending M10 / M8 group C; see DESIGN-v4 A7 /
+     A9 / B5.)
 
 The four opened files (`s1a-header`, `s1a-orphan`, `s1b`, `s3`) keep `Pass`
 with their existing `XML-DOCTYPE` `Warning`. Existing matrix cells,

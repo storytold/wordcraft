@@ -656,11 +656,17 @@ const fn doctype_unmeasured(role: DoctypeRole, form: DoctypeFormKey) -> DoctypeC
 /// `corpus/EVIDENCE.md`), and the other 33 roles are unmeasured pending M3/M4. Once a role becomes
 /// Active under DESIGN-v4 B2, runtime grading restricts its refusal cell to non-predefined general
 /// entity names (not `amp`, `lt`, `gt`, `quot`, `apos`, A1), plain-text literals (no `<`, `&`,
-/// `%`), completely read parts with no named general entity reference in any attribute value
-/// (attribute-only and mixed uses remain ungraded pending M12, A2), and DESIGN-v4 A6 direct-link
-/// reachability (`_rels/.rels` read in full and DOCTYPE-free leading to the resolved main part,
-/// and for `CustomXmlItem` the main part's own `.rels` read in full and DOCTYPE-free holding a
-/// direct internal `customXml` relationship to the item).
+/// `%`), completely read parts whose attribute values all parse through `xml::attr_value` into
+/// operative XML 1.0 values (rejecting named general entity references and malformed/illegal
+/// numeric references such as `&#0;`; attribute-only and mixed uses remain ungraded pending M12,
+/// A2), and DESIGN-v4 A6 direct-link reachability computed once per package under complete archive
+/// entry-identity and duplicate coverage (`entries_truncated`, `identity_incomplete`, and
+/// `directory_truncated` all clear; `_rels/.rels` unique, non-collapsed, read in full, and
+/// DOCTYPE-free holding a `TargetMode::Internal` `officeDocument` link whose unique canonical
+/// archive entry matches the resolved non-collapsed main part; and for `CustomXmlItem` the main
+/// part's own `.rels` unique, non-collapsed, read in full, and DOCTYPE-free holding a direct
+/// `TargetMode::Internal` `customXml` relationship whose unique canonical archive entry matches
+/// the graded item).
 pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
     // Main document (4/4 earlier forms adverse; EntityThenParameterEntity Held pending MainDocument M1 grid — s2b refused in WO-2026-GATING-mac / WO-2026-10832C-win)
     doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::InternalEntity),
@@ -1322,7 +1328,29 @@ impl Acc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Acc, SelectedDoctypeGrade, classify_doctype_entry, package, resolve_doctype_cell, scan, select_doctype_grade};
+    use crate::{
+        Acc, DoctypeScanCache, SelectedDoctypeGrade, check_document, classify_doctype_entry, package, resolve_doctype_cell, scan,
+        select_doctype_grade,
+    };
+
+    /// Independently written per-role production expectations for the two M1-gated
+    /// `EntityThenParameterEntity` roles (DESIGN-v4 A5 / Amendment 3(b)). Both stay Held (`false`)
+    /// until their respective M1 grids clear and all B2 conditions are met; never read from
+    /// [`DOCTYPE_CELLS`].
+    const MAIN_DOCUMENT_CELL_EXPECTED_ACTIVE: bool = false;
+    const CUSTOM_XML_ITEM_CELL_EXPECTED_ACTIVE: bool = false;
+
+    const fn expected_entity_pe_disposition(role: DoctypeRole) -> DoctypeDisposition {
+        match role {
+            DoctypeRole::MainDocument if MAIN_DOCUMENT_CELL_EXPECTED_ACTIVE => DoctypeDisposition::MeasuredAdverse,
+            DoctypeRole::CustomXmlItem if CUSTOM_XML_ITEM_CELL_EXPECTED_ACTIVE => DoctypeDisposition::MeasuredAdverse,
+            _ => DoctypeDisposition::UnmeasuredInterim,
+        }
+    }
+
+    const fn expected_entity_pe_grade(active: bool) -> (Severity, Evidence, bool) {
+        if active { GRADE_ERROR } else { GRADE_WARN }
+    }
 
     #[test]
     fn repeated_overflow_leaves_room_for_other_rules_and_later_notes() {
@@ -1424,13 +1452,14 @@ mod tests {
             assert_eq!((cell.severity(), cell.evidence()), expected, "{} / {}", key.0 as u8, key.1 as u8);
             if cell.form() == DoctypeFormKey::EntityThenParameterEntity {
                 assert!(
-                    cell.disposition() == DoctypeDisposition::UnmeasuredInterim,
-                    "all 35 EntityThenParameterEntity cells stay Held/UnmeasuredInterim before M1 (role {})",
+                    cell.disposition() == expected_entity_pe_disposition(cell.role()),
+                    "unexpected EntityThenParameterEntity disposition for role {}",
                     key.0 as u8
                 );
             }
         }
-        assert_eq!((DOCTYPE_CELLS.len(), adverse, tolerated, unmeasured), (175, 119, 14, 42));
+        let active_entity_pe = usize::from(MAIN_DOCUMENT_CELL_EXPECTED_ACTIVE) + usize::from(CUSTOM_XML_ITEM_CELL_EXPECTED_ACTIVE);
+        assert_eq!((DOCTYPE_CELLS.len(), adverse, tolerated, unmeasured), (175, 119 + active_entity_pe, 14, 42 - active_entity_pe));
         for role in doctype_roles() {
             for form in doctype_forms() {
                 assert!(seen.contains(&(role, form)), "missing DOCTYPE_CELLS entry {} / {}", role as u8, form as u8);
@@ -1484,13 +1513,9 @@ mod tests {
         let bytes = buf.into_inner();
         let mut acc = Acc::default();
         let pkg = package::load(&bytes, &mut acc).unwrap();
-        let mut roles = None;
-        let mut alt_chunk = None;
-        let mut custom_xml = None;
-        let main_role =
-            classify_doctype_entry(&pkg, "word/document.xml", scan::DoctypeForm::InternalEntity, &mut roles, &mut alt_chunk, &mut custom_xml);
-        let layout_role =
-            classify_doctype_entry(&pkg, "word/diagrams/layout1.xml", scan::DoctypeForm::InternalEntity, &mut roles, &mut alt_chunk, &mut custom_xml);
+        let mut cache = DoctypeScanCache::default();
+        let main_role = classify_doctype_entry(&pkg, "word/document.xml", scan::DoctypeForm::InternalEntity, &mut cache);
+        let layout_role = classify_doctype_entry(&pkg, "word/diagrams/layout1.xml", scan::DoctypeForm::InternalEntity, &mut cache);
         assert!(main_role == Some(DoctypeRole::MainDocument));
         assert!(layout_role == Some(DoctypeRole::DiagramLayout));
 
@@ -1517,35 +1542,30 @@ mod tests {
         assert_eq!((flipped_layout.severity(), flipped_layout.evidence()), (Severity::Error, Evidence::ByConstruction));
         assert!(resolve_doctype_cell(&transplanted, main_role, scan::DoctypeForm::Other).is_none());
 
-        // EntityThenParameterEntity: in shipped DOCTYPE_CELLS all 35 roles (including MainDocument,
-        // CustomXmlItem, and DiagramLayout) are UnmeasuredInterim while Held; test-only transplanted
-        // tables can activate both or one role independently without touching the other.
+        // EntityThenParameterEntity: production expectations are conditioned per role via the
+        // explicit constants above, and simulated tables always set both dispositions explicitly.
         let orig_main_pe =
             resolve_doctype_cell(DOCTYPE_CELLS, Some(DoctypeRole::MainDocument), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
         let orig_item_pe =
             resolve_doctype_cell(DOCTYPE_CELLS, Some(DoctypeRole::CustomXmlItem), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
         let orig_layout_pe =
             resolve_doctype_cell(DOCTYPE_CELLS, Some(DoctypeRole::DiagramLayout), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
-        assert!(orig_main_pe.disposition() == DoctypeDisposition::UnmeasuredInterim);
-        assert!(orig_item_pe.disposition() == DoctypeDisposition::UnmeasuredInterim);
+        assert!(orig_main_pe.disposition() == expected_entity_pe_disposition(DoctypeRole::MainDocument));
+        assert!(orig_item_pe.disposition() == expected_entity_pe_disposition(DoctypeRole::CustomXmlItem));
         assert!(orig_layout_pe.disposition() == DoctypeDisposition::UnmeasuredInterim);
 
-        let both_active = test_entity_pe_table(true, true);
-        let active_main = resolve_doctype_cell(&both_active, Some(DoctypeRole::MainDocument), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
-        let active_item = resolve_doctype_cell(&both_active, Some(DoctypeRole::CustomXmlItem), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
-        let still_unmeasured_layout =
-            resolve_doctype_cell(&both_active, Some(DoctypeRole::DiagramLayout), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
-        assert_eq!((active_main.severity(), active_main.evidence()), (Severity::Error, Evidence::ByConstruction));
-        assert_eq!((active_item.severity(), active_item.evidence()), (Severity::Error, Evidence::ByConstruction));
-        assert_eq!((still_unmeasured_layout.severity(), still_unmeasured_layout.evidence()), (Severity::Warning, Evidence::ByConstruction));
-
-        let main_only_active = test_entity_pe_table(true, false);
-        let kept_main =
-            resolve_doctype_cell(&main_only_active, Some(DoctypeRole::MainDocument), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
-        let held_item =
-            resolve_doctype_cell(&main_only_active, Some(DoctypeRole::CustomXmlItem), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
-        assert_eq!((kept_main.severity(), kept_main.evidence()), (Severity::Error, Evidence::ByConstruction));
-        assert_eq!((held_item.severity(), held_item.evidence()), (Severity::Warning, Evidence::ByConstruction));
+        for (main_active, custom_active) in [(false, false), (true, false), (false, true), (true, true)] {
+            let simulated = test_entity_pe_table(main_active, custom_active);
+            let sim_main = resolve_doctype_cell(&simulated, Some(DoctypeRole::MainDocument), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
+            let sim_item = resolve_doctype_cell(&simulated, Some(DoctypeRole::CustomXmlItem), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
+            let sim_layout =
+                resolve_doctype_cell(&simulated, Some(DoctypeRole::DiagramLayout), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
+            let want_main = if main_active { Severity::Error } else { Severity::Warning };
+            let want_item = if custom_active { Severity::Error } else { Severity::Warning };
+            assert_eq!((sim_main.severity(), sim_main.evidence()), (want_main, Evidence::ByConstruction));
+            assert_eq!((sim_item.severity(), sim_item.evidence()), (want_item, Evidence::ByConstruction));
+            assert_eq!((sim_layout.severity(), sim_layout.evidence()), (Severity::Warning, Evidence::ByConstruction));
+        }
     }
 
     const TEST_W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
@@ -1599,17 +1619,28 @@ mod tests {
     const GRADE_ERROR: (Severity, Evidence, bool) = (Severity::Error, Evidence::ByConstruction, true);
     const GRADE_WARN: (Severity, Evidence, bool) = (Severity::Warning, Evidence::ByConstruction, false);
 
-    /// Build a test-only copy of [`DOCTYPE_CELLS`] with `MainDocument` and/or `CustomXmlItem`
-    /// flipped to `MeasuredAdverse` for `EntityThenParameterEntity`. Never modifies `DOCTYPE_CELLS`.
+    /// Build a test-only copy of [`DOCTYPE_CELLS`] with BOTH `MainDocument` and `CustomXmlItem`
+    /// dispositions set explicitly for `EntityThenParameterEntity` (never inheriting from
+    /// [`DOCTYPE_CELLS`]). Never modifies [`DOCTYPE_CELLS`].
     fn test_entity_pe_table(main_active: bool, custom_xml_active: bool) -> Vec<DoctypeCell> {
         DOCTYPE_CELLS
             .iter()
-            .map(|cell| {
-                if cell.form == DoctypeFormKey::EntityThenParameterEntity
-                    && ((main_active && cell.role == DoctypeRole::MainDocument) || (custom_xml_active && cell.role == DoctypeRole::CustomXmlItem))
-                {
-                    doctype_adverse(cell.role, cell.form)
-                } else {
+            .map(|cell| match (cell.role, cell.form) {
+                (DoctypeRole::MainDocument, DoctypeFormKey::EntityThenParameterEntity) => {
+                    if main_active {
+                        doctype_adverse(cell.role, cell.form)
+                    } else {
+                        doctype_unmeasured(cell.role, cell.form)
+                    }
+                }
+                (DoctypeRole::CustomXmlItem, DoctypeFormKey::EntityThenParameterEntity) => {
+                    if custom_xml_active {
+                        doctype_adverse(cell.role, cell.form)
+                    } else {
+                        doctype_unmeasured(cell.role, cell.form)
+                    }
+                }
+                _ => {
                     DoctypeCell { role: cell.role, form: cell.form, disposition: cell.disposition, severity: cell.severity, evidence: cell.evidence }
                 }
             })
@@ -1628,6 +1659,79 @@ mod tests {
             z.finish().unwrap();
         }
         buf.into_inner()
+    }
+
+    fn replace_same_len(data: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        assert_eq!(from.len(), to.len(), "replacement must preserve length");
+        let mut out = Vec::with_capacity(data.len());
+        let mut i = 0;
+        while i < data.len() {
+            if data[i..].starts_with(from) {
+                out.extend_from_slice(to);
+                i += from.len();
+            } else {
+                out.push(data[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn check_doctypes_with_test_table(table: &[DoctypeCell], pkg: &package::Package, acc: &mut Acc) {
+        acc.ran(XML_DOCTYPE_ID);
+        let mut cache = DoctypeScanCache::default();
+        for entry in pkg.entries.iter().filter(|entry| !entry.is_dir && package::is_xml_part(pkg, &entry.name)) {
+            let declared = match entry.decoded.as_deref() {
+                Some(text) => scan::doctype_in_prolog(text),
+                None if matches!(entry.decode_error, Some(scan::DecodeError::Malformed(_))) => {
+                    entry.bytes.as_deref().and_then(scan::decoded_prefix).and_then(|text| scan::doctype_in_prolog(&text))
+                }
+                None => None,
+            };
+            if let Some(form) = declared {
+                let role = classify_doctype_entry(pkg, &entry.name, form, &mut cache);
+                let message = format!("{} contains a DOCTYPE declaration", entry.name);
+                match select_doctype_grade(table, pkg, entry, form, role, &mut cache, acc.limits) {
+                    SelectedDoctypeGrade::Cell(cell, suffix) => {
+                        if !acc.absence_suppressed(XML_DOCTYPE_ID, cell.severity()) && acc.allow(XML_DOCTYPE_ID) {
+                            let full_msg = if suffix { format!("{message}; see corpus/EVIDENCE.md for measured outcomes") } else { message };
+                            acc.findings.push(Finding {
+                                rule: XML_DOCTYPE_ID,
+                                severity: cell.severity(),
+                                evidence: cell.evidence(),
+                                part: Some(entry.name.clone()),
+                                message: full_msg,
+                            });
+                        }
+                    }
+                    SelectedDoctypeGrade::Unmeasured => {
+                        acc.add_graded(&XML_DOCTYPE_UNMEASURED, Some(entry.name.clone()), message);
+                    }
+                }
+            }
+        }
+    }
+
+    fn validate_bytes_with_doctype_table(bytes: &[u8], limits: Limits, table: &[DoctypeCell]) -> Report {
+        let mut acc = Acc::with_limits(limits);
+        if bytes.len() > limits.input_bytes {
+            acc.note(format!("the input is {} bytes, over the {}-byte examination limit; it was not examined", bytes.len(), limits.input_bytes));
+            acc.set_incomplete();
+            return acc.finish();
+        }
+        let Some(pkg) = package::load(bytes, &mut acc) else {
+            return acc.finish();
+        };
+        check_doctypes_with_test_table(table, &pkg, &mut acc);
+        check_document(&pkg, &mut acc);
+        acc.finish()
+    }
+
+    fn doctype_grade_in_report(report: &Report, part: &str) -> (Severity, Evidence, bool) {
+        let findings: Vec<_> = report.findings.iter().filter(|f| f.rule == "XML-DOCTYPE" && f.part.as_deref() == Some(part)).collect();
+        assert_eq!(findings.len(), 1, "expected one XML-DOCTYPE finding on {part}: {report:?}");
+        let f = findings[0];
+        (f.severity, f.evidence, f.message.contains("see corpus/EVIDENCE.md"))
     }
 
     fn test_rels_xml(inner: &str) -> String {
@@ -1656,26 +1760,26 @@ mod tests {
         let pkg = package::load(bytes, &mut acc).unwrap();
         let entry = pkg.entries.iter().find(|e| e.name == part).unwrap();
         let form = scan::doctype_in_prolog(entry.decoded.as_deref().unwrap()).unwrap();
-        let mut roles = None;
-        let mut alt_chunk = None;
-        let mut custom_xml = None;
-        let mut incomplete = None;
-        let role = classify_doctype_entry(&pkg, &entry.name, form, &mut roles, &mut alt_chunk, &mut custom_xml);
-        match select_doctype_grade(table, &pkg, entry, form, role, &mut incomplete, Limits::default()) {
+        let mut cache = DoctypeScanCache::default();
+        let role = classify_doctype_entry(&pkg, &entry.name, form, &mut cache);
+        match select_doctype_grade(table, &pkg, entry, form, role, &mut cache, Limits::default()) {
             SelectedDoctypeGrade::Cell(cell, suffix) => (cell.severity(), cell.evidence(), suffix),
             SelectedDoctypeGrade::Unmeasured => (XML_DOCTYPE_UNMEASURED.severity(), XML_DOCTYPE_UNMEASURED.evidence(), false),
         }
     }
 
     fn has_direct_custom_xml_link(rp: &package::RelsPart, target: &str) -> bool {
-        rp.rels
-            .iter()
-            .any(|r| !r.external && r.role.kind() == Some("customXml") && r.target_abs.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(target)))
+        rp.rels.iter().any(|r| {
+            r.target_mode == package::TargetMode::Internal
+                && r.role.kind() == Some("customXml")
+                && r.target_abs.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(target))
+        })
     }
 
-    /// DESIGN-v4 B4 / Amendment 3(b): shipped `DOCTYPE_CELLS` keeps both roles Held (`Warning`),
-    /// and flipping one role Active in a test-only table activates only that role — including
-    /// `cdend-unused` and `T6` — while the other role stays `Warning`/`ByConstruction`.
+    /// DESIGN-v4 B4 / Amendment 3(b) / Build-review Minor 1: production expectations are
+    /// conditioned per role, and simulated tables explicitly set both dispositions across all
+    /// four combinations — verifying either role can be held independently including both unused
+    /// `]]>` cases and `T6`.
     #[test]
     fn entity_then_pe_inactive_role_warns_including_t6() {
         let main_cdend_unused = r#"<!DOCTYPE w:document [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>hello</w:t></w:r></w:p></w:body></w:document>"#;
@@ -1695,22 +1799,20 @@ mod tests {
             ("customXml/item1.xml", item_s2a),
         ]);
 
-        // Shipped table: both roles Held -> Warning on all three.
-        assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &main_bytes, "word/document.xml"), GRADE_WARN);
-        assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &item_bytes, "customXml/item1.xml"), GRADE_WARN);
-        assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &t6_bytes, "customXml/item1.xml"), GRADE_WARN);
+        // Production table: expectations conditioned per role.
+        let prod_main = expected_entity_pe_grade(MAIN_DOCUMENT_CELL_EXPECTED_ACTIVE);
+        let prod_custom = expected_entity_pe_grade(CUSTOM_XML_ITEM_CELL_EXPECTED_ACTIVE);
+        assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &main_bytes, "word/document.xml"), prod_main);
+        assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &item_bytes, "customXml/item1.xml"), prod_custom);
+        assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &t6_bytes, "customXml/item1.xml"), prod_custom);
 
-        // MainDocument Active, CustomXmlItem Held: main gets Error; item-cdend-unused and T6 stay Warning.
-        let main_active = test_entity_pe_table(true, false);
-        assert_eq!(grade_part_with_table(&main_active, &main_bytes, "word/document.xml"), GRADE_ERROR);
-        assert_eq!(grade_part_with_table(&main_active, &item_bytes, "customXml/item1.xml"), GRADE_WARN);
-        assert_eq!(grade_part_with_table(&main_active, &t6_bytes, "customXml/item1.xml"), GRADE_WARN);
-
-        // CustomXmlItem Active, MainDocument Held: main stays Warning; item-cdend-unused and T6 get Error.
-        let custom_active = test_entity_pe_table(false, true);
-        assert_eq!(grade_part_with_table(&custom_active, &main_bytes, "word/document.xml"), GRADE_WARN);
-        assert_eq!(grade_part_with_table(&custom_active, &item_bytes, "customXml/item1.xml"), GRADE_ERROR);
-        assert_eq!(grade_part_with_table(&custom_active, &t6_bytes, "customXml/item1.xml"), GRADE_ERROR);
+        // All four explicit simulated combinations.
+        for (main_active, custom_active) in [(false, false), (true, false), (false, true), (true, true)] {
+            let simulated = test_entity_pe_table(main_active, custom_active);
+            assert_eq!(grade_part_with_table(&simulated, &main_bytes, "word/document.xml"), expected_entity_pe_grade(main_active));
+            assert_eq!(grade_part_with_table(&simulated, &item_bytes, "customXml/item1.xml"), expected_entity_pe_grade(custom_active));
+            assert_eq!(grade_part_with_table(&simulated, &t6_bytes, "customXml/item1.xml"), expected_entity_pe_grade(custom_active));
+        }
     }
 
     /// DESIGN-v4 §3.3 tests 2, 4, and 6 (M1 four variants, ordinary `&gt;` in attribute, and
@@ -1744,7 +1846,11 @@ mod tests {
         ];
         for xml in &main_cases {
             let bytes = test_main_pkg(xml);
-            assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &bytes, "word/document.xml"), GRADE_WARN, "{xml}");
+            assert_eq!(
+                grade_part_with_table(DOCTYPE_CELLS, &bytes, "word/document.xml"),
+                expected_entity_pe_grade(MAIN_DOCUMENT_CELL_EXPECTED_ACTIVE),
+                "{xml}"
+            );
             assert_eq!(grade_part_with_table(&main_active, &bytes, "word/document.xml"), GRADE_ERROR, "{xml}");
             assert_eq!(grade_part_with_table(&custom_active, &bytes, "word/document.xml"), GRADE_WARN, "{xml}");
         }
@@ -1760,7 +1866,11 @@ mod tests {
         ];
         for xml in item_cases {
             let bytes = test_custom_xml_pkg(xml);
-            assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &bytes, "customXml/item1.xml"), GRADE_WARN, "{xml}");
+            assert_eq!(
+                grade_part_with_table(DOCTYPE_CELLS, &bytes, "customXml/item1.xml"),
+                expected_entity_pe_grade(CUSTOM_XML_ITEM_CELL_EXPECTED_ACTIVE),
+                "{xml}"
+            );
             assert_eq!(grade_part_with_table(&custom_active, &bytes, "customXml/item1.xml"), GRADE_ERROR, "{xml}");
             assert_eq!(grade_part_with_table(&main_active, &bytes, "customXml/item1.xml"), GRADE_WARN, "{xml}");
         }
@@ -1920,7 +2030,7 @@ mod tests {
             ("word/_rels/footnotes.xml.rels", &clean_item_rels),
             ("customXml/item1.xml", item_gp),
         ]);
-        assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &t10, "customXml/item1.xml"), GRADE_WARN);
+        assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &t10, "customXml/item1.xml"), expected_entity_pe_grade(CUSTOM_XML_ITEM_CELL_EXPECTED_ACTIVE));
         assert_eq!(grade_part_with_table(&custom_active, &t10, "customXml/item1.xml"), GRADE_ERROR);
 
         // T11: item linked only from _rels/.rels -> Warning (A6).
@@ -1956,7 +2066,7 @@ mod tests {
             ("word/footnotes.xml", TEST_FOOTNOTES_XML),
             ("word/_rels/footnotes.xml.rels", TEST_S3_FN_RELS),
         ]);
-        assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &t6_main, "word/document.xml"), GRADE_WARN);
+        assert_eq!(grade_part_with_table(DOCTYPE_CELLS, &t6_main, "word/document.xml"), expected_entity_pe_grade(MAIN_DOCUMENT_CELL_EXPECTED_ACTIVE));
         assert_eq!(grade_part_with_table(&main_active, &t6_main, "word/document.xml"), GRADE_ERROR);
     }
 
@@ -2061,5 +2171,483 @@ mod tests {
         assert!(inc_main_rp.inventory_complete && !inc_main_rp.incomplete && has_direct_custom_xml_link(inc_main_rp, "customXml/item1.xml"));
         assert_eq!(grade_part_with_table(&main_active, &inc_root_main, "word/document.xml"), GRADE_WARN);
         assert_eq!(grade_part_with_table(&custom_active, &inc_root_item, "customXml/item1.xml"), GRADE_WARN);
+    }
+
+    /// Build-review Major 1 (item a): hidden central-directory duplicates past the directory
+    /// budget (`directory_truncated = true`) and entry-count caps (`entries_truncated = true`,
+    /// including `item%201.xml` vs `item 1.xml`) must withhold `EntityThenParameterEntity` even
+    /// when `CustomXmlItem` is Active, while T6 (only unrelated `footnotes.xml.rels` lost) stays
+    /// positive and complete-directory unrelated duplicates remain eligible.
+    #[test]
+    fn entity_then_pe_withholds_on_hidden_duplicates_and_truncated_archive_discovery() {
+        let custom_active = test_entity_pe_table(false, true);
+        let item_gp = r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+        let linking_rels = test_rels_xml(TEST_CUSTOM_XML_REL);
+        let empty_rels = test_rels_xml("");
+
+        // Hidden duplicate of `word/_rels/document.xml.rels` past a 5-record directory cap
+        // (`zip.len() == 5 == limits.entries`, `dir.total == 6`, so `directory_truncated == true`
+        // while `entries_truncated == false` and `identity_incomplete == false`), in both orders.
+        for swap in [false, true] {
+            let (first, second) = if swap { (&empty_rels, &linking_rels) } else { (&linking_rels, &empty_rels) };
+            let zip = replace_same_len(
+                &test_zip_pkg(&[
+                    ("[Content_Types].xml", TEST_CT_BASE),
+                    ("_rels/.rels", TEST_ROOT_RELS),
+                    ("word/document.xml", TEST_CLEAN_MAIN),
+                    ("word/_rels/document.xml.rels", first),
+                    ("customXml/item1.xml", item_gp),
+                    ("word/_rels/xocument.xml.rels", second),
+                ]),
+                b"word/_rels/xocument.xml.rels",
+                b"word/_rels/document.xml.rels",
+            );
+            let limits = Limits { entries: 5, ..Limits::default() };
+            let mut acc = Acc::with_limits(limits);
+            let pkg = package::load(&zip, &mut acc).unwrap();
+            assert!(pkg.directory_truncated && !pkg.entries_truncated && !pkg.identity_incomplete, "swap={swap}");
+            let report = validate_bytes_with_doctype_table(&zip, limits, &custom_active);
+            assert!(
+                report.coverage_notes.iter().any(|n| n.contains("duplicate entry checking stopped early")),
+                "swap={swap}: {:?}",
+                report.coverage_notes
+            );
+            assert_eq!(doctype_grade_in_report(&report, "customXml/item1.xml"), GRADE_WARN, "swap={swap}: {report:?}");
+
+            // Full directory discovery sees the duplicate `document.xml.rels` and still withholds.
+            let full_dup = validate_bytes_with_doctype_table(&zip, Limits::default(), &custom_active);
+            assert_eq!(doctype_grade_in_report(&full_dup, "customXml/item1.xml"), GRADE_WARN, "full dup swap={swap}: {full_dup:?}");
+        }
+
+        // Complete-directory control with an unrelated duplicate (`word/pad.xml`): directory
+        // coverage is complete and the chain parts are unique -> Error when Active.
+        let unrelated_dup_zip = replace_same_len(
+            &test_zip_pkg(&[
+                ("[Content_Types].xml", TEST_CT_BASE),
+                ("_rels/.rels", TEST_ROOT_RELS),
+                ("word/document.xml", TEST_CLEAN_MAIN),
+                ("word/_rels/document.xml.rels", &linking_rels),
+                ("customXml/item1.xml", item_gp),
+                ("word/pad.xml", "<pad/>"),
+                ("word/xad.xml", "<pad/>"),
+            ]),
+            b"word/xad.xml",
+            b"word/pad.xml",
+        );
+        let full_unrelated = validate_bytes_with_doctype_table(&unrelated_dup_zip, Limits::default(), &custom_active);
+        assert_eq!(doctype_grade_in_report(&full_unrelated, "customXml/item1.xml"), GRADE_ERROR);
+
+        // Hidden duplicate of `customXml/item1.xml` past a 5-record directory cap (the retained
+        // second copy carries `[G P]`, while the first clean copy is collapsed) -> Warning.
+        let hidden_dup_item = replace_same_len(
+            &test_zip_pkg(&[
+                ("[Content_Types].xml", TEST_CT_BASE),
+                ("_rels/.rels", TEST_ROOT_RELS),
+                ("word/document.xml", TEST_CLEAN_MAIN),
+                ("word/_rels/document.xml.rels", &linking_rels),
+                ("customXml/item1.xml", "<r>clean</r>"),
+                ("customXml/xtem1.xml", item_gp),
+            ]),
+            b"customXml/xtem1.xml",
+            b"customXml/item1.xml",
+        );
+        let hidden_item_rep = validate_bytes_with_doctype_table(&hidden_dup_item, Limits { entries: 5, ..Limits::default() }, &custom_active);
+        assert_eq!(doctype_grade_in_report(&hidden_item_rep, "customXml/item1.xml"), GRADE_WARN);
+
+        // Entry-cap + percent-20 mismatch (`item%201.xml` target vs `item 1.xml` visible entry):
+        // full discovery keeps them distinct (Warning), and entry-capped discovery also withholds
+        // (Warning) rather than grading the space-named entry via an unaligned decoded target.
+        let pct20_rels = test_rels_xml(&format!(r#"<Relationship Id="rC1" Type="{TEST_R_NS}/customXml" Target="../customXml/item%201.xml"/>"#));
+        let pct20_mismatch_zip = test_zip_pkg(&[
+            ("[Content_Types].xml", TEST_CT_BASE),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", TEST_CLEAN_MAIN),
+            ("word/_rels/document.xml.rels", &pct20_rels),
+            ("customXml/item 1.xml", item_gp),
+            ("word/extra.xml", "<e/>"),
+        ]);
+        let capped_pct20 = validate_bytes_with_doctype_table(&pct20_mismatch_zip, Limits { entries: 5, ..Limits::default() }, &custom_active);
+        assert_eq!(doctype_grade_in_report(&capped_pct20, "customXml/item 1.xml"), GRADE_WARN);
+        let full_pct20 = validate_bytes_with_doctype_table(&pct20_mismatch_zip, Limits::default(), &custom_active);
+        assert_eq!(doctype_grade_in_report(&full_pct20, "customXml/item 1.xml"), GRADE_WARN);
+
+        // Exact-spelling control: entry literally named `customXml/item%201.xml` under full discovery
+        // matches and grades Error when Active, while entry-capped discovery still withholds.
+        let pct20_exact_zip = test_zip_pkg(&[
+            ("[Content_Types].xml", TEST_CT_BASE),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", TEST_CLEAN_MAIN),
+            ("word/_rels/document.xml.rels", &pct20_rels),
+            ("customXml/item%201.xml", item_gp),
+            ("word/extra.xml", "<e/>"),
+        ]);
+        let full_exact = validate_bytes_with_doctype_table(&pct20_exact_zip, Limits::default(), &custom_active);
+        assert_eq!(doctype_grade_in_report(&full_exact, "customXml/item%201.xml"), GRADE_ERROR);
+        let capped_exact = validate_bytes_with_doctype_table(&pct20_exact_zip, Limits { entries: 5, ..Limits::default() }, &custom_active);
+        assert_eq!(doctype_grade_in_report(&capped_exact, "customXml/item%201.xml"), GRADE_WARN);
+    }
+
+    /// Build-review Major 1 (item a): final-name identity check rejects collapsed or case-colliding
+    /// target entries for both `MainDocument` and `CustomXmlItem`, and `identity_incomplete = true`
+    /// withholds both roles even when Active.
+    #[test]
+    fn entity_then_pe_final_name_identity_rejects_disputed_and_identity_incomplete_entries() {
+        let both_active = test_entity_pe_table(true, true);
+        let item_gp = r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+        let main_gp = format!(
+            r#"<!DOCTYPE w:document [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><w:document xmlns:w="{TEST_W_NS}"><w:body><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let linking_rels = test_rels_xml(TEST_CUSTOM_XML_REL);
+
+        // Case-colliding customXml items (`customXml/item1.xml` + `customXml/ITEM1.XML`): neither
+        // copy has a unique archive identity -> Warning on both.
+        let case_item_zip = test_zip_pkg(&[
+            ("[Content_Types].xml", TEST_CT_BASE),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", TEST_CLEAN_MAIN),
+            ("word/_rels/document.xml.rels", &linking_rels),
+            ("customXml/item1.xml", item_gp),
+            ("customXml/ITEM1.XML", item_gp),
+        ]);
+        let rep = validate_bytes_with_doctype_table(&case_item_zip, Limits::default(), &both_active);
+        assert_eq!(doctype_grade_in_report(&rep, "customXml/item1.xml"), GRADE_WARN);
+        assert_eq!(doctype_grade_in_report(&rep, "customXml/ITEM1.XML"), GRADE_WARN);
+
+        // Case-colliding main document entries (`word/document.xml` + `word/DOCUMENT.XML`) ->
+        // Warning on both main entries AND on a customXml item linked from main's .rels.
+        let case_main_zip = test_zip_pkg(&[
+            ("[Content_Types].xml", TEST_CT_BASE),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", &main_gp),
+            ("word/DOCUMENT.XML", TEST_CLEAN_MAIN),
+            ("word/_rels/document.xml.rels", &linking_rels),
+            ("customXml/item1.xml", item_gp),
+        ]);
+        let rep = validate_bytes_with_doctype_table(&case_main_zip, Limits::default(), &both_active);
+        assert_eq!(doctype_grade_in_report(&rep, "word/document.xml"), GRADE_WARN);
+        assert_eq!(doctype_grade_in_report(&rep, "customXml/item1.xml"), GRADE_WARN);
+
+        // Visible collapsed duplicate of `customXml/item1.xml` (retained second copy carries `[G P]`) ->
+        // Warning even under full directory discovery.
+        let collapsed_item_zip = replace_same_len(
+            &test_zip_pkg(&[
+                ("[Content_Types].xml", TEST_CT_BASE),
+                ("_rels/.rels", TEST_ROOT_RELS),
+                ("word/document.xml", TEST_CLEAN_MAIN),
+                ("word/_rels/document.xml.rels", &linking_rels),
+                ("customXml/item1.xml", "<r>clean</r>"),
+                ("customXml/xtem1.xml", item_gp),
+            ]),
+            b"customXml/xtem1.xml",
+            b"customXml/item1.xml",
+        );
+        let rep = validate_bytes_with_doctype_table(&collapsed_item_zip, Limits::default(), &both_active);
+        assert_eq!(doctype_grade_in_report(&rep, "customXml/item1.xml"), GRADE_WARN);
+
+        // Explicit `identity_incomplete = true` check for both MainDocument and CustomXmlItem.
+        for (bytes, part) in [(test_main_pkg(&main_gp), "word/document.xml"), (test_custom_xml_pkg(item_gp), "customXml/item1.xml")] {
+            let mut acc = Acc::default();
+            let mut pkg = package::load(&bytes, &mut acc).unwrap();
+            pkg.identity_incomplete = true;
+            let mut check_acc = Acc::default();
+            check_doctypes_with_test_table(&both_active, &pkg, &mut check_acc);
+            let report = check_acc.finish();
+            assert_eq!(doctype_grade_in_report(&report, part), GRADE_WARN, "identity_incomplete on {part}");
+        }
+    }
+
+    /// Build-review Major 2 (item b): `TargetMode::Internal` is required on every edge of the A6
+    /// direct-link rule (root `officeDocument` link and direct main-to-item `customXml` link). A
+    /// sole invalid `TargetMode` edge (`"unknown"`, `"internal"`, `""`) at either position stays
+    /// Warning even when Active, while a valid alternate `TargetMode::Internal` edge alongside it
+    /// qualifies.
+    #[test]
+    fn entity_then_pe_requires_internal_target_mode_with_valid_alternate() {
+        let both_active = test_entity_pe_table(true, true);
+        let item_gp = r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+        let main_gp = format!(
+            r#"<!DOCTYPE w:document [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><w:document xmlns:w="{TEST_W_NS}"><w:body><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let clean_item_rels = test_rels_xml(TEST_CUSTOM_XML_REL);
+
+        // Position 1: sole invalid TargetMode on root `officeDocument` link -> Warning for BOTH roles.
+        for bad_mode in ["unknown", "internal", ""] {
+            let bad_root = test_rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{TEST_R_NS}/officeDocument" Target="word/document.xml" TargetMode="{bad_mode}"/>"#
+            ));
+            let main_zip = test_zip_pkg(&[("[Content_Types].xml", TEST_CT_BASE), ("_rels/.rels", &bad_root), ("word/document.xml", &main_gp)]);
+            let item_zip = test_zip_pkg(&[
+                ("[Content_Types].xml", TEST_CT_BASE),
+                ("_rels/.rels", &bad_root),
+                ("word/document.xml", TEST_CLEAN_MAIN),
+                ("word/_rels/document.xml.rels", &clean_item_rels),
+                ("customXml/item1.xml", item_gp),
+            ]);
+            // Confirm `pkg.main` still resolved via legacy `!external`, proving `TargetMode::Internal` is what withholds.
+            let mut acc = Acc::default();
+            let pkg = package::load(&item_zip, &mut acc).unwrap();
+            assert!(matches!(&pkg.main, crate::Resolution::One(m) if m == "word/document.xml"), "mode={bad_mode}");
+            assert_eq!(
+                doctype_grade_in_report(&validate_bytes_with_doctype_table(&main_zip, Limits::default(), &both_active), "word/document.xml"),
+                GRADE_WARN,
+                "sole invalid root TargetMode={bad_mode} (main)"
+            );
+            assert_eq!(
+                doctype_grade_in_report(&validate_bytes_with_doctype_table(&item_zip, Limits::default(), &both_active), "customXml/item1.xml"),
+                GRADE_WARN,
+                "sole invalid root TargetMode={bad_mode} (item)"
+            );
+        }
+
+        // Valid alternate `TargetMode::Internal` root edge (omitted or explicit `"Internal"`) alongside
+        // an invalid-TargetMode root edge -> qualifies for BOTH roles when Active.
+        for alt_attr in ["", r#" TargetMode="Internal""#] {
+            let alt_root = test_rels_xml(&format!(
+                r#"<Relationship Id="rId1" Type="{TEST_R_NS}/officeDocument" Target="word/document.xml" TargetMode="unknown"/><Relationship Id="rId2" Type="{TEST_R_NS}/officeDocument" Target="word/document.xml"{alt_attr}/>"#
+            ));
+            let main_zip = test_zip_pkg(&[("[Content_Types].xml", TEST_CT_BASE), ("_rels/.rels", &alt_root), ("word/document.xml", &main_gp)]);
+            let item_zip = test_zip_pkg(&[
+                ("[Content_Types].xml", TEST_CT_BASE),
+                ("_rels/.rels", &alt_root),
+                ("word/document.xml", TEST_CLEAN_MAIN),
+                ("word/_rels/document.xml.rels", &clean_item_rels),
+                ("customXml/item1.xml", item_gp),
+            ]);
+            assert_eq!(
+                doctype_grade_in_report(&validate_bytes_with_doctype_table(&main_zip, Limits::default(), &both_active), "word/document.xml"),
+                GRADE_ERROR
+            );
+            assert_eq!(
+                doctype_grade_in_report(&validate_bytes_with_doctype_table(&item_zip, Limits::default(), &both_active), "customXml/item1.xml"),
+                GRADE_ERROR
+            );
+        }
+
+        // Position 2: sole invalid TargetMode on direct `customXml` link -> Warning when Active.
+        for bad_mode in ["unknown", "internal", ""] {
+            let bad_item_rels = test_rels_xml(&format!(
+                r#"<Relationship Id="rC1" Type="{TEST_R_NS}/customXml" Target="../customXml/item1.xml" TargetMode="{bad_mode}"/>"#
+            ));
+            let zip = test_zip_pkg(&[
+                ("[Content_Types].xml", TEST_CT_BASE),
+                ("_rels/.rels", TEST_ROOT_RELS),
+                ("word/document.xml", TEST_CLEAN_MAIN),
+                ("word/_rels/document.xml.rels", &bad_item_rels),
+                ("customXml/item1.xml", item_gp),
+            ]);
+            assert_eq!(
+                doctype_grade_in_report(&validate_bytes_with_doctype_table(&zip, Limits::default(), &both_active), "customXml/item1.xml"),
+                GRADE_WARN,
+                "sole invalid customXml TargetMode={bad_mode}"
+            );
+        }
+
+        // Valid alternate `TargetMode::Internal` direct customXml edge alongside an invalid edge -> Error when Active.
+        for alt_attr in ["", r#" TargetMode="Internal""#] {
+            let alt_item_rels = test_rels_xml(&format!(
+                r#"<Relationship Id="rC1" Type="{TEST_R_NS}/customXml" Target="../customXml/item1.xml" TargetMode="unknown"/><Relationship Id="rC2" Type="{TEST_R_NS}/customXml" Target="../customXml/item1.xml"{alt_attr}/>"#
+            ));
+            let zip = test_zip_pkg(&[
+                ("[Content_Types].xml", TEST_CT_BASE),
+                ("_rels/.rels", TEST_ROOT_RELS),
+                ("word/document.xml", TEST_CLEAN_MAIN),
+                ("word/_rels/document.xml.rels", &alt_item_rels),
+                ("customXml/item1.xml", item_gp),
+            ]);
+            assert_eq!(
+                doctype_grade_in_report(&validate_bytes_with_doctype_table(&zip, Limits::default(), &both_active), "customXml/item1.xml"),
+                GRADE_ERROR
+            );
+        }
+
+        // An unrelated invalid-TargetMode footnotes edge alongside a valid direct customXml link
+        // still qualifies, while a footnotes-only path stays excluded under A6.
+        let fn_invalid_plus_direct = test_rels_xml(&format!(
+            r#"<Relationship Id="rF1" Type="{TEST_R_NS}/footnotes" Target="footnotes.xml" TargetMode="unknown"/>{TEST_CUSTOM_XML_REL}"#
+        ));
+        let zip = test_zip_pkg(&[
+            ("[Content_Types].xml", TEST_CT_FOOTNOTES),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", TEST_CLEAN_MAIN),
+            ("word/_rels/document.xml.rels", &fn_invalid_plus_direct),
+            ("word/footnotes.xml", TEST_FOOTNOTES_XML),
+            ("customXml/item1.xml", item_gp),
+        ]);
+        assert_eq!(
+            doctype_grade_in_report(&validate_bytes_with_doctype_table(&zip, Limits::default(), &both_active), "customXml/item1.xml"),
+            GRADE_ERROR
+        );
+    }
+
+    /// Build-review Major 3 (item c) + Invariant 2: ordinary and percent-encoded target spellings
+    /// (such as `/%2FcustomXml/item1.xml` and `/%2Fword/document.xml`) share one canonical target
+    /// identity between role assignment and positive reachability for `EntityThenParameterEntity`
+    /// only, matching at both finding and verdict level while preserving existing forms' behavior
+    /// and internal-form diagram precedence.
+    #[test]
+    fn entity_then_pe_canonical_target_identity_matches_ordinary_and_encoded_spellings() {
+        let both_active = test_entity_pe_table(true, true);
+        let both_held = test_entity_pe_table(false, false);
+        let item_gp = r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+        let main_gp = format!(
+            r#"<!DOCTYPE w:document [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><w:document xmlns:w="{TEST_W_NS}"><w:body><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#
+        );
+
+        let build_item_pkg = |root_target: &str, item_target: &str, xml: &str| {
+            let root = test_rels_xml(&format!(r#"<Relationship Id="rId1" Type="{TEST_R_NS}/officeDocument" Target="{root_target}"/>"#));
+            let doc_rels = test_rels_xml(&format!(r#"<Relationship Id="rC1" Type="{TEST_R_NS}/customXml" Target="{item_target}"/>"#));
+            test_zip_pkg(&[
+                ("[Content_Types].xml", TEST_CT_BASE),
+                ("_rels/.rels", &root),
+                ("word/document.xml", TEST_CLEAN_MAIN),
+                ("word/_rels/document.xml.rels", &doc_rels),
+                ("customXml/item1.xml", xml),
+            ])
+        };
+
+        // CustomXmlItem: ordinary vs encoded item target, encoded root target, and both encoded.
+        let ordinary_item = build_item_pkg("word/document.xml", "../customXml/item1.xml", item_gp);
+        let encoded_variants = [
+            ("encoded item", build_item_pkg("word/document.xml", "/%2FcustomXml/item1.xml", item_gp)),
+            ("encoded root", build_item_pkg("/%2Fword/document.xml", "../customXml/item1.xml", item_gp)),
+            ("encoded root+item", build_item_pkg("/%2Fword/document.xml", "/%2FcustomXml/item1.xml", item_gp)),
+        ];
+        let ord_active_rep = validate_bytes_with_doctype_table(&ordinary_item, Limits::default(), &both_active);
+        let ord_held_rep = validate_bytes_with_doctype_table(&ordinary_item, Limits::default(), &both_held);
+        assert_eq!(ord_active_rep.verdict, Verdict::Fail);
+        assert_eq!(doctype_grade_in_report(&ord_active_rep, "customXml/item1.xml"), GRADE_ERROR);
+        assert_eq!(ord_held_rep.verdict, Verdict::Pass);
+        assert_eq!(doctype_grade_in_report(&ord_held_rep, "customXml/item1.xml"), GRADE_WARN);
+        for (label, encoded_bytes) in &encoded_variants {
+            let enc_active_rep = validate_bytes_with_doctype_table(encoded_bytes, Limits::default(), &both_active);
+            let enc_held_rep = validate_bytes_with_doctype_table(encoded_bytes, Limits::default(), &both_held);
+            assert_eq!(enc_active_rep.verdict, ord_active_rep.verdict, "{label} active verdict");
+            assert_eq!(
+                doctype_grade_in_report(&enc_active_rep, "customXml/item1.xml"),
+                doctype_grade_in_report(&ord_active_rep, "customXml/item1.xml"),
+                "{label} active finding"
+            );
+            assert_eq!(enc_held_rep.verdict, ord_held_rep.verdict, "{label} held verdict");
+            assert_eq!(
+                doctype_grade_in_report(&enc_held_rep, "customXml/item1.xml"),
+                doctype_grade_in_report(&ord_held_rep, "customXml/item1.xml"),
+                "{label} held finding"
+            );
+        }
+
+        // MainDocument: ordinary vs encoded root target match at both finding and verdict level.
+        let ordinary_main = test_main_pkg(&main_gp);
+        let encoded_root = test_rels_xml(&format!(r#"<Relationship Id="rId1" Type="{TEST_R_NS}/officeDocument" Target="/%2Fword/document.xml"/>"#));
+        let encoded_main = test_zip_pkg(&[("[Content_Types].xml", TEST_CT_BASE), ("_rels/.rels", &encoded_root), ("word/document.xml", &main_gp)]);
+        for (label, table, want_verdict, want_grade) in
+            [("active", &both_active, Verdict::Fail, GRADE_ERROR), ("held", &both_held, Verdict::Pass, GRADE_WARN)]
+        {
+            let ord = validate_bytes_with_doctype_table(&ordinary_main, Limits::default(), table);
+            let enc = validate_bytes_with_doctype_table(&encoded_main, Limits::default(), table);
+            assert_eq!(ord.verdict, want_verdict, "ordinary main {label}");
+            assert_eq!(enc.verdict, ord.verdict, "encoded main {label} verdict");
+            assert_eq!(doctype_grade_in_report(&ord, "word/document.xml"), want_grade, "ordinary main {label}");
+            assert_eq!(doctype_grade_in_report(&enc, "word/document.xml"), want_grade, "encoded main {label}");
+        }
+
+        // Internal-form precedence preserved: diagram layout targeted via encoded customXml stays DiagramLayout (Warning).
+        let diag_rels = test_rels_xml(&format!(r#"<Relationship Id="rC1" Type="{TEST_R_NS}/customXml" Target="/%2Fword/diagrams/layout1.xml"/>"#));
+        let diag_zip = test_zip_pkg(&[
+            ("[Content_Types].xml", TEST_CT_BASE),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", TEST_CLEAN_MAIN),
+            ("word/_rels/document.xml.rels", &diag_rels),
+            ("word/diagrams/layout1.xml", r#"<!DOCTYPE dgm [<!ENTITY txt "hello"><!ENTITY % pe "x">]><dgm>&txt;</dgm>"#),
+        ]);
+        let diag_rep = validate_bytes_with_doctype_table(&diag_zip, Limits::default(), &both_active);
+        assert_eq!(diag_rep.verdict, Verdict::Pass);
+        assert_eq!(doctype_grade_in_report(&diag_rep, "word/diagrams/layout1.xml"), GRADE_WARN);
+
+        // Invariant 2: existing InternalEntity `[G]` keeps its prior role lookup unchanged for encoded customXml.
+        let item_g = r#"<!DOCTYPE r [<!ENTITY txt "hello">]><r>&txt;</r>"#;
+        let g_ordinary = build_item_pkg("word/document.xml", "../customXml/item1.xml", item_g);
+        let g_encoded = build_item_pkg("word/document.xml", "/%2FcustomXml/item1.xml", item_g);
+        let g_ord_rep = validate_bytes_with_doctype_table(&g_ordinary, Limits::default(), DOCTYPE_CELLS);
+        let g_enc_rep = validate_bytes_with_doctype_table(&g_encoded, Limits::default(), DOCTYPE_CELLS);
+        assert_eq!(g_ord_rep.verdict, Verdict::Fail);
+        assert_eq!(doctype_grade_in_report(&g_ord_rep, "customXml/item1.xml"), GRADE_ERROR);
+        assert_eq!(g_enc_rep.verdict, Verdict::Pass);
+        assert_eq!(doctype_grade_in_report(&g_enc_rep, "customXml/item1.xml"), GRADE_WARN);
+    }
+
+    /// Build-review Minor 3 (item f): malformed / illegal numeric character references (`&#0;`,
+    /// `&#x0;`, `&#xD800;`, `&#xFFFE;`, `&#11;`) fail `xml::attr_value` and withhold the
+    /// `EntityThenParameterEntity` grade to Warning independently of `XML-INVALID-CHAR`, while
+    /// valid numeric references (`&#65;`) remain operative.
+    #[test]
+    fn entity_then_pe_malformed_numeric_attr_refs_withhold_independently_of_invalid_char() {
+        let both_active = test_entity_pe_table(true, true);
+
+        for bad_ref in ["&#0;", "&#x0;", "&#11;", "&#xD800;", "&#xFFFE;"] {
+            let item_xml = format!(r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="{bad_ref}">hello</r>"#);
+            let item_rep = validate_bytes_with_doctype_table(&test_custom_xml_pkg(&item_xml), Limits::default(), &both_active);
+            assert_eq!(item_rep.verdict, Verdict::Fail, "item {bad_ref}: {item_rep:?}");
+            assert!(
+                item_rep.findings.iter().any(|f| f.rule == "XML-INVALID-CHAR" && f.severity == Severity::Corrupt),
+                "item {bad_ref} should emit XML-INVALID-CHAR: {item_rep:?}"
+            );
+            assert_eq!(doctype_grade_in_report(&item_rep, "customXml/item1.xml"), GRADE_WARN, "item {bad_ref} DOCTYPE must stay Warning");
+
+            let main_xml = format!(
+                r#"<!DOCTYPE w:document [<!ENTITY txt "hello"><!ENTITY % pe "x">]><w:document xmlns:w="{TEST_W_NS}"><w:body><w:sdt><w:sdtPr><w:tag w:val="{bad_ref}"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>hello</w:t></w:r></w:p></w:sdtContent></w:sdt></w:body></w:document>"#
+            );
+            let main_rep = validate_bytes_with_doctype_table(&test_main_pkg(&main_xml), Limits::default(), &both_active);
+            assert_eq!(main_rep.verdict, Verdict::Fail, "main {bad_ref}: {main_rep:?}");
+            assert!(
+                main_rep.findings.iter().any(|f| f.rule == "XML-INVALID-CHAR" && f.severity == Severity::Corrupt),
+                "main {bad_ref} should emit XML-INVALID-CHAR: {main_rep:?}"
+            );
+            assert_eq!(doctype_grade_in_report(&main_rep, "word/document.xml"), GRADE_WARN, "main {bad_ref} DOCTYPE must stay Warning");
+        }
+
+        // Control: legal numeric character reference `&#65;` parses as operative and grades Error when Active.
+        let ok_item = r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="&#65;">hello</r>"#;
+        let ok_item_rep = validate_bytes_with_doctype_table(&test_custom_xml_pkg(ok_item), Limits::default(), &both_active);
+        assert_eq!(doctype_grade_in_report(&ok_item_rep, "customXml/item1.xml"), GRADE_ERROR);
+    }
+
+    /// Build-review Minor 4 (item g): many directly linked customXml items (ordinary and encoded)
+    /// alongside non-direct items are classified and graded cleanly from the single once-per-package
+    /// `EntityThenPeReachability` set.
+    #[test]
+    fn entity_then_pe_grades_many_direct_custom_xml_items_from_single_set() {
+        let custom_active = test_entity_pe_table(false, true);
+        let item_gp = r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+        let count = 120usize;
+        let mut rel_entries = String::from(TEST_FOOTNOTES_REL);
+        let mut part_names: Vec<String> = Vec::with_capacity(count);
+        for i in 1..=count {
+            let target = if i % 2 == 0 { format!("/%2FcustomXml/item{i}.xml") } else { format!("../customXml/item{i}.xml") };
+            rel_entries.push_str(&format!(r#"<Relationship Id="rC{i}" Type="{TEST_R_NS}/customXml" Target="{target}"/>"#));
+            part_names.push(format!("customXml/item{i}.xml"));
+        }
+        let doc_rels = test_rels_xml(&rel_entries);
+        let fn_rels = test_rels_xml(&format!(r#"<Relationship Id="rFnC" Type="{TEST_R_NS}/customXml" Target="../customXml/fn_only.xml"/>"#));
+        let mut files: Vec<(&str, &str)> = vec![
+            ("[Content_Types].xml", TEST_CT_FOOTNOTES),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", TEST_CLEAN_MAIN),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("word/footnotes.xml", TEST_FOOTNOTES_XML),
+            ("word/_rels/footnotes.xml.rels", &fn_rels),
+            ("customXml/fn_only.xml", item_gp),
+            ("customXml/unlinked.xml", item_gp),
+        ];
+        for name in &part_names {
+            files.push((name.as_str(), item_gp));
+        }
+        let zip = test_zip_pkg(&files);
+        let rep = validate_bytes_with_doctype_table(&zip, Limits::default(), &custom_active);
+        assert_eq!(rep.verdict, Verdict::Fail);
+        for name in &part_names {
+            assert_eq!(doctype_grade_in_report(&rep, name), GRADE_ERROR, "direct item {name}");
+        }
+        assert_eq!(doctype_grade_in_report(&rep, "customXml/fn_only.xml"), GRADE_WARN);
+        assert_eq!(doctype_grade_in_report(&rep, "customXml/unlinked.xml"), GRADE_WARN);
     }
 }

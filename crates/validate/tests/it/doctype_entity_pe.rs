@@ -430,10 +430,10 @@ fn reachability_positive_chain_gates_entity_then_pe() {
     assert_doctype_warning(&r, "customXml/item1.xml", "T3");
 
     // T6: s3 + item linked normally from the main part's clean .rels.
-    // Per Amendment 3(c), T6 asserts the `customXml/item1.xml` item cell only (Error when the
-    // CustomXmlItem cell is active, Warning when inactive) plus the `footnotes.xml.rels` Warning;
-    // the combined-package Word outcome is recorded as a prediction pending M10, not a measured
-    // combined grade.
+    // Per Amendment 3(c) and Build-review Minor 2, T6 asserts ONLY the conditional
+    // `customXml/item1.xml` item finding (Error when the CustomXmlItem cell ships, Warning when
+    // Held). The combined-package Word outcome remains a prediction pending M10, and the
+    // standalone s3 test above already asserts s3's verdict and footnotes Warning.
     let doc_rels_fn_and_custom =
         doc_rels(&format!("<Relationship Id=\"rId1\" Type=\"{R_NS}/footnotes\" Target=\"footnotes.xml\"/>\n{custom_rel_entry}"));
     let t6 = zip_parts(&[
@@ -449,10 +449,8 @@ fn reachability_positive_chain_gates_entity_then_pe() {
     if CUSTOM_XML_ITEM_CELL_SHIPPED {
         assert_doctype_error(&r, "customXml/item1.xml", "T6 item cell (active)");
     } else {
-        assert_eq!(r.verdict, Verdict::Pass, "T6 item cell (inactive): {r:?}");
         assert_doctype_warning(&r, "customXml/item1.xml", "T6 item cell (inactive)");
     }
-    assert_doctype_warning(&r, "word/_rels/footnotes.xml.rels", "T6 footnotes.xml.rels");
 
     // T7 (Minor 1): s3 + item linked ONLY from inside s3's own DOCTYPE-bearing footnotes.xml.rels -> Warning.
     // Test both `]]>` (inventory incomplete) and `hello` (inventory complete, still DOCTYPE-bearing).
@@ -737,4 +735,122 @@ fn other_roles_and_diagram_precedence_stay_warning_for_entity_then_pe() {
     let r = validate_bytes(&dual_pkg);
     assert_eq!(r.verdict, Verdict::Pass, "diagram layout precedence over customXml [G P]: {r:?}");
     assert_doctype_warning(&r, "word/diagrams/layout1.xml", "diagram layout precedence [G P]");
+}
+
+/// Build-review Major 2, Major 3, and Minor 3 in the shipped public validator:
+/// - sole invalid `TargetMode` edges at root and customXml positions stay Warning, while a valid
+///   alternate `TargetMode::Internal` edge follows each role's shipped flag;
+/// - ordinary and percent-encoded target spellings (`/%2FcustomXml/item1.xml`, `/%2Fword/document.xml`)
+///   match at both finding and verdict level for `EntityThenParameterEntity` while preserving
+///   existing `[G]` behavior;
+/// - malformed numeric character references (`&#0;`) in attributes keep `XML-DOCTYPE` at Warning
+///   independently of the `XML-INVALID-CHAR` Error finding in both roles.
+#[test]
+fn target_mode_encoded_spellings_and_malformed_numeric_attr_refs_in_shipped_validator() {
+    let item_gp = r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+    let main_gp = format!(
+        r#"<!DOCTYPE w:document [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#
+    );
+
+    // Major 2: sole invalid TargetMode edges stay Warning; adding a valid Internal alternate follows the shipped flag.
+    let bad_root = doc_rels(&format!(r#"<Relationship Id="rId1" Type="{R_NS}/officeDocument" Target="word/document.xml" TargetMode="unknown"/>"#));
+    let alt_root = doc_rels(&format!(
+        "<Relationship Id=\"rId1\" Type=\"{R_NS}/officeDocument\" Target=\"word/document.xml\" TargetMode=\"unknown\"/>\n\
+         <Relationship Id=\"rId2\" Type=\"{R_NS}/officeDocument\" Target=\"word/document.xml\" TargetMode=\"Internal\"/>"
+    ));
+    let clean_item_rels = doc_rels(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#));
+    let bad_item_rels =
+        doc_rels(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="../customXml/item1.xml" TargetMode="unknown"/>"#));
+    let alt_item_rels = doc_rels(&format!(
+        "<Relationship Id=\"rC1\" Type=\"{R_NS}/customXml\" Target=\"../customXml/item1.xml\" TargetMode=\"unknown\"/>\n\
+         <Relationship Id=\"rC2\" Type=\"{R_NS}/customXml\" Target=\"../customXml/item1.xml\" TargetMode=\"Internal\"/>"
+    ));
+
+    let r = validate_bytes(&zip_parts(&[("[Content_Types].xml", CT_XML_BASE), ("_rels/.rels", &bad_root), ("word/document.xml", &main_gp)]));
+    assert_eq!(r.verdict, Verdict::Pass, "sole invalid root TargetMode (main): {r:?}");
+    assert_doctype_warning(&r, "word/document.xml", "sole invalid root TargetMode (main)");
+
+    let r = validate_bytes(&zip_parts(&[("[Content_Types].xml", CT_XML_BASE), ("_rels/.rels", &alt_root), ("word/document.xml", &main_gp)]));
+    assert_role_cell_outcome(MAIN_DOCUMENT_CELL_SHIPPED, &r, "word/document.xml", "alternate Internal root TargetMode (main)");
+
+    let r = validate_bytes(&zip_parts(&[
+        ("[Content_Types].xml", CT_XML_BASE),
+        ("_rels/.rels", ROOT_RELS_XML),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &bad_item_rels),
+        ("customXml/item1.xml", item_gp),
+    ]));
+    assert_eq!(r.verdict, Verdict::Pass, "sole invalid customXml TargetMode: {r:?}");
+    assert_doctype_warning(&r, "customXml/item1.xml", "sole invalid customXml TargetMode");
+
+    let r = validate_bytes(&zip_parts(&[
+        ("[Content_Types].xml", CT_XML_BASE),
+        ("_rels/.rels", ROOT_RELS_XML),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &alt_item_rels),
+        ("customXml/item1.xml", item_gp),
+    ]));
+    assert_role_cell_outcome(CUSTOM_XML_ITEM_CELL_SHIPPED, &r, "customXml/item1.xml", "alternate Internal customXml TargetMode");
+
+    // Major 3: ordinary vs percent-encoded target spellings match at finding and verdict level.
+    let encoded_item_rels = doc_rels(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="/%2FcustomXml/item1.xml"/>"#));
+    let encoded_root = doc_rels(&format!(r#"<Relationship Id="rId1" Type="{R_NS}/officeDocument" Target="/%2Fword/document.xml"/>"#));
+    let ord_item = validate_bytes(&custom_xml_pkg(item_gp));
+    let enc_item = validate_bytes(&zip_parts(&[
+        ("[Content_Types].xml", CT_XML_BASE),
+        ("_rels/.rels", ROOT_RELS_XML),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &encoded_item_rels),
+        ("customXml/item1.xml", item_gp),
+    ]));
+    assert_role_cell_outcome(CUSTOM_XML_ITEM_CELL_SHIPPED, &ord_item, "customXml/item1.xml", "ordinary item spelling");
+    assert_role_cell_outcome(CUSTOM_XML_ITEM_CELL_SHIPPED, &enc_item, "customXml/item1.xml", "encoded item spelling");
+    assert_eq!(enc_item.verdict, ord_item.verdict, "encoded vs ordinary item verdict");
+
+    let ord_main = validate_bytes(&main_pkg(&main_gp));
+    let enc_main =
+        validate_bytes(&zip_parts(&[("[Content_Types].xml", CT_XML_BASE), ("_rels/.rels", &encoded_root), ("word/document.xml", &main_gp)]));
+    assert_role_cell_outcome(MAIN_DOCUMENT_CELL_SHIPPED, &ord_main, "word/document.xml", "ordinary main spelling");
+    assert_role_cell_outcome(MAIN_DOCUMENT_CELL_SHIPPED, &enc_main, "word/document.xml", "encoded main spelling");
+    assert_eq!(enc_main.verdict, ord_main.verdict, "encoded vs ordinary main verdict");
+
+    // Existing `[G]` form preserves prior lookup behavior on `/%2FcustomXml/item1.xml` (Invariant 2).
+    let item_g = r#"<!DOCTYPE r [<!ENTITY txt "hello">]><r>&txt;</r>"#;
+    let g_ord = validate_bytes(&custom_xml_pkg(item_g));
+    let g_enc = validate_bytes(&zip_parts(&[
+        ("[Content_Types].xml", CT_XML_BASE),
+        ("_rels/.rels", ROOT_RELS_XML),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &encoded_item_rels),
+        ("customXml/item1.xml", item_g),
+    ]));
+    assert_eq!(g_ord.verdict, Verdict::Fail, "existing [G] ordinary: {g_ord:?}");
+    assert_doctype_error(&g_ord, "customXml/item1.xml", "existing [G] ordinary");
+    assert_eq!(g_enc.verdict, Verdict::Pass, "existing [G] encoded preserved: {g_enc:?}");
+    assert_doctype_warning(&g_enc, "customXml/item1.xml", "existing [G] encoded preserved");
+
+    // Minor 3: `&#0;` in an attribute fails via XML-INVALID-CHAR while XML-DOCTYPE stays Warning in both roles.
+    let item_nul = validate_bytes(&custom_xml_pkg(r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="&#0;">hello</r>"#));
+    assert_eq!(item_nul.verdict, Verdict::Fail, "item &#0;: {item_nul:?}");
+    assert!(item_nul.findings.iter().any(|f| f.rule == "XML-INVALID-CHAR" && f.severity == Severity::Corrupt));
+    assert_doctype_warning(&item_nul, "customXml/item1.xml", "item &#0; DOCTYPE stays Warning");
+
+    let main_nul_xml = format!(
+        r#"<!DOCTYPE w:document [<!ENTITY txt "hello"><!ENTITY % pe "x">]><w:document xmlns:w="{W_NS}"><w:body><w:sdt><w:sdtPr><w:tag w:val="&#0;"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>hello</w:t></w:r></w:p></w:sdtContent></w:sdt></w:body></w:document>"#
+    );
+    let main_nul = validate_bytes(&main_pkg(&main_nul_xml));
+    assert_eq!(main_nul.verdict, Verdict::Fail, "main &#0;: {main_nul:?}");
+    assert!(main_nul.findings.iter().any(|f| f.rule == "XML-INVALID-CHAR" && f.severity == Severity::Corrupt));
+    assert_doctype_warning(&main_nul, "word/document.xml", "main &#0; DOCTYPE stays Warning");
+
+    // Verify clean_item_rels with sole invalid root TargetMode stays Warning on item as well.
+    let item_bad_root = validate_bytes(&zip_parts(&[
+        ("[Content_Types].xml", CT_XML_BASE),
+        ("_rels/.rels", &bad_root),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &clean_item_rels),
+        ("customXml/item1.xml", item_gp),
+    ]));
+    assert_eq!(item_bad_root.verdict, Verdict::Pass, "sole invalid root TargetMode (item): {item_bad_root:?}");
+    assert_doctype_warning(&item_bad_root, "customXml/item1.xml", "sole invalid root TargetMode (item)");
 }
