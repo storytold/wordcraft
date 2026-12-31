@@ -103,7 +103,7 @@ fn areas() -> Vec<Area> {
 }
 
 /// The framework dialog's options: the command-list layout, sorted by label, with the assign rule above.
-fn options() -> Options {
+fn options(mac: bool) -> Options {
     Options::default().with(|o| {
         o.layout = Layout::CommandLists;
         o.sort_by_label = true;
@@ -111,9 +111,13 @@ fn options() -> Options {
         o.size = Some(egui::vec2(720.0, 700.0));
         o.areas = areas();
         o.title = Some(tl!("Customize Keyboard").to_string());
-        o.accept = Some(Box::new(|_: &CommandDef, binding: &Binding| {
-            if assignable(binding) { Ok(()) } else { Err(tl!("Use a key combination with Ctrl, Alt or a function key.").to_string()) }
-        }));
+        let hint = if mac {
+            tl!("Use a key combination with Command, Control, Option or a function key.")
+        } else {
+            tl!("Use a key combination with Ctrl, Alt or a function key.")
+        }
+        .to_string();
+        o.accept = Some(Box::new(move |_: &CommandDef, binding: &Binding| if assignable(binding) { Ok(()) } else { Err(hint.clone()) }));
     })
 }
 
@@ -138,7 +142,8 @@ impl StackDialog for CustomizeKeyboardDialog {
             // Without the command board there is no catalog to list.
             return Some(DialogResult::Cancel);
         };
-        let options = options();
+        let mac = craft::ui::runtime::windows::os_of(ui.ctx()) == craft::host::target::Os::Mac;
+        let options = options(mac);
         // A frame can run two passes: the queue is taken once, so a second pass applies nothing twice.
         for (field, value) in std::mem::take(&mut self.sets) {
             // PLAN: a refused value is dropped; `StackDialog::set_json_field` has no `Ui` to answer with, so it validates the name only.
@@ -506,5 +511,42 @@ mod tests {
         assert_eq!(copies(&h), 1, "Home shows exactly one Copy row in the dialog");
         set(&mut h, "area", "Other");
         assert_eq!(copies(&h), 0, "Other does not show Copy");
+    }
+
+    /// #12731: refusing a plain letter names Command, Control and Option on macOS, and Ctrl and Alt elsewhere.
+    #[test]
+    fn plain_key_rejection_names_platform_modifiers() {
+        use craft::host::target::{Os, ShellInfo};
+        use craft::ui::InstallSpec;
+
+        for os in [Os::Linux, Os::Mac] {
+            let mut a = app();
+            super::open(&mut a, KEY, &json!({}), None).expect("dialog opens");
+            let install = InstallSpec::new(ShellInfo::default().os(os), std::sync::Arc::new(craft::ui::testing::windows::NoWindows));
+            let mut h = crate::test_harness::builder_with(move || install).with_size(egui::vec2(800.0, 600.0)).build_eframe(|_| a);
+            h.run_steps(2);
+
+            let id = dialog_id(KEY);
+            let ctx = h.ctx.clone();
+            h.state_mut().dialog_host.set_json_field(&ctx, id, "command", json!("format.bold")).unwrap();
+            h.run_steps(2);
+
+            h.get_by_role_and_label(Role::Button, "New shortcut: None").click();
+            h.run_steps(2);
+            h.key_press(egui::Key::A);
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::Button, "Assign").click();
+            h.run_steps(2);
+
+            let expected = if os == Os::Mac {
+                "Use a key combination with Command, Control, Option or a function key."
+            } else {
+                "Use a key combination with Ctrl, Alt or a function key."
+            };
+            assert!(h.query_by_label_contains(expected).is_some(), "{os:?}: expected rejection hint `{expected}`");
+            if os == Os::Mac {
+                assert!(h.query_by_label_contains("Ctrl, Alt").is_none(), "macOS should not name Ctrl, Alt");
+            }
+        }
     }
 }
