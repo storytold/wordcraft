@@ -293,6 +293,8 @@ pub fn specs() -> Vec<CommandSpec> {
             sel_result(s)
         })
         .params(r#"{"style": string (name or id), "value"?: bool (default true)}"#),
+        CommandSpec::new("para.codeBlock", "Code Block", "Home › Paragraph › Paragraph Tools", styles::code_block).key("Mod+Alt+B"),
+        CommandSpec::new("format.inlineCode", "Inline Code", "Home › Paragraph › Paragraph Tools", styles::inline_code).key("Mod+Alt+K"),
         // Advanced paragraph tools (#5043, as in WPS Office): conversions and cleanup over the
         // selection, or the whole document with `scope: "all"`. One undo step per command.
         CommandSpec::new("para.convertBreaks", "Convert Line Breaks to Paragraphs", "Home › Paragraph › Paragraph Tools", convert_breaks)
