@@ -1213,3 +1213,25 @@ fn merge_uses_only_filtered_records_in_sort_order() {
     assert!(s.run("mailings.finish", &json!({})).is_err());
     assert!(s.run("mailings.editRecipients", &json!({})).is_ok());
 }
+
+/// Original, fictional contacts for testing a local address-book export.
+#[test]
+fn vcard_recipients_feed_address_blocks_and_keep_the_old_list_on_failure() {
+    let cards = concat!(
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Example;Test;;;\r\nFN:Test Example\r\n",
+        "ADR;TYPE=WORK:;;10 Sample Road;Bled;;04260;Slovenia\r\n",
+        "EMAIL:first@example.org\r\nEMAIL:second@example.org\r\nNOTE:Not a merge field\r\nEND:VCARD\r\n",
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Studio\\, East\r\nEND:VCARD\r\n",
+    );
+    let mut s = Session::new(Document::new());
+    let load = |bytes: &[u8]| json!({"path":"book.VCF","data":b64(bytes)});
+    let r = s.run("mailings.recipients", &load(cards.as_bytes())).unwrap();
+    assert_eq!(r["records"], 2);
+    assert_eq!(merge::address_block(&s, 0), "Test Example\n10 Sample Road\nBled, 04260\nSlovenia");
+    assert_eq!(merge::address_block(&s, 1), "Studio, East");
+    assert_eq!(s.merge.rows[0][field_column(&s.merge.headers, "Email").unwrap()], "first@example.org");
+    assert!(!s.merge.rows.iter().flatten().any(|v| v.contains("Not a merge field")));
+    let before = s.merge.rows.clone();
+    assert!(s.run("mailings.recipients", &load(b"not an address book")).is_err());
+    assert_eq!(s.merge.rows, before);
+}

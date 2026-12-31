@@ -111,6 +111,7 @@ craft-latex = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994
 craft-math = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
 craft-mime = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0", features = ["detect"] }
 craft-sheet = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
+craft-vcard = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
 craft-ods = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
 craft-xls = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
 craft-xlsx = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }

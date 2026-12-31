@@ -181,8 +181,45 @@ fn recipient_csv(text: &str, headers: bool) -> Result<Vec<Vec<String>>, CmdError
     parse_csv(text.get(prefix..).unwrap_or_default(), &RECIPIENT_LIMITS)
 }
 
+/// Use only contact details suited to a merge. In particular, never turn private notes
+/// or opaque card properties into columns.
+fn vcard_rows(bytes: &[u8]) -> Result<Vec<Vec<String>>, CmdError> {
+    let fields = ["Name", "FirstName", "LastName", "Company", "JobTitle", "Email", "Phone", "Address", "City", "State", "PostalCode", "Country"];
+    let too_large = || CmdError::Failed("address book too large, export a smaller group of contacts".into());
+    if bytes.len() > MAX_TEXT_BYTES {
+        return Err(too_large());
+    }
+    let contacts = craft_vcard::parse_bytes(bytes);
+    // The shared reader stops at 100,000 contacts. At that boundary we cannot
+    // distinguish a complete address book from a partial list.
+    if contacts.len() >= MAX_RECORDS || (contacts.len() + 1) * fields.len() > MAX_CELLS {
+        return Err(too_large());
+    }
+    let mut remaining = MAX_TEXT_BYTES;
+    let mut rows = vec![fields.map(String::from).to_vec()];
+    for c in contacts {
+        let name = c.name();
+        let first = if c.first.is_empty() && c.last.is_empty() && c.display_name != c.company { c.display_name } else { c.first };
+        let email = c.emails.into_iter().next().map(|e| e.value).unwrap_or_default();
+        let phone = c.phones.into_iter().next().map(|e| e.value).unwrap_or_default();
+        let a = c.addresses.into_iter().next().unwrap_or_default();
+        let row = vec![name, first, c.last, c.company, c.title, email, phone, a.street, a.city, a.region, a.postal_code, a.country];
+        if row.iter().any(|cell| !cell.trim().is_empty()) {
+            for cell in &row {
+                remaining = remaining.checked_sub(cell.len()).ok_or_else(too_large)?;
+            }
+            rows.push(row);
+        }
+    }
+    if rows.len() == 1 {
+        return Err(CmdError::Failed("no usable recipients in the vCard file".into()));
+    }
+    Ok(rows)
+}
+
 pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
     let mut sheet = Value::Null;
+    let mut vcard = false;
     let (headers, rows) = if let Some(arr) = v.get("rows").and_then(Value::as_array) {
         table_from_rows(v.get("fields").and_then(Value::as_array), arr)?
     } else {
@@ -219,7 +256,13 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
                     ));
                 }
             }
-            if spreadsheet {
+            if ext.as_deref() == Some("vcf") {
+                if p::bool(v, "headers") == Some(false) || !v["sheet"].is_null() || !v["encoding"].is_null() {
+                    return Err(CmdError::Params("vCards supply their own fields and encoding and have no sheets".into()));
+                }
+                vcard = true;
+                vcard_rows(&bytes)?
+            } else if spreadsheet {
                 use wordcraft_formats::sheet::{Pick, read_rows, sheet_names};
                 let pick = match v.get("sheet") {
                     Some(Value::String(n)) => Pick::Name(n.as_str()),
@@ -261,6 +304,9 @@ pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
     }
     refresh_shown(s);
     let mut r = json!({"fields": s.merge.headers, "records": s.merge.rows.len()});
+    if vcard {
+        r["source"] = json!("vcard");
+    }
     if !sheet.is_null() {
         r["sheet"] = sheet;
     }
@@ -278,7 +324,7 @@ fn decode(bytes: &[u8], v: &Value) -> Result<String, CmdError> {
 }
 
 /// File extensions Select Recipients › Use an Existing List… opens.
-pub const RECIPIENT_EXTENSIONS: &[&str] = &["csv", "tsv", "txt", "xlsx", "xlsm", "xls", "ods"];
+pub const RECIPIENT_EXTENSIONS: &[&str] = &["csv", "tsv", "txt", "xlsx", "xlsm", "xls", "ods", "vcf"];
 
 /// Whether a file name is a spreadsheet read as a recipient list (.xlsx, .xlsm, .xls, .ods).
 pub fn is_spreadsheet_name(name: &str) -> bool {

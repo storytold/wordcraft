@@ -132,7 +132,7 @@ pub(crate) enum AfterPick {
     /// Save this embedded object's file there (#8823), if the window still shows `document`. The
     /// bytes are taken when the dialog opens, so a selection change meanwhile can't swap the file.
     Embedded { document: u64, bytes: std::sync::Arc<Vec<u8>> },
-    /// Load the picked CSV/TSV/text file or spreadsheet as the mail-merge recipients (#240, #334).
+    /// Load the picked text list, address book or spreadsheet as the mail-merge recipients (#240, #334).
     Recipients,
     /// Add every picked font file (#582, #1789).
     Font,
