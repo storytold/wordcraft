@@ -125,13 +125,14 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     for (edit, id) in edits {
         apply(app, &cards, edit, id);
     }
-    open_edit_on_double_click(app, ui);
+    open_edit_on_double_click(app, ui, &shown.replies);
 }
 
-/// A double click on the selected card's own text opens its comment for editing, as craft's comments pane does. A click
-/// that lands in a field or on a button (Reply, Resolve, the menu) is not one.
+/// A double click on the selected card opens the message under the pointer for editing: a reply where one of `replies`
+/// (thread, message index, rect) is, else the comment, as craft's comments pane does. A click that lands in a field or
+/// on a button (Reply, Resolve, the menu) is not one.
 // lean: mouse only; a keyboard path (Enter/F2 on the selected card) is a follow-up.
-fn open_edit_on_double_click(app: &mut WordApp, ui: &Ui) {
+fn open_edit_on_double_click(app: &mut WordApp, ui: &Ui, replies: &[(ThreadId, usize, Rect)]) {
     let Some(id) = app.canvas.selected_balloon() else { return };
     if app.canvas.comments.editing.is_some() || ui.ctx().egui_wants_keyboard_input() {
         return;
@@ -142,10 +143,12 @@ fn open_edit_on_double_click(app: &mut WordApp, ui: &Ui) {
     if !on_card || !crate::app::command_board::command_enabled(app, "review.editComment") {
         return;
     }
-    let Some(c) = app.session.doc.comments.get(&id) else { return };
-    if c.resolved {
+    if app.session.doc.comments.get(&id).is_none_or(|root| root.resolved) {
         return;
     }
+    let index = replies.iter().find(|(thread, _, r)| *thread == thread_id(id) && r.contains(at)).map_or(0, |(_, index, _)| *index);
+    let Some(id) = message_id(app, id, index) else { return };
+    let Some(c) = app.session.doc.comments.get(&id) else { return };
     let text = app.session.doc.plain_text(StoryRef::Part(c.part));
     crate::panes::set_comment_draft(app, id, text);
 }

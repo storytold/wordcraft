@@ -788,6 +788,41 @@ fn escape_reverts_a_comment_draft() {
     assert_eq!(comment_text(h.state(), id), "Original", "and nothing is written later");
 }
 
+/// A double click on a reply opens that reply, not the comment it answers, and saving writes only the reply.
+#[test]
+fn a_double_click_on_a_reply_edits_that_reply() {
+    let (mut h, id) = comment_harness();
+    let mut replies = Vec::new();
+    for text in ["First answer", "Second answer"] {
+        replies.push(h.state_mut().run("review.reply", json!({"id": id, "text": text})).unwrap()["id"].as_u64().unwrap() as u32);
+    }
+    steps(&mut h, 2);
+    // The second reply first, so an editor that opens the comment or the first reply is caught.
+    for (reply, text) in [(replies[1], "Second answer"), (replies[0], "First answer"), (id, "Original")] {
+        select_balloon_card(&mut h, id);
+        let at = std::cell::Cell::new(None);
+        let card = h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
+        frame_paints_text(&h, text, |_, bounds| {
+            let inside = card.contains(bounds.center());
+            if inside {
+                at.set(Some(bounds.center()));
+            }
+            inside
+        });
+        double_click_at(&mut h, at.get().expect("the card paints the message"));
+        assert_eq!(draft_text(h.state()).as_deref(), Some(text), "the clicked message is the one in the editor");
+        assert_eq!(h.state().canvas.comment_draft_id, Some(reply));
+        type_in(&mut h, "Edited ");
+        leave_field(&mut h);
+        h.app_frame();
+        assert!(comment_text(h.state(), reply).contains("Edited"), "the edit went to the clicked message");
+        let edited = [id, replies[0], replies[1]].into_iter().filter(|i| comment_text(h.state(), *i).contains("Edited")).count();
+        assert_eq!(edited, 1, "no other message changed");
+        assert!(h.state_mut().session.undo());
+        steps(&mut h, 2);
+    }
+}
+
 /// #10027: a reply typed but not posted in the selected balloon is posted, not lost, when a new comment is started.
 #[test]
 fn new_comment_posts_a_pending_reply_in_the_selected_balloon() {
