@@ -8,6 +8,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+web-compression = ["dep:brotli"]
+
 [dependencies]
+brotli = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

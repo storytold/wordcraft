@@ -91,6 +91,8 @@ wuff = "0.2.9"
 # The same crate and version wuff already decodes it with (no new code in the build): pure Rust,
 # `forbid(unsafe_code)` in its default build, no_std-capable (builds for wasm), BSD-3-Clause/MIT.
 brotli-decompressor = "5"
+# Packaging only. The encoder is enabled by packaging/web/package.sh --static.
+brotli = "9"
 vello_cpu = "0.2"
 image = { version = "0.25", default-features = false }
 craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }

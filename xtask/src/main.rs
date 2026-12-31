@@ -1,6 +1,6 @@
 //! Workspace tooling: `cargo xtask <command>`.
 //!
-//! Pure Rust (std + serde_json). External tools (`cargo`, `curl`, `tar`) are
+//! Rust workspace tools. External tools (`cargo`, `curl`, `tar`) are
 //! invoked through `std::process::Command`.
 
 mod assets;
@@ -12,6 +12,8 @@ mod parity;
 mod stats;
 mod version;
 mod visual_diff;
+#[cfg(feature = "web-compression")]
+mod wasm_br;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -24,6 +26,7 @@ commands:
   assets          check that every icon/image/font/asset is attributed in ATTRIBUTION.md
   layers          enforce the crate dependency layering (docs/architecture.md, Layers)
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates and their wasm-safe test targets
+  wasm-br <dir>   write Brotli sidecars for a staged site (packaging/web/package.sh --static)
   test            workspace tests (cargo nextest when installed, else cargo test), the interface
                   audit with its missing-translation report, then doctests
   i18n-report     the interface audit: fails on text that skips the catalog, and prints the
@@ -57,6 +60,13 @@ fn main() -> ExitCode {
         Some("assets") => assets::run(&root()),
         Some("layers") => cmd_layers(),
         Some("wasm") => cmd_wasm(),
+        #[cfg(feature = "web-compression")]
+        Some("wasm-br") => match rest.as_slice() {
+            [dir] => wasm_br::stage(Path::new(dir)),
+            _ => Err("usage: wasm-br <dir>".into()),
+        },
+        #[cfg(not(feature = "web-compression"))]
+        Some("wasm-br") => Err("wasm-br needs the web-compression feature (packaging/web/package.sh --static)".into()),
         Some("test") => cmd_test().and_then(|()| cmd_doctest()),
         Some("i18n-report") => cmd_i18n_report(),
         Some("language") => cmd_language(),

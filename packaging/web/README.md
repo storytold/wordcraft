@@ -25,8 +25,13 @@ hash, so they can be cached forever. Only `index.html` needs revalidation.
   any other type, and the app then loads slowly or not at all. Serve `.js` as `text/javascript`.
   Most hosts already do both. For nginx, check that `mime.types` has `application/wasm wasm;`.
 - **Compression:** turn on gzip or Brotli for `.wasm`, `.js` and `.html`. That takes the
-  download from about 13 MB to about 5 MB. You can also precompress (`brotli -k *.wasm`) and let
-  the server send `Content-Encoding: br`.
+  download from about 13 MB to about 5 MB. To include a quality-11 Brotli copy of each
+  `*_bg.wasm` in the zip, run `packaging/web/package.sh --static`. Add `--skip-build` to
+  package an existing Trunk build. Both the original module and `.wasm.br` ship in the
+  archive. Trunk's output directory stays unchanged. Configure the server to serve the
+  compressed copy at the original URL with `Content-Type: application/wasm`,
+  `Content-Encoding: br` and `Vary: Accept-Encoding` when the client accepts Brotli.
+  Serve the plain file otherwise, also with `Vary: Accept-Encoding`.
 - **Caching:** `Cache-Control: public, max-age=31536000, immutable` on the hashed `.wasm` and
   `.js` files, and `no-cache` on `index.html`.
 - **HTTPS:** WebGPU (and the clipboard) only work in a secure context, which means `https://`
