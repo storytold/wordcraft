@@ -3477,3 +3477,37 @@ fn showing_a_ribbon_tab_leaves_values_outside_a_fields_range_alone() {
     assert_eq!(widths(h.state()), before, "the column keeps its width");
     assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
 }
+
+/// #3041: Design > Fonts previews both typefaces and applies the same pair in one edit.
+#[test]
+fn theme_fonts_preview_distinct_faces_and_apply_the_pair() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    let original = app.session.doc.settings.clone();
+    let mut h = tab_harness(app, "Design");
+    let button = h.get(By::new().role(egui::accesskit::Role::Button).label_contains("Fonts")).rect().center();
+    pointer_click(&mut h, button);
+    let &(name, heading, body, _) = wordcraft_engine::cmd::design::THEMES.iter().find(|(_, a, b, _)| a != b && *a != original.major_font).unwrap();
+    let row = {
+        let item = h.get(menu_row(name));
+        let label = item.accesskit_node().label().unwrap();
+        assert!(label.contains(heading) && label.contains(body), "{label}");
+        item.rect()
+    };
+    let mut samples = Vec::new();
+    for shape in &h.output().shapes {
+        if let egui::Shape::Mesh(mesh) = &shape.shape {
+            let bounds = mesh.calc_bounds();
+            if row.contains(bounds.center()) && bounds.width() > row.height() {
+                samples.push(mesh.texture_id);
+            }
+        }
+    }
+    assert_eq!(samples.len(), 2, "one preview for each face");
+    assert_ne!(samples[0], samples[1]);
+    click_row(&mut h, name);
+    let chosen = &h.state().session.doc.settings;
+    assert_eq!((chosen.major_font.as_str(), chosen.minor_font.as_str()), (heading, body));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    let restored = &h.state().session.doc.settings;
+    assert_eq!((&restored.major_font, &restored.minor_font), (&original.major_font, &original.minor_font));
+}

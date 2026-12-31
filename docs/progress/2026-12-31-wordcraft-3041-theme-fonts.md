@@ -1,0 +1,1 @@
+- 2026-12-31 · Design › Fonts previews the heading and body font names in their own typefaces, with the pair described in a tooltip (#3041).
