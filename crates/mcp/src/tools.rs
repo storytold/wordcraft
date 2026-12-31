@@ -162,7 +162,10 @@ fn listed_tools() -> Value {
             "inspect_document",
             "Inspect document",
             "Structure: blocks with text, styles, formatting runs, lists, tables (positions and len count UTF-8 bytes, and count each object in a paragraph, such as a bookmark end or a field, as one 3-byte placeholder; a paragraph's text has no placeholders, only the text an object shows, such as a field's result: each entry in objects has off, its position, and textAt and textLen, the place and length in text of what it shows, so text after it starts at position off + 3), sections, parts (headers, footers, notes: their text and fields; a field with perPage true, such as PAGE, NUMPAGES or STYLEREF, shows its own value on each page, so its stored result is not what every page shows: render_page shows it; fieldsTruncated means a part has more than the 200 fields listed; a range field's result, such as a TOC's, is cut at 2000 characters, with resultTruncated), selection, pages.",
-            with_doc(obj(json!({}), &[])),
+            with_doc(obj(
+                json!({"withRevision":{"type":"boolean","description":"Include positionRevision for ifRevision on caret.set, select.range and document.paragraph within this session"}}),
+                &[]
+            )),
             true
         ),
         tool(
@@ -346,7 +349,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
             doc,
         )),
         "get_text" => wrap(exec(b, "document.text", json!({}), doc)),
-        "inspect_document" => wrap(b.call("document.inspect", addressed(json!({}), doc))),
+        "inspect_document" => wrap(b.call("document.inspect", addressed(json!({"withRevision":a["withRevision"] == true}), doc))),
         "parity" => wrap(b.call("ui.parity", json!({}))),
         // Pictures travel inside the reply (`png`), headless or through the app: no file with a
         // predictable name in the shared temporary folder.

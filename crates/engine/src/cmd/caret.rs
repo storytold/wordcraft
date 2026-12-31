@@ -51,13 +51,13 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("caret.pageUp", "Page Up", "Navigation", |s, v| page(s, v, -1)).key("PageUp").params(EXTEND).pure(),
         CommandSpec::new("caret.pageDown", "Page Down", "Navigation", |s, v| page(s, v, 1)).key("PageDown").params(EXTEND).pure(),
         CommandSpec::new("caret.set", "Set Caret", "Navigation", set)
-            .params(r#"{"pos": Pos, "extend"?: bool} | {"page": n, "x": pt, "y": pt}"#)
+            .params(r#"{"pos": Pos, "extend"?: bool, "ifRevision"?: document.inspect positionRevision} | {"page": n, "x": pt, "y": pt, "ifRevision"?: document.inspect positionRevision}"#)
             .pure(),
         CommandSpec::new("select.all", "Select All", "Home › Editing › Select", select_all)
             .key("Mod+A")
             .params(r#"{"whole"?: bool (default true: select the whole story; false: grow through the cell, row and table first)}"#)
             .pure(),
-        CommandSpec::new("select.range", "Select Range", "Navigation", select_range).params(r#"{"anchor": Pos, "focus": Pos}"#).pure(),
+        CommandSpec::new("select.range", "Select Range", "Navigation", select_range).params(r#"{"anchor": Pos, "focus": Pos, "ifRevision"?: document.inspect positionRevision}"#).pure(),
         CommandSpec::new("select.word", "Select Word", "Navigation", select_word).pure(),
         CommandSpec::new("select.sentence", "Select Sentence", "Navigation", select_sentence).pure(),
         CommandSpec::new("select.paragraph", "Select Paragraph", "Navigation", select_paragraph).pure(),
@@ -628,6 +628,7 @@ fn page_step(s: &Session, at: &Pos) -> f32 {
 }
 
 fn set(s: &mut Session, v: &Value) -> CmdResult {
+    super::check_position_revision(s, v)?;
     let ext = extend(v);
     let to = if let Some(pv) = v.get("pos") {
         parse_pos(pv).ok_or_else(|| CmdError::Params("bad `pos`".into()))?
@@ -666,6 +667,7 @@ fn select_all(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn select_range(s: &mut Session, v: &Value) -> CmdResult {
+    super::check_position_revision(s, v)?;
     let a = v.get("anchor").and_then(parse_pos).ok_or_else(|| CmdError::Params("bad `anchor`".into()))?;
     let b = v.get("focus").and_then(parse_pos).ok_or_else(|| CmdError::Params("bad `focus`".into()))?;
     s.sel = Selection { anchor: s.doc.clamp(&a), focus: s.doc.clamp(&b) };

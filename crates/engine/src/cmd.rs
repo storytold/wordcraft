@@ -126,6 +126,22 @@ pub const fn non_mac(k: &'static str) -> &'static str {
     mac_or("", k)
 }
 
+/// Positions belong to one open document and revision. Include whole-body
+/// replacements as well as ordinary edits, including across Undo and Redo.
+fn position_revision(s: &Session) -> Value {
+    json!({"document":s.document_id(), "revision":s.rev(), "bodyEpoch":s.ime_body_epoch()})
+}
+
+/// Check before looking up or clamping a path that may now point elsewhere.
+fn check_position_revision(s: &Session, v: &Value) -> Result<(), CmdError> {
+    if let Some(expected) = v.get("ifRevision")
+        && expected != &position_revision(s)
+    {
+        return Err(CmdError::Params("stale or invalid position revision, run document.inspect again".into()));
+    }
+    Ok(())
+}
+
 /// Parse a position from JSON (`{"story":"body","path":[0],"off":3}` or `{"block":0,"off":3}`).
 pub fn parse_pos(v: &Value) -> Option<Pos> {
     if let Ok(p) = serde_json::from_value::<Pos>(v.clone()) {

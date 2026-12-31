@@ -179,7 +179,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("file.privacy", "Privacy Settings", "File › Options › Save", |s, _| Ok(privacy(s)))
             .params(r#"{} → {"removePersonalInfo": bool, "removeDateTime": bool} (file.privacyOptions changes them)"#)
             .pure(),
-        CommandSpec::new("document.inspect", "Inspect Document", "Agents", inspect).params(r#"{"text"?: bool}"#).pure(),
+        CommandSpec::new("document.inspect", "Inspect Document", "Agents", inspect).params(r#"{"text"?: bool, "withRevision"?: bool (include positionRevision for guarded position requests in this session)}"#).pure(),
         CommandSpec::new("document.text", "Document Text", "Agents", |s, v| {
             let story = super::story_param(s, v);
             Ok(json!({"text": s.doc.final_text(story)}))
@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("document.paragraph", "Paragraph Details", "Agents", paragraph)
             .params(
-                r#"{"path": [n], "story"?: Story} → {"paragraph": Paragraph, "resolved": ResolvedPara, "revisionSpans"?: [{"start": byte, "end": byte, "ins"?: revision ID, "del"?: revision ID}]} — offsets are zero-based, half-open UTF-8 byte ranges in stored paragraph.text, including three bytes per inline object placeholder"#,
+                r#"{"path": [n], "story"?: Story, "ifRevision"?: document.inspect positionRevision} → {"paragraph": Paragraph, "resolved": ResolvedPara, "revisionSpans"?: [{"start": byte, "end": byte, "ins"?: revision ID, "del"?: revision ID}]} — offsets are zero-based, half-open UTF-8 byte ranges in stored paragraph.text, including three bytes per inline object placeholder"#,
             )
             .pure(),
         CommandSpec::new("document.selection", "Selection", "Agents", |s, _| {
@@ -1003,7 +1003,7 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
             o
         })
         .collect();
-    Ok(json!({
+    let mut result = json!({
         "blocks": blocks,
         "parts": parts,
         "selection": {"anchor": pos_json(&s.sel.anchor), "focus": pos_json(&s.sel.focus), "text": s.selected_text()},
@@ -1016,10 +1016,15 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         "properties": s.doc.core,
         "canUndo": s.can_undo(),
         "canRedo": s.can_redo(),
-    }))
+    });
+    if p::bool(v, "withRevision") == Some(true) {
+        result["positionRevision"] = super::position_revision(s);
+    }
+    Ok(result)
 }
 
 fn paragraph(s: &mut Session, v: &Value) -> CmdResult {
+    super::check_position_revision(s, v)?;
     let path: Vec<u32> = serde_json::from_value(v.get("path").cloned().unwrap_or(json!([0]))).map_err(|e| CmdError::Params(e.to_string()))?;
     let story = super::story_param(s, v);
     let p = s.doc.para(story, &wordcraft_doc::Path(path)).ok_or_else(|| CmdError::Params("no paragraph there".into()))?;

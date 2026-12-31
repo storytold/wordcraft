@@ -317,6 +317,11 @@ test source in File › Options › Language and on the bar's Install.
 | `screenshot`, `click`, `key`, `ui_inspect` | the open window only |
 | `agent_folders` | where agents put files to open and find what they saved: `read_folder`, `write_folder` (a path or `null`) |
 
+To reuse positions in the same session, call `inspect_document` with `{"withRevision":true}`. Pass its
+`positionRevision` as `ifRevision` in the command parameters of `execute` for
+`select.range`, `caret.set` or `document.paragraph`. If the document has changed,
+inspect again and find the new positions. See [Reusing inspected positions](control-protocol.md#reusing-inspected-positions).
+
 ### Several documents
 
 `new_document` and `open_document` (the commands `file.new` and `file.open`) open another

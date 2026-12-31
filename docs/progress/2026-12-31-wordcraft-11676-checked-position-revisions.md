@@ -1,0 +1,1 @@
+- 2026-12-31 · Automation can check the document revision before using an inspected path to move the caret, select a range or read a paragraph (#11676).
