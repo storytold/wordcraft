@@ -1365,9 +1365,16 @@ fn heading_reorder_resolution_skips_table_headings_and_own_subtree() {
     assert_eq!(resolve(2, 0), Some((3, Some(0))), "a subheading moves out of its parent");
 
     // Folded headings stay folded where their heading went.
-    let moved = |i: usize, tracked: bool| super::nav::moved_path(&Path::top(i), 4, 2, 0, tracked).0[0];
+    let moved = |i: usize, tracked: bool| super::nav::moved_path(&Path::top(i), 4, 2, 0, tracked, &[], 0).0[0];
     assert_eq!((moved(0, false), moved(2, false), moved(4, false), moved(5, false)), (2, 4, 0, 1));
     assert_eq!((moved(0, true), moved(4, true)), (2, 6));
-    let down = |i: usize| super::nav::moved_path(&Path::top(i), 0, 4, 6, false).0[0];
+    let down = |i: usize| super::nav::moved_path(&Path::top(i), 0, 4, 6, false, &[], 0).0[0];
     assert_eq!((down(0), down(2), down(4), down(5)), (2, 4, 0, 1));
+    // Tracked move where `track_delete_as` joins an author-inserted mark at the source:
+    // moving `0..2` before `4` with block 0's mark joined shifts block 2 -> 1 and block 4 -> 5.
+    let down_joined = |i: usize| super::nav::moved_path(&Path::top(i), 0, 2, 4, true, &[0], 1).0[0];
+    assert_eq!((down_joined(0), down_joined(2), down_joined(4)), (0, 1, 5));
+    // Moving `4..6` up before `0` with block 4's mark joined shifts block 0 -> 2 and block 6 -> 7.
+    let up_joined = |i: usize| super::nav::moved_path(&Path::top(i), 4, 2, 0, true, &[4], 1).0[0];
+    assert_eq!((up_joined(0), up_joined(4), up_joined(6)), (2, 6, 7));
 }

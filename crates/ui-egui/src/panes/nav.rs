@@ -302,11 +302,25 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         let len = levels.len();
         let end = wordcraft_layout::outline::subtree_end(&levels, from).clamp(from.saturating_add(1), len);
         let tracked = app.session.doc.settings.track_changes;
+        let own_marks: Vec<usize> = if tracked {
+            let author = &app.session.author;
+            (from..end)
+                .filter(|&i| {
+                    app.session.doc.body.get(i).and_then(|b| b.as_para()).is_some_and(|p| {
+                        p.mark.del.is_none()
+                            && p.mark.ins.and_then(|id| app.session.doc.revisions.get(id as usize)).is_some_and(|rv| rv.author == *author)
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let target = before.map_or_else(|| json!("end"), |b| json!(b));
         if app.run("outline.moveSubtree", json!({"block": from, "before": target})).is_ok() {
             let before_idx = before.unwrap_or(len);
             let n = end.saturating_sub(from);
-            app.ui.nav_collapsed = app.ui.nav_collapsed.iter().map(|p| moved_path(p, from, n, before_idx, tracked)).collect();
+            let joined = if tracked { len.saturating_add(n).saturating_sub(app.session.doc.body.len()) } else { 0 };
+            app.ui.nav_collapsed = app.ui.nav_collapsed.iter().map(|p| moved_path(p, from, n, before_idx, tracked, &own_marks, joined)).collect();
             app.canvas.nav_to_caret = true;
             app.canvas.scroll_to_caret = false;
         }
@@ -369,18 +383,28 @@ pub(super) fn resolve_heading_reorder(items: &[(Path, u8, String)], shown: &[usi
 }
 
 /// Remaps a folded heading's `Path` after `n` blocks starting at `start` moved before `before`.
-/// With `tracked` on, the source stays in place and a copy is inserted at `before`, shifting
-/// everything from `before` onward by `n`.
-pub(super) fn moved_path(path: &Path, start: usize, n: usize, before: usize, tracked: bool) -> Path {
+/// With `tracked` on, the source stays in place (minus `joined` paragraphs removed when
+/// `track_delete_as` joins the author's own inserted marks in `own_marks`) and a copy of `n`
+/// blocks is inserted at `before`.
+pub(super) fn moved_path(path: &Path, start: usize, n: usize, before: usize, tracked: bool, own_marks: &[usize], joined: usize) -> Path {
     let Some(&first) = path.0.first() else { return path.clone() };
     let i = first as usize;
+    let end = start.saturating_add(n);
     let next = if tracked {
-        if i >= before { i.saturating_add(n) } else { i }
-    } else if i >= start && i < start.saturating_add(n) {
+        let removed_before = if i <= start {
+            0
+        } else if i >= end {
+            joined
+        } else {
+            own_marks.iter().filter(|&&m| m < i).count().min(joined)
+        };
+        let shifted = if i >= before { i.saturating_add(n) } else { i };
+        shifted.saturating_sub(removed_before)
+    } else if i >= start && i < end {
         if before < start { before.saturating_add(i - start) } else { before.saturating_sub(n).saturating_add(i - start) }
     } else if before < start && i >= before && i < start {
         i.saturating_add(n)
-    } else if before > start && i >= start.saturating_add(n) && i < before {
+    } else if before > start && i >= end && i < before {
         i.saturating_sub(n)
     } else {
         i

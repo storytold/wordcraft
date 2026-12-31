@@ -241,3 +241,94 @@ fn tracked_move_refuses_section_with_pending_deletion() {
     run(&mut s, "review.accept", json!({}));
     assert_eq!(text(&s), "Three\nc\nOne\na\nTwo\nb\nFour\nd");
 }
+
+/// Moving a heading-only subtree to `"end"` when the document ends with an empty Normal paragraph
+/// must restore the empty Normal paragraph's properties on reject (no trailing empty Heading1),
+/// both with Track Moves on and with Track Moves off. Likewise, moving a heading-only last
+/// section up over a preceding empty Normal paragraph keeps that Normal paragraph on accept.
+#[test]
+fn tracked_move_of_heading_only_to_end_preserves_empty_final_normal_para() {
+    let make = || {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        run(&mut s, "document.setText", json!({"text": "One\nTwo\n"}));
+        for i in [0, 1] {
+            s.sel = crate::Selection::caret(Pos::body(i, 0));
+            run(&mut s, "para.style", json!({"style": "Heading1"}));
+        }
+        s
+    };
+    let original = styled(&make());
+    assert_eq!(original, vec![("One".into(), "Heading1".into()), ("Two".into(), "Heading1".into()), ("".into(), "".into())]);
+
+    // Track Moves on: reject at either end restores exact styles with no trailing empty heading.
+    for at in [3, 0] {
+        let mut s = make();
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "outline.moveSubtree", json!({"block": 0, "before": "end"}));
+        s.sel = crate::Selection::caret(Pos::body(at, 1));
+        run(&mut s, "review.reject", json!({}));
+        assert_eq!(styled(&s), original, "rejected at block {at}");
+        assert!(run(&mut s, "review.changes", json!({})).as_array().unwrap().is_empty());
+    }
+
+    // Track Moves off: rejectAll also restores exact original styles.
+    let mut s = make();
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "review.trackingOptions", json!({"trackMoves": false}));
+    run(&mut s, "outline.moveSubtree", json!({"block": 0, "before": "end"}));
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(styled(&s), original, "trackMoves=false rejectAll");
+
+    // Moving a heading-only last section up when preceded by an empty Normal paragraph: accepting
+    // preserves the empty Normal paragraph's style.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "document.setText", json!({"text": "One\n\nFour"}));
+    for i in [0, 2] {
+        s.sel = crate::Selection::caret(Pos::body(i, 0));
+        run(&mut s, "para.style", json!({"style": "Heading1"}));
+    }
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "outline.moveSubtree", json!({"block": 2, "before": 0}));
+    s.sel = crate::Selection::caret(Pos::body(0, 1));
+    run(&mut s, "review.accept", json!({}));
+    assert_eq!(
+        styled(&s),
+        vec![("Four".into(), "Heading1".into()), ("One".into(), "Heading1".into()), ("".into(), "".into())],
+        "preceding empty Normal paragraph keeps Normal style"
+    );
+    assert!(run(&mut s, "review.changes", json!({})).as_array().unwrap().is_empty());
+}
+
+/// With Track Changes on, moving a section that already holds a pending move (e.g. re-dragging
+/// the destination of an unresolved move) or a linked text box is refused so Review never loses
+/// track of a move pair or silently breaks a text-box chain.
+#[test]
+fn tracked_move_refuses_repeat_move_and_linked_text_boxes() {
+    // Repeat move of a pending move destination.
+    let mut s = sections_doc();
+    let original = styled(&s);
+    run(&mut s, "file.setAuthor", json!({"name": "Ana"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "outline.moveSubtree", json!({"block": 0, "before": 6}));
+    let after_first = s.doc.body.clone();
+    assert!(s.run("outline.moveSubtree", &json!({"block": 6, "before": 4})).is_err(), "cannot re-move pending move destination");
+    assert_eq!(s.doc.body, after_first, "refused repeat move leaves the document untouched");
+    s.sel = crate::Selection::caret(Pos::body(0, 1));
+    run(&mut s, "review.reject", json!({}));
+    assert_eq!(styled(&s), original, "original move still rejects cleanly");
+
+    // Linked text box chain crossing the moved section under Track Changes.
+    let mut s = sections_doc();
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut s, "insert.textBox", json!({"text": "A"}));
+    s.sel = crate::Selection::caret(Pos::body(5, 0));
+    run(&mut s, "insert.textBox", json!({"text": "B"}));
+    let mut ids: Vec<u32> = s.doc.parts.iter().filter(|(_, p)| p.kind == wordcraft_doc::PartKind::TextBox).map(|(&id, _)| id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids.len(), 2);
+    s.doc.parts.get_mut(&ids[0]).unwrap().body.next = Some(ids[1]);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    let before = s.doc.body.clone();
+    assert!(s.run("outline.moveSubtree", &json!({"block": 0, "before": 6})).is_err(), "linked text boxes refuse tracked move");
+    assert_eq!(s.doc.body, before);
+}

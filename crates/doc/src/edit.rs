@@ -2441,7 +2441,14 @@ impl Document {
     /// is still here, unshown and unchanged (what a one-step move leaves before the end-of-command
     /// prune): it keeps its link, as with [`Document::insert_fragment_linked`].
     pub fn insert_fragment(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
-        self.insert_fragment_inner(pos, frag, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+        self.insert_fragment_inner(pos, frag, false, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+    }
+
+    /// Like [`Document::insert_fragment`], but returns an error if any text box story in `frag`
+    /// could not be copied (budget exceeded or part allocation failed), so callers moving content
+    /// never retire the source after a partial copy.
+    pub fn insert_fragment_complete(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
+        self.insert_fragment_inner(pos, frag, false, true, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
     /// [`Document::insert_fragment`] for a fragment cut or copied from this document: a text box
@@ -2449,7 +2456,7 @@ impl Document {
     /// dropped yet) keeps its link (Create Link) to a box still here, as Word keeps the chain
     /// (#10051). A copied box still stands alone.
     pub fn insert_fragment_linked(&mut self, pos: &Pos, frag: &Fragment) -> Result<Pos> {
-        self.insert_fragment_inner(pos, frag, true, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
+        self.insert_fragment_inner(pos, frag, true, false, &mut |doc, blocks| doc.try_add_part(PartKind::TextBox, blocks))
     }
 
     #[cfg(test)]
@@ -2457,10 +2464,18 @@ impl Document {
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
-        self.insert_fragment_inner(pos, frag, false, add_part)
+        self.insert_fragment_inner(pos, frag, false, false, add_part)
     }
 
-    fn insert_fragment_inner<F>(&mut self, pos: &Pos, frag: &Fragment, same_doc: bool, add_part: &mut F) -> Result<Pos>
+    #[cfg(test)]
+    fn insert_fragment_complete_with<F>(&mut self, pos: &Pos, frag: &Fragment, add_part: &mut F) -> Result<Pos>
+    where
+        F: FnMut(&mut Self, Blocks) -> Result<u32>,
+    {
+        self.insert_fragment_inner(pos, frag, false, true, add_part)
+    }
+
+    fn insert_fragment_inner<F>(&mut self, pos: &Pos, frag: &Fragment, same_doc: bool, fail_on_skipped_boxes: bool, add_part: &mut F) -> Result<Pos>
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
     {
@@ -2491,6 +2506,12 @@ impl Document {
             budget.links = Some(KeptLinks::new(self, frag, pos.story, same_doc));
         }
         self.adopt_text_boxes_with(&mut blocks, &parts, 0, &mut budget, add_part);
+        if fail_on_skipped_boxes && (budget.skipped > 0 || budget.alloc.failed > 0) {
+            return Err(DocError::Invalid(format!(
+                "cannot copy all text boxes in this section ({} skipped, {} failed to allocate)",
+                budget.skipped, budget.alloc.failed
+            )));
+        }
         if let Some(links) = budget.links.take() {
             links.finish(self);
         }

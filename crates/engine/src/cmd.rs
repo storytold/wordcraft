@@ -318,6 +318,23 @@ pub fn remove_empty_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc:
     Ok(true)
 }
 
+/// Remove the whole paragraph at `path` when a whole-paragraph revision on its mark resolved to
+/// removal and it is the last paragraph in its container and carries no section break: it goes
+/// away, as long as the container keeps another paragraph (a story or cell must never end up
+/// with none). `false`, changing nothing, otherwise.
+pub(crate) fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
+    let Some(p) = s.doc.para(story, path) else { return Ok(false) };
+    if !p.is_empty() || p.section.is_some() {
+        return Ok(false);
+    }
+    let Some(container) = s.doc.container(story, path) else { return Ok(false) };
+    if container.iter().filter(|b| b.as_para().is_some()).count() <= 1 {
+        return Ok(false);
+    }
+    s.doc.remove_block(story, path)?;
+    Ok(true)
+}
+
 /// Whether a tracked deletion of `a..b` would change anything: any non-deleted run intersects
 /// the range, or a removable/markable paragraph mark lies inside it.
 pub(crate) fn track_delete_would_change(s: &Session, a: &Pos, b: &Pos) -> bool {

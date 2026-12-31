@@ -2385,3 +2385,17 @@ fn copied_cell_backgrounds_bring_their_pictures() {
         assert_eq!(dst.media[&props.picture.as_ref().unwrap().media].as_slice(), bytes.as_bytes(), "{bytes}");
     }
 }
+
+/// `insert_fragment_complete` returns an error rather than leaving empty text boxes behind when a
+/// text-box story cannot be allocated or copied.
+#[test]
+fn insert_fragment_complete_errors_when_text_box_cannot_be_copied() {
+    let mut src = doc(&["hello"]);
+    let _ = text_box(&mut src, &Pos::body(0, 0), "inside");
+    let frag = src.copy_range(&Pos::body(0, 0), &Pos::body(0, src.body[0].as_para().unwrap().len()));
+
+    let mut dst = doc(&["target"]);
+    let err = dst.insert_fragment_complete_with(&Pos::body(0, 0), &frag, &mut |_, _| Err(DocError::Invalid("no free part id".into())));
+    assert!(err.is_err(), "partial text box copy must error");
+    assert_eq!(dst.plain_text(StoryRef::Body), "target", "destination text is untouched on error");
+}
