@@ -729,7 +729,7 @@ fn author_date_styles_cite_and_list() {
         let t = s.doc.plain_text(StoryRef::Body);
         assert!(t.starts_with(cites) && t.contains(list), "{style}: {t}");
     }
-    assert!(s.run("references.citationStyle", &json!({"style": "Vancouver"})).unwrap_err().to_string().contains("Turabian"));
+    assert!(s.run("references.citationStyle", &json!({"style": "Vancouve"})).unwrap_err().to_string().contains("Turabian"));
     assert_eq!(s.bib_style, "Turabian", "an unknown style keeps the current one");
 }
 
@@ -878,7 +878,7 @@ fn gost_numbers_follow_its_name_or_title_sort() {
     assert!(t.starts_with("[1][2, p. 15]") && t.contains(&format!("1. {rivera}\n2. {okafor}")), "{t}");
     assert_eq!(find_style("ISO 690 - Numerical Reference").map(|x| x.name), Some("ISO 690 (numerical)"));
     assert_eq!(find_style("Harvard - Anglia 2008").map(|x| x.name), Some("Harvard (Anglia)"));
-    assert!(find_style("").is_none() && find_style("Vancouver").is_none());
+    assert!(find_style("").is_none() && find_style("Vancouve").is_none());
 }
 
 fn lookup_session(tags: &[&str]) -> Session {
@@ -1207,4 +1207,36 @@ fn heading_page_follows_a_break_inside_a_comment_or_editable_range() {
             }
         }
     }
+}
+
+#[test]
+fn vancouver_numbers_repeated_citations_and_lists_sources_in_first_citation_order() {
+    let mut s = Session::new(Document::new());
+    s.run(
+        "references.citation",
+        &json!({"source": {
+            "tag":"clay", "kind":"article", "author":"Zee, Ada Mae; Bay, Jo; Poe, Kim; Li, May; Ash, Leo; Rey, Bo; Kay, Noa",
+            "title":"Clay", "journal":"J Art", "year":"2020", "volume":"9", "issue":"2", "pages":"12-17", "doi":"10.1000/clay"
+        }}),
+    )
+    .unwrap();
+    s.run(
+        "references.citation",
+        &json!({"source":{
+            "tag":"ash", "kind":"book", "author":"Ash, Leo", "title":"Kilns", "year":"2018", "city":"Bath", "publisher":"Studio", "edition":"2nd"
+        }}),
+    )
+    .unwrap();
+    s.run("references.citation", &json!({"tag":"clay"})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.bibliography", &json!({})).unwrap();
+    s.run("references.citationStyle", &json!({"style":"Vancouver"})).unwrap();
+    let text = s.doc.plain_text(StoryRef::Body);
+    assert!(text.starts_with("(1)(2)(1)"), "{text}");
+    assert!(text.contains("1. Zee AM, Bay J, Poe K, Li M, Ash L, Rey B, et al. Clay. J Art. 2020;9(2):12-17. doi:10.1000/clay.\n2. Ash L. Kilns. 2nd ed. Bath: Studio; 2018."), "{text}");
+
+    let mut reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    assert_eq!(reopened.bib_style, "Vancouver");
+    reopened.run("references.citationStyle", &json!({"style":"APA"})).unwrap();
+    assert!(reopened.doc.plain_text(StoryRef::Body).contains("(Ash, 2018)"));
 }

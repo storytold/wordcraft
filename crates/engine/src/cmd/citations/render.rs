@@ -39,6 +39,10 @@ fn name(form: Name, last: &str, first: &str) -> String {
         Name::LastInitials => join(last.to_string(), ", ", initials(first, true)),
         Name::InitialsLast => join(initials(first, true), " ", last.to_string()),
         Name::LastSpaceInitials => join(last.to_string(), " ", initials(first, true)),
+        Name::LastCompactInitials => {
+            let initials = first.split_whitespace().filter_map(|part| part.chars().next()).take(2).flat_map(char::to_uppercase).collect();
+            join(last.to_string(), " ", initials)
+        }
         Name::UpperLastFirst => join(last.to_uppercase(), ", ", first.to_string()),
         Name::UpperLastBareInitials => join(last.to_uppercase(), " ", initials(first, false)),
     }
@@ -164,6 +168,16 @@ pub fn entry(src: &Source, style_name: &str, n: usize) -> String {
             "pub" => [src.city.as_str(), src.publisher.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(": "),
             "journal" => src.journal.clone(),
             "volume" => src.volume.clone(),
+            "issue" => src.issue.clone(),
+            "edition" => match src.edition.trim() {
+                "" | "1" | "1st" | "1st ed." => String::new(),
+                edition if edition.ends_with(" ed.") || edition.ends_with(" edition") => edition.to_string(),
+                edition => format!("{edition} ed."),
+            },
+            "doi" => {
+                let doi = src.doi.trim();
+                doi.strip_prefix("https://doi.org/").or_else(|| doi.strip_prefix("doi:")).unwrap_or(doi).trim().to_string()
+            }
             "pages" => src.pages.clone(),
             "url" => src.url.clone(),
             "type" => gb_type(src),

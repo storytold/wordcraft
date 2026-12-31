@@ -1,0 +1,1 @@
+- 2026-12-31 · References can switch to Vancouver numbered citations and book and journal entries in first-citation order (#6758).

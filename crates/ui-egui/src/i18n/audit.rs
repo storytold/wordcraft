@@ -651,6 +651,7 @@ fn report_catalog_gaps(mut keys: std::collections::BTreeSet<String>) {
                 | "MLA"
                 | "SIST02"
                 | "Turabian"
+                | "Vancouver"
         )
     };
     // A command called with parameters it can't use (`bad parameters: \`path\` (string) is
