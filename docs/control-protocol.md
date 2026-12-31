@@ -347,6 +347,9 @@ pads the selected pages to a multiple of four and pairs outer/inner pages. Copie
 repeat complete sheet plans, preserving blank slots at copy boundaries. Native copies
 remain a spooler setting. Two-up and booklet sheets are landscape. Use duplex on the
 short edge for folded booklets; this does not configure a printer's duplex capability.
+
+With `pagesPerSheet` set to 6, landscape sheets use three columns and two rows.
+Portrait and square sheets use two columns and three rows.
 The preview shows physical sheet sides, before copies, using the same sheet plan.
 Explicit `paper` chooses the physical sheet; otherwise the first selected page supplies
 its size. Independent Page Setup multiple-page modes (#2414) are not required.

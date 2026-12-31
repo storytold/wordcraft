@@ -4119,6 +4119,27 @@ fn imposed_pdf_keeps_text_sheet_geometry_and_copy_boundaries() {
     }
 }
 
+/// The first row spans the long edge on landscape sheets, even on a partial last sheet.
+#[test]
+fn imposed_six_pages_follow_sheet_orientation() {
+    use crate::imposition::Imposition;
+    let doc = Document::from_text("a\u{c}b\u{c}c\u{c}d\u{c}e\u{c}f\u{c}g\u{c}h\u{c}i\u{c}j");
+    let lay = layout(&doc, &mut Default::default(), &Default::default());
+    let pages = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    for (paper, columns) in [((842.0, 595.0), 3), ((595.0, 842.0), 2)] {
+        let sheets = Imposition::NUp(6).sheets(&lay, &pages, Some(paper)).unwrap();
+        assert_eq!(sheets.len(), 2);
+        for sheet in sheets {
+            let slots = &sheet.slots;
+            assert_eq!((sheet.width, sheet.height), paper);
+            assert_eq!(slots[columns - 1].y, slots[0].y);
+            assert!(slots[columns - 1].x > slots[0].x);
+            assert_eq!(slots[columns].x, slots[0].x);
+            assert!(slots[columns].y > slots[0].y);
+        }
+    }
+}
+
 /// Every supported grid preserves chosen page order and stays within the sheet.
 #[test]
 fn imposed_grids_are_bounded_and_invalid_modes_fail() {

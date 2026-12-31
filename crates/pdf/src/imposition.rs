@@ -79,6 +79,7 @@ impl Imposition {
                 (2, 1)
             }
             Self::NUp(4) => (2, 2),
+            Self::NUp(6) if width > height => (3, 2),
             Self::NUp(6) => (2, 3),
             Self::NUp(9) => (3, 3),
             Self::NUp(16) => (4, 4),
