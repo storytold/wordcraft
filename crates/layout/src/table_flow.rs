@@ -482,7 +482,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // has its offset there too, where its first rows can start and stay with those they keep.
     let back_to_offset = |ctx: &mut Ctx, pb: &mut PageBuilder, headers: f32| {
         if let Some(top) = tall.as_ref().and_then(|f| tall_float_start(ctx, pb, (t, &tl), f, body_top))
-            && !kept_next_cannot_start(header_rows.len(), pb.bottom - top - headers, pb.bottom - body_top - headers, false)
+            && !kept_next_cannot_start(header_rows.len(), pb.bottom - top - headers, pb.next_room(body_top) - headers, false)
         {
             pb.y = top;
         }
@@ -569,11 +569,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // Measured in Word: an at-least row's minimum height is reserved, not split. Where less room
     // than that is left on a page that already holds something, the row starts the next page
     // whole; a row taller than a page then splits from the top of that page.
-    let page_height = pb.bottom - body_top;
+    let next_page = pb.next_room(body_top);
     let short_of_min = |ri: usize, room: f32| {
         // One at the offset of a tall floating table can't be whole on the next page either: it
         // splits here.
-        let page = page_height - repeated_height;
+        let page = next_page - repeated_height;
         let split_at_offset = |h: f32| tall.is_some() && ri == header_rows.len() && h > page + 0.01;
         t.rows
             .get(ri)
@@ -811,7 +811,7 @@ fn tall_float_start(
     let together = ctx.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT;
     let mut headers = 0.0;
     for (row, laid) in t.rows.iter().zip(&tl.rows) {
-        if !row_can_start(ctx.doc, row, laid, pb.bottom - top - headers, pb.bottom - body_top - headers, false) {
+        if !row_can_start(ctx.doc, row, laid, pb.bottom - top - headers, pb.next_room(body_top) - headers, false) {
             return None;
         }
         if !(row.props.header && together) {

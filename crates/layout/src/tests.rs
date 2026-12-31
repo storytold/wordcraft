@@ -13139,6 +13139,24 @@ fn a_tall_floating_table_whose_first_row_is_taller_than_a_page_starts_at_its_off
     }
 }
 
+/// Taller than what footnotes leave of its page, but not than the next one, the row goes there whole.
+#[test]
+fn a_tall_floating_table_whose_first_row_fits_the_next_page_starts_there() {
+    use wordcraft_doc::props::HeightRule;
+    let start = |height: f32| {
+        tall_float_start_at(3, 300.0, |d, t| {
+            let note = wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Note", Default::default()));
+            let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![note; 8]);
+            let note = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, custom: String::new() };
+            d.insert_object(&Pos::body(0, 2), note, &Default::default()).unwrap();
+            (t.rows[0].props.height, t.rows[0].props.height_rule) = (Some(height), HeightRule::AtLeast);
+            let line = wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Row", Default::default()));
+            t.rows[0].cells[0].blocks = vec![line; 40];
+        })
+    };
+    assert_eq!((start(900.0).0, start(630.0).0), (0, 1));
+}
+
 /// The space an ODT table has above counts for where it starts.
 #[test]
 fn a_tall_floating_table_has_its_space_above_at_its_offset() {
