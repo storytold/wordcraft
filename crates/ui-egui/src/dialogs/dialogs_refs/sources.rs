@@ -224,7 +224,7 @@ impl WordForm for SourceForm {
                 _ => "",
             };
             let enabled = !(self.edit && key == "tag");
-            let title = Label::from(format!("{}:", tl!(label)));
+            let title = Label::from(crate::i18n::fmt(tl!("{label}:"), &[("label", tl!(label))]));
             let typed = Field::new(title.clone())
                 .show(ui, |ui, _| {
                     let mut field = TextField::new(title.clone(), Bind::given(current.clone())).enabled(enabled);

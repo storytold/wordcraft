@@ -151,7 +151,7 @@ impl WordForm for NoteForm {
                         });
                     });
                 });
-                let opener = Button::new(Label::from(format!("{}…", tl!("Convert")))).show(ui);
+                let opener = Button::new(Label::from(tl!("Convert…").to_string())).show(ui);
                 Menu::new(Label::from(tl!("Convert").to_string())).opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
                     for (to, l) in
                         [("endnote", "Footnotes to endnotes"), ("footnote", "Endnotes to footnotes"), ("swap", "Swap footnotes and endnotes")]
@@ -249,5 +249,35 @@ mod tests {
         assert!(a.session.doc.settings.footnote_pr.is_empty(), "this section only");
         let got = a.execute("references.noteOptions", json!({})).unwrap();
         assert_eq!(got["footnote"]["numRestart"], "eachPage");
+    }
+
+    /// #12732: Convert… comes from its own catalog key so locales choose their own ellipsis form.
+    #[test]
+    fn convert_button_uses_localized_ellipsis_entry() {
+        use egui_kittest::kittest::Queryable;
+
+        struct ResetLang;
+        impl Drop for ResetLang {
+            fn drop(&mut self) {
+                crate::i18n::apply_language(crate::i18n::Lang::EN);
+            }
+        }
+        let _reset = ResetLang;
+        let lang = crate::i18n::fixture_lang("fr", "\tConvert\tConvertir\n\tConvert…\tConversion…\n");
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        a.run("ui.dialog", json!({"name": "noteOptions"})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            move |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                crate::i18n::apply_language(lang);
+                app.ui(ui);
+                crate::i18n::apply_language(crate::i18n::Lang::EN);
+            },
+            a,
+        );
+        crate::test_harness::frames(&mut h, 3);
+        assert!(h.query_by_label("Conversion…").is_some(), "Convert… entry is looked up directly");
+        assert!(h.query_by_label("Convertir…").is_none(), "does not append an unlocalized ellipsis");
     }
 }

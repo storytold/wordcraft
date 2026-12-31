@@ -766,3 +766,33 @@ fn the_source_manager_imports_a_word_sources_file() {
     assert!(status.contains("Imported 2 sources"), "{status:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #12732: Source field labels go through the `"{label}:"` template so locales control colon spacing.
+#[test]
+fn create_source_field_labels_translate_trailing_colon() {
+    use egui_kittest::kittest::Queryable;
+
+    struct ResetLang;
+    impl Drop for ResetLang {
+        fn drop(&mut self) {
+            crate::i18n::apply_language(crate::i18n::Lang::EN);
+        }
+    }
+    let _reset = ResetLang;
+    let lang = crate::i18n::fixture_lang("fr", "\tAuthor\tAuteur\n\t{label}:\t{label} :\n");
+    let mut a = app("Studios matter ");
+    a.run("ui.dialog", json!({"name": "createSource"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        move |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            crate::i18n::apply_language(lang);
+            app.ui(ui);
+            crate::i18n::apply_language(crate::i18n::Lang::EN);
+        },
+        a,
+    );
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.query_by_label_contains("Auteur :").is_some(), "uses localized colon template");
+    assert!(h.query_by_label("Auteur:").is_none(), "does not concatenate unspaced colon");
+}
