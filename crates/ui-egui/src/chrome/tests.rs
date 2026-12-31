@@ -470,6 +470,20 @@ fn search_on_strip(h: &egui_kittest::Harness<'static, WordApp>) -> egui::Rect {
     search
 }
 
+/// Opening Search from the keyboard should return focus to the button on Escape.
+fn check_search_focus_return(h: &mut egui_kittest::Harness<'static, WordApp>, name: &str) {
+    use egui::accesskit::Role;
+    h.get_by_role_and_label(Role::Button, name).focus();
+    crate::test_harness::frames(h, 3);
+    assert!(h.get_by_role_and_label(Role::Button, name).is_focused());
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(h, 3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Search commands").is_focused());
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(h, 3);
+    assert!(h.get_by_role_and_label(Role::Button, name).is_focused(), "Escape returns focus to {name}");
+}
+
 #[test]
 fn the_integrated_strip_keeps_search_reachable_at_minimum_width_with_large_controls() {
     let mut app = new_app();
@@ -523,16 +537,7 @@ fn integrated_search_stays_available_when_the_shell_hides_the_ribbon() {
     crate::test_harness::frames(&mut h, 2);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "X", "typing resumes in the document after Escape");
     assert!(h.state().canvas.focused(&ctx));
-    // When opened from the keyboard, Escape should return to the button instead.
-    h.get_by_role_and_label(Role::Button, name).focus();
-    crate::test_harness::frames(&mut h, 3);
-    assert!(h.get_by_role_and_label(Role::Button, name).is_focused());
-    h.key_press(egui::Key::Enter);
-    crate::test_harness::frames(&mut h, 3);
-    assert!(h.get_by_role_and_label(Role::TextInput, "Search commands").is_focused());
-    h.key_press(egui::Key::Escape);
-    crate::test_harness::frames(&mut h, 3);
-    assert!(h.get_by_role_and_label(Role::Button, name).is_focused(), "Escape returns focus to the magnifier");
+    check_search_focus_return(&mut h, name);
     toggle(&mut h);
     search_on_strip(&h);
     assert!(h.query_by_label(name).is_none(), "no duplicate trigger");
@@ -610,9 +615,32 @@ fn integrated_search_fits_between_tabs_and_actions_and_opens() {
     h.key_press(egui::Key::Escape);
     crate::test_harness::frames(&mut h, 3);
     assert!(!h.state().chrome.search);
+    check_search_focus_return(&mut h, "Search (Alt+Q)");
     h.key_combination_modifiers(egui::Modifiers::ALT, &[egui::Key::Q]);
     crate::test_harness::frames(&mut h, 3);
     assert!(h.state().chrome.search, "Alt+Q reopens the palette");
+}
+
+#[test]
+fn opening_ribbon_search_keeps_the_discord_label_in_place() {
+    use egui::accesskit::Role;
+    let mut app = new_app();
+    app.ui.show_discord = true;
+    let mut h = integrated_harness(app);
+    // The label fits here unless the centred palette is counted as part of the title bar.
+    h.set_size(egui::vec2(900.0, 700.0));
+    crate::test_harness::frames(&mut h, 6);
+    let discord = |h: &egui_kittest::Harness<'static, WordApp>| {
+        let button = h.get_by_role_and_label(Role::Button, "Discord").rect();
+        // The icon alone has the same accessible name.
+        assert!(painted_on_row_of(h, button).iter().any(|(text, rect)| text == "Discord" && button.contains(rect.center())));
+        button
+    };
+    let before = discord(&h);
+    let search = search_on_strip(&h);
+    click_at(&mut h, search.center(), egui::PointerButton::Primary);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Search commands").is_focused());
+    assert_eq!(discord(&h), before);
 }
 
 /// Under the OS's own title bar (a native frame) the app's bar still names the document in its middle, as the old

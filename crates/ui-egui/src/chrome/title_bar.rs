@@ -301,7 +301,7 @@ fn trailing(app: &mut WordApp, ui: &mut Ui, cx: &BodyCx<'_>, step: usize) -> Opt
     let strip = super::search::in_strip(app);
     let magnifier = if strip { cx.shell().is_some_and(|shell| shell.chrome_hidden()) } else { step >= 2 };
     if !strip || magnifier || app.chrome.search {
-        rects.push(super::search::show(app, ui, magnifier));
+        rects.extend(super::search::show(app, ui, magnifier));
     }
     if app.ui.show_discord {
         let tip = TooltipSpec::new(tl!("Join the ArtCraft community on Discord").to_string());

@@ -94,9 +94,9 @@ pub(crate) fn command() -> CommandRef {
     CommandRef::with_params("ui.dialog", json!({"name": "commands"}))
 }
 
-/// Shows Search as the inspected region the keytips badge; returns the rect it took. `magnifier` puts a button
-/// in the bar when the field would not fit (#5886) or the ribbon's own button is hidden.
-pub(super) fn show(app: &mut WordApp, ui: &mut Ui, magnifier: bool) -> egui::Rect {
+/// Shows Search and returns the space its field or magnifier takes in the bar. When the button is on
+/// the ribbon, the centred palette takes no space in the title bar.
+pub(super) fn show(app: &mut WordApp, ui: &mut Ui, magnifier: bool) -> Option<egui::Rect> {
     // There in every pass the field runs: the palette opens inside its own `show`, so the entries are there before
     // it knows. They and their index are kept between passes ([`SearchCache`]).
     let kept = app.search_cache.take();
@@ -131,15 +131,19 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, magnifier: bool) -> egui::Rec
         let env = Env::of(ui);
         let view = env.view();
         let cache = SearchCache::for_pass(kept, commands, &view);
+        let face = if magnifier || strip { PaletteFace::Dialog } else { PaletteFace::InPlace };
         let out = CommandPalette::new(name.clone(), &cache.entries, &cache.index, Bind::bound(&mut open))
             .popup_min_width(SEARCH_POPUP_MIN_WIDTH)
-            .face(if magnifier || strip { PaletteFace::Dialog } else { PaletteFace::InPlace })
+            .face(face)
             .look(FieldLook::Quiet)
             .placeholder(Label::from(name.clone()))
             .suggested((Label::from(tl!("Suggested").to_string()), suggested))
             .fallback(WordTemplate::new(tl!("Find “{text}” in the document")))
             .show(ui);
-        (rect.unwrap_or(out.response.rect), out, cache)
+        if face == PaletteFace::InPlace {
+            rect = Some(out.response.rect);
+        }
+        (rect, out, cache)
     });
     app.search_cache = Some(cache);
     app.chrome.search = open;
