@@ -98,7 +98,11 @@ pub fn inspect(s: &Session) -> Value {
         serde_json::to_value(styles.resolve_char(Some(&pstyle), &one)).unwrap_or(Value::Null)
     });
 
+    // The selection looks other than its paragraph style says: the Styles pane marks the style
+    // and offers to update it to match.
+    let differs = !pdiff.is_empty() || !cdiff.is_empty();
     json!({
+        "differs": differs,
         "paragraph": {
             "style": pstyle,
             "styleName": style_name(s, &pstyle),

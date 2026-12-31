@@ -78,7 +78,24 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .get(&cur)
         .map(crate::i18n::style_name)
         .unwrap_or_else(|| st.get("styleName").and_then(Value::as_str).unwrap_or("").to_string());
-    Text::new(crate::i18n::fmt(tl!("Current style: {style}"), &[("style", &current_name)])).show(ui);
+    // Formatting of the selection's own, over its style: the style is marked, and one click updates it to match.
+    let differs = wordcraft_engine::cmd::inspector::inspect(&app.session).get("differs").and_then(Value::as_bool).unwrap_or(false);
+    if differs {
+        Text::new(crate::i18n::fmt(tl!("Current style: {style} (changed)"), &[("style", &current_name)])).show(ui);
+        Row::new().wrap(true).show(ui, |ui, _| {
+            Text::new(tl!("The selection has formatting the style doesn't.").to_owned()).show(ui);
+            if Button::new(tl!("Update Style").to_owned())
+                .tooltip(crate::i18n::fmt(tl!("Update {style} to match the selection"), &[("style", &current_name)]))
+                .show(ui)
+                .clicked()
+            {
+                let _ = app.run("styles.updateToMatch", json!({}));
+                app.canvas.focus_page(&ctx);
+            }
+        });
+    } else {
+        Text::new(crate::i18n::fmt(tl!("Current style: {style}"), &[("style", &current_name)])).show(ui);
+    }
     Row::new().wrap(true).show(ui, |ui, _| {
         if Button::new(tl!("New Style…").to_owned()).show(ui).clicked() {
             // PLAN: assumed `dialogs::open(app, name, &Value) -> Option<DialogId>` (dg.A2, dialogs-w13)
@@ -121,8 +138,10 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
         .show_items(ui, &source, &mut |key, _| {
             let (_, name, is_char, _) = &list[*key];
+            // The current style's row says the selection is formatted other than it.
+            let name = if differs && Some(*key) == current { format!("{name} *") } else { name.clone() };
             // The marker tells a character style from a paragraph style.
-            ListRow::new(name.clone()).trailing(if *is_char { "a" } else { "¶" })
+            ListRow::new(name).trailing(if *is_char { "a" } else { "¶" })
         });
     let mut asked = None;
     let mut picked_style = None;

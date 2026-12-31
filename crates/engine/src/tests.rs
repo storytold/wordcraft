@@ -11767,6 +11767,23 @@ fn column_selection_from_points() {
     }
 }
 
+/// Formatting of the selection's own over its paragraph style is reported, so the Styles pane can
+/// mark the style; updating the style to match the selection ends it.
+#[test]
+fn a_selection_formatted_other_than_its_style_is_marked_until_the_style_matches() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Chapter one"}));
+    run(&mut s, "para.heading1", json!({}));
+    run(&mut s, "select.all", json!({}));
+    assert_eq!(run(&mut s, "styles.inspect", json!({}))["differs"], false, "styled text matches its style");
+    run(&mut s, "format.italic", json!({"value": true}));
+    assert_eq!(run(&mut s, "styles.inspect", json!({}))["differs"], true, "hand formatting differs from the style");
+    run(&mut s, "styles.updateToMatch", json!({}));
+    assert_eq!(run(&mut s, "styles.inspect", json!({}))["differs"], false, "the updated style matches");
+    run(&mut s, "para.alignCenter", json!({}));
+    assert_eq!(run(&mut s, "styles.inspect", json!({}))["differs"], true, "paragraph formatting differs too");
+}
+
 #[test]
 fn style_inspector_reports_and_clears_levels() {
     let mut s = s();
