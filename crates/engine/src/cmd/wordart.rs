@@ -58,9 +58,9 @@ pub fn box_story(s: &Session) -> Option<u32> {
     }
 }
 
-/// Apply `f` to the selection's characters (a text box's whole text: see [`box_story`]).
+/// Apply `f` to the selection's characters (a text box's whole text: see [`box_story`]; not for a selected empty cell in it).
 fn apply(s: &mut Session, f: &dyn Fn(&mut CharProps)) -> CmdResult {
-    if let Some(id) = box_story(s) {
+    if let Some(id) = box_story(s).filter(|_| s.cell_range().is_none()) {
         let (a, b) = (s.doc.start_of(StoryRef::Part(id)), s.doc.end_of(StoryRef::Part(id)));
         s.doc.format_range(&a, &b, f)?;
         return sel_result(s);
@@ -266,7 +266,11 @@ fn text_width(s: &Session, text: &str, size: f32, bold: bool) -> f32 {
 pub(super) fn styles_selection(s: &Session, v: &Value) -> bool {
     let wants_box = v.get("text").is_some_and(|t| !t.is_null()) || p::str(v, "transform").is_some_and(|t| t != "none");
     // A selected empty cell's corners are the same place, but it is a selection, not a caret.
-    let selected = !s.sel.is_collapsed() || s.cell_range().is_some();
+    // An empty column block holds no text either, though its corners are apart.
+    let selected = match s.column_segments() {
+        Some(_) => super::format::column_rows(s).is_some(),
+        None => !s.sel.is_collapsed() || s.cell_range().is_some(),
+    };
     !wants_box && selected && super::objects::object_selection(s).is_none()
 }
 

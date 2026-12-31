@@ -289,6 +289,18 @@ fn decorative_text_on_a_column_selection_styles_each_row() {
 }
 
 #[test]
+fn decorative_text_on_an_empty_column_block_styles_no_text() {
+    let mut s = Session::new(Document::from_text("AB\nAB"));
+    run(&mut s, "select.column", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 0)}));
+    run(&mut s, "insert.wordArt", json!({"style": "gradient"}));
+    for para in s.doc.body.iter().filter_map(|block| block.as_para()) {
+        for (at, _) in para.text.char_indices().filter(|(_, c)| matches!(c, 'A' | 'B')) {
+            assert!(para.props_of_char(at).text_effects.is_none(), "the rows' text is untouched");
+        }
+    }
+}
+
+#[test]
 fn decorative_text_keeps_column_mode_on() {
     let mut s = Session::new(Document::from_text("AB\nAB"));
     run(&mut s, "select.column", json!({"on": true}));
