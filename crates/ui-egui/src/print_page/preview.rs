@@ -377,6 +377,44 @@ mod tests {
         }
     }
 
+    /// Check the drawn overlay independently of the preview's accessible name.
+    #[test]
+    fn preview_numbers_follow_occupied_slots_and_fit_inside_them() {
+        let doc = Document::from_text("1\u{c}2\u{c}3\u{c}4\u{c}5");
+        let app = WordApp::new(Session::new(doc), crate::Services::default());
+        let mut h = crate::test_harness::builder_with(|| crate::test_harness::install_spec().app_id(crate::os_window::app_id()))
+            .with_size(egui::vec2(1000.0, 600.0))
+            .build_eframe(|_| app);
+        h.state_mut().run("file.print", json!({})).unwrap();
+        h.state_mut().run("ui.printPage", json!({"range":"custom","pages":"2,4-5","pagesPerSheet":2,"previewPageNumbers":true})).unwrap();
+        for (settings, expected) in [
+            (json!({"preview":0}), vec![("2", true), ("4", false)]),
+            (json!({"preview":1}), vec![("5", true)]),
+            (json!({"pagesPerSheet":16,"preview":0,"zoom":0.1}), vec![]),
+        ] {
+            h.state_mut().run("ui.printPage", settings).unwrap();
+            h.run_steps(6);
+            let mut shapes = Vec::new();
+            sheet_shapes(&h.output().shapes, &mut shapes);
+            let picture = shapes
+                .iter()
+                .filter_map(|(shape, _)| match shape {
+                    Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => Some(mesh.calc_bounds()),
+                    _ => None,
+                })
+                .max_by(|a, b| a.area().total_cmp(&b.area()))
+                .expect("preview texture");
+            let numbers: Vec<_> = shapes
+                .iter()
+                .filter_map(|(shape, _)| match shape {
+                    Shape::Text(text) if picture.contains(text.pos) => Some((text.galley.text(), text.pos.x < picture.center().x)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(numbers, expected, "sheet bounds {picture:?}");
+        }
+    }
+
     fn preview_well_fill(shapes_before_picture: &[(&egui::Shape, Rect)], clip: Rect) -> Color32 {
         shapes_before_picture
             .iter()
