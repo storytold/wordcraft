@@ -281,6 +281,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             .then(|| crate::wordart::run_effects(rc, color, ins.is_none() && del.is_none()))
             .flatten()
             .filter(|_| !st.face.has_color_glyphs());
+        let (art, glyph_color) = crate::wordart::plain_as_glyphs(art, color);
         let has_art = art.is_some();
         if let Some(mut fx) = art {
             if synth_bold {
@@ -294,7 +295,7 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 face: st.face,
                 size: st.size,
                 glyphs,
-                color,
+                color: glyph_color,
                 alpha: if has_art { 0.0 } else { alpha },
                 synth_bold,
                 synth_italic,

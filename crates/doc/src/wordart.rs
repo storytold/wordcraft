@@ -147,6 +147,27 @@ impl TextEffects {
     pub fn is_empty(&self) -> bool {
         *self == TextEffects::default()
     }
+    /// Effects that change nothing but, perhaps, the colour: no fill or an opaque solid one, no
+    /// outline or one without a colour (a coloured one draws at any width), and no shadow, glow or
+    /// reflection. Word writes such effects on ordinary text and draws it as ordinary text. Judged
+    /// by the values the effects are drawn with ([`Self::sanitized`]).
+    pub fn is_plain(&self) -> bool {
+        let fx = self.sanitized();
+        let fill = match &fx.fill {
+            None => true,
+            Some(TextFill::Solid { transparency, .. }) => *transparency == 0.0,
+            Some(TextFill::None | TextFill::Gradient { .. }) => false,
+        };
+        let outline = fx.outline.is_none_or(|o| o.color.is_none());
+        fill && outline && fx.shadow.is_none() && fx.glow.is_none() && fx.reflection.is_none()
+    }
+    /// The solid fill's colour, which Word paints over the run's own.
+    pub fn solid_fill_color(&self) -> Option<Rgb> {
+        match &self.fill {
+            Some(TextFill::Solid { color, .. }) => Some(*color),
+            _ => None,
+        }
+    }
     /// Finite, in range; zero-size glows dropped.
     pub fn sanitized(&self) -> TextEffects {
         TextEffects {
@@ -345,6 +366,17 @@ impl TextWarp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A coloured outline shows whatever its width: one that isn't finite draws as the default,
+    /// and one of zero as the thinnest line.
+    #[test]
+    fn a_coloured_outline_of_any_width_is_not_plain() {
+        let outlined = |color, width| TextEffects { outline: Some(TextOutline { color, width, transparency: 0.0 }), ..Default::default() };
+        for width in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0, 1.0] {
+            assert!(!outlined(Some(Rgb(255, 0, 0)), width).is_plain(), "{width}");
+            assert!(outlined(None, width).is_plain(), "no line, {width}");
+        }
+    }
 
     #[test]
     fn hostile_values_are_reduced() {
