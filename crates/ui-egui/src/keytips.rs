@@ -231,6 +231,7 @@ fn controls(tab: &str) -> Vec<Control> {
             c("Cut", "edit.cut"),
             c("Copy", "edit.copy"),
             c("Format Painter", "edit.formatPainter"),
+            m("Change Case", "ui.changeCaseMenu"),
             c("Bold", "format.bold"),
             c("Italic", "format.italic"),
             m("Underline", "format.underline"),

@@ -750,6 +750,41 @@ fn alt_j_t_and_alt_j_l_open_the_table_tabs() {
     }
 }
 
+/// #4496: Change Case opens a menu. Firing the underlying command with no mode
+/// would cycle the selection before the user has chosen anything.
+#[test]
+fn change_case_badge_opens_the_menu_without_cycling_the_selection() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable as _;
+    let mut a = app();
+    a.run("text.insert", serde_json::json!({"text":"two Words"})).unwrap();
+    a.run("select.all", serde_json::json!({})).unwrap();
+    let mut h = harness(a);
+    let button = h.get_by_role_and_label(Role::Button, "Change Case").rect();
+    for key in [egui::Key::F10, egui::Key::H] {
+        h.input_mut().events.push(key_event(key, true, egui::Modifiers::NONE));
+        crate::test_harness::frames(&mut h, 2);
+    }
+    let painted = painted_text_rects(&h.output().shapes);
+    let badge = painted
+        .iter()
+        .find(|(text, rect)| button.expand(6.0).contains(rect.center()) && !text.is_empty() && text.chars().all(|c| c.is_ascii_uppercase()))
+        .expect("Change Case has a painted badge");
+    for ch in badge.0.chars() {
+        let key = egui::Key::from_name(&ch.to_string()).unwrap();
+        h.input_mut().events.extend([key_event(key, true, egui::Modifiers::NONE), egui::Event::Text(ch.to_lowercase().to_string())]);
+        crate::test_harness::frame(&mut h);
+    }
+    crate::test_harness::frames(&mut h, 3);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "two Words");
+    h.get_by_label("UPPERCASE");
+    for key in [egui::Key::Home, egui::Key::ArrowDown, egui::Key::ArrowDown, egui::Key::Enter] {
+        h.key_press(key);
+        crate::test_harness::frames(&mut h, 2);
+    }
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "TWO WORDS");
+}
+
 /// #6461: the Text Highlight Color KeyTip does what a click on the button does: at a caret it
 /// turns highlighter mode on, rather than setting a colour for what is typed next.
 #[test]
