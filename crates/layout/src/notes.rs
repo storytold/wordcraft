@@ -425,11 +425,15 @@ pub(crate) fn table_notes(ctx: &mut Ctx, pb: &mut PageBuilder, items: &[Placed])
     }
     let mut ids: Vec<u32> = Vec::new();
     for it in items {
-        let Placed::Lines { story: StoryRef::Body, para, l0, l1, .. } = it else { continue };
+        let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, .. } = it else { continue };
         let (Some(a), Some(b)) = (para.lines.get(*l0), para.lines.get(l1.saturating_sub(1))) else { continue };
-        for (ci, id) in &para.notes {
-            if *ci >= a.c0 && *ci < b.c1 && !ids.contains(id) && !pb.notes.iter().any(|n| n.id == *id) {
-                ids.push(*id);
+        let notes = match ctx.doc.para(StoryRef::Body, path) {
+            Some(p) => para_notes(ctx.doc, p, para),
+            None => para.notes.clone(),
+        };
+        for (ci, id) in notes {
+            if ci >= a.c0 && ci < b.c1 && !ids.contains(&id) && !pb.notes.iter().any(|n| n.id == id) {
+                ids.push(id);
             }
         }
     }
@@ -440,5 +444,9 @@ pub(crate) fn table_notes(ctx: &mut Ctx, pb: &mut PageBuilder, items: &[Placed])
         let BoxLayout { items, height: h, .. } = layout_box(ctx, BoxInput::other(StoryRef::Part(id), &blocks, pb.sect.text_width(), 0, None));
         pb.notes.push(NoteBox { id, items, h, cont: false });
     }
-    pb.bottom -= pb.notes_h() - before;
+    if pb.balance.is_some() {
+        pb.cap_columns();
+    } else {
+        pb.bottom -= pb.notes_h() - before;
+    }
 }
