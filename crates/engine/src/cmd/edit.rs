@@ -622,11 +622,14 @@ fn next_search_start(hay: &str, span: &std::ops::Range<usize>) -> usize {
     if span.is_empty() { after_char(hay, span.end) } else { span.end }
 }
 
-/// A match that must start a word may not follow a maqaf, nor may one that must end a word precede one.
+/// A match that must start a word may not follow a maqaf, nor may one that must end a word precede one. A maqaf at the
+/// match's own edge joins it to a word beside it just the same.
 fn maqaf_joined(hay: &str, span: &std::ops::Range<usize>, c: &find_pattern::Compiled) -> bool {
-    let start_joined = c.word_start && hay.get(..span.start).is_some_and(|t| t.ends_with(find_pattern::MAQAF));
-    let end_joined = c.word_end && hay.get(span.end..).is_some_and(|t| t.starts_with(find_pattern::MAQAF));
-    !span.is_empty() && (start_joined || end_joined)
+    const MAQAF: char = find_pattern::MAQAF;
+    let (Some(before), Some(found), Some(after)) = (hay.get(..span.start), hay.get(span.clone()), hay.get(span.end..)) else { return false };
+    let start_joined = before.ends_with(MAQAF) || (found.starts_with(MAQAF) && before.ends_with(char::is_alphanumeric));
+    let end_joined = after.starts_with(MAQAF) || (found.ends_with(MAQAF) && after.starts_with(char::is_alphanumeric));
+    !span.is_empty() && ((c.word_start && start_joined) || (c.word_end && end_joined))
 }
 
 /// The range a replacement's group `n` stands for: group 0 is the match as taken, `span`, and the
@@ -648,9 +651,10 @@ fn group_range(
 /// the next one it allows, such as `אב־גד` for `אב|אב־גד`. Asking again at each later character
 /// would scan the same text once for every rejected match.
 struct MaqafSearch {
-    /// The pattern, then, when a match must end a word, the character after it, which is no maqaf.
+    /// The pattern, then, when a match must end a word, the character after it, which is no maqaf and does not go on
+    /// with a word.
     plain: regex_automata::meta::Regex,
-    /// When a match must start a word: the character before it, which is no maqaf, then `plain`.
+    /// When a match must start a word: the character before it, which is no maqaf and of no word, then `plain`.
     headed: Option<regex_automata::meta::Regex>,
     word_end: bool,
 }
@@ -660,7 +664,7 @@ impl MaqafSearch {
         use regex_automata::{meta, util::syntax};
         let not_maqaf = format!("[^{}]", find_pattern::MAQAF);
         // The tail's group has no name, which could clash with one in the query. It is the last group.
-        let tail = if c.word_end { format!("(?:({not_maqaf})|\\z)") } else { String::new() };
+        let tail = if c.word_end { format!(r"(?:\b{{end-half}}({not_maqaf})|\z)") } else { String::new() };
         let build = |pattern: String| {
             meta::Regex::builder()
                 .syntax(syntax::Config::new().case_insensitive(c.case_insensitive).multi_line(multi_line))
@@ -670,7 +674,7 @@ impl MaqafSearch {
                 .map_err(|e| CmdError::Params(format!("bad pattern: {e}")))
         };
         let plain = build(format!("{}{tail}", c.pattern))?;
-        let headed = c.word_start.then(|| build(format!("{not_maqaf}{}{tail}", c.pattern))).transpose()?;
+        let headed = c.word_start.then(|| build(format!(r"{not_maqaf}\b{{start-half}}{}{tail}", c.pattern))).transpose()?;
         Ok(Self { plain, headed, word_end: c.word_end })
     }
 

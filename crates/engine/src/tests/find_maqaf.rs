@@ -41,6 +41,12 @@ fn whole_word_does_not_match_half_of_a_maqaf_joined_word() {
         assert_eq!(run(&mut s, "edit.find", json!({"text": query, "regex": true, "wholeWord": true}))["count"], count, "{query} in {hay}");
     }
 
+    // A maqaf inside the match, at its edge, does not make it a whole word.
+    for (query, found) in [("אב.", 0), (".גד", 0), ("אב.*?", 1), ("אב־", 0)] {
+        run(&mut s, "document.setText", json!({"text": "אב־גד"}));
+        assert_eq!(run(&mut s, "edit.find", json!({"text": query, "regex": true, "wholeWord": true}))["count"], found, "{query}");
+    }
+
     // Match prefix and suffix ask for the same word edges.
     run(&mut s, "document.setText", json!({"text": original}));
     assert_eq!(run(&mut s, "edit.find", json!({"text": "גד", "wholeWord": false, "matchPrefix": true}))["count"], 1);
