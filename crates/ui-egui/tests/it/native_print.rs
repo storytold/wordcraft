@@ -549,6 +549,42 @@ fn print_booklet_choice_updates_sheet_preview() {
     assert!(h.query(By::new().role(egui::accesskit::Role::Group).label("Sheet 2 of 2")).is_some());
 }
 
+/// Keyboard entry navigates physical sheets without editing the custom print range.
+#[test]
+fn print_preview_jumps_to_a_numbered_sheet() {
+    use egui_kittest::kittest::{By, Queryable};
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("1\u{c}2\u{c}3\u{c}4\u{c}5\u{c}6")), Services::default());
+    app.ui.language = "en".into();
+    app.run("file.print", json!({})).unwrap();
+    app.run("ui.printPage", json!({"range":"custom","pages":"2-6","pagesPerSheet":2})).unwrap();
+    let mut h = crate::harness::builder().with_size(egui::vec2(1440.0, 1000.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    before_frames(&mut h, 4);
+    for (typed, expected) in [("3", 3), ("0", 1), ("99", 3)] {
+        h.get_by_label("Sheet number").click();
+        h.run_steps(2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run_steps(2);
+        h.get_by_label("Sheet number").type_text(typed);
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        let settings = page_of(h.state_mut());
+        assert_eq!(settings["preview"], expected - 1, "entered {typed}");
+        assert_eq!(settings["pages"], "2-6");
+        let label = format!("Sheet {expected} of 3");
+        h.get(By::new().role(egui::accesskit::Role::Group).label(&label));
+    }
+    h.get_by_label("Previous sheet").click();
+    h.run_steps(3);
+    assert_eq!(page_of(h.state_mut())["preview"], 1);
+}
+
 /// Changing a late-page range opens its first physical sheet in single-page and N-up previews.
 #[test]
 fn print_range_changes_start_at_the_first_planned_sheet() {
