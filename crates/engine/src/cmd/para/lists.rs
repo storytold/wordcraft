@@ -9,7 +9,9 @@ use std::sync::Arc;
 pub(crate) fn list_target_paths(s: &Session) -> (Vec<wordcraft_doc::Path>, Vec<wordcraft_doc::Path>) {
     let story = s.sel.ordered().0.story;
     let selected = crate::cmd::selected_paths(s);
-    let is_blank = |path: &wordcraft_doc::Path| s.doc.para(story, path).is_some_and(|x| x.is_empty());
+    // Pasted spacers can contain horizontal padding. Other whitespace, such as a
+    // nonbreaking space or a manual page break, is deliberate content.
+    let is_blank = |path: &wordcraft_doc::Path| s.doc.para(story, path).is_some_and(|p| p.text.bytes().all(|b| matches!(b, b' ' | b'\t')));
     let skip_blank = s.prefs.skip_blank_list_paragraphs && !selected.iter().all(is_blank);
     selected.into_iter().partition(|path| !(skip_blank && is_blank(path)))
 }
