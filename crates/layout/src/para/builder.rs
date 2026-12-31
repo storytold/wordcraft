@@ -276,7 +276,8 @@ impl<'a> Builder<'a> {
     /// Style index for a resolved char in `face` (caps-scaled `size` override for small caps,
     /// `twin_height` when a fallback char keeps a Times New Roman twin's line height).
     pub(super) fn style(&mut self, rc: &Arc<ResolvedChar>, face_override: Option<FaceRef>, small: bool, twin_height: bool) -> u32 {
-        let r = wordcraft_fonts::word::resolve_in(self.db, lookup_family_in(self.db, self.env.doc, &rc.font), rc.bold, rc.italic);
+        let looked_up = lookup_family_in(self.db, self.env.doc, &rc.font);
+        let r = wordcraft_fonts::word::resolve_in(self.db, looked_up, rc.bold, rc.italic);
         let face = face_override.unwrap_or(r.face);
         let twin_height = twin_height && face_override.is_some() && is_times_twin(&r.face.family) && !face.is_east_asian();
         // The display list reads every run's format (link target, strike kind, underline colour,
@@ -306,6 +307,9 @@ impl<'a> Builder<'a> {
         // Small capitals are set at 80% of the size rounded to the half point, as Word does
         // (16 pt → 13, 14 → 11, 12 → 9.5, #7062).
         let size = if small { (rc.draw_size() * 0.8 * 2.0).round() / 2.0 } else { rc.draw_size() };
+        // A usual font that isn't installed: its substitute takes the room it would.
+        let stand_in =
+            (face.id() == r.face.id()).then(|| wordcraft_fonts::stand_in::stand_in(self.db, &rc.font, looked_up, &r, (rc.bold, rc.italic))).flatten();
         // A symbol font that isn't installed, or is installed one em tall (Apple's Symbol), takes
         // the height Word gives it. A check box's font has a line of its own too, but not at exact
         // spacing, which holds "regardless of the size of the contents" (ECMA-376 Part 1 §17.18.48),
@@ -326,7 +330,7 @@ impl<'a> Builder<'a> {
                 let k = face.upem / r.face.upem.max(1.0);
                 (a * k, d * k)
             }
-            None => wordcraft_fonts::word::line_metrics(&face),
+            None => stand_in.map_or_else(|| wordcraft_fonts::word::line_metrics(&face), |s| (s.line.0 * face.upem, s.line.1 * face.upem)),
         };
         // A small-caps piece is drawn at 80% but measured for the line at the full size: a Small
         // Caps line is as tall as without Small Caps, as in Word (#7063).
@@ -344,6 +348,7 @@ impl<'a> Builder<'a> {
             synth_bold,
             synth_italic,
             rc: rc.clone(),
+            x_scale: rc.scale / 100.0 * stand_in.map_or(1.0, |s| s.x_scale),
             ascent: (a * k) as f32,
             descent: (d * k) as f32,
             shift: rc.baseline_shift(),
@@ -632,7 +637,7 @@ impl<'a> Builder<'a> {
                 wordcraft_fonts::shape_in(&st.face, shape_text, features, map, around)
             };
             let k = st.size / st.face.upem.max(1.0) as f32;
-            let hscale = rc.scale / 100.0;
+            let hscale = st.x_scale;
             // Group glyphs by cluster byte offset; graphemes may span several shaper clusters.
             // Complex-script syllables the graphemes split (Myanmar vowel signs, stacked
             // consonants) stay one cluster: the caret never stops inside them.

@@ -1,0 +1,1 @@
+- 2026-12-28 · Text in Verdana, Tahoma, Trebuchet MS, Century Gothic, Gill Sans MT, Arial Narrow and a few others that are not installed takes about the width and the line height it would in the missing font, so pages break nearer to where they do in Word.

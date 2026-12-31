@@ -28,17 +28,18 @@ pub struct ArtLayer {
 }
 
 /// The outlines of `glyphs` (glyph id, pen x, baseline y in page points) of `face` at `size`, as
-/// one path in page coordinates (slanted for synthetic italics).
-pub fn glyph_path(face: &FaceRef, size: f32, glyphs: &[(u32, f32, f32)], synth_italic: bool) -> BezPath {
+/// one path in page coordinates (`x_scale` times as wide, and slanted for synthetic italics).
+pub fn glyph_path(face: &FaceRef, (size, x_scale): (f32, f32), glyphs: &[(u32, f32, f32)], synth_italic: bool) -> BezPath {
     let db = wordcraft_fonts::FontDb::global();
     let k = f64::from(size) / face.upem.max(1.0);
     let skew = if synth_italic { Affine::new([1.0, 0.0, -0.21, 1.0, 0.0, 0.0]) } else { Affine::IDENTITY };
+    let sx = if x_scale.is_finite() && x_scale > 0.0 { f64::from(x_scale) } else { 1.0 };
     let mut out = BezPath::new();
     for &(gid, x, y) in glyphs {
         if !(x.is_finite() && y.is_finite()) {
             continue;
         }
-        let m = Affine::translate((f64::from(x), f64::from(y))) * skew * Affine::scale(k);
+        let m = Affine::translate((f64::from(x), f64::from(y))) * Affine::scale_non_uniform(sx, 1.0) * skew * Affine::scale(k);
         for el in db.outline(face, gid).elements() {
             out.push(m * *el);
         }

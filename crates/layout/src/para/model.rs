@@ -74,6 +74,9 @@ pub struct StyleRun {
     pub synth_bold: bool,
     pub synth_italic: bool,
     pub rc: Arc<ResolvedChar>,
+    /// Horizontal scale of the glyphs and advances: the run's own, and what a substitute needs to
+    /// take the room of the missing font ([`wordcraft_fonts::stand_in`]).
+    pub x_scale: f32,
     /// Line ascent/descent at this size, points.
     pub ascent: f32,
     pub descent: f32,

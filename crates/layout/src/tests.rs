@@ -26677,3 +26677,57 @@ fn bare_code_wingdings_bullet_draws_its_square() {
     // own glyph at the private-use code, keeping Word's line height) or not.
     assert_eq!(label.text, "\u{25AA}");
 }
+
+/// Text in a usual font that isn't installed takes the line and the width it would, whatever
+/// face draws it.
+#[test]
+fn a_missing_usual_font_keeps_its_room() {
+    crate::test_fonts();
+    if wordcraft_fonts::FontDb::global().has_family("Verdana") {
+        eprintln!("skipped: Verdana is installed");
+        return;
+    }
+    let text = "the quick brown fox jumps over the lazy dog and rests";
+    let mut d = Document::from_text(text);
+    let mut line = |font: &str, scale: f32| {
+        let props = CharProps { font: Some(font.into()), size: Some(20.0), scale: Some(scale), ..Default::default() };
+        d.format_range(&Pos::body(0, 0), &Pos::body(0, text.len()), &|c| *c = props.clone()).unwrap();
+        let l = lay(&d);
+        let para = l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.clone()) } else { None }).unwrap();
+        let style = para.styles.first().unwrap();
+        (style.ascent + style.descent, para.clusters.iter().map(|c| c.adv).sum::<f32>(), style.x_scale)
+    };
+    let (height, width, x_scale) = line("Verdana", 100.0);
+    assert!((height - 20.0 * 1.215).abs() < 0.01, "Verdana's line, not the substitute's: {height}");
+    // This sentence, with every letter once, in Verdana: about half an em a character.
+    let per_char = width / text.len() as f32 / 20.0;
+    assert!((0.48..0.58).contains(&per_char), "{per_char}");
+    // The run's own character scale still applies.
+    let (_, half, half_scale) = line("Verdana", 50.0);
+    assert!((half * 2.0 - width).abs() < 0.1 && (half_scale * 2.0 - x_scale).abs() < 1e-4);
+    // A font nobody measured keeps its substitute as it is.
+    assert_eq!(line("No Such Brand Font", 100.0).2, 1.0);
+}
+
+/// The outlines text effects are drawn from, and a list's numbers, are as wide as their room.
+#[test]
+fn outlines_and_list_numbers_follow_the_letters_scale() {
+    crate::test_fonts();
+    let face = wordcraft_fonts::word::resolve_in(wordcraft_fonts::FontDb::global(), "Arial", false, false).face;
+    let wide =
+        |x_scale: f32| kurbo::Shape::bounding_box(&crate::wordart::glyph_path(&face, (20.0, x_scale), &[(face.glyph_for('m'), 0.0, 0.0)], false));
+    let (whole, half) = (wide(1.0), wide(0.5));
+    assert!((half.x1 * 2.0 - whole.x1).abs() < 1e-6 && half.height() == whole.height(), "{whole:?} {half:?}");
+
+    let mut d = Document::from_text("item");
+    let num = std::sync::Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    let props = CharProps { scale: Some(50.0), ..Default::default() };
+    let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+    p.mark = props.clone();
+    d.format_range(&Pos::body(0, 0), &Pos::body(0, 4), &|c| *c = props.clone()).unwrap();
+    let l = lay(&d);
+    let draws = display::page_display(&d, &l.pages[0], &Default::default());
+    let scales: Vec<f32> = draws.iter().filter_map(|d| if let display::Draw::Glyphs { x_scale, .. } = d { Some(*x_scale) } else { None }).collect();
+    assert_eq!(scales, [0.5, 0.5]);
+}

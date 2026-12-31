@@ -12,6 +12,7 @@ pub mod download;
 mod fontdb;
 pub mod math;
 mod script;
+pub mod stand_in;
 mod ui_fallback;
 pub mod word;
 
