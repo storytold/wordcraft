@@ -20,7 +20,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("format.setDefault", "Set As Default (Font)", "Home › Font › Font", font_default)
-            .params(r#"{"props": CharProps (as format.set; text language is left out), "scope"?: "document" (this document only) | "new" (this document and all new documents based on the Normal template; the default)} — the document's default character formatting and the Normal style's"#),
+            .params(r#"{"props": CharProps (as format.set; text language is left out; "underlineColor": "auto" goes back to an Automatic underline), "scope"?: "document" (this document only) | "new" (this document and all new documents based on the Normal template; the default)} — the document's default character formatting and the Normal style's"#),
         CommandSpec::new("para.setDefault", "Set As Default (Paragraph)", "Home › Paragraph › Paragraph", para_default)
             .params(r#"{"props": ParaProps (as para.set), "scope"?: "document" (this document only) | "new" (this document and all new documents based on the Normal template; the default)} — the document's default paragraph formatting and the Normal style's"#),
         CommandSpec::new("layout.setDefault", "Set As Default (Page Setup)", "Layout › Page Setup", page_default)
@@ -69,7 +69,7 @@ fn done(s: &Session, v: &Value) -> CmdResult {
 /// after-command hooks, so a refused or failed command never leaves its change in the template
 /// (#4237 review, #3721).
 pub(crate) enum TemplateEdit {
-    Char(CharProps),
+    Char(CharDefault),
     Para(ParaProps),
     /// The page setup on this document's last section and settings.
     Page(Box<Document>),
@@ -217,9 +217,23 @@ impl Session {
     }
 }
 
+/// The character formatting a Set As Default sets.
+pub(crate) struct CharDefault {
+    props: CharProps,
+    /// Drop the underline's own colour: Automatic is the absence of one, which `props` can't tell
+    /// from a colour left as it is.
+    auto_underline_color: bool,
+}
+
 /// The character formatting a default may carry: no style, link, revision or language.
-fn char_patch(v: &Value) -> Result<CharProps, CmdError> {
-    let mut c: CharProps = serde_json::from_value(v.get("props").cloned().unwrap_or(Value::Null)).map_err(|e| CmdError::Params(e.to_string()))?;
+fn char_patch(v: &Value) -> Result<CharDefault, CmdError> {
+    let mut props = v.get("props").cloned().unwrap_or(Value::Null);
+    let auto = |x: &Value| x.as_str().is_some_and(|x| x.eq_ignore_ascii_case("auto"));
+    let auto_underline_color = props.get("underlineColor").is_some_and(auto);
+    if auto_underline_color && let Some(o) = props.as_object_mut() {
+        o.remove("underlineColor");
+    }
+    let mut c: CharProps = serde_json::from_value(props).map_err(|e| CmdError::Params(e.to_string()))?;
     c.style = None;
     c.link = None;
     c.ins = None;
@@ -233,14 +247,20 @@ fn char_patch(v: &Value) -> Result<CharProps, CmdError> {
     c.size_cs = c.size_cs.map(size).or(c.size);
     c.bold_cs = c.bold_cs.or(c.bold);
     c.italic_cs = c.italic_cs.or(c.italic);
-    Ok(c)
+    Ok(CharDefault { props: c, auto_underline_color })
 }
 
-fn apply_char(d: &mut Document, c: &CharProps) {
+fn apply_char(d: &mut Document, c: &CharDefault) {
+    let set = |x: &mut CharProps| {
+        x.overlay(&c.props);
+        if c.auto_underline_color {
+            x.underline_color = None;
+        }
+    };
     let styles = Arc::make_mut(&mut d.styles);
-    styles.default_chr.overlay(c);
+    set(&mut styles.default_chr);
     if let Some(n) = styles.get_mut("Normal") {
-        n.chr.overlay(c);
+        set(&mut n.chr);
     }
 }
 
