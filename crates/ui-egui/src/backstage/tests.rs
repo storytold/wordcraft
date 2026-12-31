@@ -337,6 +337,30 @@ fn recovery_warning_survives_a_transient_message_and_clears_on_success() {
 
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
+fn recovery_page_keeps_the_cancelled_restore_after_a_background_scan() {
+    use egui_kittest::kittest::NodeT;
+    let (mut h, root) = cancelled_recovery();
+    let session = &mut h.state_mut().session;
+    let cancellation = session.recovery_error().unwrap().to_owned();
+    // A failed save requests a background scan, without starting another explicit recovery command.
+    let file = root.join("not-a-directory");
+    std::fs::write(&file, "occupied").unwrap();
+    assert!(session.run("file.saveAs", &json!({"path": file.join("draft.docx")})).is_err());
+    settle_recovery(&mut h);
+    assert!(h.state().session.recovery_error().is_none());
+    h.state_mut().run("file.recover", json!({})).unwrap();
+    h.run_steps(4);
+    let notice = h.get_by_label(cancellation.as_str());
+    assert_eq!(notice.accesskit_node().data().live(), Some(egui::accesskit::Live::Polite));
+    h.state_mut().run("file.recover", json!({"refresh": true})).unwrap();
+    settle_recovery(&mut h);
+    assert!(h.query_by_label(cancellation.as_str()).is_none());
+    drop(h);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
 fn recovery_warning_and_paused_comment_are_both_visible_after_command_feedback() {
     let (mut h, root) = cancelled_recovery();
     let app = h.state_mut();

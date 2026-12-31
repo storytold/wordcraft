@@ -706,6 +706,44 @@ fn changing_an_inactive_restore_target_releases_recovery_without_switching_docum
 }
 
 #[test]
+fn naming_or_saving_a_blank_target_cancels_a_pending_restore() {
+    for save in [false, true] {
+        for return_before_tick in [false, true] {
+            let t = Temp::new();
+            let (mut s, target, id) = waiting_for_inactive_target(&t.0);
+            let path = t.0.join("Named.docx");
+            s.with_document(target, |s| {
+                if save {
+                    s.run("file.saveAs", &json!({"path": path})).unwrap();
+                } else {
+                    s.run("file.rename", &json!({"name": "Named"})).unwrap();
+                }
+                assert!(!s.is_untouched_blank());
+            })
+            .unwrap();
+            if return_before_tick {
+                s.activate(target).unwrap();
+            }
+            let active = s.document_id();
+            settle(&mut s);
+            let result = s.run("file.recover", &json!({})).unwrap();
+            assert_eq!(result["busy"], false, "{result}");
+            assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled")), "{result}");
+            assert_eq!(s.document_id(), active);
+            assert!(s.recovery_documents().iter().any(|copy| copy.id == id));
+            s.activate(target).unwrap();
+            settle(&mut s);
+            assert!(s.doc.plain_text(StoryRef::Body).is_empty());
+            if save {
+                assert_eq!(s.path.as_ref(), Some(&path));
+            } else {
+                assert_eq!(s.file_name.as_deref(), Some("Named"));
+            }
+        }
+    }
+}
+
+#[test]
 fn protecting_an_inactive_restore_target_cancels_even_without_a_text_edit() {
     let t = Temp::new();
     let (mut s, target, _) = waiting_for_inactive_target(&t.0);
@@ -755,12 +793,15 @@ fn cancelling_a_restore_does_not_hide_another_drafts_failed_copy() {
     assert!(result["error"].as_str().is_some_and(|error| error.contains("cancelled")), "{result}");
     assert_eq!(result["warning"], warning);
     assert_eq!(s.recovery_error(), Some(warning.as_str()));
+    let cancellation = result["error"].as_str().unwrap();
+    assert!(s.recovery_notices().eq([cancellation, warning.as_str()]));
     s.doc.last_section.page_w = 612.0;
     s.run("text.insert", &json!({"text": "!"})).unwrap();
     save_now(&mut s);
     let retry = s.run("file.recover", &json!({})).unwrap();
     assert!(retry["warning"].is_null());
     assert_eq!(retry["error"], result["error"]);
+    assert!(s.recovery_notices().eq([cancellation]));
 }
 
 #[test]

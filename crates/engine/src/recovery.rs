@@ -87,6 +87,18 @@ impl Session {
         }
         None
     }
+    /// The last explicit request and a background copy can fail independently.
+    /// Show each problem once, retaining the request outcome until the next request.
+    pub fn recovery_notices(&self) -> impl Iterator<Item = &str> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let failure = match self.recovery.as_ref().map(|r| &r.command) {
+            Some(CommandState::Finished(error)) => error.as_deref(),
+            _ => None,
+        };
+        #[cfg(target_arch = "wasm32")]
+        let failure: Option<&str> = None;
+        failure.into_iter().chain(self.recovery_error().filter(move |&warning| Some(warning) != failure))
+    }
     /// Called every frame: takes in the worker's answer, opens a restored copy, and queues the
     /// next job. Every open document's copy is kept, the parked ones' too, without making them
     /// active: a frame compares each document's revision and timer, and clones a document only

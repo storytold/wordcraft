@@ -1,12 +1,14 @@
 //! The File pages with a form or a list of their own: Info, Save As, Export (and Print) and Recover.
 
 use craft::i18n::Direction;
+use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Gap, LeastWidth, Props as _, Show as _, ShowContainer as _, Sizing, clicked};
+use craft::ui::contract::{Bind, Gap, LeastWidth, Politeness, Props as _, Show as _, ShowContainer as _, Sizing, clicked};
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
+use craft::ui::notices::Notice;
 use craft::ui::text::TextField;
 use egui::Ui;
 use serde_json::json;
@@ -21,8 +23,8 @@ pub(super) fn recovery(ui: &mut Ui, app: &mut WordApp) {
     if app.session.password.is_some() {
         let _ = Text::new(label("Recovery is disabled while this document has a password.")).show(ui);
     }
-    if let Some(error) = app.session.recovery_error() {
-        error_line(ui, error);
+    for error in app.session.recovery_notices() {
+        let _ = Notice::new(Tone::Bad, label(error)).announce(Politeness::Polite).show(ui);
     }
     if !app.session.recovery_ready() {
         let _ = Text::new(label("Local recovery is unavailable or still loading.")).show(ui);
