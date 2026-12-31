@@ -1555,15 +1555,16 @@ fn record_xml_malformed<'a>(
 }
 
 /// Whether `name` carries an independent non-store part role from its structural OPC identity or
-/// selecting content-type declarations (manifest, relationships part, main document, or any
-/// declared content type other than generic `application/xml` or `text/xml`).
+/// selecting content-type declarations (manifest, relationships part, main document, any declared
+/// content type other than generic `application/xml` or `text/xml`, or an incomplete manifest that
+/// cannot rule one out).
 fn has_non_store_part_role(pkg: &Package, name: &str) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.content_types*1";
         scope: "Structural OPC identity and selecting non-store content-type declarations for one deferred zero-byte XML part";
         loss: "Incomplete or missing content-type manifest";
-        fallback: "Treat manifest, relationships, main document, and any selecting content type other than generic application/xml or text/xml as an independent non-store role so base malformed grading is preserved";
+        fallback: "Treat manifest, relationships, main document, an incomplete manifest, and any selecting content type other than generic application/xml or text/xml as an independent non-store role so base malformed grading is preserved";
         package_loss: "independent";
     }
 
@@ -27625,6 +27626,94 @@ mod round5_completeness_tests {
             ab.push((report.verdict, malformed));
         }
         assert_eq!(ab[0], ab[1], "encoded leading-slash target must grade identically with or without customXml");
+    }
+
+    #[test]
+    fn incomplete_manifest_non_generic_default_retains_base_malformed_error() {
+        let root_rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rM" Type="{NS_R}/officeDocument" Target="word/document.xml"/></Relationships>"#
+        );
+        let doc_xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body><w:p/></w:body></w:document>"#);
+        let doc_rels = relationships(
+            r#"<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml" Target="../customXml/item1.xml"/>"#,
+        );
+        let run = |ct: &str| {
+            let bytes = build_stored_zip(&[
+                ("[Content_Types].xml", ct),
+                ("_rels/.rels", root_rels.as_str()),
+                ("word/document.xml", doc_xml.as_str()),
+                ("word/_rels/document.xml.rels", doc_rels.as_str()),
+                ("customXml/item1.xml", ""),
+                ("pad/1.bin", ""),
+                ("pad/2.bin", ""),
+            ]);
+            let report = validate_bytes_limited(&bytes, Limits { entries: 6, ..Limits::default() });
+            let sev: Vec<Severity> = report
+                .findings
+                .iter()
+                .filter(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("customXml/item1.xml"))
+                .map(|f| f.severity)
+                .collect();
+            (report, sev)
+        };
+        let head = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#;
+        let cases = [
+            (
+                "CLAIM: incomplete manifest + non-generic Default + no Override",
+                format!(
+                    r#"{head}<Default Extension="xml" ContentType="{}"/><Override PartName="/word/document.xml" ContentType="{}"/><u:Relationship/></Types>"#,
+                    package::STYLES_CONTENT_TYPE,
+                    package::MAIN_CONTENT_TYPE
+                ),
+                Severity::Error,
+            ),
+            (
+                "CTRL1: complete manifest + generic Default + no Override",
+                format!(
+                    r#"{head}<Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+                    package::MAIN_CONTENT_TYPE
+                ),
+                Severity::Warning,
+            ),
+            (
+                "CTRL2: incomplete manifest + non-generic Override",
+                format!(
+                    r#"{head}<Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><Override PartName="/customXml/item1.xml" ContentType="{}"/><u:Relationship/></Types>"#,
+                    package::MAIN_CONTENT_TYPE,
+                    package::STYLES_CONTENT_TYPE
+                ),
+                Severity::Error,
+            ),
+            (
+                "CTRL3: complete manifest + non-generic Default + no Override",
+                format!(
+                    r#"{head}<Default Extension="xml" ContentType="{}"/><Override PartName="/word/document.xml" ContentType="{}"/></Types>"#,
+                    package::STYLES_CONTENT_TYPE,
+                    package::MAIN_CONTENT_TYPE
+                ),
+                Severity::Error,
+            ),
+            (
+                "incomplete manifest + generic Default + no Override must not manufacture store-only",
+                format!(
+                    r#"{head}<Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="{}"/><u:Relationship/></Types>"#,
+                    package::MAIN_CONTENT_TYPE
+                ),
+                Severity::Error,
+            ),
+            (
+                "complete manifest + undeclared xml part keeps Warning treatment",
+                format!(r#"{head}<Override PartName="/word/document.xml" ContentType="{}"/></Types>"#, package::MAIN_CONTENT_TYPE),
+                Severity::Warning,
+            ),
+        ];
+        for (label, ct, expected_sev) in cases {
+            let (report, sev) = run(&ct);
+            assert_eq!(sev, vec![expected_sev], "{label}: expected {expected_sev:?}, got {sev:?}; report={report:?}");
+            if expected_sev == Severity::Error {
+                assert_eq!(report.verdict, Verdict::Fail, "{label}: Error grade must produce Verdict::Fail: {report:?}");
+            }
+        }
     }
 
     #[test]

@@ -230,9 +230,22 @@ impl ContentTypes {
     }
 
     /// Whether any selecting declaration for `part` specifies a content type other than generic
-    /// XML (`application/xml` or `text/xml`, ignoring `;...` parameters), using the flag
-    /// precomputed when the manifest entry was recorded.
+    /// XML (`application/xml` or `text/xml`, ignoring `;...` parameters), or the manifest is
+    /// incomplete so a non-generic declaration cannot be ruled out. On a complete manifest, an
+    /// undeclared part returns `false`.
     pub(crate) fn has_non_generic_xml_type(&self, part: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "non-generic XML content-type check for one package part";
+            loss: "incomplete content-type manifest";
+            fallback: "return true when the manifest is incomplete so unexamined declarations never manufacture store-only evidence; keep undeclared parts false on a complete manifest";
+            package_loss: "independent";
+        }
+
+        if self.incomplete {
+            return true;
+        }
         self.entry(part).is_some_and(|e| (e.flags & CT_SEEN_NON_GENERIC_XML) != 0)
     }
 
