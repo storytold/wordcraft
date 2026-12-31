@@ -206,6 +206,24 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// Cells are stored in reading order in both table directions. The lower rows of
+/// a vertical merge still have cells in the grid, but nowhere to put a caret.
+fn tab_target(table: &wordcraft_doc::Table, r: usize, c: usize, back: bool) -> Option<(usize, usize)> {
+    let rows = table.rows.iter().enumerate();
+    let visible = |cell: &wordcraft_doc::table::Cell| cell.props.vmerge != wordcraft_doc::props::VMerge::Continue;
+    if back {
+        rows.take(r + 1).rev().find_map(|(i, row)| {
+            let end = if i == r { c } else { row.cells.len() };
+            row.cells.iter().take(end).rposition(visible).map(|j| (i, j))
+        })
+    } else {
+        rows.skip(r).find_map(|(i, row)| {
+            let start = if i == r { c + 1 } else { 0 };
+            row.cells.iter().skip(start).position(visible).map(|j| (i, j + start))
+        })
+    }
+}
+
 /// In a table: next cell (adds a row at the end). At the start of a list item: demote. With "Set
 /// left- and first-indent with tabs and backspaces" on, at the start of a line of a paragraph with
 /// text: indent. Else a tab.
@@ -213,12 +231,19 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
     if let Some((tpath, r, c)) = s.sel.focus.path.cell() {
         let story = s.sel.focus.story;
         let Some(t) = s.doc.table(story, &tpath) else { return ins_char(s, '\t') };
-        let row_len = t.rows.get(r).map(|x| x.cells.len()).unwrap_or(0);
-        let (nr, nc) = if c + 1 < row_len { (r, c + 1) } else { (r + 1, 0) };
-        if nr >= t.rows.len() {
+        let (nr, nc) = if let Some(next) = tab_target(t, r, c, false) {
+            next
+        } else {
+            let nr = t.rows.len();
             let t = s.doc.table_mut(story, &tpath)?;
             t.insert_row(nr, r);
-        }
+            let row = t.rows.get_mut(nr).ok_or_else(|| CmdError::Failed("the table has too many rows".into()))?;
+            // A new row beyond the table must not extend merges in the source row.
+            for cell in &mut row.cells {
+                cell.props.vmerge = wordcraft_doc::props::VMerge::None;
+            }
+            (nr, 0)
+        };
         let mut path = tpath.0.clone();
         path.extend([nr as u32, nc as u32, 0]);
         let start = Pos { story, path: wordcraft_doc::Path(path), off: 0 };
@@ -313,11 +338,7 @@ fn indent_by_tab(s: &mut Session, f: &Pos) -> CmdResult {
 pub(super) fn back_tab(s: &mut Session, _: &Value) -> CmdResult {
     if let Some((tpath, r, c)) = s.sel.focus.path.cell() {
         let story = s.sel.focus.story;
-        let (nr, nc) = if c > 0 {
-            (r, c - 1)
-        } else if r > 0 {
-            (r - 1, s.doc.table(story, &tpath).and_then(|t| t.rows.get(r - 1)).map(|x| x.cells.len().saturating_sub(1)).unwrap_or(0))
-        } else {
+        let Some((nr, nc)) = s.doc.table(story, &tpath).and_then(|t| tab_target(t, r, c, true)) else {
             return sel_result(s);
         };
         let mut path = tpath.0.clone();
