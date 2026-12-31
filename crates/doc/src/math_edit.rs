@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::math::{Arg, LimLoc, MAX_DEPTH, MNode, MRun, MScr, MSty, ScriptKind, has_number_mark, merge_runs, to_linear};
+use crate::math::{Arg, ColJc, LimLoc, MAX_DEPTH, MNode, MRun, MScr, MSty, ScriptKind, has_number_mark, merge_runs, to_linear};
 
 /// A caret position inside an equation.
 #[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1361,7 +1361,7 @@ pub fn apply_structure(root: &mut Arg, pos: &MathPos, level: usize, action: &str
             *kind = ScriptKind::SubSup;
             here(if action == "script.addSup" { 2 } else { 1 })
         }
-        (MNode::Matrix { rows, .. }, a) if a.starts_with("matrix.") => apply_matrix_action(rows, c, a, &here),
+        (MNode::Matrix { rows, col_jc }, a) if a.starts_with("matrix.") => apply_matrix_action(rows, col_jc, c, a, &here),
         (MNode::EqArr { rows }, a) if a.starts_with("eqarr.") => apply_equation_array_action(rows, c, a, &here, inner),
         (MNode::GroupChr { top, chr, .. }, "group.flip") => {
             *top = !*top;
@@ -1386,7 +1386,7 @@ pub fn apply_structure(root: &mut Arg, pos: &MathPos, level: usize, action: &str
     Some(clamp(root, &out))
 }
 
-fn apply_matrix_action(rows: &mut Vec<Vec<Arg>>, caret: usize, action: &str, here: &impl Fn(usize) -> MathPos) -> MathPos {
+fn apply_matrix_action(rows: &mut Vec<Vec<Arg>>, col_jc: &mut Vec<ColJc>, caret: usize, action: &str, here: &impl Fn(usize) -> MathPos) -> MathPos {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
     let (mut row_index, mut column) = (0, 0);
     let mut offset = 0;
@@ -1410,6 +1410,13 @@ fn apply_matrix_action(rows: &mut Vec<Vec<Arg>>, caret: usize, action: &str, her
             for row in rows.iter_mut() {
                 row.insert(at.min(row.len()), Vec::new());
             }
+            if !col_jc.is_empty() {
+                let pos = at.min(columns);
+                if col_jc.len() < pos {
+                    col_jc.resize(pos, ColJc::Center);
+                }
+                col_jc.insert(pos, ColJc::Center);
+            }
             target_column = at;
         }
         "matrix.deleteRow" if rows.len() > 1 => {
@@ -1421,6 +1428,9 @@ fn apply_matrix_action(rows: &mut Vec<Vec<Arg>>, caret: usize, action: &str, her
                 if column < row.len() {
                     row.remove(column);
                 }
+            }
+            if column < col_jc.len() {
+                col_jc.remove(column);
             }
             target_column = column.min(columns - 2);
         }
@@ -1754,6 +1764,26 @@ mod tests {
                 let _ = apply_structure(&mut e, &p, level + 5, act);
             }
         }
+    }
+
+    #[test]
+    fn matrix_column_insert_and_delete_preserve_col_jc() {
+        use crate::math::ColJc;
+        let mut eq = crate::math_latex::parse_latex(r"\begin{array}{lcr} a & b & c \\ d & e & f \end{array}");
+        let col1 = MathPos::new(vec![(0, 1)], 0);
+        let p = apply_structure(&mut eq, &col1, 0, "matrix.colBefore").unwrap();
+        let MNode::Matrix { col_jc, .. } = &eq[0] else { panic!() };
+        assert_eq!(col_jc, &[ColJc::Left, ColJc::Center, ColJc::Center, ColJc::Right]);
+        let _ = apply_structure(&mut eq, &p, 0, "matrix.deleteCol").unwrap();
+        let MNode::Matrix { col_jc, .. } = &eq[0] else { panic!() };
+        assert_eq!(col_jc, &[ColJc::Left, ColJc::Center, ColJc::Right]);
+        let col0 = MathPos::new(vec![(0, 0)], 0);
+        let _ = apply_structure(&mut eq, &col0, 0, "matrix.deleteCol").unwrap();
+        let MNode::Matrix { col_jc, .. } = &eq[0] else { panic!() };
+        assert_eq!(col_jc, &[ColJc::Center, ColJc::Right]);
+        let _ = apply_structure(&mut eq, &col0, 0, "matrix.colAfter").unwrap();
+        let MNode::Matrix { col_jc, .. } = &eq[0] else { panic!() };
+        assert_eq!(col_jc, &[ColJc::Center, ColJc::Center, ColJc::Right]);
     }
 
     #[test]
