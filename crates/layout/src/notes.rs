@@ -1,6 +1,6 @@
 use super::boxes::{BoxInput, BoxLayout, layout_box};
 use super::ctx::Ctx;
-use super::floats::{FrontObject, left_out_objects};
+use super::floats::{FrontObject, SplitAnchor, left_out_objects};
 use super::page::PageBuilder;
 use super::placed::Placed;
 use super::{
@@ -276,19 +276,24 @@ impl NoteBox {
     pub(crate) fn split(self, cut: f32) -> (NoteBox, NoteBox) {
         let (mut head, mut tail) = (Vec::new(), Vec::new());
         let (mut head_front, mut tail_front) = (Vec::new(), Vec::new());
-        // For floats following each paragraph, remember its first byte on the
-        // continuation and the shift of its origin to that line. A drawing's own
-        // offset can take it across the cut in either direction.
-        let mut continuation = None;
+        // Remember where each paragraph went so floats anchored in it move together,
+        // measuring late In Front of Text anchors from the continuation's first line.
+        let in_front_origins: Vec<Option<f32>> = self.front.iter().map(|f| f.in_front_origin(&self.items, 0)).collect();
+        let mut anchor = SplitAnchor::Stays;
+        let mut move_by = None;
         for (index, it) in self.items.into_iter().enumerate() {
-            if let Some(f) = FrontObject::at(&self.front, index) {
-                let moved = continuation.and_then(|(off, dy)| (f.off >= off).then_some(dy));
-                f.split_item(index, it, moved, (&mut head, &mut head_front), (&mut tail, &mut tail_front));
+            if let Some((f, &origin_y)) =
+                FrontObject::index_at(&self.front, index).and_then(|fi| Some((self.front.get(fi)?, in_front_origins.get(fi)?)))
+            {
+                if index == f.items.start {
+                    move_by = anchor.translation(f, origin_y);
+                }
+                f.split_item(index, it, move_by, (&mut head, &mut head_front), (&mut tail, &mut tail_front));
                 continue;
             }
             let (top, bottom) = v_span(&it);
             if matches!(it, Placed::Lines { .. }) {
-                continuation = (top >= cut - 0.01).then_some((0, 0.0));
+                anchor = if top >= cut - 0.01 { SplitAnchor::Moves(0.0) } else { SplitAnchor::Stays };
             }
             if bottom <= cut + 0.01 {
                 head.push(it);
@@ -309,7 +314,11 @@ impl NoteBox {
                         head.push(Placed::Lines { story, path: path.clone(), para: para.clone(), l0, l1: k, x, y, turn });
                     }
                     if k < l1 {
-                        continuation = para.lines.get(k).map(|line| (line.start, ky - y));
+                        anchor = if k == l0 {
+                            SplitAnchor::Moves(0.0)
+                        } else {
+                            para.lines.get(k).map_or(SplitAnchor::Stays, |line| SplitAnchor::Split { start: line.start, top: ky })
+                        };
                         tail.push(Placed::Lines { story, path, para, l0: k, l1, x, y: ky, turn });
                     }
                 }

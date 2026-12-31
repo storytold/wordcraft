@@ -368,15 +368,35 @@ fn in_front_of_text_in_a_continued_footnote_follows_its_anchor_line() {
     let mut d = Document::from_text("Body");
     let text = "A footnote long enough to fill several pages. ".repeat(260);
     let id = footnote(&mut d, &Pos::body(0, 2), &text);
+    if let Some(part) = d.parts.get_mut(&id)
+        && let Some(Block::Para(p)) = part.blocks.first_mut().map(Arc::make_mut)
+    {
+        p.props.space_before = Some(24.0);
+    }
     let pos = Pos { story: StoryRef::Part(id), path: Path::top(0), off: text.len() - 10 };
-    d.insert_object(&pos, rect_shape(30.0, 12.0, in_front()), &Default::default()).unwrap();
+    d.insert_object(&pos, rect_shape(30.0, 12.0, Float { y: 10.0, ..in_front() }), &Default::default()).unwrap();
     let l = lay(&d);
     let anchor = l.caret(&pos).unwrap();
     assert!(anchor.page > 0);
     let pages: Vec<_> = l.pages.iter().enumerate().filter_map(|(i, p)| (!shapes(&p.items).is_empty()).then_some(i)).collect();
     assert_eq!(pages, [anchor.page]);
     let piece = note_pieces(&l, id).into_iter().find(|p| p.0 == anchor.page).unwrap();
-    assert!((shapes(&l.pages[anchor.page].items)[0].y - piece.3).abs() < 1.0);
+    assert!((shapes(&l.pages[anchor.page].items)[0].y - (piece.3 + 10.0)).abs() < 1.0);
+}
+
+#[test]
+fn wrapped_float_in_a_split_footnote_stays_with_its_reserved_space() {
+    let mut d = Document::from_text("Body");
+    let text = "A footnote long enough to split across two pages. ".repeat(260);
+    let id = footnote(&mut d, &Pos::body(0, 2), &text);
+    let pos = Pos { story: StoryRef::Part(id), path: Path::top(0), off: text.len() - 10 };
+    let square = Float { wrap: Wrap::Square, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, ..Default::default() };
+    d.insert_object(&pos, rect_shape(30.0, 12.0, square), &Default::default()).unwrap();
+    let l = lay(&d);
+    let anchor = l.caret(&pos).unwrap();
+    assert!(anchor.page > 0);
+    let pages: Vec<_> = l.pages.iter().enumerate().filter_map(|(i, p)| (!shapes(&p.items).is_empty()).then_some(i)).collect();
+    assert_eq!(pages, [0], "wrapped float stays on the page where its exclusion was reserved");
 }
 
 #[test]

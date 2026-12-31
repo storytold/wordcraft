@@ -855,6 +855,26 @@ pub(crate) struct ObjectPlacement<'a> {
     pub depth: usize,
 }
 
+/// Where the paragraph preceding floating objects went across a row or note break.
+#[derive(Clone, Copy)]
+pub(crate) enum SplitAnchor {
+    Stays,
+    Moves(f32),
+    Split { start: usize, top: f32 },
+}
+
+impl SplitAnchor {
+    /// Translation for the entire drawing, hit frame and text box, if they move.
+    pub(crate) fn translation(&self, object: &FrontObject, in_front_origin: Option<f32>) -> Option<f32> {
+        match *self {
+            Self::Stays => None,
+            Self::Moves(dy) => Some(dy),
+            Self::Split { start, top } if object.off >= start => in_front_origin.map(|origin_y| top - origin_y),
+            Self::Split { .. } => None,
+        }
+    }
+}
+
 /// One floating object above the text. Its drawing, hit frame and any text box
 /// contents occupy consecutive items and must move together, including at a page break.
 #[derive(Clone)]
@@ -873,6 +893,17 @@ impl FrontObject {
 
     pub(crate) fn at_index(&self, start: usize) -> Self {
         Self { items: start..start + self.items.len(), ..*self }
+    }
+
+    /// Paragraph origin of an In Front of Text group (shifted by `base` into `items`).
+    /// Only In Front of Text can follow a late anchor without reflow: a wrapping object
+    /// must stay with the space reserved for it on the first page.
+    pub(crate) fn in_front_origin(&self, items: &[Placed], base: usize) -> Option<f32> {
+        let range = self.items.start.checked_sub(base)?..self.items.end.checked_sub(base)?;
+        items.get(range)?.iter().find_map(|item| match item {
+            Placed::Object { wrap: Wrap::InFrontOfText, origin, .. } => Some(origin.y),
+            _ => None,
+        })
     }
 
     /// Append one item of a group to the chosen fragment of a row or note. The
@@ -897,9 +928,15 @@ impl FrontObject {
         items.push(item);
     }
 
+    /// Index of the group containing `index`. Ranges are disjoint and in item order until the page is complete.
+    pub(crate) fn index_at(objects: &[Self], index: usize) -> Option<usize> {
+        let i = objects.partition_point(|f| f.items.end <= index);
+        objects.get(i).is_some_and(|f| f.items.contains(&index)).then_some(i)
+    }
+
     /// Ranges are disjoint and in item order until the page is complete.
     pub(crate) fn at(objects: &[Self], index: usize) -> Option<&Self> {
-        objects.get(objects.partition_point(|f| f.items.end <= index)).filter(|f| f.items.contains(&index))
+        Self::index_at(objects, index).and_then(|i| objects.get(i))
     }
 }
 
