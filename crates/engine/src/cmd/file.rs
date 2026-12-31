@@ -223,12 +223,18 @@ fn privacy(s: &Session) -> Value {
 /// Open a new document beside the open ones and make it active: a blank one in the saved
 /// proofing language, or the requested template.
 fn new(s: &mut Session, v: &Value) -> CmdResult {
-    let doc = match p::str(v, "template").unwrap_or("blank") {
+    let template = match v.get("template") {
+        None | Some(Value::Null) => "blank",
+        Some(Value::String(t)) => t.as_str(),
+        Some(_) => return Err(CmdError::Params("`template` must be a string".into())),
+    };
+    let doc = match template {
+        "blank" => s.normal_document(),
         "sample" => crate::sample::sample_document(),
         "letter" => crate::sample::letter(),
         "resume" => crate::sample::resume(),
         "report" => crate::sample::report(),
-        _ => s.normal_document(),
+        other => return Err(CmdError::Params(format!("unknown template `{other}`; use blank, sample, letter, resume or report"))),
     };
     s.add_document(doc);
     sel_result(s)

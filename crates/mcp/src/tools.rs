@@ -123,7 +123,10 @@ fn listed_tools() -> Value {
             "new_document",
             "New document",
             "Start a document: blank, sample, letter, resume or report. It opens beside the documents already open and becomes the active one; the reply's `id` addresses it (`doc`).",
-            obj(json!({"template": s("blank|sample|letter|resume|report")}), &[]),
+            obj(
+                json!({"template": {"type": "string", "description": "blank|sample|letter|resume|report", "enum": ["blank", "sample", "letter", "resume", "report"]}}),
+                &[]
+            ),
             false
         ),
         tool(
@@ -304,7 +307,13 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
             ToolResult::json(&Value::Array(out))
         }
         "new_document" => {
-            let r = exec(b, "file.new", json!({"template": st("template").unwrap_or("blank")}), None);
+            let template = match a.get("template") {
+                None => "blank",
+                Some(Value::String(t)) if matches!(t.as_str(), "blank" | "sample" | "letter" | "resume" | "report") => t.as_str(),
+                Some(Value::String(t)) => return ToolResult::error(format!("unknown template `{t}`; use blank, sample, letter, resume or report")),
+                Some(_) => return ToolResult::error("`template` must be a string"),
+            };
+            let r = exec(b, "file.new", json!({"template": template}), None);
             wrap(with_active_id(b, r))
         }
         "open_document" => wrap(exec(b, "file.open", json!({"path": st("path").unwrap_or(""), "password": st("password")}), None)),
@@ -462,5 +471,19 @@ mod tests {
         let schema = &open["inputSchema"];
         assert!(schema["properties"]["password"].is_object(), "the schema offers no password");
         assert_eq!(schema["required"], json!(["path"]), "the password stays optional");
+    }
+
+    #[test]
+    fn new_document_rejects_invalid_and_non_string_templates() {
+        let tools = tool_definitions();
+        let new_doc = tools.as_array().unwrap().iter().find(|t| t["name"] == "new_document").unwrap();
+        assert_eq!(new_doc["inputSchema"]["properties"]["template"]["enum"], json!(["blank", "sample", "letter", "resume", "report"]));
+
+        for bad in [json!("latter"), json!(""), json!("invoice"), json!(42), json!(null)] {
+            let mut b = Recording { seen: None };
+            let r = call_tool(&mut b, "new_document", &json!({"template": bad}));
+            assert!(r.is_error, "expected error for template={bad}");
+            assert!(b.seen.is_none(), "backend should not be called for invalid template={bad}");
+        }
     }
 }
