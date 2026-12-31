@@ -1,10 +1,10 @@
-//! Regression tests for #10832 Content-vs-Attribute (`EntityThenParameterEntity`, DESIGN-v2).
+//! Regression tests for #10832 Content-vs-Attribute (`EntityThenParameterEntity`, DESIGN-v4).
 //!
-//! Positive assertions for each role's refusal cell are scoped to that role's shipping flag
-//! (`MAIN_DOCUMENT_CELL_SHIPPED`, `CUSTOM_XML_ITEM_CELL_SHIPPED`) so withdrawing or flipping a
-//! single role's cell flips only that role's assertions while leaving the other role intact.
-//! Every case checks both the overall package [`Verdict`] and the named part's `XML-DOCTYPE`
-//! finding.
+//! Shipped expectations are written directly in this file (`MAIN_DOCUMENT_CELL_SHIPPED`,
+//! `CUSTOM_XML_ITEM_CELL_SHIPPED`) and are completely independent of `DOCTYPE_CELLS` and of the
+//! test-only Active tables exercised in unit tests (`grades.rs`). Both roles stay Held (`false`)
+//! until their respective M1 grids clear and all DESIGN-v4 B2 conditions are met. Every case
+//! checks both the overall package [`Verdict`] and the named part's `XML-DOCTYPE` finding.
 
 use std::io::{Cursor, Write};
 
@@ -13,10 +13,10 @@ use zip::write::SimpleFileOptions;
 
 use wordcraft_validate::{Evidence, Report, Severity, Verdict, validate_bytes};
 
-/// Whether the `(MainDocument, EntityThenParameterEntity)` refusal cell is live in `DOCTYPE_CELLS`.
-const MAIN_DOCUMENT_CELL_SHIPPED: bool = true;
-/// Whether the `(CustomXmlItem, EntityThenParameterEntity)` refusal cell is live in `DOCTYPE_CELLS`.
-const CUSTOM_XML_ITEM_CELL_SHIPPED: bool = true;
+/// Whether the `(MainDocument, EntityThenParameterEntity)` refusal cell is Active in shipped code.
+const MAIN_DOCUMENT_CELL_SHIPPED: bool = false;
+/// Whether the `(CustomXmlItem, EntityThenParameterEntity)` refusal cell is Active in shipped code.
+const CUSTOM_XML_ITEM_CELL_SHIPPED: bool = false;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -223,12 +223,18 @@ fn main_document_s2b_and_m1_grid_follow_main_cell() {
         assert_role_cell_outcome(MAIN_DOCUMENT_CELL_SHIPPED, &report, "word/document.xml", label);
     }
 
-    // Predefined entities and numeric character references in attributes do not withhold the cell.
+    // DESIGN-v4 §3.3 test 4: ordinary predefined entities (`&gt;`, `&amp;`) and numeric character
+    // references in attributes do not withhold the cell.
     let predefined_attr = format!(
-        r#"<!DOCTYPE w:document [<!ENTITY txt "hello"><!ENTITY % pe "x">]><w:document xmlns:w="{W_NS}"><w:body><w:sdt><w:sdtPr><w:tag w:val="a&amp;b&#65;&#x42;"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:sdtContent></w:sdt></w:body></w:document>"#
+        r#"<!DOCTYPE w:document [<!ENTITY txt "hello"><!ENTITY % pe "x">]><w:document xmlns:w="{W_NS}"><w:body><w:sdt><w:sdtPr><w:tag w:val="a&gt;b&amp;&#65;&#x42;"/></w:sdtPr><w:sdtContent><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:sdtContent></w:sdt></w:body></w:document>"#
     );
     let report = validate_bytes(&main_pkg(&predefined_attr));
     assert_role_cell_outcome(MAIN_DOCUMENT_CELL_SHIPPED, &report, "word/document.xml", "main predefined+numeric attr");
+
+    // DESIGN-v4 §3.3 test 6 (A9 / Row 43): assembled `]]>` inherits the role's cell.
+    let row43_main = main_body(r#"<!DOCTYPE w:document [<!ENTITY txt "]]"><!ENTITY % pe "x">]>"#, "&txt;>");
+    let report = validate_bytes(&main_pkg(&row43_main));
+    assert_role_cell_outcome(MAIN_DOCUMENT_CELL_SHIPPED, &report, "word/document.xml", "main row 43 assembled ]]>");
 }
 
 /// DESIGN-v2 §3.3 test 1 (`s2a-customxml`) and test 4 (CustomXmlItem M1 grid variants, per-role).
@@ -250,10 +256,16 @@ fn custom_xml_s2a_and_m1_grid_follow_custom_xml_cell() {
         assert_role_cell_outcome(CUSTOM_XML_ITEM_CELL_SHIPPED, &report, "customXml/item1.xml", label);
     }
 
-    // Predefined entities and numeric character references in attributes do not withhold the cell.
-    let predefined_attr = r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="a&amp;b&#65;&#x42;">&txt;</r>"#;
+    // DESIGN-v4 §3.3 test 4: ordinary predefined entities (`&gt;`, `&amp;`) and numeric character
+    // references in attributes do not withhold the cell.
+    let predefined_attr = r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="a&gt;b&amp;&#65;&#x42;">&txt;</r>"#;
     let report = validate_bytes(&custom_xml_pkg(predefined_attr));
     assert_role_cell_outcome(CUSTOM_XML_ITEM_CELL_SHIPPED, &report, "customXml/item1.xml", "item predefined+numeric attr");
+
+    // DESIGN-v4 §3.3 test 6 (A9 / Row 43): assembled `]]>` inherits the role's cell.
+    let row43_item = r#"<!DOCTYPE r [<!ENTITY txt "]]"><!ENTITY % pe "x">]><r>&txt;></r>"#;
+    let report = validate_bytes(&custom_xml_pkg(row43_item));
+    assert_role_cell_outcome(CUSTOM_XML_ITEM_CELL_SHIPPED, &report, "customXml/item1.xml", "item row 43 assembled ]]>");
 }
 
 /// DESIGN-v2 §3.3 test 2: excluded subset shapes, non-plain literals, attribute-only use, and
@@ -468,8 +480,8 @@ fn reachability_positive_chain_gates_entity_then_pe() {
         assert_doctype_warning(&r, "word/_rels/footnotes.xml.rels", &format!("{label} footnotes.xml.rels"));
     }
 
-    // MainDocument with a DOCTYPE-bearing `_rels/.rels` withholds the EntityThenParameterEntity Error
-    // on `word/document.xml` (while `_rels/.rels` itself keeps its own cell grade).
+    // T13: MainDocument with a DOCTYPE-bearing `_rels/.rels` withholds EntityThenParameterEntity
+    // on `word/document.xml` (while `_rels/.rels` itself fails via its existing InternalEntity cell).
     let dtd_root_rels = concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
         "<!DOCTYPE Relationships [<!ENTITY txt \"hello\">]>\n",
@@ -480,10 +492,173 @@ fn reachability_positive_chain_gates_entity_then_pe() {
     let main_gp = format!(
         r#"<!DOCTYPE w:document [<!ENTITY txt "hello"><!ENTITY % pe "x">]><w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#
     );
-    let main_via_dtd_root = zip_parts(&[("[Content_Types].xml", CT_XML_BASE), ("_rels/.rels", dtd_root_rels), ("word/document.xml", &main_gp)]);
-    let r = validate_bytes(&main_via_dtd_root);
-    assert_doctype_warning(&r, "word/document.xml", "main via DOCTYPE _rels/.rels");
-    assert_doctype_error(&r, "_rels/.rels", "_rels/.rels own InternalEntity cell");
+    let t13 = zip_parts(&[("[Content_Types].xml", CT_XML_BASE), ("_rels/.rels", dtd_root_rels), ("word/document.xml", &main_gp)]);
+    let r = validate_bytes(&t13);
+    assert_eq!(r.verdict, Verdict::Fail, "T13: {r:?}");
+    assert_doctype_warning(&r, "word/document.xml", "T13 main via DOCTYPE _rels/.rels");
+    assert_doctype_error(&r, "_rels/.rels", "T13 _rels/.rels own InternalEntity cell");
+
+    // T6-main: s3 + main [G P] follows MAIN_DOCUMENT_CELL_SHIPPED.
+    let t6_main = zip_parts(&[
+        ("[Content_Types].xml", &footnotes_ct),
+        ("_rels/.rels", ROOT_RELS_XML),
+        ("word/document.xml", &main_gp),
+        ("word/_rels/document.xml.rels", &doc_rels_fn_only),
+        ("word/footnotes.xml", FOOTNOTES_XML),
+        ("word/_rels/footnotes.xml.rels", S3_FOOTNOTES_RELS_XML),
+    ]);
+    let r = validate_bytes(&t6_main);
+    assert_role_cell_outcome(MAIN_DOCUMENT_CELL_SHIPPED, &r, "word/document.xml", "T6-main");
+    assert_doctype_warning(&r, "word/_rels/footnotes.xml.rels", "T6-main footnotes.xml.rels");
+}
+
+/// DESIGN-v4 A6, A8, §3.3 test 5, and REVIEW-DELTA-V4 Minor 2 in the shipped validator:
+/// direct-link sources (T9, T10, T11, T14) and clean-list checks on both `word/_rels/document.xml.rels`
+/// (T8, T12) and `_rels/.rels` (T13-on-s2a, DOCTYPE-free incomplete root).
+#[test]
+fn a6_direct_link_and_clean_list_checks_in_shipped_validator() {
+    let item_gp = r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+    let main_gp = format!(
+        r#"<!DOCTYPE w:document [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><w:document xmlns:w="{W_NS}"><w:body><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#
+    );
+    let footnotes_ct = ct_with_override("/word/footnotes.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml");
+    let header_ct = ct_with_override("/word/header1.xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml");
+    let doc_rels_fn_only = doc_rels(&format!(r#"<Relationship Id="rId1" Type="{R_NS}/footnotes" Target="footnotes.xml"/>"#));
+    let doc_rels_hdr_only = doc_rels(&format!(r#"<Relationship Id="rId1" Type="{R_NS}/header" Target="header1.xml"/>"#));
+    let custom_rel_entry = format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="../customXml/item1.xml"/>"#);
+    let clean_item_rels = doc_rels(&custom_rel_entry);
+    let doc_rels_fn_and_custom =
+        doc_rels(&format!("<Relationship Id=\"rId1\" Type=\"{R_NS}/footnotes\" Target=\"footnotes.xml\"/>\n{custom_rel_entry}"));
+
+    // T8: direct link, complete main .rels with unused [G] DOCTYPE -> file Fail from .rels, item Warning.
+    let t8_rels = format!(
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
+            "<!DOCTYPE Relationships [<!ENTITY note \"hello\">]>\n",
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{}</Relationships>\n",
+        ),
+        custom_rel_entry
+    );
+    let t8 = zip_parts(&[
+        ("[Content_Types].xml", CT_XML_BASE),
+        ("_rels/.rels", ROOT_RELS_XML),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &t8_rels),
+        ("customXml/item1.xml", item_gp),
+    ]);
+    let r = validate_bytes(&t8);
+    assert_eq!(r.verdict, Verdict::Fail, "T8: {r:?}");
+    assert_doctype_error(&r, "word/_rels/document.xml.rels", "T8 main .rels own InternalEntity cell");
+    assert_doctype_warning(&r, "customXml/item1.xml", "T8 item");
+
+    // T9: item linked only from clean, complete footnotes.xml.rels -> Pass + Warning.
+    let t9 = zip_parts(&[
+        ("[Content_Types].xml", &footnotes_ct),
+        ("_rels/.rels", ROOT_RELS_XML),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &doc_rels_fn_only),
+        ("word/footnotes.xml", FOOTNOTES_XML),
+        ("word/_rels/footnotes.xml.rels", &clean_item_rels),
+        ("customXml/item1.xml", item_gp),
+    ]);
+    let r = validate_bytes(&t9);
+    assert_eq!(r.verdict, Verdict::Pass, "T9: {r:?}");
+    assert_doctype_warning(&r, "customXml/item1.xml", "T9");
+
+    // T10: T9 plus direct link from main part -> follows CUSTOM_XML_ITEM_CELL_SHIPPED.
+    let t10 = zip_parts(&[
+        ("[Content_Types].xml", &footnotes_ct),
+        ("_rels/.rels", ROOT_RELS_XML),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &doc_rels_fn_and_custom),
+        ("word/footnotes.xml", FOOTNOTES_XML),
+        ("word/_rels/footnotes.xml.rels", &clean_item_rels),
+        ("customXml/item1.xml", item_gp),
+    ]);
+    let r = validate_bytes(&t10);
+    assert_role_cell_outcome(CUSTOM_XML_ITEM_CELL_SHIPPED, &r, "customXml/item1.xml", "T10");
+
+    // T11: item linked only from _rels/.rels -> Pass + Warning.
+    let root_with_custom = doc_rels(&format!(
+        "<Relationship Id=\"rId1\" Type=\"{R_NS}/officeDocument\" Target=\"word/document.xml\"/>\n\
+         <Relationship Id=\"rC1\" Type=\"{R_NS}/customXml\" Target=\"customXml/item1.xml\"/>"
+    ));
+    let t11 = zip_parts(&[
+        ("[Content_Types].xml", CT_XML_BASE),
+        ("_rels/.rels", &root_with_custom),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("customXml/item1.xml", item_gp),
+    ]);
+    let r = validate_bytes(&t11);
+    assert_eq!(r.verdict, Verdict::Pass, "T11: {r:?}");
+    assert_doctype_warning(&r, "customXml/item1.xml", "T11");
+
+    // T12: direct link, DOCTYPE-free main .rels with literal `]]>` after link -> Pass + Warning.
+    let t12_rels = doc_rels(&format!("{custom_rel_entry}]]>"));
+    let t12 = zip_parts(&[
+        ("[Content_Types].xml", CT_XML_BASE),
+        ("_rels/.rels", ROOT_RELS_XML),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &t12_rels),
+        ("customXml/item1.xml", item_gp),
+    ]);
+    let r = validate_bytes(&t12);
+    assert_eq!(r.verdict, Verdict::Pass, "T12: {r:?}");
+    assert_doctype_warning(&r, "customXml/item1.xml", "T12");
+
+    // T14: item linked only from a linked header's clean .rels -> Pass + Warning.
+    let t14 = zip_parts(&[
+        ("[Content_Types].xml", &header_ct),
+        ("_rels/.rels", ROOT_RELS_XML),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &doc_rels_hdr_only),
+        ("word/header1.xml", r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:hdr>"#),
+        ("word/_rels/header1.xml.rels", &clean_item_rels),
+        ("customXml/item1.xml", item_gp),
+    ]);
+    let r = validate_bytes(&t14);
+    assert_eq!(r.verdict, Verdict::Pass, "T14: {r:?}");
+    assert_doctype_warning(&r, "customXml/item1.xml", "T14");
+
+    // T13-on-s2a (Minor 2): DOCTYPE-bearing _rels/.rels + clean main .rels -> file Fail from root, item Warning.
+    let dtd_root_rels = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
+        "<!DOCTYPE Relationships [<!ENTITY note \"hello\">]>\n",
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>",
+        "</Relationships>\n",
+    );
+    let t13_item = zip_parts(&[
+        ("[Content_Types].xml", CT_XML_BASE),
+        ("_rels/.rels", dtd_root_rels),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &clean_item_rels),
+        ("customXml/item1.xml", item_gp),
+    ]);
+    let r = validate_bytes(&t13_item);
+    assert_eq!(r.verdict, Verdict::Fail, "T13-on-s2a: {r:?}");
+    assert_doctype_error(&r, "_rels/.rels", "T13-on-s2a _rels/.rels own InternalEntity cell");
+    assert_doctype_warning(&r, "customXml/item1.xml", "T13-on-s2a item");
+
+    // DOCTYPE-free incomplete _rels/.rels (Minor 2): literal `]]>` after officeDocument rel makes
+    // package relationships inventory incomplete (which causes COREPROP-TIMESTAMP to mark the
+    // package Incomplete), while the target XML-DOCTYPE finding stays Warning in both roles.
+    let incomplete_root_rels = doc_rels(&format!("<Relationship Id=\"rId1\" Type=\"{R_NS}/officeDocument\" Target=\"word/document.xml\"/>]]>"));
+    let inc_root_main = zip_parts(&[("[Content_Types].xml", CT_XML_BASE), ("_rels/.rels", &incomplete_root_rels), ("word/document.xml", &main_gp)]);
+    let r = validate_bytes(&inc_root_main);
+    assert_eq!(r.verdict, Verdict::Incomplete, "incomplete root main: {r:?}");
+    assert_doctype_warning(&r, "word/document.xml", "incomplete root main");
+
+    let inc_root_item = zip_parts(&[
+        ("[Content_Types].xml", CT_XML_BASE),
+        ("_rels/.rels", &incomplete_root_rels),
+        ("word/document.xml", CLEAN_MAIN_XML),
+        ("word/_rels/document.xml.rels", &clean_item_rels),
+        ("customXml/item1.xml", item_gp),
+    ]);
+    let r = validate_bytes(&inc_root_item);
+    assert_eq!(r.verdict, Verdict::Incomplete, "incomplete root item: {r:?}");
+    assert_doctype_warning(&r, "customXml/item1.xml", "incomplete root item");
 }
 
 /// Amendment 1 (delta Major 1): when the declared general entity's own name is one of the five

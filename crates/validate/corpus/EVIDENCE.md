@@ -427,50 +427,60 @@ clean session controls (`control.docx`, SHA-256
 | `10832-s2b-main.docx` | `word/document.xml`, `[G P]` | Refused (error dialog, x2) | Failed `0x800A1401` | `8c702dc58d9875de91c9b26f56c3c8cb484699ad2e363d1def545452b3e7944a` |
 | `10832-s3-footnotesrels.docx` | `word/_rels/footnotes.xml.rels`, `[G]` | Opens clean | Opened | `3a52498fb6fbb56b2a61e88a2e5237e2f8dcf987f6fe52de33deef164cd7c25f` |
 
-**Matrix addition and per-role M1 merge gate.** `DOCTYPE_CELLS` adds a fifth
-declaration form, `EntityThenParameterEntity` — an internal subset holding
+**Matrix addition and Held status (DESIGN-v4 B3/B4).** `DOCTYPE_CELLS` adds a
+fifth declaration form, `EntityThenParameterEntity` — an internal subset holding
 exactly one literal general entity declaration followed by one literal internal
 parameter entity declaration, only XML whitespace around them, no external
 identifier, no comments or processing instructions, and no parameter reference
 (including `%` inside either literal). Across all 35 roles × 5 forms (175
-cells), `MainDocument` and `CustomXmlItem` carry `MeasuredAdverse` (`Error` /
-`ByConstruction`, pending attestation) cells backed by `WO-2026-GATING-mac` and
-`WO-2026-10832C-win`, while the other 33 roles carry `UnmeasuredInterim`
-(`Warning` / `ByConstruction`) cells pending M3/M4 (matrix totals: 121 adverse,
-14 tolerated, 40 unmeasured interim). **Per-role M1 merge condition:** neither
-role has cleared its matched-control M1 grid yet; each role's refusal cell
-ships only when that role's five-file M1 grid (clean DOCTYPE-free control plus
-`cdend`/`hello` × `ref`/`unused` variants on both Mac and Windows) clears
-independently. A held or withdrawn role reverts to `Warning` / `ByConstruction`.
+cells), **all 35 `EntityThenParameterEntity` cells are currently
+`UnmeasuredInterim` (`Warning` / `ByConstruction`)** (matrix totals: 119
+measured adverse, 14 measured tolerated, 42 unmeasured interim):
 
-**Runtime grading conditions (applied to `EntityThenParameterEntity` only).**
-The refusal cell applies only when ALL hold; otherwise the part keeps today's
-`XML_DOCTYPE_UNMEASURED` `Warning` / `ByConstruction`:
+- `MainDocument` and `CustomXmlItem` are **Held** pending their independent
+  per-role M1 matched-control grids (five files per role: DOCTYPE-free control
+  plus `cdend`/`hello` × `ref`/`unused` variants on both Mac and Windows). The
+  refusals of `10832-s2b-main.docx` and `10832-s2a-customxml.docx` above are
+  retained on record as file-level observations (`WO-2026-GATING-mac` and
+  `WO-2026-10832C-win`) and do not establish one-factor isolation before M1.
+  Each role may become Active independently only after clearing its M1 grid and
+  meeting all DESIGN-v4 B2 conditions (cell, tests, and evidence updated
+  together).
+- The other 33 roles are `UnmeasuredInterim` (`Warning` / `ByConstruction`)
+  pending M3/M4.
 
-1. The role is `MainDocument` or `CustomXmlItem` (and that role's M1 grid has
-   cleared before shipping).
+**Runtime grading conditions (applied to `EntityThenParameterEntity` only,
+DESIGN-v4 §2 / A1 / A6).** Once a role is Active, the refusal cell applies only
+when ALL hold; otherwise the part keeps today's `XML_DOCTYPE_UNMEASURED`
+`Warning` / `ByConstruction`:
+
+1. The role is `MainDocument` or `CustomXmlItem`, and that role is Active under
+   DESIGN-v4 B2 (both roles are Held today).
 2. The declared general entity's own name is **not** one of the five predefined
-   XML entity names (`amp`, `lt`, `gt`, `quot`, `apos`), pending matched Word
-   measurement (so the attribute scan's five-name exemption cannot discard a
-   reference to the declared entity). Ordinary predefined references alongside a
-   distinctly-named declaration remain allowed.
+   XML entity names (`amp`, `lt`, `gt`, `quot`, `apos`, exact case-sensitive
+   match), pending M13 (so the attribute scan's five-name exemption cannot
+   discard a reference to the declared entity). Ordinary predefined references
+   alongside a distinctly-named declaration remain allowed.
 3. Both entity literals are plain text: neither contains `<`, `&`, or `%`.
 4. The whole part was read to `EOF` without error or budget exhaustion, and no
    attribute value anywhere in the part references a named general entity (the
    five XML 1.0 predefined entities alongside a distinctly-named declaration and
    numeric character references do not count). Attribute-only use and mixed
-   content+attribute use both remain **ungraded entirely**: the M12 extension
-   path in `DESIGN-v2.md` is **CLOSED** (its mixed-use table is internally
-   contradictory and is not authority for any mixed grade) until a future design
-   corrects the table and adds mixed `]]>` twins.
-5. The part is positively reached from `_rels/.rels` by a chain of
-   relationships whose final link assigns the role, where every `.rels` part in
-   the chain is unique, read in full as a complete OPC relationships inventory,
-   and carries no DOCTYPE in its original prolog. Incomplete discovery never
-   satisfies this condition. (In the `T6` combination — `s3` plus a normally
-   linked `customXml` `[G P]` part — the validator grades the `customXml` item
-   cell alone; the combined-package Word outcome is a prediction pending M10,
-   not a Word-measured combined grade.)
+   content+attribute use both remain **ungraded** pending M12 (DESIGN-v2's M12
+   table is not authority for any grade; see DESIGN-v4 A2 / §6.2).
+5. **Direct-link reachability (DESIGN-v4 A6):**
+   - For `MainDocument`: `_rels/.rels` is unique, read in full as a complete OPC
+     relationships inventory, carries no DOCTYPE in its original prolog, and
+     leads to the resolved main document part (`pkg.main`).
+   - For `CustomXmlItem`: the main part meets the condition above, the main
+     part's own `.rels` is unique, read in full as a complete OPC relationships
+     inventory, carries no DOCTYPE in its original prolog, and holds a direct
+     internal `customXml` relationship to the item.
+   - No other link source (footnotes, headers, `_rels/.rels`, another customXml
+     item, or longer chains) qualifies pending M14, and incomplete discovery
+     never satisfies this condition. (Once a role is Active, packages such as
+     `T6`, `T6-main`, and assembled text under `[G P]` inherit the role's cell
+     as predictions pending M10 / M8 group C; see DESIGN-v4 A7 / A9 / B5.)
 
 The four opened files (`s1a-header`, `s1a-orphan`, `s1b`, `s3`) keep `Pass`
 with their existing `XML-DOCTYPE` `Warning`. Existing matrix cells,

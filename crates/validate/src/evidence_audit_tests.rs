@@ -4469,17 +4469,16 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         basis: pending_attestation(&["doctype-b3-footnotes-rels-external-public"], Isolation::OneFactor, Some("OPC §9.1.2")),
     },
     // Issue #10832 EntityThenParameterEntity ([G P]) cells across all 35 roles.
-    // MainDocument and CustomXmlItem carry measured refusal records (WO-2026-GATING-mac and
-    // WO-2026-10832C-win); each role's refusal cell ships only when that role's per-role M1
-    // matched-control grid clears. The other 33 roles are unmeasured interim pending M3/M4.
+    // All 35 cells are Held / UnmeasuredInterim pending #10832 follow-up measurements:
+    // MainDocument and CustomXmlItem remain Held pending their independent per-role M1
+    // matched-control grids (DESIGN-v4 B3/B4; file-level refusal observations of s2b and s2a
+    // from WO-2026-GATING-mac and WO-2026-10832C-win remain on record in corpus/evidence.json
+    // and corpus/EVIDENCE.md without premature Isolation::OneFactor claims), and the other 33
+    // roles remain unmeasured pending M3/M4.
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "main-document/entity-then-parameter-entity",
-        basis: pending_attestation(
-            &["doctype-10832c-main-document-entity-then-parameter-entity-mac", "doctype-10832c-main-document-entity-then-parameter-entity-win"],
-            Isolation::OneFactor,
-            Some("OPC §9.1.2"),
-        ),
+        basis: Basis::Interim { owes: "#10832", added: "2026-12-30", spec: Some("OPC §9.1.2") },
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
@@ -4549,11 +4548,7 @@ const PROVENANCE: &[ProvenanceEntry] = &[
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
         variant: "custom-xml-item/entity-then-parameter-entity",
-        basis: pending_attestation(
-            &["doctype-10832c-custom-xml-item-entity-then-parameter-entity-mac", "doctype-10832c-custom-xml-item-entity-then-parameter-entity-win"],
-            Isolation::OneFactor,
-            Some("OPC §9.1.2"),
-        ),
+        basis: Basis::Interim { owes: "#10832", added: "2026-12-30", spec: Some("OPC §9.1.2") },
     },
     ProvenanceEntry {
         rule: "XML-DOCTYPE",
@@ -4962,7 +4957,18 @@ const LEGACY_DEBT: &[LegacyDebtEntry] = &[
         kind: LegacyDebtKind::DoctypeByConstructionWarning,
         reason: "measured-tolerated DOCTYPE cell keeps Warning/ByConstruction stamp in PR1 pending #7735",
     },
-    // Unmeasured EntityThenParameterEntity cells across the 33 unmeasured roles (pending #10832 M3/M4).
+    // Unmeasured EntityThenParameterEntity cells across all 35 roles: MainDocument and
+    // CustomXmlItem are Held pending their independent per-role M1 matched-control grids
+    // (s2b/s2a file observations retained in corpus/evidence.json and corpus/EVIDENCE.md),
+    // and the other 33 roles are unmeasured pending #10832 M3/M4.
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "main-document/entity-then-parameter-entity",
+        tracking_issue: "#10832",
+        added: "2026-12-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "Held EntityThenParameterEntity DOCTYPE cell keeps Warning/ByConstruction stamp pending #10832 MainDocument M1 grid",
+    },
     LegacyDebtEntry {
         rule: "XML-DOCTYPE",
         variant: "settings/entity-then-parameter-entity",
@@ -5066,6 +5072,14 @@ const LEGACY_DEBT: &[LegacyDebtEntry] = &[
         added: "2026-12-30",
         kind: LegacyDebtKind::DoctypeByConstructionWarning,
         reason: "unmeasured EntityThenParameterEntity DOCTYPE cell keeps Warning/ByConstruction stamp pending #10832 M3/M4",
+    },
+    LegacyDebtEntry {
+        rule: "XML-DOCTYPE",
+        variant: "custom-xml-item/entity-then-parameter-entity",
+        tracking_issue: "#10832",
+        added: "2026-12-30",
+        kind: LegacyDebtKind::DoctypeByConstructionWarning,
+        reason: "Held EntityThenParameterEntity DOCTYPE cell keeps Warning/ByConstruction stamp pending #10832 CustomXmlItem M1 grid",
     },
     LegacyDebtEntry {
         rule: "XML-DOCTYPE",
