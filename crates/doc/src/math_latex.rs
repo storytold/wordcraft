@@ -525,20 +525,8 @@ impl Lp {
             }
             "|" => vec![run("‖")],
             name if FUNCTION_NAMES.contains(&name) => {
-                let plain = vec![MNode::Run(MRun::plain(name))];
                 let limits = matches!(name, "lim" | "liminf" | "limsup" | "max" | "min" | "sup" | "inf" | "det" | "gcd" | "Pr");
-                let named = if limits && self.peek() == Some(&Tok::Sub) {
-                    self.i += 1;
-                    let lim = self.arg();
-                    vec![MNode::Lim { upper: false, e: plain, lim }]
-                } else if matches!(self.peek(), Some(Tok::Sup) | Some(Tok::Sub)) {
-                    let sup = self.peek() == Some(&Tok::Sup);
-                    self.i += 1;
-                    let s = self.arg();
-                    vec![script(Some(MNode::Run(MRun::plain(name))), sup, s)]
-                } else {
-                    plain
-                };
+                let named = self.apply_scripts(vec![MNode::Run(MRun::plain(name))], limits);
                 self.apply(named)
             }
             name => match symbol(name) {
@@ -558,19 +546,29 @@ impl Lp {
         }
     }
 
-    /// A function name applied to the next atom (with its scripts).
-    fn apply(&mut self, name: Arg) -> Arg {
-        let mut e = self.atom();
+    /// Attach trailing `^` / `_` scripts to `e` (handling under/over limits when `limits` is true).
+    fn apply_scripts(&mut self, mut e: Arg, limits: bool) -> Arg {
         while let Some(t @ (Tok::Sup | Tok::Sub)) = self.peek().cloned() {
             self.i += 1;
             let s = self.arg();
-            if any_too_deep(&e) {
+            if limits && t == Tok::Sub && matches!(e.as_slice(), [MNode::Run(_)]) {
+                e = vec![MNode::Lim { upper: false, e, lim: s }];
+            } else if limits && t == Tok::Sup && matches!(e.as_slice(), [MNode::Lim { upper: false, .. }]) {
+                e = vec![MNode::Lim { upper: true, e, lim: s }];
+            } else if any_too_deep(&e) {
                 e.extend(s);
-                continue;
+            } else {
+                let base = if e.len() == 1 { e.pop() } else { Some(group(std::mem::take(&mut e))) };
+                e.push(script(base, t == Tok::Sup, s));
             }
-            let base = if e.len() == 1 { e.pop() } else { Some(group(std::mem::take(&mut e))) };
-            e.push(script(base, t == Tok::Sup, s));
         }
+        e
+    }
+
+    /// A function name applied to the next atom (with its scripts).
+    fn apply(&mut self, name: Arg) -> Arg {
+        let mut e = self.atom();
+        e = self.apply_scripts(e, false);
         if e.is_empty() {
             return name;
         }
@@ -1238,5 +1236,24 @@ mod tests {
         };
         let tex = to_latex(&[delim]);
         assert!(tex.contains(r"\middle\|"), "Expected \\middle\\|, got: {tex}");
+    }
+
+    #[test]
+    fn function_names_keep_both_scripts() {
+        let log = parse_latex(r"\log_2^3 x");
+        let MNode::Func { name, e } = &log[0] else { panic!("{log:#?}") };
+        assert_eq!(log.len(), 1);
+        assert!(matches!(name.as_slice(), [MNode::Script { kind: ScriptKind::SubSup, .. }]), "{name:#?}");
+        assert_eq!(crate::math::to_linear(e), "x");
+
+        let sin = parse_latex(r"\sin^2_\theta x");
+        let MNode::Func { name, e } = &sin[0] else { panic!("{sin:#?}") };
+        assert!(matches!(name.as_slice(), [MNode::Script { kind: ScriptKind::SubSup, .. }]), "{name:#?}");
+        assert_eq!(crate::math::to_linear(e), "x");
+
+        let lim = parse_latex(r"\lim_{a}^{b} x");
+        let MNode::Func { name, e } = &lim[0] else { panic!("{lim:#?}") };
+        assert!(matches!(name.as_slice(), [MNode::Lim { upper: true, .. }]), "{name:#?}");
+        assert_eq!(crate::math::to_linear(e), "x");
     }
 }
