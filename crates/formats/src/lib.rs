@@ -142,7 +142,7 @@ pub fn import(ext: &str, bytes: &[u8]) -> Option<Result<Document, String>> {
 }
 
 /// [`import`] onto `page` (its size and margins) for the formats whose files give no page size:
-/// plain text, Markdown, HTML and MHT start on it, and their tables size to it (#1381). The other
+/// plain text, Markdown, HTML, MHT and LaTeX start on it, and their tables size to it (#1381). The other
 /// formats keep the page their file gives.
 pub fn import_on(ext: &str, bytes: &[u8], page: &wordcraft_doc::SectionProps) -> Option<Result<Document, String>> {
     let ext = ext.trim_start_matches('.').to_ascii_lowercase();
@@ -153,6 +153,7 @@ pub fn import_on(ext: &str, bytes: &[u8], page: &wordcraft_doc::SectionProps) ->
         "md" | "markdown" => markdown::import_on(&txt::decode(bytes), page),
         "html" | "htm" | "xhtml" => html::import_on(&html::decode(bytes), &|_| None, page),
         "mht" | "mhtml" => mht::import_on(bytes, page),
+        "tex" | "latex" | "ltx" => latex::import_on(bytes, page),
         _ => return import(&ext, bytes),
     };
     if let Ok(d) = doc.as_mut() {

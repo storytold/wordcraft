@@ -1617,3 +1617,14 @@ fn odt_export_gives_header_positional_tabs_a_stop() {
     let tabs = first_tabs(&header.blocks);
     assert!(tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == wordcraft_doc::props::TabAlign::Right), "{tabs:?}");
 }
+
+#[test]
+fn import_on_applies_page_for_latex_extensions() {
+    let page = wordcraft_doc::SectionProps { page_w: 500.0, page_h: 700.0, margin_left: 36.0, ..Default::default() };
+    for ext in ["tex", "latex", "ltx"] {
+        let doc = crate::import_on(ext, br"\documentclass{article}\begin{document}Hello\end{document}", &page).unwrap().unwrap();
+        assert_eq!(doc.last_section.page_w, 500.0, "{ext}");
+        assert_eq!(doc.last_section.page_h, 700.0, "{ext}");
+        assert_eq!(doc.last_section.margin_left, 36.0, "{ext}");
+    }
+}
