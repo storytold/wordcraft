@@ -886,6 +886,20 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 ] {
                     MenuItem::command(CommandRef::with_params(id, params)).label(tl!(label).to_string()).show(ui);
                 }
+                let recent = app.session.find.recent_regex();
+                if !recent.is_empty() {
+                    Divider::horizontal().show(ui);
+                    for (i, params) in recent.iter().enumerate() {
+                        let query = params["text"].as_str().unwrap_or_default();
+                        let mut pattern: String = query.chars().take(40).map(|c| if c.is_control() { ' ' } else { c }).collect();
+                        if pattern.len() < query.len() {
+                            pattern.push('…');
+                        }
+                        let label = crate::i18n::fmt(tl!("Pattern {n} — {pattern}"), &[("n", &(i + 1).to_string()), ("pattern", &pattern)]);
+                        MenuItem::command(CommandRef::with_params("edit.find", params.clone())).label(label).show(ui);
+                    }
+                    MenuItem::command(CommandRef::new("edit.clearRecentRegex")).label(tl!("Clear Recent Patterns").to_string()).show(ui);
+                }
             });
             Button::command(CommandRef::with_params("ui.dialog", json!({"name": "replace"})))
                 .icon(crate::icons::spec("replace"))

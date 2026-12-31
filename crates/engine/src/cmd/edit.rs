@@ -128,6 +128,16 @@ pub fn specs() -> Vec<CommandSpec> {
             .key("Mod+F")
             .params(r#"{"text"?: string (omit to open Navigation), "matchCase"?: bool, "wholeWord"?: bool, "matchPrefix"?: bool, "matchSuffix"?: bool, "ignorePunct"?: bool, "ignoreSpace"?: bool, "wildcards"?: bool, "special"?: bool (^p ^t ^# … codes, default true), "regex"?: bool}"#)
             .pure(),
+        CommandSpec::new("edit.recentRegex", "Recent Regular Expressions", "Home › Editing › Find", |s, _| {
+            Ok(json!(s.find.recent_regex()))
+        })
+        .params("Returns up to five recent regular expressions (up to 4096 bytes each) for this document, newest first. Pass an entry to edit.find.")
+        .pure(),
+        CommandSpec::new("edit.clearRecentRegex", "Clear Recent Patterns", "Home › Editing › Find", |s, _| {
+            s.find.recent_regex = Default::default();
+            Ok(json!([]))
+        })
+        .pure(),
         CommandSpec::new("edit.advancedFind", "Advanced Find", "Home › Editing › Find", advanced_find)
             .params(r#"{"text"?: string, …options of edit.find, "in"?: "main|selection", "highlight"?: bool}"#)
             .pure(),
@@ -851,6 +861,7 @@ fn find(s: &mut Session, v: &Value) -> CmdResult {
     s.find.set_results(search(s, story)?, story, false);
     s.find.results_revision = Some((s.rev(), story));
     s.find.results_selection = None;
+    s.find.remember_regex();
     // Select the first match after the caret.
     let caret = s.sel.focus.clone();
     let idx = s.find.results.iter().position(|(a, _)| *a >= caret).unwrap_or(0);
@@ -893,6 +904,7 @@ fn advanced_find(s: &mut Session, v: &Value) -> CmdResult {
     s.find.set_results(found, story, within.is_some());
     s.find.results_revision = Some((s.rev(), story));
     s.find.results_selection = within;
+    s.find.remember_regex();
     Ok(json!({"count": n, "matches": matches, "highlight": s.find.highlight}))
 }
 
@@ -916,6 +928,7 @@ fn step(s: &mut Session, dir: i64) -> CmdResult {
         s.sel = Selection { anchor: a, focus: b };
         s.pending = None;
     }
+    s.find.remember_regex();
     Ok(json!({"index": idx, "count": n}))
 }
 
@@ -963,7 +976,9 @@ fn replace(s: &mut Session, v: &Value) -> CmdResult {
         Err(_) => Value::Null,
     };
     s.find.restore_results(navigation);
-    Ok(json!({"replaced": replaced, "remaining": search(s, story)?.len(), "selected": selected}))
+    let remaining = search(s, story)?.len();
+    s.find.remember_regex();
+    Ok(json!({"replaced": replaced, "remaining": remaining, "selected": selected}))
 }
 
 /// The stories Replace All covers, as in Word: the main text, then the headers, footers,
@@ -1064,6 +1079,7 @@ fn replace_all(s: &mut Session, v: &Value, limit: usize) -> CmdResult {
             s.pending_at = Some(s.sel.focus.clone());
         }
     }
+    s.find.remember_regex();
     s.status = format!("All done. We made {n} replacements.");
     Ok(json!({"replaced": n}))
 }
