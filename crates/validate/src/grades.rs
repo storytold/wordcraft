@@ -2942,4 +2942,94 @@ mod tests {
             assert_eq!(doctype_grade_in_report(&rep, "customXml/item1.xml"), GRADE_ERROR, "earlier [G] lim={limit_entries}");
         }
     }
+
+    /// P3 (ship-delta Minor 1): a syntactically malformed `[Content_Types].xml` declaration dropped
+    /// by the loader without setting `content_types.incomplete` (adjacent attributes, bare `Broken`
+    /// attribute, or disqualified paired Override) must withhold `EntityThenParameterEntity` in BOTH
+    /// `MainDocument` and `CustomXmlItem` even when Active, while preserving independent diagnostics
+    /// (`XML-MALFORMED`), valid siblings, and earlier DOCTYPE forms' behavior.
+    #[test]
+    fn entity_then_pe_withholds_on_malformed_manifest_declaration_for_both_roles() {
+        let both_active = test_entity_pe_table(true, true);
+        let item_gp = r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r>&txt;</r>"#;
+        let main_gp = format!(
+            r#"<!DOCTYPE w:document [<!ENTITY txt "hello"><!ENTITY % pe "x">]><w:document xmlns:w="{TEST_W_NS}"><w:body><w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#
+        );
+        let doc_rels = test_rels_xml(TEST_CUSTOM_XML_REL);
+
+        for (role_label, part, part_override, main_xml, item_xml) in [
+            ("MainDocument", "word/document.xml", "/word/document.xml", main_gp.as_str(), "<r>clean</r>"),
+            ("CustomXmlItem", "customXml/item1.xml", "/customXml/item1.xml", TEST_CLEAN_MAIN, item_gp),
+        ] {
+            let make_pkg = |ct: &str| {
+                test_zip_pkg(&[
+                    ("[Content_Types].xml", ct),
+                    ("_rels/.rels", TEST_ROOT_RELS),
+                    ("word/document.xml", main_xml),
+                    ("word/_rels/document.xml.rels", &doc_rels),
+                    ("customXml/item1.xml", item_xml),
+                ])
+            };
+
+            // Positive control: clean manifest with no Header override grades Error/Fail under Active table.
+            let clean_rep = validate_bytes_with_doctype_table(&make_pkg(TEST_CT_BASE), Limits::default(), &both_active);
+            assert_eq!(clean_rep.verdict, Verdict::Fail, "{role_label} clean control: {clean_rep:?}");
+            assert_eq!(doctype_grade_in_report(&clean_rep, part), GRADE_ERROR, "{role_label} clean control");
+
+            // Intact Header override: target resolves to Header (unmeasured) -> XML-DOCTYPE Warning.
+            let intact_ct = TEST_CT_BASE
+                .replace("</Types>", &format!(r#"<Override PartName="{part_override}" ContentType="{}"/></Types>"#, package::HEADER_CONTENT_TYPE));
+            let intact_rep = validate_bytes_with_doctype_table(&make_pkg(&intact_ct), Limits::default(), &both_active);
+            assert_eq!(doctype_grade_in_report(&intact_rep, part), GRADE_WARN, "{role_label} intact Header override");
+
+            // Adjacent-attribute Header override (`PartName="..."ContentType="..."`): dropped without
+            // setting `content_types.incomplete`, must clear `inventory_complete` and withhold to Warning/Pass.
+            let adjacent_ct = TEST_CT_BASE
+                .replace("</Types>", &format!(r#"<Override PartName="{part_override}"ContentType="{}"/></Types>"#, package::HEADER_CONTENT_TYPE));
+            let adjacent_zip = make_pkg(&adjacent_ct);
+            let mut acc = Acc::default();
+            let adj_pkg = package::load(&adjacent_zip, &mut acc).unwrap();
+            assert!(!adj_pkg.content_types.incomplete && !adj_pkg.content_types.inventory_complete, "{role_label} adjacent ct flags");
+            let adj_rep = validate_bytes_with_doctype_table(&adjacent_zip, Limits::default(), &both_active);
+            assert_eq!(adj_rep.verdict, Verdict::Pass, "{role_label} adjacent ct must not fail: {adj_rep:?}");
+            assert_eq!(doctype_grade_in_report(&adj_rep, part), GRADE_WARN, "{role_label} adjacent ct");
+
+            // Bare `Broken` attribute on Header override: emits independent `XML-MALFORMED` on
+            // `[Content_Types].xml`, while `XML-DOCTYPE` on the target stays Warning.
+            let broken_ct = TEST_CT_BASE.replace(
+                "</Types>",
+                &format!(r#"<Override PartName="{part_override}" ContentType="{}" Broken/></Types>"#, package::HEADER_CONTENT_TYPE),
+            );
+            let broken_rep = validate_bytes_with_doctype_table(&make_pkg(&broken_ct), Limits::default(), &both_active);
+            assert!(
+                broken_rep.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("[Content_Types].xml")),
+                "{role_label} broken ct should preserve XML-MALFORMED: {broken_rep:?}"
+            );
+            assert_eq!(doctype_grade_in_report(&broken_rep, part), GRADE_WARN, "{role_label} broken ct");
+
+            // Disqualified paired Header override with non-whitespace text: dropped without setting
+            // `content_types.incomplete`, must withhold to Warning/Pass.
+            let paired_bad_ct = TEST_CT_BASE.replace(
+                "</Types>",
+                &format!(r#"<Override PartName="{part_override}" ContentType="{}">bad</Override></Types>"#, package::HEADER_CONTENT_TYPE),
+            );
+            let paired_rep = validate_bytes_with_doctype_table(&make_pkg(&paired_bad_ct), Limits::default(), &both_active);
+            assert_eq!(paired_rep.verdict, Verdict::Pass, "{role_label} paired bad ct: {paired_rep:?}");
+            assert_eq!(doctype_grade_in_report(&paired_rep, part), GRADE_WARN, "{role_label} paired bad ct");
+        }
+
+        // Earlier InternalEntity `[G]` form keeps its prior behavior unchanged on the malformed-override manifest.
+        let adjacent_item_ct = TEST_CT_BASE
+            .replace("</Types>", &format!(r#"<Override PartName="/customXml/item1.xml"ContentType="{}"/></Types>"#, package::HEADER_CONTENT_TYPE));
+        let earlier_zip = test_zip_pkg(&[
+            ("[Content_Types].xml", &adjacent_item_ct),
+            ("_rels/.rels", TEST_ROOT_RELS),
+            ("word/document.xml", TEST_CLEAN_MAIN),
+            ("word/_rels/document.xml.rels", &doc_rels),
+            ("customXml/item1.xml", r#"<!DOCTYPE r [<!ENTITY txt "hello">]><r>&txt;</r>"#),
+        ]);
+        let earlier_rep = validate_bytes_with_doctype_table(&earlier_zip, Limits::default(), DOCTYPE_CELLS);
+        assert_eq!(earlier_rep.verdict, Verdict::Fail, "earlier [G] unchanged: {earlier_rep:?}");
+        assert_eq!(doctype_grade_in_report(&earlier_rep, "customXml/item1.xml"), GRADE_ERROR, "earlier [G] unchanged");
+    }
 }

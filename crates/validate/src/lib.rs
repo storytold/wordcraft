@@ -438,26 +438,28 @@ fn archive_identity_complete(pkg: &Package) -> bool {
 }
 
 /// Whether `[Content_Types].xml` is present as a unique, non-collapsed, cleanly decoded,
-/// DOCTYPE-free archive entry whose declarations were read in full under complete archive
-/// entry-identity and duplicate coverage.
+/// DOCTYPE-free archive entry whose declarations were read in full with no malformed syntax or
+/// discarded declarations under complete archive entry-identity and duplicate coverage.
 ///
-/// Required for `EntityThenParameterEntity` role-dependent grading so incomplete manifest
-/// coverage (such as an entry cap reached before an `Override` declaring a higher-priority role
-/// like `Header`) cannot drop a part's effective content type and promote it into `CustomXmlItem`
-/// or certify a `MainDocument` role whose overriding declaration was unread.
+/// Required for `EntityThenParameterEntity` role-dependent grading so incomplete or syntactically
+/// malformed manifest coverage (such as an entry cap or a dropped malformed `Override` declaring a
+/// higher-priority role like `Header`) cannot drop a part's effective content type and promote it
+/// into `CustomXmlItem` or certify a `MainDocument` role whose overriding declaration was lost.
 fn manifest_complete(pkg: &Package) -> bool {
     observation_contract! {
         rules: "-";
         collections: "field.bytes*1,field.content_types*1,field.incomplete*1,lookup.entry_by_name*1";
-        scope: "positive verification that [Content_Types].xml is unique under complete archive coverage, cleanly decoded, DOCTYPE-free, and completely parsed";
-        loss: "incomplete archive entry-identity or central-directory duplicate coverage, or absent, unavailable, malformed, truncated, duplicated, collapsed, encoding-disagreeing, or DOCTYPE-bearing [Content_Types].xml";
-        fallback: "returns false on any archive or manifest coverage loss; withholds role-dependent EntityThenParameterEntity grading to Warning";
+        scope: "positive verification that [Content_Types].xml is unique under complete archive coverage, cleanly decoded, DOCTYPE-free, well-formed, and completely parsed with no discarded declarations";
+        loss: "incomplete archive entry-identity or central-directory duplicate coverage, or absent, unavailable, malformed, syntax-damaged, declaration-dropping, truncated, duplicated, collapsed, encoding-disagreeing, or DOCTYPE-bearing [Content_Types].xml";
+        fallback: "returns false on any archive or manifest coverage or declaration loss; withholds role-dependent EntityThenParameterEntity grading to Warning";
         package_loss: "independent";
     }
 
+    let ct = &pkg.content_types;
     if !archive_identity_complete(pkg)
         || !pkg.content_types_present
-        || pkg.content_types.incomplete
+        || ct.incomplete
+        || !ct.inventory_complete
         || !package::has_unique_entry(pkg, "[Content_Types].xml")
         || package::has_collapsed_name(pkg, "[Content_Types].xml")
     {
