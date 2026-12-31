@@ -1990,6 +1990,24 @@ fn clicking_and_dragging_inside_a_canvas_works_on_its_members() {
     assert!(near(moved[0], (90.0, 50.0)) && near(moved[1], (200.0, 100.0)), "{moved:?}");
     assert_eq!(h.state_mut().session.layout().object(&Pos::body(0, 0), 0).map(|o| o.rect), Some(frame));
 
+    // With movement limits on, dragging the rectangle by its centre to the top left
+    // stops its edges at the frame. The text box stays where it was.
+    h.state_mut().run("file.options", json!({"constrainCanvasMoves":true})).unwrap();
+    let corner = at(&mut h, 5.0, 5.0);
+    h.event(Event::PointerMoved(to));
+    h.event(button(to, true));
+    h.step();
+    for p in [to - egui::vec2(30.0, 30.0), corner] {
+        h.event(Event::PointerMoved(p));
+        h.step();
+    }
+    h.event(button(corner, false));
+    for _ in 0..3 {
+        h.step();
+    }
+    let limited = members(&h);
+    assert!(near(limited[0], (0.0, 0.0)) && near(limited[1], moved[1]), "{limited:?}");
+
     // A click in the text box's text puts the caret in it.
     let in_box = at(&mut h, 275.0, 140.0);
     h.event(Event::PointerMoved(in_box));

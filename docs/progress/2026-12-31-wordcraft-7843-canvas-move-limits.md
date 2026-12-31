@@ -1,0 +1,1 @@
+- 2026-12-31 · Drawing Canvas can keep moved members inside the frame, including rotated shapes. Turn it on in Shape Format › Drawing Canvas or with `file.options` and `constrainCanvasMoves` (#7843).
