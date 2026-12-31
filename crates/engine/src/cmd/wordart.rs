@@ -47,8 +47,8 @@ fn theme(s: &Session) -> Vec<Rgb> {
 }
 
 /// The text box story the selection formats as a whole: the selected shape's, or the one the
-/// caret is in.
-fn box_story(s: &Session) -> Option<u32> {
+/// caret is in. The ribbon reads the current effects from the same place.
+pub fn box_story(s: &Session) -> Option<u32> {
     if let Some((_, InlineObject::Shape { story: Some(id), .. })) = super::objects::object_selection(s) {
         return Some(*id);
     }
@@ -227,7 +227,7 @@ fn warp_target(s: &Session) -> Option<Pos> {
         return Some(pos);
     }
     let StoryRef::Part(id) = s.sel.focus.story else { return None };
-    let at = s.doc.text_box_anchor(id)?;
+    let at = s.text_box_anchor(id)?;
     Some(Pos { off: at.off.checked_sub(OBJ.len_utf8())?, ..at })
 }
 

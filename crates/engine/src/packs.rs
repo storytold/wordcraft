@@ -21,6 +21,8 @@ use serde::Serialize;
 
 use crate::{CmdError, Session};
 
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+mod flatpak_store;
 #[cfg(not(target_arch = "wasm32"))]
 mod store;
 
@@ -154,9 +156,15 @@ pub fn set_backend(backend: Option<Arc<dyn Backend>>) {
 /// (`user`: an Install click may turn downloading on) or as an agent (the CLI, headless MCP: it
 /// never can). The pack index is the pinned one, or `CRAFT_LANGUAGE_PACK_INDEX` (a URL or a path,
 /// for testing packs before they are published), which the font store reads itself. Returns
-/// whether there is a store folder.
+/// whether there is a store folder. In the Flatpak, startup waits up to five seconds for each
+/// attempt to copy missing Language packs from the old private store into the shared one.
+/// An attempt needs the shared store mounted writable. The shared store's completion marker skips
+/// later attempts, including when there was nothing to copy. An interrupted attempt can resume on
+/// the next launch, without bringing back a pack it already handled.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn use_font_store(user: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    flatpak_store::migrate_private_store();
     match store::FontStoreBackend::new(user) {
         Some(b) => {
             set_backend(Some(Arc::new(b)));
@@ -923,6 +931,40 @@ pub fn fetched() -> bool {
     FETCHED.load(Ordering::Relaxed)
 }
 
+/// What one proofing language found for its Hunspell dictionary: the file, none, or why the file
+/// could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DictionaryFound {
+    /// The language.
+    pub lang: wordcraft_proof::ProofLang,
+    /// The dictionary file found for it.
+    pub file: Option<PathBuf>,
+    /// Why the file could not be read.
+    pub error: Option<String>,
+}
+
+/// The last report of [`dictionaries_found`], with the dictionary generation it was built for.
+static DICTIONARIES_FOUND: Mutex<Option<(u64, Arc<[DictionaryFound]>)>> = Mutex::new(None);
+
+/// The dictionary each language found (File › Options › Language). Finding one searches the disk, so
+/// the report is built once per dictionary generation and shared until the folder or an installed
+/// pack changes it.
+pub fn dictionaries_found() -> Arc<[DictionaryFound]> {
+    let generation = wordcraft_proof::dictionary_generation();
+    let mut slot = DICTIONARIES_FOUND.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((built, report)) = slot.as_ref()
+        && *built == generation
+    {
+        return Arc::clone(report);
+    }
+    let report: Arc<[DictionaryFound]> = wordcraft_proof::installed_dictionaries()
+        .into_iter()
+        .map(|(lang, file)| DictionaryFound { lang, file, error: wordcraft_proof::dictionary_load_error(lang) })
+        .collect();
+    *slot = Some((generation, Arc::clone(&report)));
+    report
+}
+
 /// The languages the document (or the caret) asks for while there is no list of packs yet (a
 /// fresh install, or a list cached for an older pin): proofable, not English, with no dictionary
 /// and no pack installed, one per proofing language, as the document tags them (`tr-TR`). The
@@ -1103,6 +1145,9 @@ impl Backend for FixedBackend {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod flatpak_store;
+
     /// CP4.4 (`cargo xtask language`): a build embeds English Language data and nothing it
     /// wasn't asked to. A Language build names the locales it embeds in `CRAFT_PROOF_EMBED`
     /// (`en` alone: English only); the default embeds the carry-over locales too, until Language

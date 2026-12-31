@@ -1,0 +1,1 @@
+- 2026-12-11 · File › Export and File › Print send copies through the browser’s save service. The File page reports failed deliveries and warns if an export is already pending (#10291). Readiness estimates unchanged.
