@@ -472,3 +472,84 @@ fn the_spike_does_not_copy_a_later_comment_with_the_deleted_ones_id() {
     assert_eq!((ids(&on_text), on_text.len(), replies.len()), (BTreeSet::from([later]), 1, 0), "{on_text:?}");
     assert_eq!(on_text[0]["anchor"]["path"], json!([0]), "on its own text only: {on_text:?}");
 }
+
+/// The text of each body paragraph that holds a comment marker, with the marker's comment id.
+fn marked_paragraphs(s: &Session) -> Vec<(u32, String)> {
+    let mut found = Vec::new();
+    for path in s.doc.para_paths(StoryRef::Body) {
+        let para = s.doc.para(StoryRef::Body, &path).unwrap();
+        for o in &para.objects {
+            if let InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } = o {
+                found.push((*id, para.text.replace('\u{fffc}', "")));
+            }
+        }
+    }
+    found
+}
+
+/// Two pieces in the Spike can name two comments by one id, when the id was used again between
+/// the two collections. Each piece keeps what tells its own comment: the first piece's comment is
+/// gone, so its markers are too, and the later comment is on the text it was made on only.
+#[test]
+fn the_spike_keeps_two_comments_with_one_id_apart() {
+    let (mut s, original) = commented();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.spike", json!({}));
+    run(&mut s, "review.deleteComment", json!({"id": original}));
+    run(&mut s, "text.insert", json!({"text": "Other words."}));
+    run(&mut s, "select.text", json!({"text": "Other"}));
+    let later = run(&mut s, "review.newComment", json!({"text": "A later comment."}))["id"].as_u64().unwrap();
+    assert_eq!(later, original, "the id is used again");
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.spike", json!({}));
+    run(&mut s, "edit.insertSpike", json!({}));
+    assert!(s.doc.plain_text(StoryRef::Body).contains("Beta"), "both pieces are back");
+    let marked = marked_paragraphs(&s);
+    assert!(!marked.is_empty(), "the later comment came back with its text");
+    assert!(marked.iter().all(|(id, text)| u64::from(*id) == later && text.starts_with("Other")), "on its own text only: {marked:?}");
+    let (on_text, replies) = listed(&mut s);
+    assert_eq!((ids(&on_text), on_text.len(), replies.len()), (BTreeSet::from([later]), 1, 0), "{on_text:?}");
+}
+
+/// A later comment given the deleted one's id need not have markers in the text the reader sees:
+/// here it is on a header that was removed. The stored text's markers name the comment that was
+/// saved with it, so they are taken out and don't put the later comment on that text.
+#[test]
+fn a_quick_part_does_not_bring_a_later_unanchored_comment_with_the_deleted_ones_id() {
+    let (mut s, original) = commented();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "insert.quickParts", json!({"save": "Commented"}));
+    run(&mut s, "review.deleteComment", json!({"id": original}));
+    run(&mut s, "insert.header", json!({"text": "Header words"}));
+    run(&mut s, "select.text", json!({"text": "Header"}));
+    let later = run(&mut s, "review.newComment", json!({"text": "A later comment."}))["id"].as_u64().unwrap();
+    assert_eq!(later, original, "the id is used again");
+    run(&mut s, "insert.closeHeader", json!({}));
+    run(&mut s, "insert.removeHeader", json!({}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "insert.quickParts", json!({"insert": "Commented"}));
+    assert_eq!(marked_paragraphs(&s), [], "no marker came with the stored text");
+    let (on_text, _) = listed(&mut s);
+    assert_eq!(ids(&on_text), BTreeSet::from([later]));
+    assert!(on_text.iter().all(|c| c["anchor"].is_null()), "the later comment is still on no text: {on_text:?}");
+}
+
+/// The same for text that was cut: the clipboard's markers name the comment that was cut with it.
+#[test]
+fn cut_text_does_not_take_a_later_unanchored_comment_with_the_deleted_ones_id() {
+    let (mut s, original) = commented();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.cut", json!({}));
+    run(&mut s, "review.deleteComment", json!({"id": original}));
+    run(&mut s, "insert.header", json!({"text": "Header words"}));
+    run(&mut s, "select.text", json!({"text": "Header"}));
+    let later = run(&mut s, "review.newComment", json!({"text": "A later comment."}))["id"].as_u64().unwrap();
+    assert_eq!(later, original, "the id is used again");
+    run(&mut s, "insert.closeHeader", json!({}));
+    run(&mut s, "insert.removeHeader", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    assert_eq!(marked_paragraphs(&s), [], "no marker came with the cut text");
+    let (on_text, _) = listed(&mut s);
+    assert!(on_text.iter().all(|c| c["anchor"].is_null()), "the later comment is still on no text: {on_text:?}");
+}

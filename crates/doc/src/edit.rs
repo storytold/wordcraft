@@ -44,14 +44,27 @@ pub struct Fragment {
     /// copied: by the id of the box linked to, the linking box's id and its stamps then.
     #[serde(skip)]
     link_in: BTreeMap<u32, (u32, Vec<u64>)>,
-    /// The change stamps of the text of each comment its markers name, when it was copied, by
-    /// comment id. Comment ids are reused once a comment is deleted, and another document has ids
-    /// of its own, so a paste takes a comment of this document for the one that was copied only
-    /// when its text still has these stamps (#11741): a comment whose text was changed since the
-    /// copy isn't copied. Text that was cut keeps its markers whatever the stamps. A comment with
-    /// no entry is known by its id.
+    /// Which comment each of its comment markers names, as it was when the text was copied, by
+    /// the id the markers have. Comment ids are reused once a comment is deleted, and another
+    /// document has ids of its own, so a paste takes a comment of the document for the one that
+    /// was copied only when it is that comment ([`CommentMark`], #11741); the markers of any
+    /// other are taken out. A marker with no entry is known by its id.
     #[serde(skip)]
-    comment_marks: BTreeMap<u32, Vec<u64>>,
+    comment_marks: BTreeMap<u32, CommentMark>,
+}
+
+/// The comment a copied marker names ([`Fragment::comment_marks`]).
+#[derive(Clone, Debug, PartialEq)]
+struct CommentMark {
+    /// The comment's id in its document. The markers have another only in the Spike, when two
+    /// of its pieces name two comments by one id.
+    id: u32,
+    /// [`crate::Comment::stamp`]: the comment itself, whatever was done to it since.
+    stamp: u64,
+    /// The change stamps of the paragraphs of the comment's text. A copy of the commented text
+    /// gets a comment of its own only while the text still has these: a comment whose text was
+    /// changed since the copy isn't copied. Text that was cut keeps its comment all the same.
+    text: Vec<u64>,
 }
 
 impl Fragment {
@@ -274,14 +287,13 @@ impl Fragment {
             })
         };
         piece.blocks.iter_mut().for_each(renumber);
+        comments::collect_comment_marks(self, &mut piece);
         for (old, mut part) in std::mem::take(&mut piece.parts) {
             part.blocks.iter_mut().map(Arc::make_mut).for_each(renumber);
             if let Some(new) = ids.get(&old) {
                 self.parts.insert(*new, part);
             }
         }
-        // A comment id in both pieces keeps the later piece's stamps: the comment as it was last.
-        self.comment_marks.append(&mut piece.comment_marks);
         // The empty paragraph after the last mark is where the next piece starts.
         if self.blocks.len() >= 2 && matches!(self.blocks.last(), Some(Block::Para(p)) if p.is_empty()) {
             self.blocks.pop();
@@ -1957,7 +1969,7 @@ impl Document {
             if let (Some(new), Some(part)) = (comments.get(id), notes.get(&c.part)) {
                 let parent = c.parent.and_then(|p| comments.get(&p).copied());
                 // Its durable id is unique in its own document only: the writer gives the copy one.
-                self.comments.insert(*new, crate::Comment { parent, part: *part, durable_id: None, ..c.clone() });
+                self.comments.insert(*new, crate::Comment { parent, part: *part, durable_id: None, stamp: crate::para::next_rev(), ..c.clone() });
             }
         }
         let mut blocks: Vec<Block> = src.body.iter().map(|b| (**b).clone()).collect();

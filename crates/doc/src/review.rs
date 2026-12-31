@@ -1,6 +1,7 @@
 use super::{Blocks, Deserialize, Document, Serialize};
+use crate::para::next_rev;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Comment {
     pub author: String,
@@ -20,6 +21,43 @@ pub struct Comment {
     /// or the time WordCraft stamped the comment with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date_utc: Option<String>,
+    /// Which comment this is, among all the program has open (not part of equality, and not
+    /// saved). Comment ids are reused once a comment is deleted, and every document counts its
+    /// own from the start; an edit, a reply or an undo leaves the stamp as it is, and a copy of
+    /// the comment gets a new one. Copied text names its comments by it (#11741).
+    #[serde(skip, default = "next_rev")]
+    pub stamp: u64,
+}
+
+impl Default for Comment {
+    fn default() -> Self {
+        Self {
+            author: String::new(),
+            initials: String::new(),
+            date: String::new(),
+            parent: None,
+            resolved: false,
+            part: 0,
+            durable_id: None,
+            date_utc: None,
+            stamp: next_rev(),
+        }
+    }
+}
+
+impl PartialEq for Comment {
+    fn eq(&self, o: &Self) -> bool {
+        // Every field is named, so a new one can't be left out unnoticed.
+        let Self { author, initials, date, parent, resolved, part, durable_id, date_utc, stamp: _ } = self;
+        *author == o.author
+            && *initials == o.initials
+            && *date == o.date
+            && *parent == o.parent
+            && *resolved == o.resolved
+            && *part == o.part
+            && *durable_id == o.durable_id
+            && *date_utc == o.date_utc
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

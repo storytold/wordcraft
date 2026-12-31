@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{each_para, each_para_mut};
-use crate::para::{InlineObject, OBJ};
+use super::{CommentMark, Fragment, each_para, each_para_mut};
+use crate::para::{InlineObject, OBJ, next_rev};
 use crate::{Block, Comment, Document, Paragraph, Part, PartKind, StoryRef, free_id};
 
 /// The comment ids of the start and of the end markers in some text.
@@ -55,23 +55,87 @@ fn relabel(p: &mut Paragraph, new: &BTreeMap<u32, u32>, gone: &BTreeSet<u32>) {
     }
 }
 
-/// What tells the comment whose text is story `part` from a later comment given the same id: its
-/// paragraphs' change stamps, which no new paragraph shares.
+/// [`relabel`] for all of some content: its blocks and the text box stories that come with it. A
+/// story with no marker to change is left as it is, shared.
+fn relabel_all(blocks: &mut [Block], parts: &mut BTreeMap<u32, Part>, new: &BTreeMap<u32, u32>, gone: &BTreeSet<u32>) {
+    if new.is_empty() && gone.is_empty() {
+        return;
+    }
+    for b in blocks.iter_mut() {
+        each_para_mut(b, 0, &mut |p| relabel(p, new, gone));
+    }
+    for part in parts.values_mut() {
+        let touched = part.blocks.iter().any(|b| {
+            let mut found = Marks::default();
+            each_para(b, 0, &mut |p| found.add(&p.objects, None));
+            found.ids().any(|id| new.contains_key(&id) || gone.contains(&id))
+        });
+        if touched {
+            for b in &mut part.blocks {
+                each_para_mut(Arc::make_mut(b), 0, &mut |p| relabel(p, new, gone));
+            }
+        }
+    }
+}
+
+/// The comment markers in `blocks` and in the stories `parts`.
+fn marks_in(blocks: &[Block], parts: &BTreeMap<u32, Part>) -> Marks {
+    let mut found = Marks::default();
+    for b in blocks.iter().chain(parts.values().flat_map(|part| part.blocks.iter().map(Arc::as_ref))) {
+        each_para(b, 0, &mut |p| found.add(&p.objects, None));
+    }
+    found
+}
+
+/// The change stamps of the paragraphs of story `part`, a comment's text: an edit to the text
+/// gives it new ones.
 fn paragraph_stamps(doc: &Document, part: u32) -> Vec<u64> {
     doc.story(StoryRef::Part(part)).into_iter().flatten().filter_map(|b| b.as_para().map(|p| p.rev)).collect()
 }
 
-/// The stamps ([`paragraph_stamps`]) of the comments the markers in `blocks` and `parts` name, as
-/// `doc` has them now, for [`super::Fragment::comment_marks`].
-pub(super) fn comment_marks(doc: &Document, blocks: &[Block], parts: &BTreeMap<u32, Part>) -> BTreeMap<u32, Vec<u64>> {
+/// The comments the markers in `blocks` and `parts` name, as `doc` has them now, for
+/// [`Fragment::comment_marks`].
+pub(super) fn comment_marks(doc: &Document, blocks: &[Block], parts: &BTreeMap<u32, Part>) -> BTreeMap<u32, CommentMark> {
     if doc.comments.is_empty() {
         return BTreeMap::new();
     }
-    let mut copied = Marks::default();
-    for b in blocks.iter().chain(parts.values().flat_map(|part| part.blocks.iter().map(Arc::as_ref))) {
-        each_para(b, 0, &mut |p| copied.add(&p.objects, None));
+    let named = |id: u32| {
+        let c = doc.comments.get(&id)?;
+        Some((id, CommentMark { id, stamp: c.stamp, text: paragraph_stamps(doc, c.part) }))
+    };
+    marks_in(blocks, parts).ids().filter_map(named).collect()
+}
+
+/// Bring what `piece`'s comment markers name into `all`, the Spike that `piece` is about to join.
+/// Two pieces can name two comments by one id: the id was used again between the two collections,
+/// or the pieces come from two documents. The later piece's markers get an id nothing in the
+/// Spike has then, and [`CommentMark::id`] keeps the comment's own, so each piece's markers go
+/// to the comment they were made for when the Spike is put in, or are taken out.
+pub(super) fn collect_comment_marks(all: &mut Fragment, piece: &mut Fragment) {
+    if piece.comment_marks.is_empty() {
+        return;
     }
-    copied.ids().filter_map(|id| Some((id, paragraph_stamps(doc, doc.comments.get(&id)?.part)))).collect()
+    // A marker with no entry holds its id too: an entry under that id would speak for it.
+    let mut taken: BTreeSet<u32> = marks_in(&all.blocks, &all.parts).ids().chain(all.comment_marks.keys().copied()).collect();
+    let mut used: BTreeSet<u32> = marks_in(&piece.blocks, &piece.parts).ids().chain(taken.iter().copied()).collect();
+    let mut new = BTreeMap::new();
+    let mut gone = BTreeSet::new();
+    for (key, mark) in std::mem::take(&mut piece.comment_marks) {
+        let known = all.comment_marks.iter().find(|(_, m)| m.id == mark.id && m.stamp == mark.stamp).map(|(k, _)| *k);
+        let free = || (0..=u32::MAX).find(|id| !used.contains(id));
+        let Some(to) = known.or_else(|| (!taken.contains(&key)).then_some(key)).or_else(free) else {
+            gone.insert(key);
+            continue;
+        };
+        if to != key {
+            new.insert(key, to);
+        }
+        taken.insert(to);
+        used.insert(to);
+        // The comment as the latest piece saw it.
+        all.comment_marks.insert(to, mark);
+    }
+    relabel_all(&mut piece.blocks, &mut piece.parts, &new, &gone);
 }
 
 impl Document {
@@ -79,7 +143,10 @@ impl Document {
     /// text box stories `parts` that come with it), as Word does for a paste:
     ///
     /// - a marker whose comment this document doesn't have is taken out, so it can't attach
-    ///   itself to a later comment that gets the same id;
+    ///   itself to a later comment that gets the same id. So is one that names another comment
+    ///   than the one this document has under its id, by `marks`, the fragment's
+    ///   [`Fragment::comment_marks`]: a comment made after the copied one was deleted, or one of
+    ///   another document;
     /// - markers this document's text has no other copy of stay as they are: the text was cut or
     ///   moved, and its comment moves with it, also when the comment's text was changed since
     ///   (text in a tracked deletion doesn't count, nor does the text of a text box that is in
@@ -88,27 +155,40 @@ impl Document {
     ///   commented range (every marker the comment has here) gets a comment of its own: the same
     ///   author, date and text, and copies of the replies, under new ids. A copy that holds one
     ///   end of the range only leaves the comment behind, and the copied marker is taken out
-    ///   (Word 16.118 for Mac does both for a paste in the same document). A comment here that
-    ///   isn't the one copied, a later one given its id, is told from it by `marks`, the
-    ///   fragment's [`Fragment::comment_marks`], and the copied markers are taken out. A reply
-    ///   with a range of its own is copied with the comment it answers only.
+    ///   (Word 16.118 for Mac does both for a paste in the same document). A copy of a comment
+    ///   whose text was changed since brings none either. A reply with a range of its own is
+    ///   copied with the comment it answers only.
     ///
     /// Returns the new id of each comment copied, for [`Document::drop_unplaced_comments`].
     pub(super) fn own_pasted_comments(
         &mut self,
         blocks: &mut [Block],
         parts: &mut BTreeMap<u32, Part>,
-        marks: &BTreeMap<u32, Vec<u64>>,
+        marks: &BTreeMap<u32, CommentMark>,
     ) -> BTreeMap<u32, u32> {
-        let mut pasted = Marks::default();
-        for b in blocks.iter() {
-            each_para(b, 0, &mut |p| pasted.add(&p.objects, None));
-        }
-        for b in parts.values().flat_map(|part| part.blocks.iter()) {
-            each_para(b, 0, &mut |p| pasted.add(&p.objects, None));
-        }
+        let mut pasted = marks_in(blocks, parts);
         if pasted.starts.is_empty() && pasted.ends.is_empty() {
             return BTreeMap::new();
+        }
+        // First, which comment each marker names: one of this document's, under the comment's own
+        // id from here on, or none.
+        let mut named = BTreeMap::new();
+        let mut gone = BTreeSet::new();
+        let mut texts: BTreeMap<u32, &Vec<u64>> = BTreeMap::new();
+        for id in pasted.ids() {
+            let Some(mark) = marks.get(&id) else { continue };
+            if self.comments.get(&mark.id).is_some_and(|c| c.stamp == mark.stamp) {
+                texts.insert(mark.id, &mark.text);
+                if mark.id != id {
+                    named.insert(id, mark.id);
+                }
+            } else {
+                gone.insert(id);
+            }
+        }
+        if !named.is_empty() || !gone.is_empty() {
+            relabel_all(blocks, parts, &named, &gone);
+            pasted = marks_in(blocks, parts);
         }
         let mut here = Marks::default();
         // Text cut while changes are tracked is still here, as a deletion: its markers don't
@@ -129,10 +209,9 @@ impl Document {
             // The whole of what the comment hangs from: a comment from a file may have one marker.
             let whole = (pasted.starts.contains(&id) || !here.starts.contains(&id)) && (pasted.ends.contains(&id) || !here.ends.contains(&id));
             let text = self.comments.get(&id).map(|c| paragraph_stamps(self, c.part));
-            // Only a copy is checked against the stamps: an edit to the comment's text changes
-            // them, and text that was cut keeps its comment all the same. A later comment given
-            // the id has markers of its own in the text, so its markers make this a copy.
-            let stale = again && marks.get(&id).is_some_and(|m| text.as_ref() != Some(m));
+            // Only a copy is checked against the text's stamps: an edit to the comment's text
+            // changes them, and text that was cut keeps its comment all the same.
+            let stale = again && texts.get(&id).is_some_and(|m| text.as_ref() != Some(*m));
             if text.is_none() || stale {
                 gone.insert(id);
             } else if again && whole {
@@ -147,24 +226,7 @@ impl Document {
         let roots: Vec<u32> = copied.iter().copied().filter(|id| !answers(id)).collect();
         let new = self.copy_comments(&roots);
         gone.extend(copied.into_iter().filter(|id| !new.contains_key(id)));
-        if new.is_empty() && gone.is_empty() {
-            return new;
-        }
-        for b in blocks.iter_mut() {
-            each_para_mut(b, 0, &mut |p| relabel(p, &new, &gone));
-        }
-        for part in parts.values_mut() {
-            let touched = part.blocks.iter().any(|b| {
-                let mut found = Marks::default();
-                each_para(b, 0, &mut |p| found.add(&p.objects, None));
-                found.ids().any(|id| new.contains_key(&id) || gone.contains(&id))
-            });
-            if touched {
-                for b in &mut part.blocks {
-                    each_para_mut(Arc::make_mut(b), 0, &mut |p| relabel(p, &new, &gone));
-                }
-            }
-        }
+        relabel_all(blocks, parts, &new, &gone);
         new
     }
 
@@ -272,7 +334,7 @@ impl Document {
             };
             new.insert(old, id);
             // The durable id names the original; the copy gets one of its own when saved.
-            let copy = Comment { part, durable_id: None, ..c };
+            let copy = Comment { part, durable_id: None, stamp: next_rev(), ..c };
             // In the map at once, so the next id is a new one.
             self.comments.insert(id, copy.clone());
             made.push((id, copy));
