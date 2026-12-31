@@ -400,6 +400,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         .filter_map(|i| tl.rows.get(*i))
         .map(|r| r.items.iter().map(|it| placed_cost(it, header_cap)).fold(0, usize::saturating_add).max(1))
         .fold(0, usize::saturating_add);
+    let headers_repeat = |ctx: &Ctx| ctx.header_repeats.saturating_add(header_cost) <= header_cap;
     // Resolve kept chains once; nested paragraphs cannot keep their enclosing row.
     let mut kept: Vec<(usize, f32)> = (0..tl.rows.len()).map(|i| (i, 0.0)).collect();
     for i in (0..tl.rows.len().saturating_sub(1)).rev() {
@@ -679,10 +680,21 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let moves_on = first_part && short_of_min(ri, room);
             // A row that fits the room but for the border below it is still placed whole.
             let too_tall_to_keep = splits_when_too_tall && !first_part && cur.height > room + 0.01;
-            // Its first lines can't move on from here to get more room. Raised for the room on this
-            // page only: a row that moves on after all starts the next one as it was.
+            // Its first lines wouldn't get more room by moving on from here. Raised for the room on
+            // this page only: a row that moves on after all starts the next one as it was.
             let raised = if !first_part && !obstructed && (splittable || too_tall_to_keep) { table::raise_first_lines(cur, room) } else { None };
             let cur = raised.as_ref().unwrap_or(cur);
+            // Under the table's first headers a row that fits, once raised or ended with the page,
+            // or but for the border below it, stays as well: the headers are repeated on the next
+            // page and leave it no more room there (but for that of their notes). Not one whose
+            // minimum height doesn't fit with that border: Word moves it on and leaves the headers
+            // alone, in every mode.
+            let stays_under_headers = under_top_headers
+                && rest.is_none()
+                && !defer_kept
+                && (splittable || splits_when_too_tall)
+                && row.least + row.edge <= room + 0.01
+                && headers_repeat(ctx);
             let split = match ((splittable || too_tall_to_keep) && !(moves_on || defer_kept || defer_merge), first_part) {
                 (false, _) => None,
                 (true, true) => split_keeping_nested(ctx.doc, cur, room),
@@ -700,10 +712,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 // another fragment before the rest of the row can be placed. One that is never
                 // split, of an exact height or a header, keeps its height: a header is as tall
                 // where it is repeated.
-                None if !obstructed && (pb.at_page_top() || fresh) => {
+                None if !obstructed && (pb.at_page_top() || fresh || stays_under_headers) => {
                     let ended = if splittable || too_tall_to_keep { table::end_with_page(cur, room) } else { None };
-                    rest = ended.or(raised).or(rest);
-                    break;
+                    let fits = ended.is_some() || cur.height <= room + 0.01;
+                    if fits || pb.at_page_top() || fresh {
+                        rest = ended.or(raised).or(rest);
+                        break;
+                    }
                 }
                 None => {}
             }
@@ -723,7 +738,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             }
             close_merges(pb);
             // Size and position the next fragment with its repeated headers, before drawing them.
-            let repeat = ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap;
+            let repeat = ri >= header_rows.len() && headers_repeat(ctx);
             let headers = if repeat { repeated_height } else { 0.0 };
             (x, fragment_bottom) = advance_fragment(ctx, pb, (ri, next), height, headers);
             if repeat {

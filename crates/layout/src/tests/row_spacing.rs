@@ -4,9 +4,10 @@
 //! borders and shading, exact rows of nested tables, what spacing past the end
 //! of a page leaves for the next one, or text aligned beside such spacing: the tests of those pin
 //! our own choices, not checked in Word.
+use super::footnote;
 use crate::*;
-use wordcraft_doc::props::{BorderStyle, Borders, CellPicture, HeightRule, LineSpacing, PictureRepeat, Rgb, TextDirection, VAlign, VMerge};
-use wordcraft_doc::{Table, para_block};
+use wordcraft_doc::props::{Border, BorderStyle, Borders, CellPicture, HeightRule, LineSpacing, PictureRepeat, Rgb, TextDirection, VAlign, VMerge};
+use wordcraft_doc::{Row, Table, para_block};
 
 /// Every line is this tall, so 36 of them fill a page.
 const LINE: f32 = 18.0;
@@ -305,6 +306,130 @@ fn a_header_goes_on_with_a_row_its_spacing_moves_from_mode_15() {
     }
 }
 
+/// `row` and the row of `D1` below it, under `headers` lines of repeated header rows.
+fn under_headers(headers: usize, row: &[Vec<Para>]) -> Table {
+    let header = |n: usize| (0..row.len()).map(|c| if c == 0 { vec![para("H", n)] } else { Vec::new() }).collect::<Vec<_>>();
+    let next = (0..row.len()).map(|c| if c == 1 { paras("D", 1) } else { Vec::new() }).collect::<Vec<_>>();
+    let mut rows: Vec<Vec<Vec<Para>>> = (1..=headers).map(header).collect();
+    rows.extend([row.to_vec(), next]);
+    let mut t = table(&rows.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    t.rows.iter_mut().take(headers).for_each(|row| row.props.header = true);
+    t
+}
+
+/// A row that fits under the table's header once the space before its first line ends with the page
+/// stays there: the header isn't left alone, on the page the table starts or on the next one.
+#[test]
+fn a_header_keeps_a_row_that_fits_under_it_with_its_first_line_raised() {
+    let row = [vec![para("B", 1).before(700.0)], paras("C", 1), Vec::new()];
+    let changes: [(&str, fn(&mut Row)); 5] = [
+        ("as it is", |_| {}),
+        ("Can't Split", |row| row.props.cant_split = true),
+        ("kept with the next", |row| row.cells[0].blocks = vec![with_para(row.cells[0].blocks[0].clone(), |p| p.props.keep_next = Some(true))]),
+        ("a small minimum height", |row| (row.props.height, row.props.height_rule) = (Some(100.0), HeightRule::AtLeast)),
+        ("a merge", |row| {
+            row.cells[2].props.vmerge = VMerge::Restart;
+            row.cells[2].blocks = vec![para("M", 1).block()];
+        }),
+    ];
+    for mode in [14, 15] {
+        for headers in [1, 2] {
+            for room in [None, Some(100.0)] {
+                for (what, change) in changes {
+                    let mut t = under_headers(headers, &row);
+                    change(&mut t.rows[headers]);
+                    let merged = t.rows[headers].cells[2].props.vmerge == VMerge::Restart;
+                    if merged {
+                        t.rows[headers + 1].cells[2].props.vmerge = VMerge::Continue;
+                    }
+                    let what = format!("mode {mode}, {headers} headers, room {room:?}, {what}");
+                    let p = pages(mode, room, t);
+                    let (page, under) = (usize::from(room.is_some()), headers as f32 * LINE);
+                    assert_eq!(p.len(), page + 2, "{what}: {p:?}");
+                    assert!(at(&p, page, &[("H1", 0.0), ("B1", 648.0 - LINE), ("C1", under)]), "{what}: {p:?}");
+                    assert!(!merged || at(&p, page, &[("M1", under)]), "{what}: {p:?}");
+                    // What follows starts below the row as it was placed.
+                    assert!(at(&p, page + 1, &[("H1", 0.0), ("D1", under), ("Z1", under + LINE)]), "{what}: {p:?}");
+                }
+            }
+        }
+    }
+}
+
+/// So does one with all of its text under the header, whose space after ends with the page. A
+/// minimum height that doesn't fit there goes on whole and leaves the header alone, as in Word.
+#[test]
+fn a_header_keeps_a_row_whose_space_after_ends_with_the_page() {
+    for mode in [14, 15] {
+        for b in [para("B", 1).after(700.0), para("B", 1).before(300.0).after(700.0)] {
+            for cant_split in [false, true] {
+                let what = format!("mode {mode}, {} before, Can't Split {cant_split}", b.before);
+                let y = LINE + b.before;
+                let mut t = under_headers(1, &[vec![b.clone()], paras("C", 1)]);
+                t.rows[1].props.cant_split = cant_split;
+                let p = pages(mode, None, t);
+                assert!(p.len() == 2 && at(&p, 0, &[("H1", 0.0), ("B1", y), ("C1", LINE)]), "{what}: {p:?}");
+                assert!(at(&p, 1, &[("H1", 0.0), ("D1", LINE), ("Z1", 2.0 * LINE)]), "{what}: {p:?}");
+            }
+        }
+        for b in [para("B", 1), para("B", 1).before(700.0)] {
+            let mut t = under_headers(1, &[vec![b], paras("C", 1)]);
+            (t.rows[1].props.height, t.rows[1].props.height_rule) = (Some(1000.0), HeightRule::AtLeast);
+            assert_eq!(names(&pages(mode, None, t)), ["H1", "B1 C1 H1", "D1 H1 Z1"], "mode {mode}: a minimum height");
+        }
+    }
+}
+
+/// A note in such a row is on the page its reference is on.
+#[test]
+fn a_note_in_a_row_a_header_keeps_is_on_its_page() {
+    for mode in [14, 15] {
+        for b in [para("B", 1).before(700.0), para("B", 1).after(700.0)] {
+            let mut note = 0;
+            let (d, laid) = lay_changed(mode, None, under_headers(1, &[vec![b], paras("C", 1)]), |d| {
+                let c1 = wordcraft_doc::Pos { story: StoryRef::Body, path: Path(vec![0, 1, 1, 0]), off: 2 };
+                note = footnote(d, &c1, "Note");
+            });
+            let notes: Vec<usize> = laid
+                .pages
+                .iter()
+                .map(|page| page.items.iter().filter(|it| matches!(it, Placed::Lines { story: StoryRef::Part(id), .. } if *id == note)).count())
+                .collect();
+            assert_eq!(notes, [1, 0], "mode {mode}: {:?}", page_lines(&d, &laid));
+        }
+    }
+}
+
+/// The border below a row that another follows needs room, but no page has more of it under the
+/// header, so the row stays there without.
+#[test]
+fn a_header_keeps_a_row_that_fits_under_it_but_for_the_border_below() {
+    const WIDTH: f32 = 3.0;
+    let line = Some(Border { style: BorderStyle::Single, width: WIDTH, color: None, space: 0.0 });
+    let bordered = |b: Arc<Block>| {
+        let mut t = under_headers(1, &[Vec::new(), paras("C", 1)]);
+        t.props.borders = Some(Borders { top: line, bottom: line, left: line, right: line, between: line, inside_v: line });
+        t.rows[1].cells[0].blocks = vec![b];
+        t
+    };
+    for mode in [14, 15] {
+        let p = pages(mode, None, bordered(para("B", 1).before(700.0).block()));
+        assert!(p.len() == 2 && names(&p)[0] == "B1 C1 H1", "mode {mode}: a raised line: {p:?}");
+        // One line ever taller, until no page with the header holds it.
+        let (mut kept, mut height) = (0, 600.0);
+        while height < 648.0 - LINE {
+            let (d, laid) = lay_table(mode, None, bordered(with_height(&para("B", 1), height)));
+            let lines = tall_lines(&d, &laid);
+            let (page, y) = lines.iter().enumerate().find_map(|(i, p)| p.iter().find(|(name, ..)| name == "B1").map(|(_, y, _)| (i, *y))).unwrap();
+            if y + height <= 648.0 - WIDTH {
+                assert_eq!(page, 0, "mode {mode}, {height} tall: {lines:?}");
+                kept += 1;
+            }
+            height += 0.5;
+        }
+        assert!(kept > 10, "mode {mode}: {kept}");
+    }
+}
 /// A row of a nested table moves on whole as one of the page's does, under the text above it in
 /// its cell; the cell beside the nested table still fills the page.
 #[test]
