@@ -355,7 +355,11 @@ pub(super) fn table_layout(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .icon(IconId::new("repeatHeader"))
                 .show(ui);
             Button::command(CommandRef::new("table.toText")).label(tl!("Convert to Text").to_string()).icon(IconId::new("toText")).show(ui);
-            Button::command(CommandRef::new("table.formula")).label(tl!("Formula").to_string()).icon(crate::icons::spec("formula")).show(ui);
+            let formula = match wordcraft_engine::cmd::table_formula::cell_address(&app.session) {
+                Some(address) => crate::i18n::fmt(tl!("{label} ({address})"), &[("label", tl!("Formula")), ("address", &address)]),
+                None => tl!("Formula").to_string(),
+            };
+            Button::command(CommandRef::new("table.formula")).label(formula).icon(crate::icons::spec("formula")).show(ui);
         });
     });
 }

@@ -2174,6 +2174,21 @@ fn table_tab_harness(tab: &str, protected: bool) -> Harness {
     tab_harness(app, tab)
 }
 
+#[test]
+fn table_formula_button_shows_the_current_address_as_the_caret_moves() {
+    use egui::accesskit::Role;
+    let mut h = table_tab_harness("Table Layout", false);
+    h.get_by_role_and_label(Role::Button, "Formula (A1)");
+    let before = h.state().session.undo_depth();
+    let (table, _, _) = h.state().session.sel.focus.path.cell().unwrap();
+    for (row, col, next) in [(0, 1, "Formula (B1)"), (1, 0, "Formula (A2)")] {
+        h.state_mut().run("caret.set", json!({"pos":{"story":"body","path":[table.0[0], row, col, 0],"off":0}})).unwrap();
+        crate::test_harness::frames(&mut h, 3);
+        h.get_by_role_and_label(Role::Button, next);
+    }
+    assert_eq!(h.state().session.undo_depth(), before);
+}
+
 /// #7324, #7457: without an active table the Table ribbon menu buttons disable. The Table tabs are
 /// configured explicitly so they show with the cursor outside a table.
 #[test]
