@@ -79,8 +79,8 @@ fn has_linked_glyphs(draw: &Draw) -> bool {
 
 pub(super) fn has_turned_link(draw: &Draw) -> bool {
     match draw {
-        Draw::Turned { items, .. } => items.iter().any(has_linked_glyphs),
-        Draw::Clip { items, .. } | Draw::Rotated { items, .. } => items.iter().any(has_turned_link),
+        Draw::Turned { items, .. } | Draw::Rotated { items, .. } => items.iter().any(has_linked_glyphs),
+        Draw::Clip { items, .. } => items.iter().any(has_turned_link),
         _ => false,
     }
 }
@@ -315,7 +315,10 @@ impl Exporter<'_> {
                 }
                 let [a, b, c, d, e, f] = spin.matrix(*cx, *cy);
                 s.push_transform(&Transform::from_row(a, b, c, d, e, f));
-                let frame = self.opts.links.then(|| frame.unwrap_or(TextFrame::new(None, None)).inside([a, b, c, d, e, f]));
+                let frame = self.opts.links.then(|| {
+                    let frame = frame.unwrap_or(TextFrame::new(None, None)).inside([a, b, c, d, e, f]);
+                    TextFrame { turned: true, ..frame }
+                });
                 for it in items {
                     self.draw_in_frame(s, it, frame);
                 }

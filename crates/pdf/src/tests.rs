@@ -1553,6 +1553,63 @@ mod turned_cell_link_bounds {
             }
         }
     }
+
+    #[test]
+    fn rotated_text_box_hyperlink_projects_rect_and_keeps_link_tag() {
+        use wordcraft_doc::para::{Anchor, Float, ShapeKind, Wrap};
+
+        let mut doc = Document::new();
+        let link = CharProps { size: Some(12.0), link: Some(URL.into()), ..Default::default() };
+        let part = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(Paragraph::with_text("Long linked text in box", link))]);
+        let textbox = InlineObject::Shape {
+            kind: ShapeKind::TextBox,
+            w: 200.0,
+            h: 40.0,
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+            float: Float {
+                wrap: Wrap::InFrontOfText,
+                h_rel: Anchor::Page,
+                v_rel: Anchor::Page,
+                x: 100.0,
+                y: 100.0,
+                rot: 90.0,
+                flip_v: true,
+                ..Default::default()
+            },
+            story: Some(part),
+            freeform: None,
+            effects: Default::default(),
+            extra: Default::default(),
+        };
+        let mut anchor = Paragraph::with_text("Anchor", CharProps::default());
+        anchor.insert_object(0, textbox, &CharProps::default()).unwrap();
+        doc.body = vec![para_block(anchor)];
+
+        let opts = PdfOptions { tagged: true, links: true, ..Default::default() };
+        let lay = layout(&doc, &mut LayoutCache::new(), &opts.layout_options());
+        let pdf = Pdf::new(export_layout(&doc, &lay, &opts).unwrap()).unwrap();
+        let link_annot = annotation(&pdf);
+        let rect: [f32; 4] = link_annot.get::<Array>(b"Rect").unwrap().iter::<f32>().collect::<Vec<_>>().try_into().unwrap();
+        assert!(rect[3] - rect[1] > rect[2] - rect[0], "90-degree rotated link rect should be taller than wide: {rect:?}");
+
+        let parent = link_annot.get::<i32>(b"StructParent").unwrap();
+        let struct_tree = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap().get::<Dict>(b"StructTreeRoot").unwrap();
+        let parents: Vec<_> = struct_tree.get::<Dict>(b"ParentTree").unwrap().get::<Array>(b"Nums").unwrap().iter::<Object>().collect();
+        let group = parents
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .find_map(|entry| match entry {
+                [Object::Number(key), Object::Dict(group)] if key.as_i64() == i64::from(parent) => Some(group),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(group.get::<Name>(b"S").unwrap().as_ref(), b"Link");
+        let children: Vec<_> = group.get::<Array>(b"K").unwrap().iter::<Object>().collect();
+        assert!(children.iter().any(|k| matches!(k, Object::Number(_))), "the link tag must contain the text's marked content");
+    }
 }
 
 #[test]
