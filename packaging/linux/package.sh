@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build and package WordCraft for Linux (<arch> is x86_64 or aarch64, or riscv64 when cross-compiling):
+# Build and package WordCraft for Linux (<arch> is x86_64 or aarch64, or riscv64/loong64 when cross-compiling or
+# building natively on those hosts; loong64 has no pinned AppImage runtime, so use --formats "deb rpm tar"):
 #
 #   $DIST/wordcraft-<version>-linux-<arch>.AppImage  any distro with glibc >= the build host's
 #   $DIST/wordcraft-<version>-linux-<arch>.AppImage.zsync  delta updates (needs zsyncmake)
@@ -39,6 +40,7 @@ done
 ARCH="${CROSS_ARCH:-$(uname -m)}"
 case "$ARCH" in
   riscv64) DEB_ARCH=riscv64 ;;
+  loongarch64 | loong64) ARCH=loong64; DEB_ARCH=loong64 ;;
   x86_64) DEB_ARCH=amd64 ;;
   aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64 ;;
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;

@@ -1,2 +1,14 @@
 [alias]
 xtask = "run --package xtask --"
+
+# The release app binary's .text is larger than LoongArch's 26-bit branch range (R_LARCH_B26,
+# ±128 MiB), so `bl` calls from code past that distance to libc/PLT (ring's padding code was the
+# first to hit it) do not link; neither ld.bfd nor lld makes long-call thunks for LoongArch. The
+# medium code model emits `pcaddu18i + jirl` (%call36, ±128 GiB) for every call instead. C sources
+# built by the cc crate (ring) need the same model through CFLAGS.
+[target.loongarch64-unknown-linux-gnu]
+rustflags = ["-C", "code-model=medium"]
+
+[env]
+CFLAGS_loongarch64_unknown_linux_gnu = "-mcmodel=medium"
+CXXFLAGS_loongarch64_unknown_linux_gnu = "-mcmodel=medium"
