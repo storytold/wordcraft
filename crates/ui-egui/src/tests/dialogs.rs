@@ -182,6 +182,26 @@ fn password_protected_documents_ask_for_the_password() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn style_inspector_selects_the_run_without_editing_it() {
+    let mut a = app();
+    a.ui.language = "en".into();
+    a.run("text.insert", json!({"text":"one two three"})).unwrap();
+    a.run("select.text", json!({"text":"two"})).unwrap();
+    a.run("format.bold", json!({"value":true})).unwrap();
+    a.run("caret.set", json!({"pos":{"block":0,"off":5}})).unwrap();
+    a.run("styles.inspector", json!({"value":true})).unwrap();
+    let depth = a.session.undo_depth();
+    let mut h = harness(a);
+    crate::test_harness::frames(&mut h, 4);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Select This Text Run").focus();
+    crate::test_harness::frame(&mut h);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 4);
+    assert_eq!(h.state().session.selected_text(), "two");
+    assert_eq!(h.state().session.undo_depth(), depth);
+}
+
 /// #778: Edit Recipient List shows every record with the list's filter and sort, and its
 /// Filter and Sort section maps to `mailings.filterRecipients`.
 #[test]

@@ -1,0 +1,1 @@
+- 2026-12-31 · Style Inspector can select the text run behind its character details. Automation can pass `styles.inspect`’s `character.range` to `select.range` (#851).

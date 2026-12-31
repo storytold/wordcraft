@@ -30,7 +30,9 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"value"?: bool (show/hide the pane)}"#)
         .key("Shift+F1")
         .pure(),
-        CommandSpec::new("styles.inspect", "Inspect Styles at Selection", "Home › Styles › Style Inspector", |s, _| Ok(inspect(s))).pure(),
+        CommandSpec::new("styles.inspect", "Inspect Styles at Selection", "Home › Styles › Style Inspector", |s, _| Ok(inspect(s)))
+            .params(r#"{} → formatting at the selection. character.range is a select.range argument (UTF-8 byte offsets), or null when no text run applies."#)
+            .pure(),
         CommandSpec::new("styles.inspectorClear", "Clear Formatting Level", "Home › Styles › Style Inspector", clear)
             .params(r#"{"level": "paragraphStyle|paragraphFormatting|characterStyle|characterFormatting"}"#),
     ]
@@ -77,6 +79,39 @@ fn style_name(s: &Session, id: &str) -> String {
     s.doc.styles.get(id).map(|st| st.name.clone()).unwrap_or_else(|| id.to_string())
 }
 
+/// A caret takes the formatting to its left (except at paragraph start).
+/// A range takes its first character, including when selected backwards.
+/// Stop at object markers even when both sides share a run in the model.
+fn text_range(s: &Session, shown: &CharProps) -> Option<crate::Selection> {
+    let (a, b) = s.sel.ordered();
+    if s.column.is_some() || s.cell_range().is_some() || (a == b && s.waiting().is_some()) {
+        return None;
+    }
+    let p = s.doc.para_at(&a)?;
+    let byte = if a == b { a.off.saturating_sub(1) } else { a.off };
+    let (mut range, props) = p.run_ranges().find(|(range, _)| range.contains(&byte))?;
+    if props != shown {
+        return None;
+    }
+    if !p.objects.is_empty() {
+        let marker = wordcraft_doc::para::OBJ;
+        if let Some(i) = p.text.get(range.start..a.off)?.rfind(marker) {
+            range.start += i + marker.len_utf8();
+        }
+        if let Some(i) = p.text.get(a.off..range.end)?.find(marker) {
+            range.end = a.off + i;
+        }
+        if !range.contains(&byte) {
+            return None;
+        }
+    }
+    let mut anchor = a.clone();
+    anchor.off = range.start;
+    let mut focus = a;
+    focus.off = range.end;
+    Some(crate::Selection { anchor, focus })
+}
+
 /// What the Style Inspector shows, as JSON.
 pub fn inspect(s: &Session) -> Value {
     let pp = para_props(s);
@@ -108,6 +143,7 @@ pub fn inspect(s: &Session) -> Value {
             "style": cstyle,
             "styleName": cstyle.as_deref().map(|c| style_name(s, c)),
             "direct": cdiff,
+            "range": text_range(s, &cp),
         },
     })
 }
