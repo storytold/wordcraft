@@ -185,6 +185,22 @@ fn click_row(h: &mut Harness, name: &str) {
     crate::test_harness::frames(h, 3);
 }
 
+#[test]
+fn developer_locks_the_selected_clause_from_the_keyboard() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Read this clause carefully")), Default::default());
+    app.run("select.text", json!({"text":"this clause"})).unwrap();
+    let mut h = tab_harness(app, "Developer");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Lock Selected Text").focus();
+    crate::test_harness::frame(&mut h);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 4);
+    let doc = &h.state().session.doc;
+    let controls = doc.control_ranges(wordcraft_doc::StoryRef::Body);
+    assert_eq!(controls.len(), 1, "{:?} {}", h.state().session.sel, h.state().session.status);
+    assert_eq!(doc.control_text(&controls[0]), "this clause");
+    assert!(!controls[0].control.lock.can_edit() && !controls[0].control.lock.can_delete());
+}
+
 /// #10814: the caption group's one update command rebuilds generated caption lists beyond figures.
 #[test]
 fn references_ribbon_names_the_generated_list_update() {

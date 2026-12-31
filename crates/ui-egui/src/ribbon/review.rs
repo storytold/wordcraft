@@ -221,6 +221,11 @@ pub(super) fn developer(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .icon(IconId::new("designMode"))
                 .selected(design)
                 .show(ui);
+            Button::command(CommandRef::new("developer.lockSelection"))
+                .label(tl!("Lock Selected Text").to_string())
+                .icon(IconId::new("restrict"))
+                .tooltip(tl!("Prevent edits and deletion. Use Properties to unlock."))
+                .show(ui);
             Button::command(CommandRef::new("developer.properties")).label(tl!("Properties").to_string()).icon(IconId::new("properties")).show(ui);
         });
     });
