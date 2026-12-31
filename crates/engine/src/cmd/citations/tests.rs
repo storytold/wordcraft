@@ -50,6 +50,49 @@ fn a_source_nickname_replaces_its_in_text_citation() {
     assert_eq!(s.doc.custom_prop("WordCraft Citation Nicknames"), None, "no nicknames leave no property behind");
 }
 
+/// Many nicknames outgrow one custom property, which desktop Word cuts at 255 UTF-16 units: they
+/// are split across several, each within the limit, and all are read back.
+#[test]
+fn many_nicknames_stay_within_words_property_limit() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    for i in 0..20 {
+        let source = json!({"tag": format!("Src{i}"), "author": "Rivera, Alex", "title": format!("Work {i}"), "year": "2020", "nickname": format!("Rivera’s work number {i} (2020)")});
+        s.run("references.citation", &json!({"source": source})).unwrap();
+        s.run("text.insert", &json!({"text": " "})).unwrap();
+    }
+    let props: Vec<_> = s.doc.custom_props.iter().filter(|p| p.name.starts_with("WordCraft Citation Nicknames")).collect();
+    assert!(props.len() > 1, "split across several properties");
+    assert!(props.iter().all(|p| p.value.encode_utf16().count() <= 255), "each within Word's limit");
+    s.run("references.citationStyle", &json!({"style": "MLA"})).unwrap();
+    let t = s.doc.plain_text(StoryRef::Body);
+    assert!((0..20).all(|i| t.contains(&format!("Rivera’s work number {i} (2020)"))), "every nickname is read back: {t}");
+    // Taking all but one away leaves no stale properties.
+    for i in 1..20 {
+        let source = json!({"tag": format!("Src{i}"), "author": "Rivera, Alex", "title": format!("Work {i}"), "year": "2020", "nickname": ""});
+        s.run("references.sources", &json!({"add": source})).unwrap();
+    }
+    assert_eq!(s.doc.custom_props.iter().filter(|p| p.name.starts_with("WordCraft Citation Nicknames")).count(), 1);
+    assert_eq!(citation_nickname(&s.doc, "Src0").as_deref(), Some("Rivera’s work number 0 (2020)"));
+}
+
+/// A nickname change reaches a citation in a footnote too.
+#[test]
+fn a_nickname_change_reaches_a_citation_in_a_footnote() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Text"));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.footnote", &json!({"text": "See "})).unwrap();
+    let source = json!({"tag": "Joh26", "author": "John, Bob", "title": "Quantum", "year": "2026", "nickname": "Old"});
+    s.run("references.citation", &json!({"source": source.clone()})).unwrap();
+    let note = s.sel.focus.story;
+    assert_ne!(note, StoryRef::Body, "the citation is in the footnote");
+    assert!(s.doc.plain_text(note).contains("Old"));
+    let mut renamed = source;
+    renamed["nickname"] = json!("New");
+    s.run("references.sources", &json!({"add": renamed})).unwrap();
+    let t = s.doc.plain_text(note);
+    assert!(t.contains("New") && !t.contains("Old"), "{t}");
+}
+
 /// #4848: a corporate author is cited and listed as written, in every style: never turned into
 /// a surname and initials ("Organization, W. H."), never left out for the title. Its tag and its
 /// place in an author-sorted list come from the name too.

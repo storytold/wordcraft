@@ -30,6 +30,7 @@ pub(super) use generated::{is_list_entry, wrapped_list};
 pub use render::{cite, entry};
 use sources::{citation, sources};
 pub use sources::{citation_nickname, update_citations};
+pub(crate) use sources::{is_nickname_prop, nicknames};
 pub use styles::{Cite, CiteStyle, Name, Names, Order, STYLES, find_style, style};
 
 /// Whether `p` is the title/field paragraph of a generated list (bibliography, index, table of

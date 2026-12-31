@@ -56,6 +56,24 @@ fn replace_all_in_a_protected_document_skips_protected_matches() {
     }
 }
 
+/// A citation of a new source with a nickname can go into an editable region, as one without does;
+/// a nickname the document already had stays protected.
+#[test]
+fn a_new_sources_nickname_goes_into_an_editable_region() {
+    let mut s = Session::new(Document::from_text("Locked.\nFill in here."));
+    s.run("references.sources", &json!({"add": {"tag": "Old20", "author": "Adams, Kim", "title": "Old", "year": "2020", "nickname": "Adams"}}))
+        .unwrap();
+    select(&mut s, "Fill in here.");
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    s.sel = Selection::caret(Pos::body(1, 4));
+    let source = json!({"tag": "Joh26", "author": "John, Bob", "title": "Quantum", "year": "2026", "nickname": "John (2026)"});
+    s.run("references.citation", &json!({"source": source})).unwrap();
+    assert!(s.doc.plain_text(StoryRef::Body).contains("John (2026)"));
+    let renamed = json!({"tag": "Old20", "author": "Adams, Kim", "title": "Old", "year": "2020", "nickname": "Changed"});
+    assert!(s.run("references.sources", &json!({"add": renamed})).is_err(), "an existing nickname stays protected");
+}
+
 #[test]
 fn replace_all_reaches_an_editable_match_after_the_find_limit_of_protected_matches() {
     let locked = "x".repeat(100_000);
