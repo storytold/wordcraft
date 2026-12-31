@@ -85,6 +85,7 @@ impl PdfOptions {
             hide_deleted: !self.include_markup,
             hide_marked: self.revisions.hidden_deletions(),
             comment_balloons: self.comments,
+            author_colors: self.revisions.author_colors.clone(),
             numeral: self.numeral,
             output_page_refs: true,
             bookmark_error: self.bookmark_error.clone(),

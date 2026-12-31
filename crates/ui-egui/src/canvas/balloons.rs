@@ -358,7 +358,9 @@ fn collect_items(app: &WordApp, layout: &DocLayout, only_shown: bool, shown: Opt
             continue;
         }
         let Some(anchor) = anchor_of(layout, app.session.page_hint, &pos) else { continue };
-        let color = color_of(&author_name(&comment.author));
+        // The author's place is taken either way, so choosing a colour for one author leaves the others theirs.
+        let by_place = color_of(&author_name(&comment.author));
+        let color = markup.author_colors.get(&comment.author).map_or(by_place, |c| Color32::from_rgb(c.0, c.1, c.2));
         if let Some(thread) = thread_of(app, id, anchor.0, anchor.1, color) {
             cards.push(Card { page: anchor.0, anchor: anchor.1, pos, what: What::Thread(thread) });
         }

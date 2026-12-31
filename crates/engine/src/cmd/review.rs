@@ -9,11 +9,13 @@ use wordcraft_doc::{Comment, Document, Paragraph, PartKind, Pos, StoryRef, para_
 use super::{fmt_revisions, now_iso, pos_json, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
+mod author_colors;
 mod changes;
 mod comments;
 mod proofing;
 pub use proofing::thesaurus_word;
 
+pub use author_colors::{AUTHOR_COLOR_MIN_CONTRAST, MAX_AUTHOR_COLORS, author_color_readable, color_authors};
 pub(crate) use changes::ReviewTarget;
 pub use changes::{
     DELETION_TEXT_CHARS, DeletionBalloon, deletion_balloons, format_changes, has_deletions, has_format_changes, move_changes, tracking_json,
@@ -72,6 +74,11 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("review.trackingOptions", "Track Changes Options", "Review › Tracking", tracking_options)
             .params(
                 r#"{"comments"?: bool, "ink"?: bool, "insertionsDeletions"?: bool, "formatting"?: bool, "balloons"?: "revisions|inline|commentsAndFormatting", "commentDisplay"?: "margin|selected", "insertMark"?: "underline|doubleUnderline|bold|italic|strikethrough|colorOnly|none", "insertColor"?: "byAuthor" | "RRGGBB", "deleteMark"?: "strikethrough|doubleStrikethrough|hidden|caret|hash|underline|doubleUnderline|bold|italic|colorOnly|none", "deleteColor"?: "byAuthor" | "RRGGBB", "changedLines"?: "outside|left|right|none", "changedLinesColor"?: "auto" | "RRGGBB", "trackFormatting"?: bool, "moveFromMark"?: (as deleteMark; none = plain text, no colour), "moveFromColor"?: "byAuthor" | "RRGGBB", "moveToMark"?: (as insertMark; none = plain text, no colour), "moveToColor"?: "byAuthor" | "RRGGBB", "trackMoves"?: bool (the document's setting; off = a cut and paste is a deletion and an insertion, not a move)} → the options (omit all to read them)"#,
+            )
+            .pure(),
+        CommandSpec::new("review.authorColor", "Author Colors", "Review › Tracking", author_colors::author_color)
+            .params(
+                r#"{"author"?: string (the name as the document records it), "color"?: "auto" | "RRGGBB" (the author's tracked changes and comments wherever a colour is by author; "auto" gives the author back an automatic colour; a colour too light to read on the page is refused)} — give both to choose, neither to list; answers {"authors": [{"author", "color": "auto" | "RRGGBB"}]}"#,
             )
             .pure(),
         CommandSpec::new("review.wordCount", "Word Count", "Review › Proofing", word_count)

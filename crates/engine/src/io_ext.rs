@@ -173,6 +173,7 @@ pub fn render_png(doc: &Document, page: usize, scale: f32, opts: &crate::io::Exp
     let doc = out.as_ref().unwrap_or(doc);
     let lo = wordcraft_layout::LayoutOptions {
         comment_balloons: opts.markup && opts.comments,
+        author_colors: opts.revisions.author_colors.clone(),
         hide_marked: opts.revisions.hidden_deletions(),
         numeral: opts.numeral,
         output_page_refs: true,

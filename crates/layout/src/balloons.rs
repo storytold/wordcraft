@@ -131,7 +131,8 @@ pub(crate) fn add(ctx: &mut Ctx, lay: &mut DocLayout) {
     for (id, pos) in anchors {
         let Some(caret) = lay.caret_on(&pos, 0) else { continue };
         let Some(c) = doc.comments.get(&id) else { continue };
-        let color = revision_color(authors.get(c.author.as_str()).copied().unwrap_or(0));
+        let rank = authors.get(c.author.as_str()).copied().unwrap_or(0);
+        let color = ctx.opts.author_colors.get(c.author.as_str()).copied().unwrap_or_else(|| revision_color(rank));
         let mut thread = vec![id];
         thread.extend(threads.get(&id).into_iter().flatten().copied());
         let x = STRIPE + PAD;
@@ -147,10 +148,11 @@ pub(crate) fn add(ctx: &mut Ctx, lay: &mut DocLayout) {
                 items.push(Placed::Rule { x0: x, y0: y, x1: x + inner, y1: y, border });
                 y += 3.0;
             }
-            // Who wrote it, in their colour.
+            // Who wrote it, in the colour chosen for them, else the thread's.
+            let theirs = ctx.opts.author_colors.get(cm.author.as_str()).copied().unwrap_or(color);
             let head = Paragraph::with_text(
                 author_name(&cm.author),
-                CharProps { bold: Some(true), size: Some(9.0), color: Some(TextColor::Rgb(color)), ..Default::default() },
+                CharProps { bold: Some(true), size: Some(9.0), color: Some(TextColor::Rgb(theirs)), ..Default::default() },
             );
             let pl = ctx.para_labelled(&head, inner, None, &[], 0.0, None);
             let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0));
