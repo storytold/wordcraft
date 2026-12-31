@@ -197,6 +197,20 @@ fn statistics(ui: &mut Ui, info: &serde_json::Value) {
     let _ = Text::new(tl!("Location: {path}").replace("{path}", &shown)).show(ui);
 }
 
+/// Share offers files the recipient can edit or read. Only a format choice starts a copy.
+pub(super) fn share(ui: &mut Ui, app: &mut WordApp) {
+    heading(ui, "Share");
+    Text::new(label("Link sharing is unavailable. Save a copy to send as an attachment or upload to a shared folder.")).show(ui);
+    if !app.export_error.is_empty() {
+        error_line(ui, &app.export_error);
+    }
+    for (name, format) in [("Save an editable copy (.docx)…", "docx"), ("Save a PDF copy…", "pdf")] {
+        if clicked(&Button::new(label(name)).id_salt(("share-copy", format)).show(ui)) {
+            app.export_dialog(format);
+        }
+    }
+}
+
 /// Export, and the Print page that shares its function: formats to save a copy in, or the print
 /// settings with their preview.
 pub(super) fn export(ui: &mut Ui, app: &mut WordApp) {

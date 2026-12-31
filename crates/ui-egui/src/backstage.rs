@@ -1,4 +1,4 @@
-//! File tab (Backstage): Home/New, Open, Info, Save As, Print, Export, Close, Options, About.
+//! File tab (Backstage): Home/New, Open, Info, Save As, Print, Share, Export, Close, Options, About.
 
 mod home;
 mod new_page;
@@ -33,7 +33,7 @@ use crate::WordApp;
 pub(crate) use thumbs::TemplateThumbs;
 
 /// The side menu: page id, label and icon (#1714).
-const PAGES: [(&str, &str, &str); 11] = [
+const PAGES: [(&str, &str, &str); 12] = [
     ("home", "Home", "railHome"),
     ("new", "New", "railNew"),
     ("open", "Open", "railOpen"),
@@ -42,6 +42,7 @@ const PAGES: [(&str, &str, &str); 11] = [
     ("save", "Save", "railSave"),
     ("saveAs", "Save As", "railSaveAs"),
     ("print", "Print", "railPrint"),
+    ("share", "Share", "share"),
     ("export", "Export", "railExport"),
     ("close", "Close", "railClose"),
     ("options", "Options", "railOptions"),
@@ -49,7 +50,7 @@ const PAGES: [(&str, &str, &str); 11] = [
 
 /// The Backstage pages' keytips, as Word's (#4960): Alt, F, then a letter. One badge per page: Word's
 /// older Print Preview key (V) is not shown.
-pub(crate) const KEYTIPS: [(&str, &str); 10] = [
+pub(crate) const KEYTIPS: [(&str, &str); 11] = [
     ("home", "H"),
     ("new", "N"),
     ("open", "O"),
@@ -57,6 +58,7 @@ pub(crate) const KEYTIPS: [(&str, &str); 10] = [
     ("save", "S"),
     ("saveAs", "A"),
     ("print", "P"),
+    ("share", "Y"),
     ("export", "E"),
     ("close", "C"),
     ("options", "T"),
@@ -241,6 +243,7 @@ fn page_body(ui: &mut Ui, app: &mut WordApp, page: &str) {
         "saveAs" => pages::save_as(ui, app),
         "info" => pages::info(ui, app),
         "recover" => pages::recovery(ui, app),
+        "share" => pages::share(ui, app),
         "print" | "export" => pages::export(ui, app),
         "options" => crate::options::page(app, ui),
         _ => home::home(ui, app),
@@ -359,7 +362,7 @@ fn menu_button(name: &str, icon: IconId) -> Button<'static> {
 /// The side menu's page rows, one full-width button per page.
 fn page_rows(ui: &mut Ui, current: &str, has_document: bool) {
     for (id, name, icon) in PAGES {
-        // No document open (#1129): Info, Save, Save As, Print and Export are greyed out.
+        // No document open (#1129): Info, Save, Save As, Print, Share and Export are greyed out.
         let on = has_document || works_without_document(id);
         let _ = menu_button(name, crate::icons::id(icon))
             .id_salt(("backstage-page", id))

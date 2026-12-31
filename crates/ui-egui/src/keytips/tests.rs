@@ -579,6 +579,12 @@ fn file_keytips_reach_save_as() {
     check_backstage_page_keytips(&[(egui::Key::A, "a", "saveAs")]);
 }
 
+/// Share opens the copy choices without asking for a destination.
+#[test]
+fn file_keytips_reach_share() {
+    check_backstage_page_keytips(&[(egui::Key::Y, "y", "share")]);
+}
+
 /// #4960: Alt/F10, F, T opens Options.
 #[test]
 fn file_keytips_reach_options() {
