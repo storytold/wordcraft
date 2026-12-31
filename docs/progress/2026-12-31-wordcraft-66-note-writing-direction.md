@@ -1,0 +1,1 @@
+- 2026-12-31 · New footnotes and endnotes use the reference paragraph’s writing direction unless the note style sets its own (#66).
