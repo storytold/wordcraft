@@ -700,6 +700,42 @@ fn two_sources(s: &mut Session, a_title: &str) {
 }
 
 #[test]
+fn bibliography_direction_survives_rebuilding_from_another_paragraph() {
+    for rtl in [true, false] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        two_sources(&mut s, "Shared Spaces");
+        s.run("references.citation", &json!({"tag":"A"})).unwrap();
+        s.run("references.citation", &json!({"tag":"B"})).unwrap();
+        s.run("text.newParagraph", &json!({})).unwrap();
+        std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Normal").unwrap().para.bidi = Some(!rtl);
+        s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.bidi = Some(rtl);
+        s.run("references.bibliography", &json!({"title":"2026"})).unwrap();
+        let check = |doc: &wordcraft_doc::Document| {
+            let paragraphs: Vec<_> = doc.body.iter().filter_map(|b| b.as_para()).collect();
+            for p in &paragraphs[1..4] {
+                assert_eq!(doc.styles.resolve_para(&p.props).bidi, rtl, "{}", p.plain_text());
+            }
+            assert_eq!(paragraphs[2].props.style.as_deref(), Some(ENTRY_STYLE));
+            assert_eq!(paragraphs[3].props.style.as_deref(), Some(ENTRY_STYLE));
+        };
+        check(&s.doc);
+        assert!(s.doc.body[2].as_para().unwrap().props.indent_first.is_some_and(|x| x < 0.0));
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("references.citationStyle", &json!({"style":"IEEE"})).unwrap();
+        check(&s.doc);
+        assert!(s.doc.body[2].as_para().unwrap().plain_text().starts_with("[1]"));
+        let mut reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        check(&reopened.doc);
+        reopened.run("references.updateFigures", &json!({})).unwrap();
+        check(&reopened.doc);
+        std::sync::Arc::make_mut(&mut reopened.doc.styles).get_mut(ENTRY_STYLE).unwrap().para.bidi = Some(!rtl);
+        reopened.run("references.updateFigures", &json!({})).unwrap();
+        let entry = reopened.doc.body[2].as_para().unwrap();
+        assert_eq!(entry.props.bidi, None, "respect an explicit entry style direction");
+    }
+}
+
+#[test]
 fn author_date_styles_cite_and_list() {
     let mut s = Session::new(wordcraft_doc::Document::new());
     two_sources(&mut s, "Shared Spaces");
