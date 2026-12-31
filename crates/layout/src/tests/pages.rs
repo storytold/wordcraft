@@ -261,7 +261,8 @@ fn caret_in_a_continued_footnote_is_found_on_its_page() {
         let c = l.caret_on(&cont, hint).unwrap_or_else(|| panic!("no caret with hint {hint}"));
         assert_eq!(c.page, 1, "hint {hint}");
         // Up goes to the line above, not to the note's start.
-        let (up, _) = l.vertical(&cont, None, -1, hint).unwrap();
+        let (up, _, page) = l.vertical(&cont, None, -1, hint).unwrap();
+        assert_eq!(page, 1, "hint {hint}");
         assert_eq!(para.line_of(up.off), k, "hint {hint}: {up:?}");
     }
 }
@@ -607,7 +608,7 @@ fn outputs_first_pass_shows_stored_page_references() {
         &d,
         &mut LayoutCache::new(),
         &output,
-        (&std::collections::HashMap::new(), None, &Default::default()),
+        &Default::default(),
         &totals,
         true,
         (&crate::floats::EarlyFloats::new(), true),
@@ -942,10 +943,9 @@ fn a_multiple_spaced_lines_leading_may_run_past_a_footer_above_the_margin() {
 fn a_page_ends_when_a_multiple_spaced_lines_text_no_longer_fits() {
     // Multiple spacing puts its extra leading below the text, and Word lets that leading of a
     // page's last line run into the bottom margin: a multiple-spaced line stays on the page while
-    // its text ends above the margin (observed in Word at 1.15, 1.5 and double spacing: the page
-    // holds one more line than when the whole line box must fit, for shifts up to about the
-    // leading). Each shift moves the text down; on every page the last line's text ends within
-    // the margin, and the next line's would not.
+    // its text ends above the margin, so the page holds one more line than when the whole line
+    // box must fit for shifts up to the leading (#7109). Each shift moves the text down; on
+    // every page the last line's text ends within the margin, and the next line's would not.
     use wordcraft_doc::props::LineSpacing;
     for multiple in [1.15, 1.5, 2.0] {
         let mut past_margin = 0;
@@ -1246,4 +1246,74 @@ fn a_page_keeps_a_multiple_spaced_picture_line_while_the_picture_fits() {
     assert_eq!(fits.pages.len(), 1, "a picture ending 1 pt above the margin stays on the page ({room})");
     let too_tall = make(room + 0.5);
     assert_eq!(too_tall.pages.len(), 2, "a picture reaching past the margin moves on ({room})");
+}
+
+/// #12284: the table is measured before we know which rows will move.
+#[test]
+fn table_page_fields_follow_their_rows_past_repeated_headings() {
+    for repeat in [false, true] {
+        let mut d = Document::from_text("after");
+        d.last_section.page_num_start = Some(9);
+        let mut table = wordcraft_doc::Table::new(60, 1, 200.0);
+        for (i, row) in table.rows.iter_mut().enumerate() {
+            if repeat && i == 0 {
+                row.props.header = true;
+                row.cells[0].blocks = paras("Heading", 1);
+                continue;
+            }
+            if i % 2 == 0 {
+                row.props.height_rule = HeightRule::Exact;
+                row.props.height = Some(32.0);
+            } else {
+                row.props.cant_split = true;
+            }
+            let mut p = Paragraph::default();
+            p.insert_object(0, pageref("PAGE", "stale"), &Default::default()).unwrap();
+            row.cells[0].blocks = vec![para_block(p)];
+        }
+        d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(table)).unwrap();
+        let layout = lay(&d);
+        let mut count = 0;
+        for (i, page) in layout.pages.iter().enumerate() {
+            let shown = shown_in(&layout, i, StoryRef::Body);
+            if i < 2 {
+                assert!(!shown.is_empty());
+            }
+            for number in shown {
+                assert_eq!(number, page.number.to_string(), "repeat={repeat} on page {i}");
+                count += 1;
+            }
+        }
+        assert_eq!(count, 60 - usize::from(repeat));
+    }
+}
+
+#[test]
+fn page_fields_in_one_split_table_cell_use_the_pages_of_their_lines() {
+    let mut d = Document::from_text("after");
+    let mut table = wordcraft_doc::Table::new(1, 1, 200.0);
+    let mut p = Paragraph::default();
+    let props = CharProps::default();
+    p.insert_object(0, pageref("PAGE", ""), &props).unwrap();
+    p.insert_text(p.len(), &" Kilns and clay ".repeat(200), &props).unwrap();
+    p.insert_object(p.len(), pageref("PAGE", ""), &props).unwrap();
+    table.rows[0].cells[0].blocks = vec![para_block(p)];
+    d.insert_block(StoryRef::Body, &Path::top(0), Block::Table(table)).unwrap();
+    let layout = lay(&d);
+    let mut fields = Vec::new();
+    for page in &layout.pages {
+        for item in &page.items {
+            let Placed::Lines { para, l0, l1, .. } = item else { continue };
+            for line in &para.lines[*l0..*l1] {
+                for (cluster, text, _) in &para.shown {
+                    if (line.c0..line.c1).contains(cluster) {
+                        assert_eq!(text, &page.number.to_string());
+                        fields.push(page.number);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(fields.len(), 2);
+    assert!(fields[0] < fields[1]);
 }

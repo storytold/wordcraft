@@ -328,7 +328,7 @@ pub(super) fn adjust_media(
     if let Some(l) = &carried
         && let Some(drawn_bytes) = s.doc.media.get(&key).cloned()
     {
-        s.picture_looks.insert(key.clone(), PictureLook { base: raw_key.clone(), drawn: drawn_bytes, ..l.clone() });
+        std::sync::Arc::make_mut(&mut s.picture_looks).insert(key.clone(), PictureLook { base: raw_key.clone(), drawn: drawn_bytes, ..l.clone() });
     }
     // Chain onto the ultimate original (the base's, or the current picture's when the base
     // is itself derived), so Reset Picture always finds it.
@@ -338,11 +338,11 @@ pub(super) fn adjust_media(
         .cloned()
         .or_else(|| cur_media.as_ref().and_then(|m| s.originals.get(m).cloned()))
         .unwrap_or_else(|| cur_media.clone().unwrap_or_else(|| key.clone()));
-    s.originals.entry(key.clone()).or_insert_with(|| orig.clone());
+    std::sync::Arc::make_mut(&mut s.originals).entry(key.clone()).or_insert(orig.clone());
     // The bitmap the look is drawn on is what the picture shows once the last of the look is
     // taken away, so it chains onto the original too (#9231).
     if carried.is_some() {
-        s.originals.entry(raw_key).or_insert(orig);
+        std::sync::Arc::make_mut(&mut s.originals).entry(raw_key).or_insert(orig);
     }
     with_obj(s, |o| {
         if let InlineObject::Image { media, fx: pic_fx, .. } = o {
@@ -495,7 +495,7 @@ pub(super) fn relook(s: &mut Session, change: impl FnOnce(&mut PictureLook)) -> 
     if let Some((_, InlineObject::Image { media, .. })) = selected(s)
         && let Some(drawn) = s.doc.media.get(&media).cloned()
     {
-        s.picture_looks.insert(media, PictureLook { drawn, ..look });
+        std::sync::Arc::make_mut(&mut s.picture_looks).insert(media, PictureLook { drawn, ..look });
     }
     Ok(out)
 }

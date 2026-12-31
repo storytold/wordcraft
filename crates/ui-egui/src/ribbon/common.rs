@@ -1,7 +1,5 @@
 use std::ops::RangeInclusive;
 
-use craft::behavior::cursor::{Cursor, CursorPriority, PaintedCursor};
-use craft::host::target::{Os, Runtime};
 use craft::keymap::CommandRef;
 use craft::menu::ribbon::{RibbonGroup, RibbonRow};
 use craft::ui::buttons::{Arrangement, Button};
@@ -14,7 +12,7 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem, MenuOutput};
 use craft::ui::primitives::{FacePaint, IconSpec};
-use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::env::Label;
 use craft::ui::text::NumberField;
 
 use serde_json::Value;
@@ -34,17 +32,20 @@ pub(crate) fn menu_button(
     name: impl Into<Label>,
     about: Option<&str>,
     body: impl FnMut(&mut Ui, &mut BodyCx<'_>),
-) -> MenuOutput {
+) -> Option<MenuOutput> {
     let resolved = about.filter(|id| !id.is_empty()).map(|id| craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new(id)));
     let enabled = resolved.as_ref().is_none_or(|cmd| cmd.enabled);
     if !enabled && let Some(hint) = resolved.as_ref().and_then(|cmd| cmd.hint.clone()) {
         face = face.tooltip(TooltipSpec::new(hint.clone()).disabled_text(hint));
     }
     let opener = face.trailing_icon(IconSpec::glyph(&MENU_ARROW)).enabled(enabled).show(ui);
-    if !ui.is_sizing_pass() {
-        crate::keytips::note_menu_button(ui.ctx(), opener.response.id, about.filter(|id| !id.is_empty()));
+    // Measuring a ribbon group only needs the opener. Running the popup here replaces the
+    // visible rows with measuring rows before the menu can follow the pointer.
+    if ui.is_sizing_pass() {
+        return None;
     }
-    Menu::new(name).opened_by(&opener.response, Trigger::Click).show(ui, body).output
+    crate::keytips::note_menu_button(ui.ctx(), opener.response.id, about.filter(|id| !id.is_empty()));
+    Some(Menu::new(name).opened_by(&opener.response, Trigger::Click).show(ui, body).output)
 }
 
 /// Shows `add` with its inline buttons as icons alone (the compact group level): buttons the old
@@ -69,17 +70,6 @@ pub(crate) fn labelled<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         },
         add,
     )
-}
-
-/// On Windows the system I-beam is the legacy white XOR cursor over the GPU surface; the page
-/// replaces it with the framework's painted beam. Do the same over a ribbon or mini-toolbar text
-/// field on hover.
-pub(crate) fn painted_ibeam_over(ui: &Ui, response: &egui::Response) {
-    let env = Env::of(ui);
-    let shell = env.view().shell();
-    if shell.os == Os::Windows && shell.runtime == Runtime::Native && response.hovered() {
-        craft::ui::runtime::cursor::request(ui.ctx(), Cursor::Painted(PaintedCursor::IBeam), CursorPriority::Hover);
-    }
 }
 
 /// Two rows of small controls spread over the ribbon's body, `row(ui, 0)` above `row(ui, 1)`, with as much room above

@@ -455,3 +455,29 @@ fn a_long_text_run_lays_out_in_linear_time() {
     let lay = |m: &Math| drop(std::hint::black_box(lay_in(m, "", false, 1e6, &MathProps::default())));
     assert_linear_steps("math text run", 400, eq, lay);
 }
+
+#[test]
+fn an_equation_with_a_size_of_its_own_is_all_that_size() {
+    use wordcraft_doc::math::*;
+    let sized = |lin: &str, size: Option<f32>| {
+        let mut nodes = parse_linear(lin);
+        wordcraft_doc::math_edit::each_run_mut(&mut nodes, &mut |r| r.size = size);
+        Math { nodes, ..Default::default() }
+    };
+    let lay = |m: &Math, at: f32| layout_equation(m, "", &ResolvedChar { size: at, ..rc() }, true, 400.0, &MathProps::default(), &mut 0);
+    // Brackets, a fraction, a root and a sum: parts no run draws. In 9 pt text the equation of
+    // 12 pt runs is the one in 12 pt text.
+    let lin = "(x/y)=√(a)+∑_(i=1)^n▒b";
+    let (own, plain) = (lay(&sized(lin, Some(12.0)), 9.0), lay(&sized(lin, None), 12.0));
+    assert!(plain.width > lay(&sized(lin, None), 9.0).width + 1.0);
+    assert_eq!((own.width, own.ascent, own.descent), (plain.width, plain.ascent, plain.descent));
+    // Runs of different sizes, or one without a size: the rest follows the text around.
+    let mut mixed = sized(lin, Some(12.0));
+    let mut first = true;
+    wordcraft_doc::math_edit::each_run_mut(&mut mixed.nodes, &mut |r| {
+        if std::mem::take(&mut first) {
+            r.size = None;
+        }
+    });
+    assert!(lay(&mixed, 9.0).width < own.width);
+}

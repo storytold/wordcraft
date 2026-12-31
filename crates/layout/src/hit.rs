@@ -626,10 +626,16 @@ impl DocLayout {
         })
     }
 
+    /// The first matching object on this page, including its header and footer.
+    /// A pointer miss here cannot be a hit on any other page (#7960).
+    pub fn find_object_on_page(&self, page: usize, f: impl Fn(&ObjectHit) -> bool) -> Option<ObjectHit> {
+        all_objects(self.pages.get(page)?, page).find(f)
+    }
+
     /// The first object matching `f`, looking on `page_hint` first (where the caret is: one page
     /// to scan, not the whole document).
     pub fn find_object(&self, page_hint: usize, f: impl Fn(&ObjectHit) -> bool) -> Option<ObjectHit> {
-        let on = |i: usize| self.pages.get(i).and_then(|p| all_objects(p, i).find(|o| f(o)));
+        let on = |i: usize| self.find_object_on_page(i, &f);
         on(page_hint).or_else(|| (0..self.pages.len()).filter(|i| *i != page_hint).find_map(on))
     }
 
@@ -750,8 +756,23 @@ impl DocLayout {
         self.caret_on(pos, 0)
     }
 
+    /// Repeated table headings share a body path and line numbers. Look on the page
+    /// that was clicked or paged to first. Keep the other pieces for split paragraphs
+    /// and stale hints, and leave the document order used by range selections alone.
+    fn caret_pieces(&self, pos: &Pos, page_hint: usize) -> Vec<(usize, &Placed)> {
+        let mut pieces = self.pieces(pos.story, &pos.path, page_hint);
+        if pos.story == StoryRef::Body
+            && pos.path.depth() > 0
+            && pieces.len() > 1
+            && let Some(i) = pieces.iter().position(|(page, _)| *page == page_hint)
+        {
+            pieces.rotate_left(i);
+        }
+        pieces
+    }
+
     pub fn caret_on(&self, pos: &Pos, page_hint: usize) -> Option<Caret> {
-        for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (pi, it) in self.caret_pieces(pos, page_hint) {
             let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { continue };
             let li = para.line_of(pos.off);
             if li < *l0 || li >= *l1 {
@@ -779,7 +800,7 @@ impl DocLayout {
     /// composition is drawn with them, as Word draws it in the text's own font and size. `None` in
     /// turned text, whose lines aren't horizontal.
     pub fn typing_style(&self, pos: &Pos, page_hint: usize) -> Option<(StyleRun, f32)> {
-        for (_, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (_, it) in self.caret_pieces(pos, page_hint) {
             let Placed::Lines { para, l0, l1, y, turn, .. } = it else { continue };
             let li = para.line_of(pos.off);
             if li < *l0 || li >= *l1 {
@@ -857,8 +878,9 @@ impl DocLayout {
         Some((Pos { story: pos.story, path: (*path).clone(), off }, gx))
     }
 
-    /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x).
-    pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32)> {
+    /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x),
+    /// together with that `goal_x` and the page the line was taken from.
+    pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32, usize)> {
         let c = self.caret_on(pos, page_hint)?;
         let gx = goal_x.unwrap_or(c.x);
         let page = self.pages.get(c.page)?;
@@ -882,7 +904,7 @@ impl DocLayout {
         };
         if let Some(l) = target {
             let off = l.para.off_at_x(l.li, gx - l.x);
-            return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
+            return Some((Pos { story: l.story, path: l.path.clone(), off }, gx, c.page));
         }
         // Next/previous page.
         let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
@@ -890,7 +912,7 @@ impl DocLayout {
         let lines = page_lines(p, pos.story);
         let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
         let off = l.para.off_at_x(l.li, gx - l.x);
-        Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
+        Some((Pos { story: l.story, path: l.path.clone(), off }, gx, np))
     }
 
     /// Page Up (`dir < 0`) or Page Down within the caret's page: of the lines above (or below)
@@ -1126,7 +1148,7 @@ impl DocLayout {
     /// The box around the equation at `pos` (its U+FFFC): its own width, and the height of its
     /// line (Word frames the equation the caret is in this way), in page coordinates.
     pub fn equation_box(&self, pos: &Pos, page_hint: usize) -> Option<EquationBox> {
-        for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (pi, it) in self.caret_pieces(pos, page_hint) {
             // Equations in turned text aren't edited in place.
             let Placed::Lines { para, l0, l1, x, y, turn: TextDirection::Horizontal, .. } = it else { continue };
             let li = para.line_of(pos.off);
