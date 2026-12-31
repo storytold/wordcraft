@@ -360,13 +360,15 @@ pub(super) fn finish(s: &mut Session, v: &Value) -> CmdResult {
                     p.section = Some(Box::new(prev));
                 }
             }
-        } else if count > 0
-            && !directory
-            && let Some(Block::Para(p)) = out.body.last_mut().map(std::sync::Arc::make_mut)
-        {
-            let end = p.len();
-            let props = p.props_at(end).clone();
-            let _ = p.insert_text(end, "\u{000C}", &props);
+        } else if count > 0 && !directory {
+            if !matches!(out.body.last().map(|b| &**b), Some(Block::Para(_))) {
+                out.body.push(para_block(Paragraph::new()));
+            }
+            if let Some(Block::Para(p)) = out.body.last_mut().map(std::sync::Arc::make_mut) {
+                let end = p.len();
+                let props = p.props_at(end).clone();
+                let _ = p.insert_text(end, "\u{000C}", &props);
+            }
         }
         out.body.extend(body);
         count += 1;

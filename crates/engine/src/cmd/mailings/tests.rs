@@ -1213,3 +1213,20 @@ fn merge_uses_only_filtered_records_in_sort_order() {
     assert!(s.run("mailings.finish", &json!({})).is_err());
     assert!(s.run("mailings.editRecipients", &json!({})).is_ok());
 }
+
+#[test]
+fn finishing_letters_ending_with_a_table_inserts_page_breaks() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"rows": [{"Name": "Ada"}, {"Name": "Alan"}]})).unwrap();
+    s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+    s.run("mailings.insertField", &json!({"field": "Name"})).unwrap();
+    if matches!(s.doc.body.last().map(|b| &**b), Some(Block::Para(p)) if p.is_empty()) {
+        s.doc.body.pop();
+    }
+    assert!(matches!(s.doc.body.last().map(|b| &**b), Some(Block::Table(_))));
+
+    let r = s.run("mailings.finish", &json!({})).unwrap();
+    assert_eq!(r["records"], 2);
+    assert!(s.doc.plain_text(StoryRef::Body).contains('\u{000C}'), "expected page break between letters");
+    assert_eq!(s.layout().pages.len(), 2, "expected one page per merged letter");
+}
