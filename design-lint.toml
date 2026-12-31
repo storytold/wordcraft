@@ -1,0 +1,6 @@
+# What `cargo xtask widgets` reads with the suite's checker (craft-design-lint): the interface's sources. A finding
+# that must stay, because it is document content and not chrome, carries a `// design: allow(<reason>)` marker.
+[lint]
+paths = ["crates/ui-egui/src", "apps/wordcraft/src", "apps/wordcraft-web/src"]
+include-tests = false
+deny-unused = true
