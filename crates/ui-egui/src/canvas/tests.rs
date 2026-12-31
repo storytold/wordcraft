@@ -4918,3 +4918,47 @@ fn format_painter_click_or_drag_delivered_in_one_frame_paints_the_target() {
         assert!(s.painter.is_none(), "drag={drag}: the painter is used up");
     }
 }
+
+#[test]
+fn page_color_preview_changes_the_paper_and_cache_key_only_until_dismissed() {
+    use egui_kittest::kittest::Queryable;
+    use wordcraft_doc::props::Rgb;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Sample")), Default::default());
+    app.ui.language = "en".into();
+    app.run("design.pageColor", json!({"color":"123456"})).unwrap();
+    app.run("ui.tab", json!({"tab":"Design"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(2560.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    steps(&mut h, 5);
+    let paper = |app: &WordApp| page_render_options(app, false).paper_of(&app.session.doc);
+    let before = paper(h.state());
+    let key = view_key(h.state(), false, None);
+    let rev = h.state().session.rev();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Page Color").click();
+    steps(&mut h, 4);
+    let color = h.state().session.doc.settings.theme_colors[4];
+    let swatch = h.get_by_label_contains(&format!("#{}", color.hex())).rect().center();
+    h.event(egui::Event::PointerMoved(swatch));
+    steps(&mut h, 5);
+    assert_eq!(paper(h.state()), color);
+    assert_ne!(view_key(h.state(), false, None), key);
+    let none = h.get_by_label("No Color").rect().center();
+    h.event(egui::Event::PointerMoved(none));
+    steps(&mut h, 3);
+    assert_eq!(paper(h.state()), page_render_options(h.state(), false).paper);
+    assert_ne!(view_key(h.state(), false, None), key);
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 4);
+    assert_eq!(paper(h.state()), before);
+    assert_eq!(view_key(h.state(), false, None), key);
+    assert_eq!(h.state().session.rev(), rev);
+    assert_eq!(h.state().session.doc.settings.page_color, Rgb::parse("123456"));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().session.doc.settings.page_color.is_none());
+}

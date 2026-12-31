@@ -30,6 +30,7 @@ pub(super) fn view_key(app: &WordApp, dim_body: bool, hidden: Option<&Pos>) -> u
     (v.read_mode, v.read_page_color, app.session.prefs.paper_color).hash(&mut h);
     app.session.prefs.markup.hash(&mut h);
     dim_body.hash(&mut h);
+    app.canvas.page_color_preview.map(|(_, color)| color).hash(&mut h);
     app.session.doc.settings.page_color.map(|c| (c.0, c.1, c.2)).hash(&mut h);
     let _ = write!(HashFmt(&mut h), "{:?}|{:?}", app.session.doc.settings.page_picture, app.session.doc.settings.watermark);
     app.session.doc.media.len().hash(&mut h);
@@ -193,6 +194,11 @@ pub(super) fn page_render_options(app: &WordApp, dim_body: bool) -> wordcraft_re
     // A screen tint (View › Paper color) paints the page, unless the page is drawn dark.
     if !opts.dark {
         opts.paper = app.session.prefs.paper_color.color();
+    }
+    // A paper override suppresses a background picture too, just as choosing the colour would.
+    // The preview changes only the screen raster, without copying or laying out the document.
+    if let Some((_, color)) = app.canvas.page_color_preview {
+        opts.read_paper = Some(color.unwrap_or(opts.paper));
     }
     // In Read Mode the Page color sets the paper: Sepia and Inverse as before, None the
     // selected screen tint (white without one).

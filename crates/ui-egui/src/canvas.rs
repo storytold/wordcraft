@@ -279,6 +279,8 @@ pub struct CanvasState {
     /// The rows and columns hovered in Insert › Table's grid this frame: the page shows that
     /// table where it would go (#3931). Set by the grid each frame, taken by [`show`].
     pub(crate) table_preview: Option<(usize, usize)>,
+    /// Design › Page Color, for the pass that drew the palette. An inner None previews No Color.
+    pub(crate) page_color_preview: Option<(u64, Option<wordcraft_doc::props::Rgb>)>,
     /// A command (id, params) the page shows run on the selection, without running it: the
     /// formatting button the floating mini toolbar is hovered over. Set each frame, taken by [`show`].
     pub(crate) command_preview: Option<(String, serde_json::Value)>,
@@ -551,6 +553,7 @@ impl Default for CanvasState {
             link_from: None,
             tab_kind: Default::default(),
             table_preview: None,
+            page_color_preview: None,
             command_preview: None,
             command_previewed: None,
             list_preview: None,
@@ -895,6 +898,10 @@ fn show_reading(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: R
 
 /// Render the document canvas for the current frame: the pages (or Read Mode's columns) and everything over them.
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
+    // Switching tabs or hiding the ribbon can remove the menu without a final hover event.
+    if app.canvas.page_color_preview.is_some_and(|(pass, _)| pass != ui.ctx().cumulative_pass_nr()) {
+        app.canvas.page_color_preview = None;
+    }
     let full = ui.available_rect_before_wrap();
     let Some(metrics) = reading_metrics::read(ui) else { return };
     let side = app.canvas.page_side.unwrap_or(0.0);

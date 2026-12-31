@@ -105,16 +105,33 @@ pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     .show(ui);
             },
         );
-        menu_button(
+        let menu = menu_button(
             ui,
             Button::new(crate::tl!("Page\nColor")).icon(IconId::new("pageColor")).tooltip(crate::tl!("Page Color")).arrangement(Arrangement::Stacked),
             crate::tl!("Page Color"),
             Some("design.pageColor"),
-            |ui, _| {
-                MenuItem::command(CommandRef::with_params("design.pageColor", json!({"color": null}))).label(crate::tl!("No Color")).show(ui);
-                let _ = crate::colors::menu(ui, app, Target::cmd("design.pageColor"));
+            |ui, cx| {
+                use craft::behavior::Preview;
+                let none =
+                    MenuItem::command(CommandRef::with_params("design.pageColor", json!({"color": null}))).label(crate::tl!("No Color")).show(ui);
+                let pick = crate::colors::menu(ui, app, Target::cmd("design.pageColor"));
+                if pick.picked.is_some() || craft::ui::contract::clicked(&pick.response) {
+                    cx.request_close();
+                } else if !ui.is_sizing_pass() {
+                    let pass = ui.ctx().cumulative_pass_nr();
+                    // Swatches report transitions. Keep the same colour while the pointer rests.
+                    app.canvas.page_color_preview = match pick.preview {
+                        _ if none.response.hovered() && !none.ran => Some((pass, None)),
+                        Preview::Shows(color) => Some((pass, color)),
+                        Preview::Unchanged => app.canvas.page_color_preview.and_then(|(_, color)| color.map(|c| (pass, Some(c)))),
+                        _ => None,
+                    };
+                }
             },
         );
+        if menu.is_some_and(|m| m.closed.is_some()) {
+            app.canvas.page_color_preview = None;
+        }
         Button::command(CommandRef::with_params("design.pageBorders", json!({})))
             .label(crate::tl!("Page\nBorders"))
             .icon(IconId::new("pageBorders"))
