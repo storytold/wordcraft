@@ -35,8 +35,7 @@ pub(crate) fn backstage_region() -> egui::Id {
     egui::Id::unique("wc_keytips_backstage_region")
 }
 
-/// Per-context map of ribbon `menu_button` widget ids to the command id each opens a menu for,
-/// so [`Keytips`] places badges on menu buttons without binding them to fire on pointer click.
+/// Map of ribbon widget ids to their badge commands, independent of pointer clicks.
 fn menu_buttons_id() -> egui::Id {
     egui::Id::unique("wc_keytips_menu_buttons")
 }
@@ -254,6 +253,7 @@ fn controls(tab: &str) -> Vec<Control> {
             m("Line and Paragraph Spacing", "para.lineSpacing"),
             m("Shading", "para.shading"),
             m("Borders", "para.borders"),
+            c("Styles", "ui.focusStylesGallery"),
             c("Find", "edit.find"),
             d("Replace", "replace"),
             m("Select", "select.all"),

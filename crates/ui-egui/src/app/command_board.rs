@@ -42,6 +42,7 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
             let reason = app.session.why_disabled(id);
             (reason.is_none(), reason)
         }
+        None if id == "ui.focusStylesGallery" => gate(app, "para.style"),
         None if id.starts_with("ui.zotero.") => (app.zotero.busy.is_none() && !cfg!(target_arch = "wasm32"), None),
         None if id == "ui.linkTextBox" => (command_enabled(app, "shape.link"), None),
         None if id == "ui.crop" => (crate::crop::can_toggle(app), None),
@@ -69,6 +70,7 @@ const GATED_UI_COMMANDS: &[(&str, &str)] = &[
     ("ui.zotero.refresh", "Refresh"),
     ("ui.zotero.setDocPrefs", "Document Preferences"),
     ("ui.zotero.removeCodes", "Unlink Citations"),
+    ("ui.focusStylesGallery", "Styles"),
 ];
 
 /// Word feature catalog entries whose command is not yet registered in `registry`: each gets a

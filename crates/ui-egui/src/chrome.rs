@@ -40,6 +40,9 @@ pub(crate) struct ChromeOpen {
     /// Per-frame counter bumped in `paint_window` while keyboard focus sits outside the document canvas,
     /// keeping `MemoView` mounted with the same `Id` while preventing stale focus/tooltip replay.
     pub(crate) focus_tick: u64,
+    /// Force a fresh ribbon draw to focus the Styles gallery. A hidden gallery
+    /// must not pick up an old request when it returns.
+    pub(crate) focus_styles_pass: Option<u64>,
     /// The laid-out page count, read in `paint_window` before the slots are versioned. Every layout input
     /// that does not bump `rev` (markup display, Read Mode sizing, hidden text) changes it, so the status
     /// bar's "Page x of y" replays only while it is current.
@@ -534,6 +537,7 @@ impl WordApp {
         self.canvas.link_from.is_some().hash(&mut h);
         self.command_states.revision().hash(&mut h);
         self.chrome.focus_tick.hash(&mut h);
+        self.chrome.focus_styles_pass.hash(&mut h);
         if self.chrome.ribbon_context_menu {
             (true, self.chrome.ribbon_context_menu_tick).hash(&mut h);
         }

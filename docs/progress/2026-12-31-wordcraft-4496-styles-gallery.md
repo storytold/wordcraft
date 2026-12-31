@@ -1,0 +1,1 @@
+- 2026-12-31 · The Home Styles gallery has a keyboard badge. It moves focus into the tiles so arrow keys can browse styles before Enter applies one (#4496).

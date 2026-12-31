@@ -1017,3 +1017,56 @@ fn design_set_as_default_keytip_asks_first() {
     assert!(a.dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("designSetDefault")), "the question opens");
     assert!(store.get().is_none(), "and nothing is saved yet");
 }
+
+/// #4496: entering the gallery must not apply a style until a tile is activated.
+#[test]
+fn styles_gallery_badge_focuses_the_tiles_without_formatting() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, NodeT as _, Queryable as _};
+    let mut h = harness(app());
+    h.set_size(egui::vec2(2560.0, 900.0));
+    crate::test_harness::frames(&mut h, 3);
+    let rect = h.get_by_role_and_label(Role::RadioGroup, "Styles").rect();
+    let undo = h.state().session.undo_depth();
+    for key in [egui::Key::F10, egui::Key::H] {
+        h.key_press(key);
+        crate::test_harness::frames(&mut h, 2);
+    }
+    let painted = painted_text_rects(&h.output().shapes);
+    let (badge, _) = painted
+        .iter()
+        .find(|(text, r)| rect.expand(5.0).contains(r.center()) && !text.is_empty() && text.chars().all(|c| c.is_ascii_uppercase()))
+        .expect("a badge over the Styles gallery");
+    for ch in badge.chars() {
+        h.key_press(egui::Key::from_name(&ch.to_string()).unwrap());
+        crate::test_harness::frames(&mut h, 2);
+    }
+    // On entry the group owns accessible focus. After a step AccessKit
+    // names the active tile. Both must have a real keyboard focus stop.
+    let focused = |h: &egui_kittest::Harness<'_, WordApp>| {
+        let owner = h.query_all(By::new()).find(|n| n.is_focused()).unwrap();
+        assert!(matches!(owner.accesskit_node().role(), Role::RadioGroup | Role::RadioButton));
+        assert!(rect.contains(owner.rect().center()));
+        let stop = craft::ui::runtime::focus::focused_rec(&h.ctx).unwrap().stop;
+        let part = stop.part.expect("a focused gallery tile");
+        let ribbon = h.state().chrome.last_ribbon.as_ref().unwrap();
+        ribbon
+            .controls
+            .iter()
+            .flat_map(|r| &r.elements)
+            .find(|e| e.id == stop.id && e.part == Some(part))
+            .expect("the focused tile on the ribbon")
+            .rect
+    };
+    let first = focused(&h);
+    h.key_press(egui::Key::ArrowRight);
+    crate::test_harness::frames(&mut h, 2);
+    assert!(focused(&h).left() > first.left());
+    assert_eq!(h.state().session.undo_depth(), undo);
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 3);
+    let s = &h.state().session;
+    let selected = s.doc.para_at(&s.sel.focus).unwrap().props.style.as_deref();
+    assert_eq!(selected, Some(s.doc.styles.gallery()[1].id.as_str()));
+    assert!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).is_empty());
+}
