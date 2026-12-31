@@ -100,6 +100,20 @@ fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i6
     }
 }
 
+/// Map the body of each occupied page into the zoomed sheet, including the
+/// space around pages fitted into slots of a different aspect ratio.
+fn margin_rects<'a>(lay: &'a DocLayout, sheet: &'a wordcraft_engine::print::Sheet, picture: Rect) -> impl Iterator<Item = Rect> + 'a {
+    let scale = picture.size() / egui::vec2(sheet.width, sheet.height);
+    sheet.slots.iter().filter_map(move |slot| {
+        let pg = lay.pages.get(slot.page)?;
+        let k = (slot.width / pg.w).min(slot.height / pg.h);
+        let origin = egui::vec2(slot.x + (slot.width - pg.w * k) / 2.0, slot.y + (slot.height - pg.h * k) / 2.0);
+        let at = |x, y| picture.min + (origin + egui::vec2(x, y) * k) * scale;
+        let rect = Rect::from_min_max(at(pg.body.x, pg.body.y), at(pg.body.right(), pg.body.bottom()));
+        (rect.is_finite() && rect.is_positive()).then_some(rect)
+    })
+}
+
 /// Width of the sheet outline in logical points, space permitting.
 const EDGE_WIDTH: f32 = 1.0;
 /// Fit inside the plot frame with room for the stroke and its antialiasing.
@@ -183,9 +197,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     let total = sheets.len();
     let page = app.print.settings.preview.min(total.saturating_sub(1));
     app.print.settings.preview = page;
-    if sheets.get(page).is_none() {
-        return;
-    }
+    let Some(sheet) = sheets.get(page) else { return };
     let ctx = ui.ctx().clone();
     let room = ui.available_size();
     // The sheet is drawn for the pane at fit; zoomed in, it is stretched, up to the store's limit.
@@ -220,7 +232,16 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
         let ready = matches!(shown, PreviewState::Ready(_));
         let pane = PreviewPane::state(label.clone(), shown, &pane_view)
             .sizing(Sizing::Fill)
-            .overlay(|draw, _, picture| paint_sheet_edge(draw, picture))
+            .overlay(|draw, _, picture| {
+                paint_sheet_edge(draw, picture);
+                if app.print.margin_guides {
+                    let stroke = Stroke::new(EDGE_WIDTH, draw.painter.ctx().global_style().visuals.hyperlink_color);
+                    for rect in margin_rects(lay, sheet, picture) {
+                        let path = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
+                        draw.painter.extend(Shape::dashed_line(&path, stroke, 4.0, 3.0));
+                    }
+                }
+            })
             .show(ui);
         // Stack gives the well its final height after accounting for the bar below it.
         let measured = pane.response.rect.size();
@@ -330,6 +351,29 @@ mod tests {
             assert!(image.pixels[y * w..(y + 1) * w].iter().all(|&pixel| pixel == Color32::WHITE));
         }
         assert!(image.pixels[h / 2 * w..(h / 2 + 1) * w].iter().all(|&pixel| pixel == Color32::from_rgb(200, 10, 20)));
+    }
+
+    #[test]
+    fn preview_margin_guides_follow_occupied_slots_without_changing_print_output() {
+        let mut app = WordApp::new(Session::new(preview_document(None)), crate::Services::default());
+        app.run("ui.printPage", json!({"pagesPerSheet": 2})).unwrap();
+        let before = app.print.settings.params();
+        assert!(app.run("ui.printPage", json!({"marginGuides": "yes", "pagesPerSheet": 4})).is_err());
+        assert!(!app.print.margin_guides);
+        let state = app.run("ui.printPage", json!({"marginGuides": true})).unwrap();
+        assert_eq!(state["marginGuides"], true);
+        assert_eq!(app.print.settings.params(), before);
+        let lay = app.session.print_layout(false);
+        let sheets = wordcraft_engine::print::sheets(&before, &lay, app.session.current_pages(&lay)).unwrap();
+        let picture = Rect::from_min_size(pos2(20.0, 40.0), egui::vec2(192.0, 144.0));
+        let guides = margin_rects(&lay, &sheets[0], picture).collect::<Vec<_>>();
+        assert_eq!(guides.len(), 1);
+        // A 72 × 96 page fills the 96-point width of the left slot. Its scaled
+        // height is 128, leaving 8 points above and below the page.
+        let inset = 8.0 * (96.0 / 72.0);
+        let expected = Rect::from_min_size(picture.min + egui::vec2(0.0, 8.0), egui::vec2(96.0, 128.0)).shrink(inset);
+        assert!(guides[0].min.distance(expected.min) < 0.01);
+        assert!(guides[0].max.distance(expected.max) < 0.01);
     }
 
     fn sheet_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], found: &mut Vec<(&'a egui::Shape, Rect)>) {
