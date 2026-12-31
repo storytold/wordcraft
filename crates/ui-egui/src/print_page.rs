@@ -38,6 +38,8 @@ pub struct PrintSettings {
     pub parity: String,
     pub copies: u32,
     pub collate: bool,
+    /// Native printer preference. Does not rescale the preview or exported PDF.
+    pub shrink_to_fit: bool,
     /// The physical sheet side shown in the planned print job (0-based).
     pub preview: usize,
     /// `auto`, `portrait` or `landscape`.
@@ -57,6 +59,7 @@ impl Default for PrintSettings {
             parity: "all".into(),
             copies: 1,
             collate: true,
+            shrink_to_fit: true,
             preview: 0,
             orientation: "auto".into(),
             paper: NO_SCALING.into(),
@@ -348,6 +351,21 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
 
     let print = &mut app.print;
     if chooses {
+        let queue = crate::printing::printer_name(&app.printing.settings);
+        let exact = print.papers.requires_exact(queue, &print.settings.paper);
+        let shrink = Checkbox::new(Bind::given(!exact && print.settings.shrink_to_fit))
+            .label(tl!("Shrink to Printable Area"))
+            .enabled(!exact && !app.printing.busy())
+            .id_salt("shrink-to-fit")
+            .show(ui);
+        if let Some(value) = shrink.value() {
+            print.settings.shrink_to_fit = *value;
+        }
+        if exact {
+            Text::new(tl!("This printer paper requires exact size.")).show(ui);
+        } else if !print.settings.shrink_to_fit {
+            Text::new(tl!("The printer may clip content near the edges.")).show(ui);
+        }
         if print.settings.copies > 1 {
             collate(ui, &mut print.settings.collate, !app.printing.busy());
         }

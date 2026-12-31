@@ -211,6 +211,32 @@ fn print_settings_are_visible_in_a_narrow_window() {
     harness.run_steps(2);
     assert!(harness.state().printing.settings.grayscale);
     assert!(harness.state().printing.ready());
+    harness.get_by_label("Shrink to Printable Area").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state_mut().run("ui.printPage", json!({})).unwrap()["shrinkToFit"], false);
+}
+
+#[test]
+fn native_print_can_keep_actual_size_without_changing_the_sheet() {
+    let mut offline = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Test")), Services::default());
+    assert!(offline.run("ui.printPage", json!({"shrinkToFit": true})).is_err());
+    let fake = Fake::accepting();
+    let mut app = app_over(&fake);
+    choose_queue(&mut app, json!({}));
+    app.run("ui.printSubmit", json!({})).unwrap();
+    let pdf = fake.last_pdf();
+    assert_eq!(fake.sent.lock().unwrap()[0].1.scaling, print::Scaling::ShrinkToFit);
+    app.printing.poll(&egui::Context::default());
+    app.poll_printing(&egui::Context::default());
+
+    assert!(app.run("ui.printPage", json!({"shrinkToFit": "no", "orientation": "landscape"})).is_err());
+    let before = app.run("ui.printPage", json!({})).unwrap();
+    assert_eq!(before["orientation"], "auto");
+    assert_eq!(before["shrinkToFit"], true);
+    app.run("ui.printPage", json!({"shrinkToFit": false})).unwrap();
+    app.run("ui.printSubmit", json!({})).unwrap();
+    assert_eq!(fake.sent.lock().unwrap()[1].1.scaling, print::Scaling::Exact);
+    assert_eq!(media_box(&fake.last_pdf()), media_box(&pdf));
 }
 
 /// Every invalid settings payload is rejected and leaves the previous settings unchanged.
@@ -436,6 +462,9 @@ fn queue_form_keeps_its_media_with_the_job_and_clears_on_queue_change() {
     assert_eq!(fake.jobs(), 2, "a form from the previous queue cannot submit");
     assert!(app.run("ui.printSubmit", json!({"paper": [425.0, 650.0]})).is_err());
     assert_eq!(fake.jobs(), 2, "a raw size is not a form from the selected printer");
+    assert!(app.run("ui.printPage", json!({"paper": second, "shrinkToFit": true})).is_err());
+    assert_eq!(page_of(&mut app)["paper"], "none");
+    assert_eq!(app.run("ui.printPage", json!({"paper": second})).unwrap()["shrinkToFit"], false);
     app.run("ui.printSubmit", json!({"paper": second})).unwrap();
     let sent = fake.sent.lock().unwrap();
     let (bytes, job) = sent.last().unwrap();

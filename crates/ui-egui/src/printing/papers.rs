@@ -25,6 +25,11 @@ impl QueuePapers {
         self.forms.iter().find(|(id, _)| id == key).map(|(_, form)| form)
     }
 
+    /// Without a media key, the driver's form is selected by its exact dimensions.
+    pub(crate) fn requires_exact(&self, queue: &str, key: &str) -> bool {
+        self.form(queue, key).is_some_and(|form| form.media.is_none())
+    }
+
     /// Use the same physical sheet dimensions in the preview, export and spool PDF.
     pub(crate) fn resolve(&self, params: &mut Value, queue: &str) -> Result<Option<&PrintPaper>, String> {
         // Only a form from this queue's catalog sets a physical size; a raw [width, height] would bypass it.
