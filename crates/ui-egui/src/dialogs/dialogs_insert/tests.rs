@@ -173,7 +173,7 @@ fn h_recent(a: &mut WordApp) {
 }
 
 /// #7972: the Symbols map shows rows of characters (not one strip), with the Recently used heading
-/// and the note that the code is Unicode hex.
+/// and the from: list saying that the code is Unicode hex.
 #[test]
 fn symbol_dialog_shows_the_map_in_rows() {
     use egui::accesskit::Role;
@@ -187,7 +187,8 @@ fn symbol_dialog_shows_the_map_in_rows() {
     let map = h.get_by_role_and_label(Role::ListBox, "Symbols").rect();
     let tile = h.query_all_by_label("A").map(|n| n.rect()).find(|r| map.contains_rect(*r)).expect("a tile in the map");
     assert!(map.height() > 3.0 * tile.height(), "the map is several rows tall: {} vs a tile {}", map.height(), tile.height());
-    h.get_by_label("from Unicode (hex)");
+    let from = h.get_by_role_and_label(Role::ComboBox, "from:").accesskit_node().value();
+    assert_eq!(from.as_deref(), Some("Unicode (hex)"), "the from: list says how the code reads");
 }
 
 /// #7973: Insert Diagram offers every layout in its grid, not the first row of three.
