@@ -727,3 +727,85 @@ fn note_style_bibliography_populates_after_switching_citations_to_footnotes() {
     assert_eq!(f[0], json!([cite, bib_id]));
     assert_eq!(f[2], json!([1, 0]));
 }
+
+/// Select `[from, to)` of the first paragraph and delete it with Track Changes on.
+fn delete_tracked(z: &mut Z, from: usize, to: usize) {
+    z.s.doc.settings.track_changes = true;
+    z.s.sel = Selection { anchor: Pos::body(0, from), focus: Pos::body(0, to) };
+    z.s.run("text.delete", &json!({})).unwrap();
+}
+
+/// A citation deleted with Track Changes on stays in the document until the deletion is accepted.
+/// Zotero must not count it: it kept the reference in the bibliography and numbered every later
+/// citation one too high.
+#[test]
+fn a_tracked_deletion_hides_its_citation_from_zotero_until_rejected() {
+    let mut z = Z::new("One. Two.", 4);
+    z.begin();
+    z.cite(0, r"{\rtf 1}");
+    let end = z.s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    z.s.sel = Selection::caret(Pos::body(0, end));
+    z.cite(0, r"{\rtf 2}");
+    z.ok("Document_complete", json!([1]));
+    let first = fields::list(&z.s.doc)[0].clone();
+    let second = fields::list(&z.s.doc)[1].clone();
+
+    delete_tracked(&mut z, first.start.off, first.after().off);
+    assert_eq!(z.s.doc.field_ranges(StoryRef::Body).len(), 2, "the deleted citation is still in the document");
+    z.begin();
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f[1], json!([CITE]));
+    assert_eq!(fields::list(&z.s.doc)[0].start, second.start);
+    z.ok("Document_complete", json!([1]));
+
+    z.s.run("review.rejectAll", &json!({})).unwrap();
+    z.begin();
+    assert_eq!(z.ok("Document_getFields", json!([1, "ReferenceMark"]))[1], json!([CITE, CITE]));
+}
+
+/// The same for a footnote whose reference mark is a tracked deletion.
+#[test]
+fn a_tracked_deletion_of_a_note_mark_hides_the_citations_in_the_note() {
+    let mut z = Z::new("One. Two.", 4);
+    z.begin();
+    z.cite(1, r"{\rtf Doe, 2020.}");
+    z.ok("Document_complete", json!([1]));
+    let mark = z.s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text.find(OBJ).unwrap();
+    delete_tracked(&mut z, mark, mark + OBJ.len_utf8());
+    assert_eq!(z.s.doc.parts.len(), 1, "the note is still in the document");
+    z.begin();
+    assert_eq!(z.ok("Document_getFields", json!([1, "ReferenceMark"])), json!([[], [], []]));
+    z.ok("Document_complete", json!([1]));
+    z.s.run("review.rejectAll", &json!({})).unwrap();
+    z.begin();
+    assert_eq!(z.ok("Document_getFields", json!([1, "ReferenceMark"]))[1], json!([CITE]));
+}
+
+/// A citation added right after struck text is new text, not part of the deletion.
+#[test]
+fn a_citation_added_beside_a_tracked_deletion_is_not_deleted() {
+    let mut z = Z::new("One two.", 0);
+    delete_tracked(&mut z, 3, 7);
+    z.s.sel = Selection::caret(Pos::body(0, 7));
+    z.begin();
+    let id = z.cite(0, r"{\rtf 1}");
+    assert_eq!(z.ok("Document_getFields", json!([1, "ReferenceMark"])), json!([[id], [CITE], [0]]));
+    assert_eq!(z.ok("Field_getText", json!([1, id])), "1");
+    z.ok("Document_insertText", json!([1, "new"]));
+    z.ok("Document_complete", json!([1]));
+    z.s.run("review.acceptAll", &json!({})).unwrap();
+    let text = z.text();
+    assert!(text.starts_with("One") && text.contains('1') && text.contains("new") && !text.contains("two"), "{text:?}");
+}
+
+/// The same with a note style: the new note's mark is not part of the deletion.
+#[test]
+fn a_note_citation_added_beside_a_tracked_deletion_is_not_deleted() {
+    let mut z = Z::new("One two.", 0);
+    delete_tracked(&mut z, 3, 7);
+    z.s.sel = Selection::caret(Pos::body(0, 7));
+    z.begin();
+    let id = z.cite(1, r"{\rtf Doe, 2020.}");
+    assert_eq!(z.ok("Document_getFields", json!([1, "ReferenceMark"])), json!([[id], [CITE], [1]]));
+    z.ok("Document_complete", json!([1]));
+}
