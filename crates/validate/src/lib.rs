@@ -297,9 +297,9 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
     observation_contract! {
         rules: "XML-DOCTYPE";
         collections: "field.bytes*1,field.entries*1";
-        scope: "original prolog of every XML and relationships part, independent of profile; measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete every part counts as established and keeps the cell grade; unestablished parts receive the generic XML_DOCTYPE_UNMEASURED Warning/ByConstruction treatment; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
-        loss: "unavailable part bytes, undecidable or unsupported encoding, or unreadable prolog";
-        fallback: "The probed matrix in DOCTYPE_CELLS contains 133 part-role and declaration-form combinations across the earlier series and #7735 batches 1–4 (102 from the earlier series and batches 1, 2a, and 2b, plus 24 External PUBLIC variants in batch 3 and 7 External PUBLIC variants in batch 4), 119 with an adverse outcome and 14 tolerated (corpus/EVIDENCE.md), plus 7 unmeasured matrix cells. The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). These combinations receive a structural Warning with ByConstruction evidence. Measured adverse combinations on established parts retain Error severity with ByConstruction evidence pending complete attestations; on unestablished parts they route through XML_DOCTYPE_UNMEASURED as Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending the remaining measurements tracked in issue #7735. Existing coverage checks handle unavailable evidence";
+        scope: "original prolog of every XML and relationships part, independent of profile; for the four existing forms, measured-adverse grading is gated on part establishment (consumption-scoped per #9197: Word refuses a DOCTYPE-bearing established part but opens the same DOCTYPE in an unreferenced orphan part) — a part is established when it is in pkg.reachable (however its target was spelled), is the main part, or is _rels/.rels; a relationships part is established when its owner exists and is established; while relationship or entry discovery is incomplete every part counts as established and keeps the cell grade; for EntityThenParameterEntity (issue #10832), the refusal cell applies only when the role is MainDocument or CustomXmlItem (each gated on its own per-role M1 matched-control grid clearing before shipping), both entity literals are plain text (no '<', '&', or '%'), the whole part was read with no attribute value referencing a named general entity (five predefined entities and numeric character references excluded), and the part is positively reached from _rels/.rels through completely read, DOCTYPE-free relationships parts whose final link assigns the role (incomplete discovery never satisfies this); unmet or undeterminable conditions route to XML_DOCTYPE_UNMEASURED Warning/ByConstruction; grading otherwise resolves every (role, declaration form) pair through the shared DOCTYPE_CELLS const table, falling back to XML_DOCTYPE_UNMEASURED for Other forms, unprobed roles, and non-unique relationships owners";
+        loss: "unavailable part bytes, undecidable or unsupported encoding, unreadable prolog, truncated/budgeted part scan, or incomplete/DOCTYPE-bearing relationships chain";
+        fallback: "The matrix in DOCTYPE_CELLS covers 35 roles × 5 forms (175 cells): 135 probed combinations across the earlier series, #7735 batches 1–4, and #10832-C (WO-2026-GATING-mac and WO-2026-10832C-win, with the per-role M1 matched-control grid pending before each role's refusal cell ships), comprising 121 measured-adverse cells (119 from earlier series/#7735 plus MainDocument and CustomXmlItem for EntityThenParameterEntity, each shipping only when its own M1 grid clears) and 14 measured-tolerated cells (corpus/EVIDENCE.md), plus 40 unmeasured interim cells (7 under #7735 and 33 unmeasured roles for EntityThenParameterEntity pending M3/M4). The tolerated combinations are footnotes relationships in the internal entity and ATTLIST forms, diagram layout, colors, and quickStyle parts in the internal entity, ATTLIST, and external SYSTEM identifier forms (Mac leg still owed for external SYSTEM; external PUBLIC forms of these three roles are unmeasured), XHTML altChunk in external PUBLIC identifier form without an internal subset (external SYSTEM is unmeasured), and classification labels and web extension parts in external PUBLIC form without an internal subset (Mac leg still owed; external SYSTEM is adverse on Word for the web). Measured adverse combinations meeting their grading gate retain Error severity with ByConstruction evidence pending complete attestations; unmet conditions or unestablished parts route through XML_DOCTYPE_UNMEASURED as Warning with ByConstruction evidence. All unmeasured part-role and declaration-form combinations receive a Warning with ByConstruction evidence as an expedient interim pending #7735 and #10832 follow-up measurements. Existing coverage checks handle unavailable evidence";
         package_loss: "independent";
     }
 
@@ -321,7 +321,12 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             let message = format!("{} contains a DOCTYPE declaration", entry.name);
             match resolve_doctype_cell(DOCTYPE_CELLS, role, form) {
                 Some(cell) if cell.disposition() == DoctypeDisposition::MeasuredAdverse => {
-                    if doctype_part_established(pkg, *incomplete.get_or_insert_with(|| discovery_incomplete(pkg)), &entry.name) {
+                    let eligible = if form == scan::DoctypeForm::EntityThenParameterEntity {
+                        entity_then_pe_eligible(pkg, entry, cell.role(), acc.limits)
+                    } else {
+                        doctype_part_established(pkg, *incomplete.get_or_insert_with(|| discovery_incomplete(pkg)), &entry.name)
+                    };
+                    if eligible {
                         acc.add_doctype_cell(cell, Some(entry.name.clone()), format!("{message}; see corpus/EVIDENCE.md for measured outcomes"));
                     } else {
                         acc.add_graded(&XML_DOCTYPE_UNMEASURED, Some(entry.name.clone()), message);
@@ -336,6 +341,143 @@ fn check_doctypes(pkg: &Package, acc: &mut Acc) {
             }
         }
     }
+}
+
+fn same_part_name(a: &str, b: &str) -> bool {
+    a.trim_start_matches('/').eq_ignore_ascii_case(b.trim_start_matches('/'))
+}
+
+/// Return `rels_name`'s parsed relationships only when the `.rels` part is unique,
+/// non-collapsed, decoded cleanly without encoding disagreement, read in full as a complete OPC
+/// relationships inventory, and carries no DOCTYPE in its original prolog.
+fn clean_rels_part<'a>(pkg: &'a Package, rels_name: &str) -> Option<&'a package::RelsPart> {
+    observation_contract! {
+        rules: "-";
+        collections: "field.bytes*1,field.incomplete*1,lookup.entry_by_name*1";
+        scope: "positive verification that one relationships part is unique, completely read, and DOCTYPE-free";
+        loss: "unavailable, malformed, incomplete, duplicated, collapsed, or DOCTYPE-bearing relationships part";
+        fallback: "returns None on any loss or DOCTYPE; never supplies negative membership";
+        package_loss: "independent";
+    }
+
+    if !package::has_unique_entry(pkg, rels_name) || package::has_collapsed_name(pkg, rels_name) {
+        return None;
+    }
+    let Resolution::One(entry) = package::entry_by_name(pkg, rels_name) else {
+        return None;
+    };
+    if entry.content_unavailable || entry.decode_error.is_some() || entry.bytes.as_deref().is_some_and(scan::utf8_declares_utf16) {
+        return None;
+    }
+    let text = entry.decoded.as_deref()?;
+    if scan::has_prolog_doctype(text) {
+        return None;
+    }
+    let rp = package::rels_part(pkg, rels_name)?;
+    if rp.incomplete || !rp.inventory_complete {
+        return None;
+    }
+    Some(rp)
+}
+
+/// Enqueue internal relationship targets from `rp`, returning `true` immediately when a link of
+/// kind `"customXml"` points at `target_name`.
+fn step_custom_xml_rels(rp: &package::RelsPart, target_name: &str, queue: &mut Vec<String>) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1,type.Vec*1";
+        scope: "single-hop customXml target check and internal-target frontier push from one clean relationships part";
+        loss: "none beyond the caller's clean_rels_part verification";
+        fallback: "returns false when no customXml link in rp targets target_name";
+        package_loss: "independent";
+    }
+
+    for r in &rp.rels {
+        if r.external {
+            continue;
+        }
+        if let Some(t) = r.target_abs.as_deref() {
+            if r.role.kind() == Some("customXml") && same_part_name(t, target_name) {
+                return true;
+            }
+            queue.push(t.to_string());
+        }
+    }
+    false
+}
+
+/// Whether `entry_name` is positively reached from `_rels/.rels` with its final link assigning
+/// `role` (`MainDocument` via `officeDocument`, or `CustomXmlItem` via `customXml`), and every
+/// `.rels` part along that chain was read in full and carries no DOCTYPE. Incomplete discovery
+/// never satisfies this check.
+fn positively_reached_with_role(pkg: &Package, entry_name: &str, role: DoctypeRole) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.rels*1,lookup.canonical_entry*1,type.HashSet*2,type.Vec*2";
+        scope: "positive relationship-chain reachability from _rels/.rels through completely read, DOCTYPE-free relationships parts for EntityThenParameterEntity grading";
+        loss: "any incomplete, unreadable, duplicated, collapsed, or DOCTYPE-bearing relationships part on the chain";
+        fallback: "returns false when no clean chain is proven; withholds the refusal grade to Warning";
+        package_loss: "independent";
+    }
+
+    let Some(root_rels) = clean_rels_part(pkg, "_rels/.rels") else {
+        return false;
+    };
+    if role == DoctypeRole::MainDocument {
+        return root_rels.rels.iter().any(|r| {
+            !r.external && package::is_office_document_relationship(&r.kind) && r.target_abs.as_deref().is_some_and(|t| same_part_name(t, entry_name))
+        });
+    }
+    if role != DoctypeRole::CustomXmlItem {
+        return false;
+    }
+    let mut queue: Vec<String> = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    if step_custom_xml_rels(root_rels, entry_name, &mut queue) {
+        return true;
+    }
+    while let Some(part) = queue.pop() {
+        let key = part.trim_start_matches('/').to_ascii_lowercase();
+        if !visited.insert(key) {
+            continue;
+        }
+        let Resolution::One(stored) = package::canonical_entry(pkg, &part) else {
+            continue;
+        };
+        let rels_name = rels_part_name(&stored);
+        let Some(rp) = clean_rels_part(pkg, &rels_name) else {
+            continue;
+        };
+        if step_custom_xml_rels(rp, entry_name, &mut queue) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an `EntityThenParameterEntity` DOCTYPE on `entry` satisfies all DESIGN-v2 §2 grading
+/// conditions: plain-text literals (no `<`, `&`, or `%`), positive reachability from `_rels/.rels`
+/// through completely read DOCTYPE-free `.rels` parts with the final link assigning `role`, and a
+/// full-part scan confirming no attribute value references a named general entity.
+fn entity_then_pe_eligible(pkg: &Package, entry: &package::Entry, role: DoctypeRole, limits: Limits) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "field.bytes*1";
+        scope: "DESIGN-v2 §2 eligibility check for EntityThenParameterEntity refusal grading";
+        loss: "unreadable, undecodable, truncated, malformed, or budget-exceeded part, or incomplete/DOCTYPE-bearing reachability chain";
+        fallback: "returns false whenever any condition fails or cannot be determined, withholding the grade to XML_DOCTYPE_UNMEASURED Warning";
+        package_loss: "independent";
+    }
+
+    if entry.content_unavailable || entry.decode_error.is_some() || entry.bytes.as_deref().is_some_and(scan::utf8_declares_utf16) {
+        return false;
+    }
+    let Some(text) = entry.decoded.as_deref() else {
+        return false;
+    };
+    scan::doctype_entity_then_pe_plain_literals(text)
+        && positively_reached_with_role(pkg, &entry.name, role)
+        && scan::part_clean_of_attr_named_entity_refs(text, limits.events, limits.depth)
 }
 
 /// Whether the part `name` (any case, any leading `/`) is in `pkg.reachable`. The loader keeps a
@@ -448,6 +590,7 @@ fn doctype_form_key(form: scan::DoctypeForm) -> Option<DoctypeFormKey> {
     match form {
         DoctypeForm::InternalEntity => Some(DoctypeFormKey::InternalEntity),
         DoctypeForm::InternalAttlist => Some(DoctypeFormKey::InternalAttlist),
+        DoctypeForm::EntityThenParameterEntity => Some(DoctypeFormKey::EntityThenParameterEntity),
         DoctypeForm::ExternalOnly(ExternalIdSyntax::System) => Some(DoctypeFormKey::ExternalSystem),
         DoctypeForm::ExternalOnly(ExternalIdSyntax::Public) => Some(DoctypeFormKey::ExternalPublic),
         DoctypeForm::Other => None,
@@ -493,10 +636,10 @@ fn classify_doctype_entry(
     let lower = entry_name.to_ascii_lowercase();
     let entry_content_type = pkg.content_types.of(entry_name);
 
-    // Base `is_tolerated` precedence: internal forms on diagram definitions or footnotes rels,
-    // and external forms on XHTML altChunk targets, resolve to their tolerated/altChunk role
-    // before adverse role checks.
-    if matches!(form, DoctypeForm::InternalEntity | DoctypeForm::InternalAttlist) {
+    // Base `is_tolerated` precedence: internal forms (including EntityThenParameterEntity) on
+    // diagram definitions or footnotes rels, and external forms on XHTML altChunk targets,
+    // resolve to their tolerated/altChunk role before adverse role checks.
+    if matches!(form, DoctypeForm::InternalEntity | DoctypeForm::InternalAttlist | DoctypeForm::EntityThenParameterEntity) {
         if let Some(diagram_role) = diagram_definition_role(entry_name) {
             return Some(diagram_role);
         }

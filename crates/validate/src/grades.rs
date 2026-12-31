@@ -533,7 +533,7 @@ pub(crate) const SITE_GRADES: &[(&str, &SiteGrade)] = &[
 // Keeps the complete inventory live without #[cfg(test)] surface widening.
 const _: usize = RULES.len() + SITE_GRADES.len();
 
-/// Every named part role in the 35-role × 4-form `XML-DOCTYPE` grading matrix.
+/// Every named part role in the 35-role × 5-form `XML-DOCTYPE` grading matrix.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DoctypeRole {
     // Non-relationships roles (26)
@@ -575,13 +575,14 @@ pub(crate) enum DoctypeRole {
     FootnotesRels,
 }
 
-/// The four measured `DOCTYPE` declaration forms in [`DOCTYPE_CELLS`].
-/// `DoctypeForm::Other` (e.g. bare `<!DOCTYPE root>`) is outside the measured matrix and routes
-/// through [`XML_DOCTYPE_UNMEASURED`].
+/// The five `DOCTYPE` declaration forms in [`DOCTYPE_CELLS`].
+/// `DoctypeForm::Other` (e.g. bare `<!DOCTYPE root>`, `[G G2 P]`, `[G P P2]`, `[P G]`) is outside
+/// the measured matrix and routes through [`XML_DOCTYPE_UNMEASURED`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DoctypeFormKey {
     InternalEntity,
     InternalAttlist,
+    EntityThenParameterEntity,
     ExternalSystem,
     ExternalPublic,
 }
@@ -642,183 +643,229 @@ const fn doctype_unmeasured(role: DoctypeRole, form: DoctypeFormKey) -> DoctypeC
     DoctypeCell { role, form, disposition: DoctypeDisposition::UnmeasuredInterim, severity: Severity::Warning, evidence: Evidence::ByConstruction }
 }
 
-/// Complete 35-role × 4-form `XML-DOCTYPE` matrix (140 cells: 119 measured adverse,
-/// 14 measured tolerated, 7 unmeasured interim). Both runtime grading in [`crate::check_doctypes`]
+/// Complete 35-role × 5-form `XML-DOCTYPE` matrix (175 cells: 121 measured adverse,
+/// 14 measured tolerated, 40 unmeasured interim). Both runtime grading in [`crate::check_doctypes`]
 /// and the evidence-grading checker consume this table directly.
+///
+/// The fifth form (`EntityThenParameterEntity`: one literal general entity declaration followed
+/// by one literal internal parameter entity declaration, whitespace only, no external identifier)
+/// has two measured-refused cells — `MainDocument` (WO-2026-GATING-mac, WO-2026-10832C-win;
+/// s2b refused on Mac and Windows `0x800A1401`) and `CustomXmlItem` (WO-2026-GATING-mac,
+/// WO-2026-10832C-win; s2a Mac repair declined x2 and Windows `0x800A16A0`) — each gated on its
+/// own per-role M1 matched-control grid clearing before shipping, and restricted at runtime to
+/// plain-text literals (no `<`, `&`, `%`), completely read parts with no named general entity
+/// reference in any attribute value, and positive reachability from `_rels/.rels` through
+/// completely read DOCTYPE-free `.rels` parts whose final link assigns the role. The other 33
+/// roles are unmeasured interim (`Warning` / `ByConstruction`) pending M3/M4.
 pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
-    // Main document (4/4 adverse)
+    // Main document (4/4 earlier forms adverse; EntityThenParameterEntity refused in WO-2026-GATING-mac / WO-2026-10832C-win, gated on MainDocument M1 grid)
     doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::MainDocument, DoctypeFormKey::ExternalPublic),
-    // Settings (4/4 adverse; case-insensitive content-type matching per #7736 K3/K4)
+    // Settings (4/4 earlier forms adverse; case-insensitive content-type matching per #7736 K3/K4; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::Settings, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::Settings, DoctypeFormKey::ExternalPublic),
-    // Styles (4/4 adverse)
+    // Styles (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::Styles, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::Styles, DoctypeFormKey::ExternalPublic),
-    // Styles with effects (4/4 adverse)
+    // Styles with effects (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::StylesWithEffects, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::StylesWithEffects, DoctypeFormKey::ExternalPublic),
-    // Font table (4/4 adverse)
+    // Font table (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::FontTable, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::FontTable, DoctypeFormKey::ExternalPublic),
-    // Theme (4/4 adverse)
+    // Theme (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::Theme, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::Theme, DoctypeFormKey::ExternalPublic),
-    // Numbering (4/4 adverse)
+    // Numbering (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::Numbering, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::Numbering, DoctypeFormKey::ExternalPublic),
-    // Header (4/4 adverse)
+    // Header (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::Header, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::Header, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::Header, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::Header, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::Header, DoctypeFormKey::ExternalPublic),
-    // Footer (4/4 adverse)
+    // Footer (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::Footer, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::Footer, DoctypeFormKey::ExternalPublic),
-    // Footnotes (4/4 adverse)
+    // Footnotes (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::Footnotes, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::Footnotes, DoctypeFormKey::ExternalPublic),
-    // Endnotes (4/4 adverse)
+    // Endnotes (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::Endnotes, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::Endnotes, DoctypeFormKey::ExternalPublic),
-    // Comments (4/4 adverse)
+    // Comments (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::Comments, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::Comments, DoctypeFormKey::ExternalPublic),
-    // Glossary document (4/4 adverse)
+    // Glossary document (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::Glossary, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::Glossary, DoctypeFormKey::ExternalPublic),
-    // Chart (4/4 adverse)
+    // Chart (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::Chart, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::Chart, DoctypeFormKey::ExternalPublic),
-    // Custom XML item (4/4 adverse)
+    // Custom XML item (4/4 earlier forms adverse; EntityThenParameterEntity refused in WO-2026-GATING-mac / WO-2026-10832C-win, gated on CustomXmlItem M1 grid)
     doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::InternalAttlist),
+    doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::CustomXmlItem, DoctypeFormKey::ExternalPublic),
-    // Package core properties (4/4 adverse)
+    // Package core properties (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::CoreProperties, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::CoreProperties, DoctypeFormKey::ExternalPublic),
-    // Comments extended (4/4 adverse)
+    // Comments extended (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::CommentsExtended, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::CommentsExtended, DoctypeFormKey::ExternalPublic),
-    // Comments IDs (4/4 adverse)
+    // Comments IDs (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::CommentsIds, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::CommentsIds, DoctypeFormKey::ExternalPublic),
-    // People (4/4 adverse)
+    // People (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::People, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::People, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::People, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::People, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::People, DoctypeFormKey::ExternalPublic),
-    // Diagram data (4/4 adverse)
+    // Diagram data (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::DiagramData, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::DiagramData, DoctypeFormKey::ExternalPublic),
-    // Classification labels (3 adverse; External PUBLIC tolerated on Win + Web, Mac owed)
+    // Classification labels (3 adverse; External PUBLIC tolerated on Win + Web, Mac owed; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::LabelInfo, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::LabelInfo, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::LabelInfo, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::LabelInfo, DoctypeFormKey::ExternalSystem),
     doctype_tolerated(DoctypeRole::LabelInfo, DoctypeFormKey::ExternalPublic),
-    // Web extension (3 adverse; External PUBLIC tolerated on Win + Web, Mac owed)
+    // Web extension (3 adverse; External PUBLIC tolerated on Win + Web, Mac owed; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::WebExtension, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::WebExtension, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::WebExtension, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::WebExtension, DoctypeFormKey::ExternalSystem),
     doctype_tolerated(DoctypeRole::WebExtension, DoctypeFormKey::ExternalPublic),
-    // Diagram layout (Entity/ATTLIST/SYSTEM tolerated; PUBLIC unmeasured)
+    // Diagram layout (Entity/ATTLIST/SYSTEM tolerated; PUBLIC and EntityThenParameterEntity unmeasured)
     doctype_tolerated(DoctypeRole::DiagramLayout, DoctypeFormKey::InternalEntity),
     doctype_tolerated(DoctypeRole::DiagramLayout, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::DiagramLayout, DoctypeFormKey::EntityThenParameterEntity),
     doctype_tolerated(DoctypeRole::DiagramLayout, DoctypeFormKey::ExternalSystem),
     doctype_unmeasured(DoctypeRole::DiagramLayout, DoctypeFormKey::ExternalPublic),
-    // Diagram colors (Entity/ATTLIST/SYSTEM tolerated; PUBLIC unmeasured)
+    // Diagram colors (Entity/ATTLIST/SYSTEM tolerated; PUBLIC and EntityThenParameterEntity unmeasured)
     doctype_tolerated(DoctypeRole::DiagramColors, DoctypeFormKey::InternalEntity),
     doctype_tolerated(DoctypeRole::DiagramColors, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::DiagramColors, DoctypeFormKey::EntityThenParameterEntity),
     doctype_tolerated(DoctypeRole::DiagramColors, DoctypeFormKey::ExternalSystem),
     doctype_unmeasured(DoctypeRole::DiagramColors, DoctypeFormKey::ExternalPublic),
-    // Diagram quickStyle (Entity/ATTLIST/SYSTEM tolerated; PUBLIC unmeasured)
+    // Diagram quickStyle (Entity/ATTLIST/SYSTEM tolerated; PUBLIC and EntityThenParameterEntity unmeasured)
     doctype_tolerated(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::InternalEntity),
     doctype_tolerated(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::EntityThenParameterEntity),
     doctype_tolerated(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::ExternalSystem),
     doctype_unmeasured(DoctypeRole::DiagramQuickStyle, DoctypeFormKey::ExternalPublic),
-    // XHTML altChunk (External PUBLIC tolerated on Win+Mac, Web NJ; Entity/ATTLIST/SYSTEM unmeasured)
+    // XHTML altChunk (External PUBLIC tolerated on Win+Mac, Web NJ; Entity/ATTLIST/EntityThenParameterEntity/SYSTEM unmeasured)
     doctype_unmeasured(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::InternalEntity),
     doctype_unmeasured(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::EntityThenParameterEntity),
     doctype_unmeasured(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::ExternalSystem),
     doctype_tolerated(DoctypeRole::XhtmlAltChunk, DoctypeFormKey::ExternalPublic),
-    // Package rels (_rels/.rels) (4/4 adverse)
+    // Package rels (_rels/.rels) (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::PackageRels, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::PackageRels, DoctypeFormKey::ExternalPublic),
-    // Main-document rels (Entity/SYSTEM/PUBLIC adverse; ATTLIST unmeasured, dtd-attlist.docx excluded)
+    // Main-document rels (Entity/SYSTEM/PUBLIC adverse; ATTLIST and EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::MainDocumentRels, DoctypeFormKey::InternalEntity),
     doctype_unmeasured(DoctypeRole::MainDocumentRels, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::MainDocumentRels, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::MainDocumentRels, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::MainDocumentRels, DoctypeFormKey::ExternalPublic),
-    // Chart rels (4/4 adverse)
+    // Chart rels (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::ChartRels, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::ChartRels, DoctypeFormKey::ExternalPublic),
-    // Custom XML item rels (4/4 adverse)
+    // Custom XML item rels (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::CustomXmlItemRels, DoctypeFormKey::ExternalPublic),
-    // Header rels (4/4 adverse)
+    // Header rels (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::HeaderRels, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::HeaderRels, DoctypeFormKey::ExternalPublic),
-    // Footer rels (4/4 adverse)
+    // Footer rels (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::FooterRels, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::FooterRels, DoctypeFormKey::ExternalPublic),
-    // Endnotes rels (4/4 adverse)
+    // Endnotes rels (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::EndnotesRels, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::EndnotesRels, DoctypeFormKey::ExternalPublic),
-    // Comments rels (4/4 adverse)
+    // Comments rels (4/4 earlier forms adverse; EntityThenParameterEntity unmeasured)
     doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::InternalEntity),
     doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::CommentsRels, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::CommentsRels, DoctypeFormKey::ExternalPublic),
-    // Footnotes rels (Entity/ATTLIST tolerated; SYSTEM/PUBLIC adverse)
+    // Footnotes rels (Entity/ATTLIST tolerated; SYSTEM/PUBLIC adverse; EntityThenParameterEntity unmeasured)
     doctype_tolerated(DoctypeRole::FootnotesRels, DoctypeFormKey::InternalEntity),
     doctype_tolerated(DoctypeRole::FootnotesRels, DoctypeFormKey::InternalAttlist),
+    doctype_unmeasured(DoctypeRole::FootnotesRels, DoctypeFormKey::EntityThenParameterEntity),
     doctype_adverse(DoctypeRole::FootnotesRels, DoctypeFormKey::ExternalSystem),
     doctype_adverse(DoctypeRole::FootnotesRels, DoctypeFormKey::ExternalPublic),
 ];
@@ -1341,7 +1388,8 @@ mod tests {
         std::iter::successors(Some(InternalEntity), |key| {
             Some(match key {
                 InternalEntity => InternalAttlist,
-                InternalAttlist => ExternalSystem,
+                InternalAttlist => EntityThenParameterEntity,
+                EntityThenParameterEntity => ExternalSystem,
                 ExternalSystem => ExternalPublic,
                 ExternalPublic => return None,
             })
@@ -1445,5 +1493,34 @@ mod tests {
         assert_eq!((flipped_main.severity(), flipped_main.evidence()), (Severity::Warning, Evidence::ByConstruction));
         assert_eq!((flipped_layout.severity(), flipped_layout.evidence()), (Severity::Error, Evidence::ByConstruction));
         assert!(resolve_doctype_cell(&transplanted, main_role, scan::DoctypeForm::Other).is_none());
+
+        // EntityThenParameterEntity: MainDocument and CustomXmlItem are MeasuredAdverse;
+        // DiagramLayout and all other 33 roles are UnmeasuredInterim; flipping one role
+        // leaves the other unchanged.
+        let orig_main_pe =
+            resolve_doctype_cell(DOCTYPE_CELLS, Some(DoctypeRole::MainDocument), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
+        let orig_item_pe =
+            resolve_doctype_cell(DOCTYPE_CELLS, Some(DoctypeRole::CustomXmlItem), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
+        let orig_layout_pe =
+            resolve_doctype_cell(DOCTYPE_CELLS, Some(DoctypeRole::DiagramLayout), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
+        assert!(orig_main_pe.disposition() == DoctypeDisposition::MeasuredAdverse);
+        assert!(orig_item_pe.disposition() == DoctypeDisposition::MeasuredAdverse);
+        assert!(orig_layout_pe.disposition() == DoctypeDisposition::UnmeasuredInterim);
+        let one_role_flipped: Vec<DoctypeCell> = DOCTYPE_CELLS
+            .iter()
+            .map(|cell| {
+                if cell.role == DoctypeRole::CustomXmlItem && cell.form == DoctypeFormKey::EntityThenParameterEntity {
+                    doctype_unmeasured(cell.role, cell.form)
+                } else {
+                    DoctypeCell { role: cell.role, form: cell.form, disposition: cell.disposition, severity: cell.severity, evidence: cell.evidence }
+                }
+            })
+            .collect();
+        let kept_main =
+            resolve_doctype_cell(&one_role_flipped, Some(DoctypeRole::MainDocument), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
+        let withdrawn_item =
+            resolve_doctype_cell(&one_role_flipped, Some(DoctypeRole::CustomXmlItem), scan::DoctypeForm::EntityThenParameterEntity).unwrap();
+        assert_eq!((kept_main.severity(), kept_main.evidence()), (Severity::Error, Evidence::ByConstruction));
+        assert_eq!((withdrawn_item.severity(), withdrawn_item.evidence()), (Severity::Warning, Evidence::ByConstruction));
     }
 }

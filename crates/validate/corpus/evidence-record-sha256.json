@@ -35,5 +35,9 @@
   "34-coreprop-modified-frac1-pos1261-win": "d1590fe4928f815c7e8779e44f748f1b8c0138fd13b78574f28abcd93eeed247",
   "35-coreprop-modified-lowerz-win": "427ddcf6b9ae4d91913c1cc82e6701dbcd4f50cd2d385b7c3dcb2044d25864ad",
   "36-coreprop-modified-tab-leading-win": "12052827413b1ab3a0e2a0b9c220bb4984be166be22b08fb053024c8f51d46eb",
-  "37-coreprop-created-frac9-win": "8fab0798f5cdfa4aa7932a0489b0b8cee8b8d0fd168bfb93ece104042f2a6ef6"
+  "37-coreprop-created-frac9-win": "8fab0798f5cdfa4aa7932a0489b0b8cee8b8d0fd168bfb93ece104042f2a6ef6",
+  "doctype-10832c-main-document-entity-then-parameter-entity-mac": "6149f8d1f4d4d0d5a7dfde9861abd09d13fda23266bad153e3cf0ae9e2af065e",
+  "doctype-10832c-main-document-entity-then-parameter-entity-win": "36d92a3e9e47cb96d004a20a11fab78a1397d5da16223638d44febf2f2305519",
+  "doctype-10832c-custom-xml-item-entity-then-parameter-entity-mac": "6e29ec90c207bc17d9ff35c00825fb6904788b477b56cb1e2dc105c96194643e",
+  "doctype-10832c-custom-xml-item-entity-then-parameter-entity-win": "313b1d83d570b926bfbce67ad0ab2ff4f37a8098e69cb34fa69339e6ae95a503"
 }

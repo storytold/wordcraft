@@ -1089,6 +1089,7 @@ pub(crate) enum ExternalIdSyntax {
 pub(crate) enum DoctypeForm {
     InternalEntity,
     InternalAttlist,
+    EntityThenParameterEntity,
     ExternalOnly(ExternalIdSyntax),
     Other,
 }
@@ -1222,13 +1223,228 @@ fn doctype_form(decl: &str) -> DoctypeForm {
     if root_end == 0 {
         return DoctypeForm::Other;
     }
+    let root_name = &decl[..root_end];
     let tail = decl[root_end..].trim_start_matches(xml_space);
     if let Some(subset) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        internal_subset_form(subset)
+        let form = internal_subset_form(subset);
+        if form == DoctypeForm::EntityThenParameterEntity && !craft_xml::is_name(root_name) { DoctypeForm::Other } else { form }
     } else if let Some(syntax) = external_id_only(tail) {
         DoctypeForm::ExternalOnly(syntax)
     } else {
         DoctypeForm::Other
+    }
+}
+
+/// Split one leading `<!ENTITY ...>` declaration from `subset`, returning its body after
+/// `"ENTITY"` and required XML whitespace, plus the remaining subset suffix.
+/// Rejects comments, processing instructions, parameter references, and non-`ENTITY` declarations.
+fn split_leading_entity_decl(subset: &str) -> Option<(&str, &str)> {
+    let rest = subset.trim_start_matches(xml_space).strip_prefix("<!")?;
+    let end = find_decl_end(rest.as_bytes(), 0)?;
+    let (keyword, tail) = rest[..end].split_once(xml_space)?;
+    (keyword == "ENTITY").then_some((tail, &rest[end + 1..]))
+}
+
+/// Parse one literal internal general entity declaration (`<!ENTITY name "lit">`) for the
+/// `EntityThenParameterEntity` form: XML whitespace only, valid XML Name, no `%` prefix,
+/// quoted literal containing no `%`, and only XML whitespace before `>`.
+fn strict_literal_general_entity(tail: &str) -> Option<&str> {
+    let tail = tail.trim_start_matches(xml_space);
+    if tail.starts_with('%') {
+        return None;
+    }
+    let (name, rest) = tail.split_once(xml_space)?;
+    if name.is_empty() || !craft_xml::is_name(name) {
+        return None;
+    }
+    let (literal, trailing) = split_quoted_literal(rest.trim_start_matches(xml_space))?;
+    if !trailing.trim_matches(xml_space).is_empty() || literal.find('%').is_some() {
+        return None;
+    }
+    Some(literal)
+}
+
+/// Parse one literal internal parameter entity declaration (`<!ENTITY % name "lit">`) for the
+/// `EntityThenParameterEntity` form: XML whitespace around `%`, valid XML Name, quoted literal
+/// containing no `%`, and only XML whitespace before `>`.
+fn strict_literal_parameter_entity(tail: &str) -> Option<&str> {
+    let tail = tail.trim_start_matches(xml_space);
+    let after_pct = tail.strip_prefix('%')?;
+    if !after_pct.starts_with(xml_space) {
+        return None;
+    }
+    let (name, rest) = after_pct.trim_start_matches(xml_space).split_once(xml_space)?;
+    if name.is_empty() || !craft_xml::is_name(name) {
+        return None;
+    }
+    let (literal, trailing) = split_quoted_literal(rest.trim_start_matches(xml_space))?;
+    if !trailing.trim_matches(xml_space).is_empty() || literal.find('%').is_some() {
+        return None;
+    }
+    Some(literal)
+}
+
+/// Recognize the exact `EntityThenParameterEntity` internal subset: one literal general entity
+/// declaration followed by one literal internal parameter entity declaration, only XML whitespace
+/// around them, no comments or processing instructions, no parameter references (including `%`
+/// inside either literal), and nothing trailing. Returns both quoted literals on a match.
+fn entity_then_parameter_entity_literals(subset: &str) -> Option<(&str, &str)> {
+    let (first_tail, after_first) = split_leading_entity_decl(subset)?;
+    let general_lit = strict_literal_general_entity(first_tail)?;
+    let (second_tail, after_second) = split_leading_entity_decl(after_first)?;
+    let param_lit = strict_literal_parameter_entity(second_tail)?;
+    after_second.trim_matches(xml_space).is_empty().then_some((general_lit, param_lit))
+}
+
+/// Whether `text`'s prolog DOCTYPE is an `EntityThenParameterEntity` declaration whose two
+/// literals are both plain text (containing no `<`, `&`, or `%`).
+pub(crate) fn doctype_entity_then_pe_plain_literals(text: &str) -> bool {
+    let counted = reader_counted_bytes(text);
+    let mut reader = quick_xml::Reader::from_str(text);
+    loop {
+        let offset = reader.buffer_position() as usize;
+        match reader.read_event() {
+            Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::Text(_)) => {}
+            Ok(Event::DocType(decl)) => {
+                if !matches!(counted.get(offset..).and_then(|s| s.strip_prefix(b"<!DOCTYPE")), Some([b' ' | b'\t' | b'\r' | b'\n', ..])) {
+                    return false;
+                }
+                let Ok(decl) = std::str::from_utf8(&decl) else { return false };
+                let decl = decl.trim_matches(xml_space);
+                let Some(root_end) = decl.find(|ch| xml_space(ch) || ch == '[') else { return false };
+                if root_end == 0 || !craft_xml::is_name(&decl[..root_end]) {
+                    return false;
+                }
+                let tail = decl[root_end..].trim_start_matches(xml_space);
+                let Some(subset) = tail.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                    return false;
+                };
+                let Some((g_lit, p_lit)) = entity_then_parameter_entity_literals(subset) else {
+                    return false;
+                };
+                return g_lit.find(['<', '&', '%']).is_none() && p_lit.find(['<', '&', '%']).is_none();
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `text` contains any DOCTYPE event in its prolog (regardless of keyword case or form)
+/// or fails to reach a document element cleanly. Used by positive reachability checks on `.rels`
+/// parts, where any DOCTYPE disqualifies the chain.
+pub(crate) fn has_prolog_doctype(text: &str) -> bool {
+    let mut reader = quick_xml::Reader::from_str(text);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Decl(_) | Event::Comment(_) | Event::PI(_) | Event::Text(_)) => {}
+            Ok(Event::Start(_) | Event::Empty(_)) => return false,
+            _ => return true,
+        }
+    }
+}
+
+/// Whether one attribute value references a named general entity (excluding the five XML 1.0
+/// predefined entities and numeric character references) or contains a malformed `&` reference.
+fn attr_value_has_named_entity_or_bad_ref(value: &str) -> bool {
+    let mut rest = value;
+    while let Some(idx) = rest.find('&') {
+        let after = &rest[idx + 1..];
+        let Some(end) = after.find(';') else {
+            return true;
+        };
+        let body = &after[..end];
+        if !attr_ref_body_ok(body) {
+            return true;
+        }
+        if !body.starts_with('#') && !matches!(body, "lt" | "gt" | "amp" | "apos" | "quot") {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
+/// Whether all attributes on `e` are well-formed and free of named general entity references.
+fn start_tag_attrs_clean(e: &BytesStart<'_>) -> bool {
+    for attr in e.attributes() {
+        let Ok(attr) = attr else { return false };
+        let Ok(value) = std::str::from_utf8(attr.value.as_ref()) else { return false };
+        if attr_value_has_named_entity_or_bad_ref(value) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `text` can be read completely to `Event::Eof` within `max_events`/`max_depth` and no
+/// attribute value anywhere in the part references a named general entity (predefined entities
+/// and numeric character references do not count). Computed per part without touching the entity
+/// cache, independent of reading order.
+pub(crate) fn part_clean_of_attr_named_entity_refs(text: &str, max_events: usize, max_depth: usize) -> bool {
+    observation_contract! {
+        rules: "-";
+        collections: "type.Vec*1";
+        scope: "whole-part streaming scan of attribute values for named general entity references";
+        loss: "malformed XML or attributes, namespace declaration cap, or event/depth budget";
+        fallback: "returns false whenever any named entity reference is found or the whole part could not be read";
+        package_loss: "independent";
+    }
+
+    if no_markup_malformed_reason(reader_counted_str(text)).is_some() {
+        return false;
+    }
+    let mut reader = XmlReader::new(text);
+    let mut buf = Vec::new();
+    let mut events = 0usize;
+    let mut depth = 0usize;
+    let mut root_count = 0usize;
+    let mut doctype_seen = false;
+    loop {
+        if events >= max_events {
+            return false;
+        }
+        events += 1;
+        let event = match reader.read_event_into(&mut buf) {
+            Ok(ev) => ev,
+            Err(_) => return false,
+        };
+        let keep_going = match event {
+            Event::Eof => return depth == 0 && root_count == 1,
+            Event::Start(e) => {
+                if depth == 0 {
+                    root_count += 1;
+                }
+                let ok = (depth > 0 || root_count == 1) && depth < max_depth && start_tag_attrs_clean(&e);
+                depth += 1;
+                ok
+            }
+            Event::Empty(e) => {
+                if depth == 0 {
+                    root_count += 1;
+                }
+                (depth > 0 || root_count == 1) && start_tag_attrs_clean(&e)
+            }
+            Event::End(_) => {
+                if let Some(next) = depth.checked_sub(1) {
+                    depth = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            Event::Text(e) => depth > 0 || is_whitespace(&e),
+            Event::DocType(_) => {
+                let ok = !doctype_seen && depth == 0 && root_count == 0;
+                doctype_seen = true;
+                ok
+            }
+            Event::GeneralRef(_) | Event::CData(_) => depth > 0,
+            Event::Decl(_) | Event::Comment(_) | Event::PI(_) => true,
+        };
+        if !keep_going {
+            return false;
+        }
+        buf.clear();
     }
 }
 
@@ -1249,8 +1465,13 @@ fn external_id_only(tail: &str) -> Option<ExternalIdSyntax> {
     split_quoted_literal(system_literal).is_some_and(|(_, rest)| rest.trim_matches(xml_space).is_empty()).then_some(syntax)
 }
 
-/// Recognize the measured forms from top-level declarations, skipping comments and PIs.
+/// Recognize the measured forms from top-level declarations, skipping comments and PIs for the
+/// existing single-kind forms (`InternalEntity`, `InternalAttlist`) while matching the exact
+/// whitespace-only `[G P]` sequence for `EntityThenParameterEntity`.
 fn internal_subset_form(mut subset: &str) -> DoctypeForm {
+    if entity_then_parameter_entity_literals(subset).is_some() {
+        return DoctypeForm::EntityThenParameterEntity;
+    }
     let mut form = DoctypeForm::Other;
     loop {
         subset = subset.trim_start_matches(xml_space);
@@ -7845,6 +8066,99 @@ mod tests {
         // Keyword casing and whitespace checks still apply behind a leading U+FEFF.
         assert!(doctype_in_prolog("\u{feff}<?xml version=\"1.0\"?><!doctype w15:commentsEx [<!ENTITY e \"v\">]><w15:commentsEx/>").is_none());
         assert!(doctype_in_prolog("\u{feff}<!DOCTYPE[<!ENTITY e \"v\">]><w15:commentsEx/>").is_none());
+    }
+
+    #[test]
+    fn entity_then_parameter_entity_form_matches_exact_shape_only() {
+        let valid_cases = [
+            r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE w:document [ <!ENTITY txt 'hello'>  <!ENTITY % pe 'x'> ]><w:document/>"#,
+            "<?xml version=\"1.0\"?>\n<!DOCTYPE r [\n\t<!ENTITY txt \"a\">\r\n\t<!ENTITY\t%\tpe\t\"b\">\n]><r/>",
+        ];
+        for xml in valid_cases {
+            assert!(matches!(doctype_in_prolog(xml), Some(DoctypeForm::EntityThenParameterEntity)), "should match: {xml}");
+            assert!(doctype_entity_then_pe_plain_literals(xml), "plain literals expected: {xml}");
+        }
+
+        // Markup / character ref in either literal is recognized as the form syntactically
+        // (no `%`) but fails the plain-literals condition.
+        for non_plain in [
+            r#"<!DOCTYPE r [<!ENTITY txt "<x/>"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "&#65;"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "&amp;"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "<x/>">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "&amp;">]><r/>"#,
+        ] {
+            assert!(matches!(doctype_in_prolog(non_plain), Some(DoctypeForm::EntityThenParameterEntity)), "{non_plain}");
+            assert!(!doctype_entity_then_pe_plain_literals(non_plain), "non-plain literal must be rejected: {non_plain}");
+        }
+
+        // Excluded shapes stay DoctypeForm::Other.
+        let excluded = [
+            r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY g2 "y"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x"><!ENTITY % pe2 "y">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY % pe "x"><!ENTITY txt "]]>">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x"><!ENTITY g2 "y">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">%pe;]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!-- c --><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!-- c --><!ENTITY txt "]]>"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x"><!-- c -->]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "]]>"><?pi?><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "%pe;"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "a"><!ENTITY % pe "%pe2;">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "a"><!ENTITY %pe "x">]><r/>"#,
+            r#"<!DOCTYPE r SYSTEM "ext.dtd" [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt SYSTEM "ext.dtd"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "a"><!ENTITY % pe SYSTEM "ext.dtd">]><r/>"#,
+            r#"<!DOCTYPE 123 [<!ENTITY txt "a"><!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r [<!ENTITY % pe "x">]><r/>"#,
+            r#"<!DOCTYPE r><r/>"#,
+        ];
+        for xml in excluded {
+            assert!(matches!(doctype_in_prolog(xml), Some(DoctypeForm::Other)), "must stay Other: {xml}");
+            assert!(!doctype_entity_then_pe_plain_literals(xml), "excluded must fail plain check: {xml}");
+        }
+    }
+
+    #[test]
+    fn part_clean_of_attr_named_entity_refs_handles_contexts_order_and_limits() {
+        let ok_cases = [
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="1" b="&amp;&lt;&gt;&apos;&quot;&#65;&#x41;">&txt;</r>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r>&txt;</r>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r>hello</r>"#,
+        ];
+        for xml in ok_cases {
+            assert!(part_clean_of_attr_named_entity_refs(xml, 1024, 64), "should be clean: {xml}");
+        }
+
+        let withheld_cases = [
+            // Attribute-only and mixed use (both reading orders).
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="&txt;">hello</r>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="&txt;">&txt;</r>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r>&txt;<c a="&txt;"/></r>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r><c a="&txt;"/>&txt;</r>"#,
+            // Named entity in xmlns attribute.
+            r#"<!DOCTYPE r [<!ENTITY u "urn:x"><!ENTITY % pe "x">]><r xmlns:x="&u;"/>"#,
+            // Malformed or incomplete part.
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="1">&txt;"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="bad &amp"/>"#,
+        ];
+        for xml in withheld_cases {
+            assert!(!part_clean_of_attr_named_entity_refs(xml, 1024, 64), "should withhold: {xml}");
+        }
+
+        // Event budget and depth budget exhaustion withhold rather than falsely clearing.
+        let deep = r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r><a/><b/></r>"#;
+        assert!(!part_clean_of_attr_named_entity_refs(deep, 2, 64));
+        assert!(!part_clean_of_attr_named_entity_refs(r#"<r><a><b/></a></r>"#, 1024, 1));
+    }
+
+    #[test]
+    fn has_prolog_doctype_detects_any_case_or_missing_root() {
+        assert!(!has_prolog_doctype(r#"<?xml version="1.0"?><Relationships xmlns="urn:r"/>"#));
+        assert!(has_prolog_doctype(r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY a "x">]><Relationships/>"#));
+        assert!(has_prolog_doctype(r#"<?xml version="1.0"?><!doctype Relationships [<!ENTITY a "x">]><Relationships/>"#));
+        assert!(has_prolog_doctype(r#"<?xml version="1.0"?>"#));
     }
 
     #[test]
