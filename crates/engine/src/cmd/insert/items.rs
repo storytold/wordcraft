@@ -92,10 +92,17 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
         return sel_result(s);
     }
     let header = position == "top";
-    let id = shown_or_create_hf_part(s, header);
+    let (id, section_rtl) = shown_or_create_hf_part(s, header);
     let story = StoryRef::Part(id);
     let style = if header { "Header" } else { "Footer" };
     let mut para = page_number_paragraph(style, align, x_of_y)?;
+    // Gallery positions are visual. The paragraph stores a logical start or end.
+    let styles = &s.doc.styles;
+    let inherited_rtl = styles.resolve_para(&para.props).bidi;
+    if section_rtl && !inherited_rtl && !styles.chain(style).iter().rev().take_while(|st| st.id != "Normal").any(|st| st.para.bidi.is_some()) {
+        para.props.bidi = Some(true);
+    }
+    para.props.align = Some(align.visual(para.props.bidi.unwrap_or(inherited_rtl)));
     // Replace only a top-level paragraph matching our generated structure. User text,
     // field switches/metadata and paragraph/run formatting must not be mistaken for a gallery number.
     // Cached field results and paragraph-mark formatting survive gallery changes and identical requests.
@@ -110,6 +117,10 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
                         page_number_paragraph(style, align, x_of_y).is_ok_and(|mut p| {
                             if p.objects.len() != existing.objects.len() {
                                 return false;
+                            }
+                            // Accept both our RTL override and older generated numbers without it.
+                            if existing.props.bidi == para.props.bidi {
+                                p.props.bidi = para.props.bidi;
                             }
                             p.mark = existing.mark.clone();
                             copy_page_number_results(&mut p, existing);

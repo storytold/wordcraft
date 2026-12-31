@@ -1,0 +1,1 @@
+- 2026-12-31 · Insert Page Number keeps left and right on the requested side in RTL headers and footers, including linked footers and changes to Page X of Y (#66).
