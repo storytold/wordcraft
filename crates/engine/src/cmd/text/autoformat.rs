@@ -7,6 +7,15 @@ use crate::cmd::InsertEffect;
 use std::sync::Arc;
 use wordcraft_doc::cluster::{cluster_starts, is_cluster_boundary, next_cluster, prev_cluster};
 
+/// The Markdown importer assigns Code to fenced blocks. Also honour explicit code block
+/// styles and their descendants, without treating every monospaced paragraph as code.
+pub(super) fn in_code_paragraph(s: &Session) -> bool {
+    let at = std::cmp::min(&s.sel.anchor, &s.sel.focus);
+    let Some(id) = s.doc.para_at(at).and_then(|p| p.props.style.as_deref()) else { return false };
+    let code = |name: &str| ["Code", "CodeBlock", "Code Block", "SourceCode", "Source Code"].iter().any(|n| name.eq_ignore_ascii_case(n));
+    code(id) || s.doc.styles.chain(id).iter().any(|style| code(&style.id) || code(&style.name))
+}
+
 /// Smart quotes and AutoFormat-as-you-type (lists from "* " / "1. ", dashes).
 fn autoformat(s: &mut Session, text: &str) -> Option<String> {
     if text.chars().count() != 1 {
@@ -126,11 +135,14 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
             return Err(CmdError::Params(format!("`{key}` must be a boolean")));
         }
     }
-    let raw = p::bool(v, "raw").unwrap_or(false);
     if p::bool(v, "paragraphs").unwrap_or(false) {
         return insert_paragraphs(s, text);
     }
     let overtyped = typing_options(s, text);
+    // An input method can deliver the word and its finishing space or punctuation in one commit.
+    // Treat that boundary like the corresponding key without changing scripted bulk insertions.
+    let trigger = text.chars().next_back().is_some_and(autocorrect_delimiter) && (s.is_ime_command() || text.chars().count() == 1);
+    let raw = p::bool(v, "raw").unwrap_or(false) || ((trigger || matches!(text, "\"" | "'")) && in_code_paragraph(s));
     let smart_quote = if raw { None } else { autoformat(s, text) };
     let was_collapsed = s.sel.is_collapsed();
     let effect = type_with_overtype_caret(s, smart_quote.as_deref().unwrap_or(text), overtyped)?;
@@ -141,9 +153,6 @@ pub(super) fn insert(s: &mut Session, v: &Value) -> CmdResult {
         transformed: smart_quote.is_some(),
         selection_changed: false,
     };
-    // An input method can deliver the word and its finishing space or punctuation in one commit.
-    // Treat that boundary like the corresponding key without changing scripted bulk insertions.
-    let trigger = text.chars().next_back().is_some_and(autocorrect_delimiter) && (s.is_ime_command() || text.chars().count() == 1);
     if raw || !trigger {
         s.set_ime_edit_outcome(outcome);
         return sel_result(s);
