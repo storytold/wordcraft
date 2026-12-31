@@ -302,6 +302,24 @@ mod tests {
         image
     }
 
+    /// A partly filled sheet leaves the unused cells white on the correct side.
+    #[test]
+    fn print_preview_grid_direction_moves_the_first_page_and_leaves_booklets_alone() {
+        let mut app = WordApp::new(Session::new(preview_document(Some(PAPER))), crate::Services::default());
+        let request = ThumbRequest::for_cell(192.0, 1.0);
+        app.run("ui.printPage", json!({"pagesPerSheet":4})).unwrap();
+        let left = render_first_sheet(&app, &request);
+        app.run("ui.printPage", json!({"pageOrder":"downRtl"})).unwrap();
+        let right = render_first_sheet(&app, &request);
+        assert_ne!(left.pixels[0], Color32::WHITE);
+        assert_eq!(right.pixels[0], Color32::WHITE);
+        assert_eq!(right.pixels[right.size[0] - 1], left.pixels[0]);
+        assert!(app.run("ui.printPage", json!({"pagesPerSheet":"booklet","pageOrder":"down"})).is_err());
+        assert_eq!(app.print.settings.params()["pageOrder"], "downRtl");
+        app.run("ui.printPage", json!({"pagesPerSheet":"booklet"})).unwrap();
+        assert!(app.print.settings.params().get("pageOrder").is_none());
+    }
+
     #[test]
     fn print_preview_sheet_texture_keeps_all_four_content_edges() {
         let request = ThumbRequest::for_cell(192.0, 1.0);

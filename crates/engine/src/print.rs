@@ -11,6 +11,7 @@
 
 use serde_json::{Value, json};
 use wordcraft_layout::DocLayout;
+use wordcraft_pdf::imposition::PageOrder;
 pub use wordcraft_pdf::imposition::{Imposition, Sheet};
 
 use crate::{CmdError, Session, p};
@@ -175,6 +176,20 @@ pub fn imposition(v: &Value) -> Result<wordcraft_pdf::imposition::Imposition, Cm
     }
 }
 
+fn page_order(v: &Value) -> Result<PageOrder, CmdError> {
+    let Some(value) = v.get("pageOrder") else { return Ok(PageOrder::default()) };
+    if !matches!(imposition(v)?, Imposition::NUp(_)) {
+        return Err(CmdError::Params("pageOrder requires a multi-page grid".into()));
+    }
+    match value.as_str() {
+        Some("across") => Ok(PageOrder::Across),
+        Some("acrossRtl") => Ok(PageOrder::AcrossRtl),
+        Some("down") => Ok(PageOrder::Down),
+        Some("downRtl") => Ok(PageOrder::DownRtl),
+        _ => Err(CmdError::Params("pageOrder must be across, acrossRtl, down or downRtl".into())),
+    }
+}
+
 /// Resolve physical paper orientation for imposed jobs; ordinary export keeps its existing policy.
 fn imposed_paper(v: &Value, lay: &DocLayout, pages: &[usize]) -> Result<Option<(f32, f32)>, CmdError> {
     let paper = paper_size(v)?;
@@ -199,7 +214,7 @@ pub fn sheets(v: &Value, lay: &DocLayout, current: (usize, usize)) -> Result<Vec
     let mut single = v.clone();
     single["copies"] = json!(1);
     let pages = plan(&single, lay.pages.len(), current)?.pages;
-    imposition(v)?.sheets(lay, &pages, imposed_paper(v, lay, &pages)?).map_err(|e| CmdError::Failed(e.to_string()))
+    imposition(v)?.sheets_in_order(lay, &pages, imposed_paper(v, lay, &pages)?, page_order(v)?).map_err(|e| CmdError::Failed(e.to_string()))
 }
 
 impl Session {
@@ -243,6 +258,7 @@ impl Session {
         let opts = wordcraft_pdf::PdfOptions {
             pages: Some(single_plan.pages),
             imposition: imposition(v)?,
+            page_order: page_order(v)?,
             sheet_copies: plan.copies,
             sheet_collate: p::bool(v, "collate").unwrap_or(true),
             // Repeated pages would repeat the structure tree's entries too.
@@ -417,6 +433,38 @@ mod tests {
 #[cfg(test)]
 mod imposition_tests {
     use super::*;
+    /// #5342: each side starts at the chosen corner, even if the last side has just one page.
+    #[test]
+    fn print_grid_order_places_pages_and_pdf_links_in_the_same_cells() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("a\u{c}b\u{c}c\u{c}d\u{c}e\u{c}f\u{c}g"));
+        s.sel = crate::Selection::caret(wordcraft_doc::Pos::body(0, "a\u{c}".len()));
+        s.run("insert.link", &json!({"url":"https://example.com", "text":"link"})).unwrap();
+        let lay = s.export_layout();
+        for (order, rtl, down) in [("across", false, false), ("acrossRtl", true, false), ("down", false, true), ("downRtl", true, true)] {
+            let params = json!({"pagesPerSheet":6, "pageOrder":order});
+            let plan = sheets(&params, &lay, s.current_pages(&lay)).unwrap();
+            let first = &plan[0];
+            let cells = &first.slots;
+            assert_eq!(cells[0].x > 0.0, rtl);
+            assert_eq!(cells[1].y > cells[0].y, down);
+            assert_eq!(cells[2].x, cells[0].x);
+            assert_eq!(cells[3].x < cells[0].x, rtl);
+            assert_eq!(plan[1].slots[0].x, cells[0].x);
+            assert_eq!(plan[1].slots[0].y, cells[0].y);
+            let (pdf, _) = s.print_pdf(&params).unwrap();
+            let raw = String::from_utf8_lossy(&pdf);
+            let rect = raw.split_once("/Rect[").unwrap().1;
+            let x = rect.split_whitespace().next().unwrap().parse::<f32>().unwrap();
+            assert!(x >= cells[1].x && x < cells[1].x + cells[1].width);
+        }
+        for params in
+            [json!({"pageOrder":"down"}), json!({"pagesPerSheet":"booklet","pageOrder":"down"}), json!({"pagesPerSheet":4,"pageOrder":"up"})]
+        {
+            assert!(s.print_job_pdf(&params).is_err());
+            assert!(sheets(&params, &lay, s.current_pages(&lay)).is_err());
+        }
+    }
+
     /// Sheet printing leaves document bytes, dirty state, selection and undo history untouched.
     #[test]
     fn print_imposition_is_pure_and_rejects_hostile_modes() {

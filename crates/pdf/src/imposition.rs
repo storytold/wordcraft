@@ -14,6 +14,31 @@ pub enum Imposition {
     Booklet { reverse: bool },
 }
 
+/// Which cell to fill next in a multi-page grid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageOrder {
+    /// Fill rows starting at the left.
+    #[default]
+    Across,
+    /// Fill rows starting at the right.
+    AcrossRtl,
+    /// Fill columns starting at the left.
+    Down,
+    /// Fill columns starting at the right.
+    DownRtl,
+}
+
+impl PageOrder {
+    fn cell(self, i: usize, cols: usize, rows: usize) -> (usize, usize) {
+        match self {
+            Self::Across => (i % cols, i / cols),
+            Self::AcrossRtl => (cols - 1 - i % cols, i / cols),
+            Self::Down => (i / rows, i % rows),
+            Self::DownRtl => (cols - 1 - i / rows, i % rows),
+        }
+    }
+}
+
 /// One logical page's location on a physical sheet side, in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Slot {
@@ -44,6 +69,14 @@ impl Imposition {
     /// Plan one copy, keeping selected page order and padding only after its last page.
     /// Paper defaults to the first selected page. Two-up and booklets use landscape sheets.
     pub fn sheets(self, lay: &DocLayout, pages: &[usize], paper: Option<(f32, f32)>) -> Result<Vec<Sheet>, PdfError> {
+        self.sheets_in_order(lay, pages, paper, PageOrder::default())
+    }
+
+    /// Keep the logical page sequence and place each page in its grid cell. Booklets have fixed pairs.
+    pub fn sheets_in_order(self, lay: &DocLayout, pages: &[usize], paper: Option<(f32, f32)>, order: PageOrder) -> Result<Vec<Sheet>, PdfError> {
+        if order != PageOrder::Across && !matches!(self, Self::NUp(_)) {
+            return Err(PdfError::Write("page order requires a multi-page grid".into()));
+        }
         if pages.is_empty() {
             return Err(PdfError::NoPages);
         }
@@ -105,10 +138,11 @@ impl Imposition {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, page)| {
+                        let (col, row) = order.cell(i, cols, rows);
                         page.map(|page| Slot {
                             page,
-                            x: (i % cols) as f32 * width / cols as f32,
-                            y: (i / cols) as f32 * height / rows as f32,
+                            x: col as f32 * width / cols as f32,
+                            y: row as f32 * height / rows as f32,
                             width: width / cols as f32,
                             height: height / rows as f32,
                         })

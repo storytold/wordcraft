@@ -342,7 +342,12 @@ printer is ready, or when the browser host provides its print flow.
 `ui.printSubmit`, `ui.print` and `file.printPdf` accept `pagesPerSheet`: the integer
 1 (default), 2, 4, 6, 9 or 16, or `"booklet"` / `"bookletReverse"` for left/right binding.
 These settings change only the print PDF, leaving document Page Setup unchanged.
-Selection/range/parity are applied first. N-up fills cells in row order; booklet mode
+Selection, range and parity are applied first. For grids of two or more pages, `pageOrder`
+chooses where each page goes. Use `across` (the default) or `acrossRtl` for rows starting at
+the left or right, and `down` or `downRtl` for columns starting at the left or right.
+For example, `ui.printPage` with `{"pagesPerSheet":6,"pageOrder":"downRtl"}` places the
+first three pages in the right column, from top to bottom. Omit `pageOrder` for a single
+page per sheet or a booklet. Booklet mode
 pads the selected pages to a multiple of four and pairs outer/inner pages. Copies
 repeat complete sheet plans, preserving blank slots at copy boundaries. Native copies
 remain a spooler setting. Two-up and booklet sheets are landscape. Use duplex on the
