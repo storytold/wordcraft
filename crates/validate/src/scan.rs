@@ -1350,12 +1350,17 @@ pub(crate) fn has_prolog_doctype(text: &str) -> bool {
     }
 }
 
-/// Whether all attributes on `e` parse cleanly through [`crate::xml::attr_value`] into operative
-/// XML 1.0 values (clean literals, predefined XML 1.0 entities, or legal XML 1.0 numeric character
-/// references — rejecting malformed attributes, illegal numeric character references such as
-/// `&#0;`, and any named general entity reference).
-fn start_tag_attrs_clean(e: &BytesStart<'_>) -> bool {
-    for attr in e.attributes() {
+/// Whether all attributes on `e` are well-formed (raw whitespace separation, valid QNames,
+/// unique raw and expanded names, legal namespace bindings, resolved prefixes) and parse cleanly
+/// through [`crate::xml::attr_value`] into operative XML 1.0 values (clean literals, predefined
+/// XML 1.0 entities, or legal XML 1.0 numeric character references — rejecting adjacent
+/// attributes such as `a="x"b="y"`, duplicate expanded names, malformed attributes, illegal
+/// numeric character references such as `&#0;`, and any named general entity reference).
+fn start_tag_attrs_clean(res: &NamespaceResolver, e: &BytesStart<'_>, namespace_work: &mut usize) -> bool {
+    if crate::package::opc_attributes_valid(res, e, namespace_work) != crate::package::OpcAttributesStatus::Valid {
+        return false;
+    }
+    for attr in e.attributes().with_checks(false) {
         let Ok(attr) = attr else { return false };
         if !crate::xml::attr_value(&attr).is_some_and(|v| v.is_operative()) {
             return false;
@@ -1364,20 +1369,21 @@ fn start_tag_attrs_clean(e: &BytesStart<'_>) -> bool {
     true
 }
 
-/// Whether `text` can be read completely to `Event::Eof` within `max_events`/`max_depth` and
-/// every attribute value anywhere in the part parses cleanly through [`crate::xml::attr_value`]
-/// into an operative XML 1.0 value (rejecting named general entity references as well as
-/// malformed attributes and illegal character references such as `&#0;`). Predefined entities
-/// (for non-predefined declared entity names) and legal numeric character references are
-/// operative and accepted. Computed per part without touching the entity cache, independent of
-/// reading order.
+/// Whether `text` can be read completely to `Event::Eof` within `max_events`/`max_depth` with
+/// valid prolog-only XML declarations, strict attribute well-formedness (raw separating
+/// whitespace, valid QNames, unique raw and expanded names, legal bindings), and every attribute
+/// value anywhere in the part parsing cleanly through [`crate::xml::attr_value`] into an
+/// operative XML 1.0 value (rejecting named general entity references as well as malformed
+/// attributes and illegal character references such as `&#0;`). Predefined entities (for
+/// non-predefined declared entity names) and legal numeric character references are operative and
+/// accepted. Computed per part without touching the entity cache, independent of reading order.
 pub(crate) fn part_clean_of_attr_named_entity_refs(text: &str, max_events: usize, max_depth: usize) -> bool {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*1";
-        scope: "whole-part streaming scan verifying every attribute value parses cleanly through xml::attr_value as an operative XML 1.0 value";
-        loss: "malformed XML or attributes, illegal character references, namespace declaration cap, or event/depth budget";
-        fallback: "returns false whenever any attribute fails operative parsing or the whole part could not be read";
+        scope: "whole-part streaming scan verifying valid prolog-only XML declarations, strict attribute well-formedness (raw whitespace separation, unique raw and expanded names), and every attribute value parsing cleanly through xml::attr_value as an operative XML 1.0 value";
+        loss: "malformed XML, misplaced or malformed XML declaration, malformed or adjacent or duplicate-expanded attributes, illegal character references, namespace declaration or work budget, or event/depth budget";
+        fallback: "returns false whenever any declaration or attribute fails well-formedness or operative parsing or the whole part could not be read";
         package_loss: "independent";
     }
 
@@ -1390,6 +1396,7 @@ pub(crate) fn part_clean_of_attr_named_entity_refs(text: &str, max_events: usize
     let mut depth = 0usize;
     let mut root_count = 0usize;
     let mut doctype_seen = false;
+    let mut namespace_work = crate::package::opc_namespace_work_limit(text);
     loop {
         if events >= max_events {
             return false;
@@ -1405,7 +1412,7 @@ pub(crate) fn part_clean_of_attr_named_entity_refs(text: &str, max_events: usize
                 if depth == 0 {
                     root_count += 1;
                 }
-                let ok = (depth > 0 || root_count == 1) && depth < max_depth && start_tag_attrs_clean(&e);
+                let ok = (depth > 0 || root_count == 1) && depth < max_depth && start_tag_attrs_clean(reader.resolver(), &e, &mut namespace_work);
                 depth += 1;
                 ok
             }
@@ -1413,7 +1420,7 @@ pub(crate) fn part_clean_of_attr_named_entity_refs(text: &str, max_events: usize
                 if depth == 0 {
                     root_count += 1;
                 }
-                (depth > 0 || root_count == 1) && start_tag_attrs_clean(&e)
+                (depth > 0 || root_count == 1) && start_tag_attrs_clean(reader.resolver(), &e, &mut namespace_work)
             }
             Event::End(_) => {
                 if let Some(next) = depth.checked_sub(1) {
@@ -1429,8 +1436,9 @@ pub(crate) fn part_clean_of_attr_named_entity_refs(text: &str, max_events: usize
                 doctype_seen = true;
                 ok
             }
-            Event::GeneralRef(_) | Event::CData(_) => depth > 0,
-            Event::Decl(_) | Event::Comment(_) | Event::PI(_) => true,
+            Event::GeneralRef(_) => depth > 0,
+            ev @ (Event::CData(_) | Event::Decl(_)) => misplaced_markup_problem(&ev, events, depth == 0).is_none(),
+            Event::Comment(_) | Event::PI(_) => true,
         };
         if !keep_going {
             return false;
@@ -8122,6 +8130,10 @@ mod tests {
             r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="1" b="&amp;&lt;&gt;&apos;&quot;&#65;&#x41;">&txt;</r>"#,
             r#"<!DOCTYPE r [<!ENTITY txt "]]>"><!ENTITY % pe "x">]><r>&txt;</r>"#,
             r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r>hello</r>"#,
+            // Valid prolog XML declaration and distinct expanded attribute names remain eligible.
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="x" b="y">&txt;</r>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r xmlns:a="urn:x" xmlns:b="urn:x" a:v="1" b:w="2"/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r xmlns:a="urn:x" a:v="1" v="2"/>"#,
         ];
         for xml in ok_cases {
             assert!(part_clean_of_attr_named_entity_refs(xml, 1024, 64), "should be clean: {xml}");
@@ -8148,6 +8160,16 @@ mod tests {
             r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="&#+65;">hello</r>"#,
             r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="bad&1x;">hello</r>"#,
             r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="bad<lt">hello</r>"#,
+            // P4: adjacent attributes without whitespace, duplicate expanded attribute names, and
+            // misplaced or malformed XML declarations must withhold.
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r a="x"b="y">&txt;</r>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r><c a="x"b="y"/></r>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r xmlns:a="urn:x" xmlns:b="urn:x" a:v="1" b:v="2"/>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r><?xml version="1.0"?>&txt;</r>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r/><?xml version="1.0"?>"#,
+            r#"<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><?xml version="1.0"?><r>&txt;</r>"#,
+            r#"<?xml version="1.0"encoding="UTF-8"?><!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r>&txt;</r>"#,
+            r#"<?xml version="1.1"?><!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r>&txt;</r>"#,
         ];
         for xml in withheld_cases {
             assert!(!part_clean_of_attr_named_entity_refs(xml, 1024, 64), "should withhold: {xml}");

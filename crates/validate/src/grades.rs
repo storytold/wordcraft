@@ -3032,4 +3032,86 @@ mod tests {
         assert_eq!(earlier_rep.verdict, Verdict::Fail, "earlier [G] unchanged: {earlier_rep:?}");
         assert_eq!(doctype_grade_in_report(&earlier_rep, "customXml/item1.xml"), GRADE_ERROR, "earlier [G] unchanged");
     }
+
+    /// P4 (ship-delta Minor 2 + PR #12688 review): adjacent attributes (`a="x"b="y"`), duplicate
+    /// expanded attribute names, and misplaced or malformed XML declarations must withhold
+    /// `EntityThenParameterEntity` in BOTH `MainDocument` and `CustomXmlItem` even when Active,
+    /// while preserving independent diagnostics (`XML-MALFORMED`), clean controls, and earlier
+    /// DOCTYPE forms' behavior.
+    #[test]
+    fn entity_then_pe_withholds_on_malformed_attrs_and_misplaced_decl_for_both_roles() {
+        let both_active = test_entity_pe_table(true, true);
+        let main_doc = |prefix: &str, root_attrs: &str, body_extra: &str| {
+            format!(
+                r#"{prefix}<!DOCTYPE w:document [<!ENTITY txt "hello"><!ENTITY % pe "x">]><w:document xmlns:w="{TEST_W_NS}"{root_attrs}><w:body>{body_extra}<w:p><w:r><w:t>&txt;</w:t></w:r></w:p></w:body></w:document>"#
+            )
+        };
+        let item_doc = |prefix: &str, root_attrs: &str, body_extra: &str| {
+            format!(r#"{prefix}<!DOCTYPE r [<!ENTITY txt "hello"><!ENTITY % pe "x">]><r{root_attrs}>{body_extra}&txt;</r>"#)
+        };
+
+        // Clean controls: whitespace-separated attributes, distinct expanded names, and valid prolog XML decl.
+        for (label, main_xml, item_xml) in [
+            ("spaced attrs", main_doc("", r#" a="x" b="y""#, ""), item_doc("", r#" a="x" b="y""#, "")),
+            (
+                "distinct expanded attrs",
+                main_doc("", r#" xmlns:a="urn:x" xmlns:b="urn:x" a:v="1" b:w="2""#, ""),
+                item_doc("", r#" xmlns:a="urn:x" xmlns:b="urn:x" a:v="1" b:w="2""#, ""),
+            ),
+            (
+                "valid prolog xml decl",
+                main_doc(r#"<?xml version="1.0" encoding="UTF-8"?>"#, "", ""),
+                item_doc(r#"<?xml version="1.0" encoding="UTF-8"?>"#, "", ""),
+            ),
+        ] {
+            let main_rep = validate_bytes_with_doctype_table(&test_main_pkg(&main_xml), Limits::default(), &both_active);
+            assert_eq!(main_rep.verdict, Verdict::Fail, "main {label}: {main_rep:?}");
+            assert_eq!(doctype_grade_in_report(&main_rep, "word/document.xml"), GRADE_ERROR, "main {label}");
+
+            let item_rep = validate_bytes_with_doctype_table(&test_custom_xml_pkg(&item_xml), Limits::default(), &both_active);
+            assert_eq!(item_rep.verdict, Verdict::Fail, "item {label}: {item_rep:?}");
+            assert_eq!(doctype_grade_in_report(&item_rep, "customXml/item1.xml"), GRADE_ERROR, "item {label}");
+        }
+
+        // Adjacent attributes and duplicate expanded attribute names withhold without inventing errors.
+        for (label, root_attrs) in
+            [("adjacent attrs", r#" a="x"b="y""#), ("duplicate expanded attrs", r#" xmlns:a="urn:x" xmlns:b="urn:x" a:v="1" b:v="2""#)]
+        {
+            let main_rep = validate_bytes_with_doctype_table(&test_main_pkg(&main_doc("", root_attrs, "")), Limits::default(), &both_active);
+            assert_eq!(main_rep.verdict, Verdict::Pass, "main {label}: {main_rep:?}");
+            assert_eq!(doctype_grade_in_report(&main_rep, "word/document.xml"), GRADE_WARN, "main {label}");
+
+            let item_rep = validate_bytes_with_doctype_table(&test_custom_xml_pkg(&item_doc("", root_attrs, "")), Limits::default(), &both_active);
+            assert_eq!(item_rep.verdict, Verdict::Pass, "item {label}: {item_rep:?}");
+            assert_eq!(doctype_grade_in_report(&item_rep, "customXml/item1.xml"), GRADE_WARN, "item {label}");
+        }
+
+        // Misplaced XML declaration inside root and malformed XML declaration at start withhold
+        // XML-DOCTYPE to Warning while preserving the independent XML-MALFORMED diagnostic.
+        for (label, prefix, body_extra) in [
+            ("misplaced decl inside root", "", r#"<?xml version="1.0"?>"#),
+            ("malformed decl at start", r#"<?xml version="1.0"encoding="UTF-8"?>"#, ""),
+        ] {
+            let main_rep = validate_bytes_with_doctype_table(&test_main_pkg(&main_doc(prefix, "", body_extra)), Limits::default(), &both_active);
+            assert!(
+                main_rep.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("word/document.xml")),
+                "main {label} should preserve XML-MALFORMED: {main_rep:?}"
+            );
+            assert_eq!(doctype_grade_in_report(&main_rep, "word/document.xml"), GRADE_WARN, "main {label}");
+
+            let item_rep =
+                validate_bytes_with_doctype_table(&test_custom_xml_pkg(&item_doc(prefix, "", body_extra)), Limits::default(), &both_active);
+            assert!(
+                item_rep.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.part.as_deref() == Some("customXml/item1.xml")),
+                "item {label} should preserve XML-MALFORMED: {item_rep:?}"
+            );
+            assert_eq!(doctype_grade_in_report(&item_rep, "customXml/item1.xml"), GRADE_WARN, "item {label}");
+        }
+
+        // Earlier InternalEntity `[G]` form keeps its prior behavior unchanged on adjacent attributes.
+        let earlier_item = r#"<!DOCTYPE r [<!ENTITY txt "hello">]><r a="x"b="y">&txt;</r>"#;
+        let earlier_rep = validate_bytes_with_doctype_table(&test_custom_xml_pkg(earlier_item), Limits::default(), DOCTYPE_CELLS);
+        assert_eq!(earlier_rep.verdict, Verdict::Fail, "earlier [G] adjacent attrs unchanged: {earlier_rep:?}");
+        assert_eq!(doctype_grade_in_report(&earlier_rep, "customXml/item1.xml"), GRADE_ERROR, "earlier [G] adjacent attrs unchanged");
+    }
 }
