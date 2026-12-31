@@ -177,6 +177,10 @@ fn start_need_from_layout(
         // With the border below the last of them, as `place_table` places them.
         return head + tl.rows.get(headers - 1).map_or(0.0, |r| r.edge);
     }
+    // The header rows go with a first body row that starts a page.
+    if row_page_break_before(doc, t, headers) {
+        return 0.0;
+    }
     let (Some(row), Some(laid)) = (t.rows.get(headers), tl.rows.get(headers)) else { return head };
     // ponytail: bisection assumes starting a row gets no harder with more room.
     // Narrowed to well inside the placement checks' 0.01 pt slack, so the need never runs past
@@ -409,7 +413,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let mut kept: Vec<(usize, f32)> = (0..tl.rows.len()).map(|i| (i, 0.0)).collect();
     for i in (0..tl.rows.len().saturating_sub(1)).rev() {
         let Some(row) = tl.rows.get(i) else { continue };
-        if i < header_rows.len() || !row_keeps_next(row) {
+        // A row that starts a page can't be kept with.
+        if i < header_rows.len() || !row_keeps_next(row) || row_page_break_before(ctx.doc, t, i + 1) {
             continue;
         }
         let Some((end, height)) = kept.get(i + 1).copied() else { continue };

@@ -25376,6 +25376,48 @@ fn header_rows_go_with_a_body_row_that_starts_a_page() {
     assert_eq!((pages, l.pages.len()), (vec![0, 0, 0], 1));
 }
 
+/// Nothing is kept with a row that starts a page: neither the row before it nor a caption moves on.
+#[test]
+fn a_kept_row_or_caption_stays_before_a_row_that_starts_a_page() {
+    use wordcraft_doc::props::HeightRule;
+    let fill = |d: &mut Document, t: &mut Table, lines: usize| {
+        *d = Document::from_text(&vec!["Text"; lines].join("\n"));
+        for r in &mut t.rows {
+            (r.props.height, r.props.height_rule) = (Some(60.0), HeightRule::Exact);
+        }
+    };
+    let text = |l: &DocLayout, block: u32| {
+        l.pages
+            .iter()
+            .position(|p| p.items.iter().any(|i| matches!(i, Placed::Lines { story: StoryRef::Body, path, .. } if path.0 == [block])))
+            .unwrap()
+    };
+    let kept = |lines: usize| {
+        rows_with_a_page_break(1, |d, t| {
+            fill(d, t, lines);
+            let mut p = Paragraph::with_text("Row", Default::default());
+            p.props.keep_next = Some(true);
+            t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+        })
+    };
+    let captioned = |lines: usize| {
+        rows_with_a_page_break(1, |d, t| {
+            fill(d, t, lines);
+            t.rows[0].props.header = true;
+            let Block::Para(p) = Arc::make_mut(d.body.last_mut().unwrap()) else { panic!("a paragraph") };
+            p.props.keep_next = Some(true);
+        })
+    };
+    // The most lines that leave the first row, 60 points high, on the first page.
+    let most = (1..60).take_while(|n| rows_with_a_page_break(1, |d, t| fill(d, t, *n)).0[0] == 0).last().unwrap();
+    assert_eq!(kept(most).0, [0, 1, 1]);
+    let (pages, l) = captioned(most);
+    assert_eq!((text(&l, most as u32 - 1), pages), (0, vec![1, 1, 1]));
+    // With less room than the header row needs, too.
+    let (pages, l) = captioned(most + 1);
+    assert_eq!((text(&l, most as u32), pages), (0, vec![1, 1, 1]));
+}
+
 #[test]
 fn merged_text_stays_in_its_cell_above_a_row_that_starts_a_page() {
     use wordcraft_doc::props::{HeightRule, VMerge};
