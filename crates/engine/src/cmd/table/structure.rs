@@ -20,11 +20,13 @@ pub(in crate::cmd) fn row(s: &mut Session, below: bool) -> CmdResult {
 pub(in crate::cmd) fn col(s: &mut Session, right: bool) -> CmdResult {
     let (tp, r, c) = cell(s)?;
     let t = s.doc.table_mut(s.sel.focus.story, &tp)?;
+    // Left and right name visual sides. In an RTL table, later grid columns are to the left.
+    let after = right != t.props.bidi_visual;
     let g = t.grid_col(r, c);
     let span = t.rows.get(r).and_then(|x| x.cells.get(c)).map(|x| x.span()).unwrap_or(1);
     // The insertion may also supply missing widths before the caret's column.
     let before = t.total_width();
-    if !t.insert_col(if right { g + span } else { g }) {
+    if !t.insert_col(if after { g + span } else { g }) {
         return Err(CmdError::Failed("a table can have at most 63 columns".into()));
     }
     // Keep the table within its width: shrink all columns proportionally.
@@ -42,7 +44,7 @@ pub(in crate::cmd) fn col(s: &mut Session, right: bool) -> CmdResult {
     // The inserted cells carry the pre-scale column width, and the layout prefers a cell width
     // over the grid: sync them, or the shrink never reaches the layout or the saved `w:tcW`.
     sync_cell_widths(t);
-    fix_caret(s, &tp, r, if right { c + 1 } else { c })
+    fix_caret(s, &tp, r, if after { c + 1 } else { c })
 }
 
 pub(super) fn del_row(s: &mut Session, _: &Value) -> CmdResult {

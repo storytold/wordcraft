@@ -1,0 +1,1 @@
+- 2026-12-31 · Insert Left and Insert Right add a column on the named side in right-to-left tables and put the caret in the new cell (#66).
