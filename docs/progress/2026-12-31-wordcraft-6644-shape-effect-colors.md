@@ -1,0 +1,1 @@
+- 2026-12-31 · Format Shape can change shadow and glow colors independently, preserving the other effect settings on each selected shape (#6644).
