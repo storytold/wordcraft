@@ -33,19 +33,69 @@ fn auto_tag_base(src: &Source) -> String {
     format!("{name}{year}")
 }
 
+/// The custom document property that keeps the sources' nicknames, a JSON object from tag to
+/// nickname. Word's bibliography part has no place for one; Word keeps custom properties as they are.
+const NICKNAMES: &str = "WordCraft Citation Nicknames";
+
+/// The sources' nicknames, by tag: what their in-text citations show in place of the style's.
+fn nicknames(doc: &Document) -> std::collections::BTreeMap<String, String> {
+    doc.custom_prop(NICKNAMES).and_then(|v| serde_json::from_str(v).ok()).unwrap_or_default()
+}
+
+/// The nickname of the source tagged `tag`, if it has one.
+pub fn citation_nickname(doc: &Document, tag: &str) -> Option<String> {
+    nicknames(doc).remove(tag)
+}
+
+/// Gives the source tagged `tag` the nickname `nick`; an empty one takes it away.
+fn set_nickname(doc: &mut Document, tag: &str, nick: &str) {
+    let mut all = nicknames(doc);
+    let nick = nick.trim();
+    let changed = if nick.is_empty() { all.remove(tag).is_some() } else { all.insert(tag.to_string(), nick.to_string()).as_deref() != Some(nick) };
+    if !changed {
+        return;
+    }
+    if all.is_empty() {
+        doc.custom_props.retain(|p| !p.name.eq_ignore_ascii_case(NICKNAMES));
+    } else {
+        doc.set_custom_prop(NICKNAMES, &serde_json::to_string(&all).unwrap_or_default());
+    }
+}
+
+/// The in-text citation of `src`: its nickname when it has one (with the cited pages after a comma),
+/// else the style's citation.
+fn cite_text(nick: Option<&str>, src: &Source, style_name: &str, n: usize, pages: &str) -> String {
+    match nick {
+        Some(nick) if pages.is_empty() => nick.to_string(),
+        Some(nick) => format!("{nick}, {pages}"),
+        None => cite(src, style_name, n, pages),
+    }
+}
+
 /// Manage Sources: applies `add`, `remove` and `import` (in that order) and returns the
-/// document's sources. `import` reads a Word bibliography file (`b:Sources`, #2640).
+/// document's sources, each with its `nickname` when it has one. `import` reads a Word
+/// bibliography file (`b:Sources`, #2640).
 pub(super) fn sources(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(a) = v.get("add") {
         add_source(s, a)?;
     }
     if let Some(t) = p::str(v, "remove") {
         s.doc.sources.retain(|x| x.tag != t);
+        set_nickname(&mut s.doc, t, "");
     }
     if let Some(path) = p::str(v, "import") {
         import_sources(s, path)?;
     }
-    Ok(serde_json::to_value(&s.doc.sources).unwrap_or(Value::Null))
+    let nicks = nicknames(&s.doc);
+    let mut list = serde_json::to_value(&s.doc.sources).unwrap_or(Value::Null);
+    if let Value::Array(rows) = &mut list {
+        for (row, src) in rows.iter_mut().zip(&s.doc.sources) {
+            if let (Value::Object(row), Some(nick)) = (row, nicks.get(&src.tag)) {
+                row.insert("nickname".into(), json!(nick));
+            }
+        }
+    }
+    Ok(list)
 }
 
 /// Adds a source, or edits the one with its tag, and returns that tag (#7443).
@@ -56,6 +106,10 @@ fn add_source(s: &mut Session, a: &Value) -> Result<String, CmdError> {
         src.tag = auto_tag(&s.doc, &src);
     }
     let tag = src.tag.clone();
+    // A `nickname` given with the source replaces the one it has; an empty one takes it away.
+    if let Some(nick) = a.get("nickname").and_then(Value::as_str) {
+        set_nickname(&mut s.doc, &tag, nick);
+    }
     // Edit Source keeps the source's place in the list and refreshes its citations.
     match s.doc.sources.iter().position(|x| x.tag == src.tag) {
         Some(i) => {
@@ -153,7 +207,14 @@ pub(super) fn citation(s: &mut Session, v: &Value) -> CmdResult {
     let instr = if pages.is_empty() { format!("CITATION {tag}") } else { format!("CITATION {tag} \\p {pages}") };
     let end = s.doc.insert_object(
         &at,
-        InlineObject::Field { instr, result: cite(&src, st.name, n, &pages), locked: false, dirty: false, code: false, form: String::new() },
+        InlineObject::Field {
+            instr,
+            result: cite_text(citation_nickname(&s.doc, &tag).as_deref(), &src, st.name, n, &pages),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        },
         &props,
     )?;
     s.sel = Selection::caret(end);
@@ -260,6 +321,7 @@ fn refresh_citations(s: &mut Session) -> Result<(), CmdError> {
             *number = n.saturating_add(1);
         }
     }
+    let nicks = nicknames(&s.doc);
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         let updates: Vec<(usize, String)> = p
@@ -271,7 +333,7 @@ fn refresh_citations(s: &mut Session) -> Result<(), CmdError> {
                     let (tag, pages) = citation_field(instr)?;
                     let &(i, number) = by_tag.get(tag)?;
                     let src = s.doc.sources.get(i)?;
-                    Some((k, cite(src, st.name, number, pages)))
+                    Some((k, cite_text(nicks.get(tag).map(String::as_str), src, st.name, number, pages)))
                 }
                 _ => None,
             })

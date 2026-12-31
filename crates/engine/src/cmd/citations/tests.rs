@@ -18,6 +18,38 @@ fn citations_and_bibliography() {
     assert!(s.doc.plain_text(StoryRef::Body).contains("[1]"));
 }
 
+/// A source's nickname is what its citations show, whatever the style, with the cited pages after
+/// it; the bibliography keeps the full entry, and an empty nickname brings the style's citation back.
+#[test]
+fn a_source_nickname_replaces_its_in_text_citation() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.citationStyle", &json!({"style": "IEEE"})).unwrap();
+    s.run("text.insert", &json!({"text": "As shown in "})).unwrap();
+    let source =
+        json!({"tag": "Joh26", "author": "John, Bob; Ashley, Kim", "title": "The quantum computing", "year": "2026", "nickname": "John (2026)"});
+    s.run("references.citation", &json!({"source": source})).unwrap();
+    s.run("text.insert", &json!({"text": " and "})).unwrap();
+    s.run("references.citation", &json!({"tag": "Joh26", "pages": "12"})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("references.bibliography", &json!({})).unwrap();
+    let t = s.doc.plain_text(StoryRef::Body);
+    assert!(t.contains("As shown in John (2026) and John (2026), 12"), "{t}");
+    assert!(!t.lines().next().unwrap_or_default().contains("[1]"), "the nickname takes the number's place: {t}");
+    assert!(t.contains("The quantum computing"), "the bibliography keeps the entry: {t}");
+    // A change of style keeps it; the list of sources reports it.
+    s.run("references.citationStyle", &json!({"style": "APA"})).unwrap();
+    assert!(s.doc.plain_text(StoryRef::Body).contains("As shown in John (2026) and"));
+    let listed = s.run("references.sources", &json!({})).unwrap();
+    assert_eq!(listed[0]["nickname"], "John (2026)");
+    // Edit Source with an empty nickname: the style's citation again.
+    let mut edited = source.clone();
+    edited["nickname"] = json!("");
+    s.run("references.sources", &json!({"add": edited})).unwrap();
+    let t = s.doc.plain_text(StoryRef::Body);
+    assert!(!t.contains("John (2026)") && t.contains("(John & Ashley, 2026)"), "{t}");
+    assert_eq!(s.doc.custom_prop("WordCraft Citation Nicknames"), None, "no nicknames leave no property behind");
+}
+
 /// #4848: a corporate author is cited and listed as written, in every style: never turned into
 /// a surname and initials ("Organization, W. H."), never left out for the title. Its tag and its
 /// place in an author-sorted list come from the name too.
