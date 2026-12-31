@@ -1,0 +1,1 @@
+- 2026-12-31 · Updating a table of contents preserves direct paragraph direction for individual entries, including after reopening a DOCX (#66).
