@@ -345,6 +345,35 @@ pub fn page_lines(page: &Page, story: StoryRef) -> Vec<LineHit<'_>> {
     v
 }
 
+/// Every upright line in `page`'s own text (not its header and footer) of the stories `takes` allows.
+fn flow_lines<'a>(page: &'a Page, takes: &dyn Fn(StoryRef) -> bool) -> Vec<LineHit<'a>> {
+    let mut stories = Vec::new();
+    for it in &page.items {
+        if let Placed::Lines { story, .. } = it
+            && !stories.contains(story)
+            && takes(*story)
+        {
+            stories.push(*story);
+        }
+    }
+    stories.into_iter().flat_map(|story| page_lines(page, story)).collect()
+}
+
+/// The position on line `l` across page x `x`.
+fn pos_on(l: &LineHit, x: f32) -> Pos {
+    Pos { story: l.story, path: l.path.clone(), off: l.para.off_at_x(l.li, x - l.x) }
+}
+
+/// Of `lines`, the one nearest page height `y`, on a tie the one horizontally nearest page x `x`.
+fn nearest_height<'a, 'b>(lines: impl Iterator<Item = &'b LineHit<'a>>, x: f32, y: f32) -> Option<&'b LineHit<'a>>
+where
+    'a: 'b,
+{
+    let dy = |l: &LineHit| band_dist(y, l.top, l.bottom - l.top);
+    let dx = |l: &LineHit| (l.left - x).max(x - l.right).max(0.0);
+    lines.min_by(|a, b| dy(a).total_cmp(&dy(b)).then(dx(a).total_cmp(&dx(b))))
+}
+
 /// Whether line `l` is above (`dir < 0`) or below the caret `c`: past the caret's middle, and
 /// not the caret's own line.
 fn beyond(l: &LineHit, c: &Caret, dir: i32) -> bool {
@@ -923,11 +952,38 @@ impl DocLayout {
         let c = self.caret_on(pos, page_hint)?;
         let page = self.pages.get(c.page)?;
         let lines = page_lines(page, pos.story);
-        let dy = |l: &LineHit| band_dist(y, l.top, l.bottom - l.top);
-        let dx = |l: &LineHit| (l.left - x).max(x - l.right).max(0.0);
-        let l = lines.iter().filter(|l| beyond(l, &c, dir)).min_by(|a, b| dy(a).total_cmp(&dy(b)).then(dx(a).total_cmp(&dx(b))))?;
-        let off = l.para.off_at_x(l.li, x - l.x);
-        Some(Pos { story: l.story, path: l.path.clone(), off })
+        nearest_height(lines.iter().filter(|l| beyond(l, &c, dir)), x, y).map(|l| pos_on(l, x))
+    }
+
+    /// Out of the caret's story, up (`dir < 0`) or down: the position across page x `x` on the
+    /// nearest line of another story `takes` allows, on the caret's page or else on the next page
+    /// that has one, with that page. Of lines side by side (columns), the one nearest `x`.
+    pub fn flow_past(&self, pos: &Pos, page_hint: usize, x: f32, dir: i32, takes: &dyn Fn(StoryRef) -> bool) -> Option<(Pos, usize)> {
+        let c = self.caret_on(pos, page_hint)?;
+        let other = |story: StoryRef| story != pos.story && takes(story);
+        let mut page = c.page;
+        loop {
+            let lines = flow_lines(self.pages.get(page)?, &other);
+            let ahead: Vec<&LineHit> = lines.iter().filter(|l| page != c.page || beyond(l, &c, dir)).collect();
+            if let Some(n) = nearest(&ahead, dir) {
+                let level = ahead.iter().copied().filter(|l| l.top < n.bottom && n.top < l.bottom);
+                return nearest_height(level, x, (n.top + n.bottom) / 2.0).map(|l| (pos_on(l, x), page));
+            }
+            page = if dir < 0 { page.checked_sub(1)? } else { page + 1 };
+        }
+    }
+
+    /// The position at page x `x` on the line nearest page height `y` on `page`, of the stories `takes` allows.
+    pub fn flow_hit(&self, page: usize, x: f32, y: f32, takes: &dyn Fn(StoryRef) -> bool) -> Option<Pos> {
+        nearest_height(flow_lines(self.pages.get(page)?, takes).iter(), x, y).map(|l| pos_on(l, x))
+    }
+
+    /// The start of the topmost line (`dir < 0`) or the end of the lowest one on `page`, of the stories `takes` allows.
+    pub fn flow_edge(&self, page: usize, dir: i32, takes: &dyn Fn(StoryRef) -> bool) -> Option<Pos> {
+        let lines = flow_lines(self.pages.get(page)?, takes);
+        let l = nearest(&lines.iter().collect::<Vec<_>>(), -dir)?;
+        let (start, end) = self.line_bounds(&pos_on(l, l.left), page)?;
+        Some(if dir < 0 { start } else { end })
     }
 
     /// Start and end of the visual line holding `pos` (Home / End).

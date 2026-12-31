@@ -4,7 +4,7 @@ use serde_json::Value;
 use wordcraft_doc::math_edit::MathPos;
 use wordcraft_doc::para::{NBSP, OBJ};
 use wordcraft_doc::props::TextDirection;
-use wordcraft_doc::{InlineObject, Paragraph, Path, Pos, StoryRef};
+use wordcraft_doc::{Document, InlineObject, Paragraph, PartKind, Path, Pos, StoryRef};
 use wordcraft_geom::{Point, Rect};
 use wordcraft_layout::hit::{LineHit, page_lines};
 use wordcraft_layout::{Placed, ViewMode};
@@ -92,6 +92,30 @@ fn apply(s: &mut Session, to: Pos, ext: bool) {
     if moved {
         s.pending = None;
     }
+}
+
+/// Is `story` a footnote or an endnote?
+fn is_note(doc: &Document, story: StoryRef) -> bool {
+    matches!(story, StoryRef::Part(id) if doc.parts.get(&id).is_some_and(|p| matches!(p.kind, PartKind::Footnote | PartKind::Endnote)))
+}
+
+/// The text the keys move through from a note: the body and the notes, not headers, footers and text boxes.
+fn note_flow(doc: &Document) -> impl Fn(StoryRef) -> bool + '_ {
+    |story| story == StoryRef::Body || is_note(doc, story)
+}
+
+/// Left/Right past the start (`back`) or end of the note `from` is in: the end of the text above it
+/// or the start of the text below it (#12779). A selection stays in the note: it can't span stories.
+fn out_of_note(s: &mut Session, from: &Pos, back: bool, ext: bool) -> Option<Pos> {
+    if ext || !is_note(&s.doc, from.story) {
+        return None;
+    }
+    let l = s.layout();
+    let x = l.caret_on(from, s.page_hint)?.x;
+    let (to, page) = l.flow_past(from, s.page_hint, x, if back { -1 } else { 1 }, &note_flow(&s.doc))?;
+    let (start, end) = l.line_bounds(&to, page)?;
+    s.set_page_hint(page);
+    Some(if back { end } else { start })
 }
 
 fn mv(s: &mut Session, v: &Value, f: fn(&mut Session, &Pos) -> Pos) -> CmdResult {
@@ -190,7 +214,12 @@ fn lr_along(s: &mut Session, v: &Value, is_left: bool, sideways: bool) -> CmdRes
         return r;
     }
     s.goal_x = None;
-    let to = step_from_edge(s, &from, edge, is_left, sideways.then_some(is_left));
+    let mut to = step_from_edge(s, &from, edge, is_left, sideways.then_some(is_left));
+    if to == from
+        && let Some(out) = out_of_note(s, &from, is_left, ext)
+    {
+        to = out;
+    }
     apply(s, to, ext);
     sel_result(s)
 }
@@ -220,14 +249,16 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool, sideways: bool) -> CmdRe
     s.goal_x = None;
     let from = s.sel.focus.clone();
     let l = s.layout();
-    let to = match l.visual_step(&from, is_left, s.page_hint) {
+    // Whether the step goes back in the text.
+    let mut back = is_left;
+    let mut to = match l.visual_step(&from, is_left, s.page_hint) {
         Some(wordcraft_layout::VisualStep::Moved(p)) => p,
         Some(wordcraft_layout::VisualStep::Edge { start, stop, last_line, rtl }) => {
             let at = |off| Pos { off, ..from.clone() };
+            back = is_left != rtl;
             if is_left == rtl && !last_line {
                 at(stop)
             } else {
-                let back = is_left != rtl;
                 let end = at(if back { start } else { s.doc.para_at(&from).map_or(stop, |p| p.len()) });
                 // The step goes from the end of the text. In mixed text the caret can be elsewhere, and stays there if there is no step.
                 Some(logical_step(s, &end, back, side)).filter(|to| *to != end).unwrap_or_else(|| from.clone())
@@ -235,6 +266,11 @@ fn visual_lr(s: &mut Session, v: &Value, is_left: bool, sideways: bool) -> CmdRe
         }
         None => logical_step(s, &from, is_left, side),
     };
+    if to == from
+        && let Some(out) = out_of_note(s, &from, back, ext)
+    {
+        to = out;
+    }
     apply(s, to, ext);
     sel_result(s)
 }
@@ -548,7 +584,15 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     let ext = extend(v);
     let l = s.layout();
     let from = s.sel.focus.clone();
-    let (to, page) = match l.vertical(&from, s.goal_x, dir, s.page_hint) {
+    // Past the first or last line of a note: on to the text above or below it (#12779).
+    let out_of_note = || {
+        if ext || !is_note(&s.doc, from.story) {
+            return None;
+        }
+        let gx = s.goal_x.or_else(|| l.caret_on(&from, s.page_hint).map(|c| c.x))?;
+        l.flow_past(&from, s.page_hint, gx, dir, &note_flow(&s.doc)).map(|(p, page)| (p, gx, page))
+    };
+    let (to, page) = match l.vertical(&from, s.goal_x, dir, s.page_hint).or_else(out_of_note) {
         Some((p, gx, page)) => {
             s.goal_x = Some(gx);
             (p, page)
@@ -606,11 +650,17 @@ fn page(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
         return sel_result(s);
     }
     let Some(c) = l.caret_on(&from, s.page_hint) else { return sel_result(s) };
+    // From a note the keys go on through the body and the other notes (#12779).
+    let leaves = !ext && is_note(&s.doc, from.story);
     let np = if dir < 0 { c.page.saturating_sub(1) } else { (c.page + 1).min(l.pages.len().saturating_sub(1)) };
     let to = if np == c.page {
-        if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }
+        let edge = if leaves { l.flow_edge(np, dir, &note_flow(&s.doc)) } else { None };
+        edge.unwrap_or_else(|| if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) })
     } else {
-        l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from)
+        let (x, y) = (c.x, c.top + 1.0);
+        // The note goes on there, else the body, else other notes.
+        let other = || leaves.then(|| l.hit(np, x, y, StoryRef::Body).or_else(|| l.flow_hit(np, x, y, &note_flow(&s.doc))))?;
+        l.hit(np, x, y, from.story).or_else(other).unwrap_or(from)
     };
     s.set_page_hint(np);
     apply(s, to, ext);
