@@ -1,0 +1,1 @@
+- 2026-12-16 · Scale to paper size lists the selected printer's own forms when it advertises any: a CUPS form sends the queue's media key, and a Windows form uses the spooler's exact geometry. Switching queues clears the form choice, and a raw size is refused in place of a form (#8460).
