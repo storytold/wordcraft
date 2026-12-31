@@ -135,6 +135,47 @@ fn a_text_frame_after_a_hidden_mark_is_not_joined() {
 }
 
 #[test]
+fn a_chain_of_hidden_marks_keeps_the_first_paragraphs_bottom() {
+    for cell in [false, true] {
+        for bordered in [false, true] {
+            let mut d = Document::from_text("Heading\na\nb\nAfter");
+            let heading = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            heading.mark.hidden = Some(true);
+            if bordered {
+                heading.props.borders = Some(Borders { bottom: Some(Border { space: 6.0, ..Border::single(1.5) }), ..Default::default() });
+            } else {
+                d.format_range(&Pos::body(0, 0), &Pos::body(0, 7), &|c| c.size = Some(40.0)).unwrap();
+            }
+            d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().mark.hidden = Some(true);
+            if cell {
+                in_cell(&mut d);
+            }
+            let l = lay(&d);
+            let page = &l.pages[0];
+            let lines = hit::page_lines(page, StoryRef::Body);
+            let line = |i| lines.iter().find(|h| h.path.0.last() == Some(&i)).unwrap();
+            let floor = if bordered {
+                page.items
+                    .iter()
+                    .find_map(|it| match it {
+                        Placed::Rule { y0, y1, border, .. } if y0 == y1 && border.width == 1.5 => Some(*y0),
+                        _ => None,
+                    })
+                    .expect("heading bottom border")
+            } else {
+                line(0).bottom
+            };
+            assert!(line(2).top < line(0).bottom, "the third paragraph shares the heading line");
+            assert!(
+                line(3).top >= floor - 0.01,
+                "cell {cell}, border {bordered}: next line at {} overlaps the heading ending at {floor}",
+                line(3).top
+            );
+        }
+    }
+}
+
+#[test]
 fn a_joined_paragraphs_later_lines_start_below_a_taller_shared_line() {
     // A heading whose mark is hidden, then body text going on from it: the text's first line
     // shares the heading's line; its later lines start below that line and the heading's bottom
@@ -176,5 +217,99 @@ fn a_joined_paragraphs_later_lines_start_below_a_taller_shared_line() {
         for line in &body[1..] {
             assert!(line.top >= floor - 0.01, "line {} at {} starts inside the shared line, ending {floor} ({case})", line.li, line.top);
         }
+    }
+}
+
+#[test]
+fn a_joined_first_line_aligns_when_its_word_moves_below_the_shared_line() {
+    use wordcraft_doc::props::Align;
+
+    // Neither word is wider than the text area, but the two do not fit together.
+    let word = "W".repeat(27);
+    for cell in [false, true] {
+        let position = |paragraph| {
+            let path = if cell { Path(vec![0, 0, 0, paragraph]) } else { Path::top(paragraph as usize) };
+            Pos::new(StoryRef::Body, path, 0)
+        };
+        let make = |align, hidden, long| {
+            let (before, after) = if long { (word.as_str(), word.as_str()) } else { ("Alpha", "Beta") };
+            let mut d = Document::from_text(&format!("{before}\n{after}"));
+            super::in_wrap_test_font(&mut d);
+            d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(hidden);
+            d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.align = Some(align);
+            if cell {
+                in_cell(&mut d);
+            }
+            lay(&d)
+        };
+        for align in [Align::Center, Align::Right] {
+            let moved = make(align, true, true);
+            let separate = make(align, false, true);
+            let before = moved.caret(&position(0)).unwrap();
+            let after = moved.caret(&position(1)).unwrap();
+            let reference = separate.caret(&position(1)).unwrap();
+            assert!(after.top > before.top + 1.0, "setup: first word moved below (cell {cell})");
+            assert!((after.x - reference.x).abs() < 0.5, "{align:?}, cell {cell}: moved {} vs separate {}", after.x, reference.x);
+
+            let shared = make(align, true, false);
+            let left = make(Align::Left, true, false);
+            let shared_before = shared.caret(&position(0)).unwrap();
+            let shared_after = shared.caret(&position(1)).unwrap();
+            let left_after = left.caret(&position(1)).unwrap();
+            assert!((shared_after.top - shared_before.top).abs() < 1.0, "setup: short word shares the line");
+            assert!((shared_after.x - left_after.x).abs() < 0.5, "{align:?}, cell {cell}: shared text follows the preceding text");
+        }
+    }
+}
+
+#[test]
+fn numbered_bidirectional_text_after_a_hidden_mark_keeps_its_label() {
+    use wordcraft_doc::props::NumRef;
+
+    for cell in [false, true] {
+        let path = |i: u32| if cell { Path(vec![0, 0, 0, i]) } else { Path::top(i as usize) };
+        let make = |text: &str, hidden: bool| {
+            let mut d = Document::from_text(&format!("Alpha\n{text}\nAfter"));
+            let num = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+            for i in 0..3 {
+                let p = d.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+                p.props.numbering = Some(NumRef { num, level: 0 });
+                p.props.bidi = Some(false);
+            }
+            d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().mark.hidden = Some(hidden);
+            if cell {
+                in_cell(&mut d);
+            }
+            lay(&d)
+        };
+        let label = |l: &DocLayout, i| {
+            l.pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .find_map(|it| match it {
+                    Placed::Lines { story: StoryRef::Body, path: at, para, .. } if *at == path(i) => {
+                        Some(para.label.as_ref().map(|label| label.text.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("paragraph is laid out")
+        };
+        let pos = |i| Pos::new(StoryRef::Body, path(i), 0);
+        for text in ["שלום עולם", "abc שלום"] {
+            let joined = make(text, true);
+            let separate = make(text, false);
+            let before = joined.caret(&pos(0)).unwrap();
+            let after = joined.caret(&pos(1)).unwrap();
+            assert!(after.top > before.top + 1.0, "bidirectional text stays on its own line (cell {cell})");
+            assert!(label(&joined, 1).is_some(), "the incoming number is visible (cell {cell})");
+            assert_eq!(label(&joined, 1), label(&separate, 1));
+            assert_eq!(label(&joined, 2), label(&separate, 2), "the following number is unchanged");
+        }
+        let ltr = make("Beta", true);
+        let before = ltr.caret(&pos(0)).unwrap();
+        let after = ltr.caret(&pos(1)).unwrap();
+        assert!((after.top - before.top).abs() < 1.0, "plain LTR text still shares the line (cell {cell})");
+        assert!(label(&ltr, 1).is_none(), "the shared line still suppresses its number");
+        assert_eq!(label(&ltr, 2), label(&make("Beta", false), 2));
     }
 }

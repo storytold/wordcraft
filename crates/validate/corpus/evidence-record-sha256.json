@@ -28,5 +28,12 @@
   "28-dml-fractional-win": "c343f72676872b8c6a6ad9c8d61cb4cf514fca3d87ec851db2e639b2b1b1390a",
   "28-dml-fractional-mac": "329e1adf651cc5436052c0d279f72c626ef2f4d39745dd5a7a7b3fd6755e5151",
   "29-dml-fallback-fractional-win": "368132daf63d652c0a5069c665d026d498bf1ac9d5abc74117049490908046c8",
-  "29-dml-fallback-fractional-mac": "6f69cb27aee74d273b9624a4ca7e23805a1ba031189106348141bfa1c562431b"
+  "29-dml-fallback-fractional-mac": "6f69cb27aee74d273b9624a4ca7e23805a1ba031189106348141bfa1c562431b",
+  "31-coreprop-modified-frac10-z-win": "4f5ed54fcffcf999186ff252fea834fd1b0f8ce8940db91ff5a18c6d47190f54",
+  "32-coreprop-modified-frac4-offset-win": "7c444c08889636b581bef4f46986280fd659850c8134622c8186aab3882efcf0",
+  "33-coreprop-modified-frac1-neg1201-win": "da58eac3f40c08d82035283c9eb0ca7f6a2bba2204d4b4af570da428f4cf43d9",
+  "34-coreprop-modified-frac1-pos1261-win": "d1590fe4928f815c7e8779e44f748f1b8c0138fd13b78574f28abcd93eeed247",
+  "35-coreprop-modified-lowerz-win": "427ddcf6b9ae4d91913c1cc82e6701dbcd4f50cd2d385b7c3dcb2044d25864ad",
+  "36-coreprop-modified-tab-leading-win": "12052827413b1ab3a0e2a0b9c220bb4984be166be22b08fb053024c8f51d46eb",
+  "37-coreprop-created-frac9-win": "8fab0798f5cdfa4aa7932a0489b0b8cee8b8d0fd168bfb93ece104042f2a6ef6"
 }

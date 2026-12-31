@@ -292,3 +292,47 @@ fn a_cant_split_row_that_fits_a_page_is_left_whole() {
     c.cant_split = true;
     assert_eq!(c.per_page(), vec![1, 0], "the row stays on page 1 (the paragraph after it is on page 2)");
 }
+
+/// #12250: a section boundary alone should not change how a row fits below text.
+#[test]
+fn continuous_section_above_an_unsplittable_row_keeps_the_row_on_the_next_page() {
+    crate::test_fonts();
+    for header in [false, true] {
+        for fixed in [false, true] {
+            let mut d = Document::from_text("Above\nAfter");
+            d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props = exact(560.0, false);
+            let body = usize::from(header);
+            let mut table = Table::new(1 + body, 1, 190.0);
+            if header {
+                table.rows[0].props.header = true;
+                table.rows[0].cells[0].blocks = vec![lines_para(1, 14.0, false, "Header")];
+            }
+            let row = &mut table.rows[body];
+            row.cells[0].blocks = vec![lines_para(8, 20.0, false, "Body")];
+            if fixed {
+                row.props.height_rule = HeightRule::Exact;
+                row.props.height = Some(170.0);
+            } else {
+                row.props.cant_split = true;
+            }
+            d.insert_block(StoryRef::Body, &Path::top(1), Block::Table(table)).unwrap();
+            let cell_pages = |doc: &Document| {
+                lay(doc)
+                    .pages
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, page)| page.items.iter().filter_map(move |item| matches!(item, Placed::Cell { .. }).then_some(i)))
+                    .collect::<Vec<_>>()
+            };
+            let plain = cell_pages(&d);
+            assert_eq!(plain, vec![1; body + 1]);
+            d.last_section.start = SectionStart::Continuous;
+            let section = d.last_section.clone();
+            d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(section));
+            for columns in [1, 2] {
+                d.last_section.columns.count = columns;
+                assert_eq!(cell_pages(&d), plain, "header={header}, fixed={fixed}, columns={columns}");
+            }
+        }
+    }
+}
