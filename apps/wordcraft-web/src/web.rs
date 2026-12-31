@@ -10,7 +10,7 @@ use craft::automation::control::ControlChannel;
 use craft::host::{Files, Host, Wake};
 use craft::platform::appearance::SystemReader;
 use craft::platform::browser_files::BrowserFiles;
-use craft::platform::clipboard::{Clipboard, ClipboardError, EventClipboard, Flavor, LateOffers, TEXT};
+use craft::platform::clipboard::{Clipboard, ClipboardError, EventClipboard, Flavor, HTML, LateOffers, TEXT};
 use craft::platform::open::{DroppedFile, FileIntake, IntakeSender};
 use craft::print::spool::Spool;
 use craft::settings::SharedSettings;
@@ -21,6 +21,8 @@ use wasm_bindgen::JsCast as _;
 use wordcraft_engine::Session;
 use wordcraft_ui_egui::prefs::Prefs;
 use wordcraft_ui_egui::{Services, WordApp};
+
+use crate::copy_formats::{Copy, Writes};
 
 mod font_store;
 mod local_font_status;
@@ -187,11 +189,75 @@ fn waker(ctx: &egui::Context) -> impl Fn() + Send + Sync + Clone + 'static {
     move || ctx.request_repaint()
 }
 
-/// The clipboard's copy path: eframe's own text copy is the browser's only write.
+thread_local! {
+    static WRITES: RefCell<Writes> = RefCell::default();
+    /// Set when the last copy reached the clipboard in no form: the next frame tells the user ([`WebShell::logic`]).
+    static COPY_FAILED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The clipboard's copy path: the text with its HTML beside it, where eframe's own copy writes text only (#4536). A
+/// browser without clipboard items gets the text from eframe. One that refuses the item gets the text written on its
+/// own; if that is refused too, the status bar says so, and the user tries again (a new gesture is allowed to write).
 fn copy_out(ctx: &egui::Context, flavors: &[Flavor]) -> Result<usize, ClipboardError> {
-    let (index, text) = flavors.iter().enumerate().find(|(_, f)| f.mime == TEXT).ok_or(ClipboardError::NoFormat)?;
-    ctx.copy_text(String::from_utf8_lossy(&text.data).into_owned());
-    Ok(index)
+    let copy = crate::copy_formats::browser_copy(flavors)?;
+    if !WRITES.with_borrow_mut(|w| w.start(&copy)) {
+        return Ok(copy.index);
+    }
+    // Started here, while the copy event or the click still allows it.
+    let mut write = match write_item(&copy) {
+        Ok(write) => write,
+        Err(e) => {
+            log::warn!("copying text only: {e:?}");
+            WRITES.with_borrow_mut(Writes::ended);
+            ctx.copy_text(copy.text);
+            return Ok(copy.index);
+        }
+    };
+    let ctx = ctx.clone();
+    let mut written = copy.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        loop {
+            let mut result = wasm_bindgen_futures::JsFuture::from(write).await;
+            if let Err(e) = &result {
+                log::error!("couldn't copy the item: {e:?}");
+                // Still the copy under way, so that a newer one waits for the text and is written after it.
+                let text = write_text(&written.text).unwrap_or_else(|e| js_sys::Promise::reject(&e));
+                result = wasm_bindgen_futures::JsFuture::from(text).await;
+            }
+            let next = WRITES.with_borrow_mut(Writes::ended);
+            // A newer copy replaces this one, whatever became of it.
+            if let (Err(e), None) = (&result, &next) {
+                log::error!("couldn't copy the text: {e:?}");
+                COPY_FAILED.set(true);
+                ctx.request_repaint();
+            }
+            let Some(next) = next else { return };
+            write = write_item(&next).unwrap_or_else(|e| js_sys::Promise::reject(&e));
+            written = next;
+        }
+    });
+    Ok(copy.index)
+}
+
+/// Asks the browser to write `text` alone. An error means that the write did not start.
+fn write_text(text: &str) -> Result<js_sys::Promise, wasm_bindgen::JsValue> {
+    let window = web_sys::window().filter(|w| w.is_secure_context()).ok_or("the page has no clipboard access")?;
+    Ok(window.navigator().clipboard().write_text(text))
+}
+
+/// Asks the browser to write `copy` as one clipboard item. An error means that the write did not start.
+fn write_item(copy: &Copy) -> Result<js_sys::Promise, wasm_bindgen::JsValue> {
+    let window = web_sys::window().filter(|w| w.is_secure_context()).ok_or("the page has no clipboard access")?;
+    let formats = js_sys::Object::new();
+    for (mime, data) in [(TEXT, Some(&copy.text)), (HTML, copy.html.as_ref())] {
+        let Some(data) = data else { continue };
+        let options = web_sys::BlobPropertyBag::new();
+        options.set_type(mime);
+        let blob = web_sys::Blob::new_with_str_sequence_and_options(&js_sys::Array::of1(&data.into()), &options)?;
+        js_sys::Reflect::set(&formats, &mime.into(), &blob)?;
+    }
+    let item = web_sys::ClipboardItem::new_with_record_from_str_to_blob_promise(&formats)?;
+    Ok(window.navigator().clipboard().write(&js_sys::Array::of1(&item)))
 }
 
 /// Wraps the app to read dropped files asynchronously (browsers can't read them synchronously)
@@ -213,6 +279,9 @@ impl eframe::App for WebShell {
         let msgs = std::mem::take(&mut *self.messages.borrow_mut());
         for msg in msgs {
             self.app.status(msg);
+        }
+        if COPY_FAILED.replace(false) {
+            self.app.status(wordcraft_ui_egui::i18n::t("Couldn't copy to the clipboard. Try again; after a Cut, undo it first.").to_string());
         }
         self.app.logic(ctx);
         if let Some(author) = &self.author {
@@ -312,11 +381,6 @@ fn services(host: &Host, ctx: egui::Context, dirty: Rc<Cell<bool>>, messages: Rc
     }
 }
 
-/// Most local fonts one Load System Installed Fonts installs (a designer's machine has thousands).
-const MAX_SYSTEM_FONTS: usize = 500;
-/// Most font bytes one Load System Installed Fonts reads into memory (wasm memory is small).
-const MAX_SYSTEM_FONT_BYTES: usize = 256 << 20;
-
 /// Most failed local fonts named (index and reason) in the one summary warning.
 const MAX_SKIPPED_FONT_EXAMPLES: usize = 3;
 
@@ -343,7 +407,7 @@ impl SkippedFonts {
 }
 
 /// Query the browser's Local Font Access API (`window.queryLocalFonts()`) and install the faces
-/// into the global font database, up to [`MAX_SYSTEM_FONTS`] faces and [`MAX_SYSTEM_FONT_BYTES`].
+/// into the global font database, as far as [`crate::font_order::FontBudget`] lets it.
 fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, preferred: BTreeSet<String>) {
     wasm_bindgen_futures::spawn_local(async move {
         let Some(window) = web_sys::window() else {
@@ -380,16 +444,15 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
         let order = crate::font_order::prioritized_indices(font_list.length(), &preferred, |i| {
             js_sys::Reflect::get(&font_list.get(i), &family_property).ok().and_then(|family| family.as_string())
         });
-        let mut loaded = 0usize;
-        let mut total_bytes = 0usize;
+        let mut budget = crate::font_order::FontBudget::default();
         let mut skipped = SkippedFonts::default();
         // Fonts read but left out by a byte limit or refused by the font database (not duplicates).
         let mut left_out = 0usize;
         // Fonts looked at: a limit can stop the scan before the end of the list.
         let mut examined = 0u32;
         for i in order {
-            if loaded >= MAX_SYSTEM_FONTS || total_bytes >= MAX_SYSTEM_FONT_BYTES {
-                log::warn!("local fonts: stopped after {loaded} fonts ({total_bytes} bytes)");
+            if budget.is_spent() {
+                log::warn!("local fonts: stopped after {} fonts ({} bytes)", budget.fonts, budget.bytes);
                 break;
             }
             examined += 1;
@@ -428,7 +491,7 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
             };
             // Skip a face too big on its own or for what is left of the budget, before reading it.
             let size = blob.size().clamp(0.0, usize::MAX as f64) as usize;
-            if size > wordcraft_fonts::MAX_FONT_FILE_BYTES || total_bytes.saturating_add(size) > MAX_SYSTEM_FONT_BYTES {
+            if size > wordcraft_fonts::MAX_FONT_FILE_BYTES || !budget.has_room_for(size) {
                 left_out += 1;
                 continue;
             }
@@ -444,15 +507,15 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
                 left_out += 1;
                 continue;
             }
-            total_bytes = total_bytes.saturating_add(bytes.len());
             let ps_name = js_sys::Reflect::get(&font_data, &wasm_bindgen::JsValue::from_str("postscriptName"))
                 .ok()
                 .and_then(|v| v.as_string())
                 .unwrap_or_else(|| format!("local-font-{i}"));
             let name = format!("{ps_name}.ttf");
-            match wordcraft_fonts::FontDb::global().install_font(&name, &bytes) {
-                Ok(_) => loaded += 1,
-                Err(wordcraft_fonts::UserFontError::AlreadyAvailable(_)) => {}
+            let result = wordcraft_fonts::FontDb::global().install_font(&name, &bytes);
+            budget.record(bytes.len(), &result);
+            match result {
+                Ok(_) | Err(wordcraft_fonts::UserFontError::AlreadyAvailable(_)) => {}
                 Err(e) => {
                     left_out += 1;
                     log::warn!("local font {name} skipped: {e}");
@@ -461,7 +524,7 @@ fn load_system_fonts(ctx: egui::Context, messages: Rc<RefCell<Vec<String>>>, pre
         }
         skipped.warn();
         // "Already available" only when the browser listed fonts and every one was looked at and was a duplicate.
-        let msg = match local_font_status::local_font_status(font_list.length(), examined, loaded, skipped.count.saturating_add(left_out)) {
+        let msg = match local_font_status::local_font_status(font_list.length(), examined, budget.fonts, skipped.count.saturating_add(left_out)) {
             local_font_status::LocalFontStatus::Loaded(count) => {
                 wordcraft_ui_egui::i18n::fmt(wordcraft_ui_egui::i18n::t("Loaded {count} system fonts."), &[("count", &count.to_string())])
             }

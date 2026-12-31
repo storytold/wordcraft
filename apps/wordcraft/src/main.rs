@@ -19,6 +19,8 @@ mod build_channel;
 mod build_flavor;
 mod control_server;
 mod default_apps;
+mod first_theme;
+mod gpu_limits;
 mod gpu_memory;
 mod launch_profile;
 #[cfg(any(target_os = "macos", test))]
@@ -30,6 +32,7 @@ mod primary;
 mod process_identity;
 mod profile_root;
 mod region;
+mod start_failure;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,7 +42,6 @@ use craft::automation::control::ControlChannel;
 use craft::dialogs::service::{FilePanels, FileService};
 use craft::host::target::{Backend, ShellInfo};
 use craft::host::{Host, Wake};
-use craft::platform::appearance::SystemReader;
 use craft::platform::clipboard::{Clipboard, ClipboardImage, SystemClipboard};
 use craft::platform::default_app::{DefaultApp, DefaultAppError};
 use craft::platform::logs::{self, LogNames, crash};
@@ -333,7 +335,9 @@ fn dropped_files(raw: &egui::RawInput) -> Vec<DroppedFile> {
 /// available falls back to the other instead of failing to start. The X11 libraries are only
 /// recommended by the packages, so when `x11_libraries` reports some missing (it's asked only when
 /// X11 would be forced) the app stays on Wayland: forced X11 without them failed to start, and
-/// winit panicked without libxkbcommon-x11.
+/// winit panicked without libxkbcommon-x11. The line ends with the input-method variables
+/// (`XMODIFIERS`, `GTK_IM_MODULE`, `QT_IM_MODULE`, `unset` when missing or empty), because XIM
+/// can swallow keys under X11 (#10294) and a bug report needs to say which one is in use.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn uses_x11(
     setting: wordcraft_ui_egui::DisplayServer,
@@ -365,6 +369,8 @@ fn uses_x11(
     if let Some(missing) = missing {
         why += &format!("; not X11 because its libraries are missing: {missing}");
     }
+    let im = |name: &str| env(name).filter(|v| !v.is_empty()).map_or_else(|| "unset".to_string(), |v| v.to_string_lossy().into_owned());
+    why += &format!("; input method: XMODIFIERS={}, GTK_IM_MODULE={}, QT_IM_MODULE={}", im("XMODIFIERS"), im("GTK_IM_MODULE"), im("QT_IM_MODULE"));
     (x11, why)
 }
 
@@ -841,6 +847,7 @@ fn main() -> eframe::Result {
     // the GPU that drives the screen (#603, #2652, #5199).
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         craft::gpu::configure(setup);
+        gpu_limits::keep_within_adapter(setup);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         gpu_memory::configure_memory_hints(setup);
     }
@@ -873,6 +880,16 @@ fn main() -> eframe::Result {
     let x11 = false;
     // What the OS asks of a running app arrives here; its wake repaints once the window exists.
     let repaint: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    // Started here so that the desktop's answer is in, or nearly, when the first window is drawn.
+    let follows_system = settings.lock().get().theme == wordcraft_ui_egui::theme::Appearance::System;
+    let first_theme = first_theme::FirstTheme::start(follows_system, {
+        let repaint = repaint.clone();
+        move || {
+            if let Some(ctx) = repaint.get() {
+                ctx.request_repaint();
+            }
+        }
+    });
     let (intake, sender) = FileIntake::new(Wake::new({
         let repaint = repaint.clone();
         move || {
@@ -934,7 +951,7 @@ fn main() -> eframe::Result {
         };
         // The interface language: the saved choice, else the system's.
         let lang = wordcraft_ui_egui::i18n::Lang::from_pref(&settings.lock().get().language);
-        let (file_service, panels) = FileService::new(Wake::new(wake.clone()));
+        let (file_service, panels) = FileService::new(Wake::new(wake));
         let host = Arc::new(
             Host::builder(wordcraft_ui_egui::APP)
                 .i18n(wordcraft_ui_egui::i18n::catalogs())
@@ -946,7 +963,7 @@ fn main() -> eframe::Result {
         let shell = ShellInfo::current().backend(if x11 { Backend::X11 } else { Backend::from_env() });
         let mut spec = InstallSpec::new(shell, Arc::new(SystemWindows))
             .app_id(wordcraft_ui_egui::os_window::app_id())
-            .system(SystemReader::start(wake))
+            .system(first_theme.into_reader())
             .clipboard(Clipboard::new(SystemClipboard::new().decoder(decode_png)))
             .placement(placement);
         // The runtime and eframe must agree on the root.
@@ -1116,6 +1133,10 @@ fn main() -> eframe::Result {
     if let Err(e) = exit_settings.lock().flush() {
         log::warn!("preferences: {e}");
     }
+    // Say why instead of exiting silently (`start_failure`).
+    if let Err(e) = &result {
+        start_failure::report(e);
+    }
     result
 }
 
@@ -1174,6 +1195,16 @@ mod tests {
         // Without Wayland, Wayland isn't forced either: unforced winit picks X11.
         let (forced, why) = uses_x11(Wayland, |name| (name == "DISPLAY").then(|| ":0".into()), || Ok(()));
         assert!(!forced && why.contains("X11 (no Wayland)"), "{why}");
+    }
+
+    /// #10294: the startup line names the input-method variables, so a report of lost keys under
+    /// XWayland says whether XIM (`XMODIFIERS=@im=ibus`) is in play.
+    #[test]
+    fn the_display_line_names_the_input_method_environment() {
+        use wordcraft_ui_egui::DisplayServer::Auto;
+        let (_, why) = uses_x11(Auto, |name| (name == "XMODIFIERS").then(|| "@im=ibus".into()), || Ok(()));
+        assert!(why.contains("XMODIFIERS=@im=ibus"), "{why}");
+        assert!(why.contains("GTK_IM_MODULE=unset") && why.contains("QT_IM_MODULE=unset"), "{why}");
     }
 
     /// Without the X11 libraries (the packages only recommend them) X11 isn't forced, whatever asks

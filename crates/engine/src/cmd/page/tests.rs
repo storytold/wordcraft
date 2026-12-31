@@ -280,6 +280,23 @@ fn unequal_columns_with_a_line_between() {
     }
 }
 
+/// The Left and Right presets refuse text too narrow for two columns, as custom widths do (#11768).
+#[test]
+fn column_presets_refuse_text_that_is_too_narrow() {
+    let mut s = doc();
+    s.run("layout.margins", &json!({"top": 0, "bottom": 0, "left": 0, "right": 0})).unwrap();
+    s.run("layout.size", &json!({"width": 60, "height": 600})).unwrap();
+    for preset in ["left", "right"] {
+        for space in [300, 36, 12] {
+            assert!(s.run("layout.columns", &json!({"preset": preset, "space": space})).is_err(), "{preset} {space}");
+            assert_eq!(sect(&s).columns, Columns::default());
+        }
+    }
+    // With no gap the narrow column is 20 pt, which fits.
+    s.run("layout.columns", &json!({"preset": "left", "space": 0})).unwrap();
+    assert_eq!(sect(&s).columns.widths, [(20.0, 0.0), (40.0, 0.0)]);
+}
+
 /// Apply to: the whole document, or from the caret on (a continuous section break first).
 #[test]
 fn columns_apply_to_the_document_or_from_the_caret_on() {

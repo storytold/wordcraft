@@ -958,6 +958,55 @@ fn new_window_shows_the_document_twice_each_with_its_own_caret_and_zoom() {
     assert_eq!(a.session.documents().len(), 1);
 }
 
+/// With two more windows open, one on the same document and one on another, every frame draws all three. A shape clicked in
+/// a drawing canvas stays picked through that: a drag moves the shape in its canvas, and Delete takes it and not the whole
+/// canvas (#11742).
+#[test]
+fn other_windows_leave_the_shape_clicked_in_a_canvas_picked() {
+    use wordcraft_engine::cmd::canvas::{selected_canvas, selected_member};
+    let mut rig = Rig::new();
+    let mut a = app("Drawing");
+    a.run("insert.canvas", json!({"width": 300, "height": 200})).unwrap();
+    for kind in ["rectangle", "ellipse"] {
+        a.run("insert.shape", json!({"kind": kind})).unwrap();
+    }
+    a.run("canvas.member", json!({"index": 0, "x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+    rig.frames(&mut a, 2);
+    for open in ["view.newWindow", "file.new"] {
+        a.run(open, json!({})).unwrap();
+    }
+    rig.frames(&mut a, 2);
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    assert_eq!((a.window_count(), a.active_viewport()), (3, ViewportId::ROOT));
+
+    // Where the canvas is on its page, and the shapes in it.
+    let drawing = |a: &mut WordApp| {
+        let pos = selected_canvas(&a.session).map(|(pos, _)| pos).expect("the canvas is selected");
+        let shapes = a.session.run("canvas.member", &json!({})).unwrap()["members"].as_array().unwrap().clone();
+        (a.session.layout().object(&pos, 0).expect("the canvas is laid out").rect, shapes)
+    };
+    let (canvas, shapes) = drawing(&mut a);
+    let on_rectangle = crate::canvas::page_to_screen(&mut a, 0, canvas.x + 50.0, canvas.y + 40.0).expect("the page is on the screen");
+    let move_to = egui::Event::PointerMoved;
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    for events in [vec![move_to(on_rectangle), button(on_rectangle, true)], vec![button(on_rectangle, false)], vec![], vec![]] {
+        rig.frame_events(&mut a, events, Vec::new());
+    }
+    assert_eq!(selected_member(&a.session).map(|(_, i, _)| i), Some(0), "the shape is still picked");
+
+    let (halfway, to) = (on_rectangle + egui::vec2(20.0, 15.0), on_rectangle + egui::vec2(40.0, 30.0));
+    for events in [vec![button(on_rectangle, true)], vec![move_to(halfway)], vec![move_to(to)], vec![button(to, false)], vec![]] {
+        rig.frame_events(&mut a, events, Vec::new());
+    }
+    let (after, moved) = drawing(&mut a);
+    assert_eq!(after, canvas, "the canvas stays where it is");
+    assert!(moved[0]["x"].as_f64() > shapes[0]["x"].as_f64(), "the shape moved in it: {moved:?}");
+
+    a.run("text.delete", json!({})).unwrap();
+    assert_eq!(drawing(&mut a).1.len(), 1, "Delete took the shape alone");
+}
+
 /// #8983: a text field in a second document window on Windows also asks for the painted I-beam, so that window's system
 /// cursor is off over it. Other shells keep the system text cursor.
 #[test]
@@ -1678,6 +1727,32 @@ fn typing_after_a_ribbon_tab_click_goes_into_a_child_windows_document() {
     let note = a.session.sel.focus.story;
     assert_ne!(note, StoryRef::Body, "the caret is in the new note");
     assert!(a.session.doc.plain_text(note).contains("A note"), "and the typing goes there");
+}
+
+/// A ribbon tab opened with the keys keeps the focus, in a child window too: the next keys go on through the ribbon and
+/// not into the document.
+#[test]
+fn a_ribbon_tab_opened_with_the_keys_keeps_the_focus_in_a_child_window() {
+    let mut rig = Rig::windowless();
+    let mut a = app("Body");
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 920.0));
+    rig.kit.child_info(ViewportInfo { focused: Some(true), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() });
+    // The name of the node with the focus after `key`.
+    let mut press = |a: &mut WordApp, key| {
+        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        for events in [vec![event(true)], vec![event(false)], vec![]] {
+            rig.frame_with_reported_info(a, Vec::new(), events);
+        }
+        assert_ne!(a.active_viewport(), ViewportId::ROOT);
+        let (_, tree) = rig.trees.iter().find(|(v, _)| *v == a.active_viewport()).expect("the document's window draws");
+        tree.name_of(craft::ui::testing::access::focused_key(tree)).map(str::to_owned)
+    };
+    let on_tabs = (0..4).any(|_| press(&mut a, egui::Key::F6).as_deref() == Some("Home"));
+    assert!(on_tabs, "F6 goes through the window's regions, the ribbon's tabs among them");
+    press(&mut a, egui::Key::ArrowRight);
+    let focused = press(&mut a, egui::Key::Enter);
+    assert_eq!(a.ui.tab, "Insert", "Enter opens the tab beside Home");
+    assert_eq!(focused.as_deref(), Some("Insert"), "the focus stays on the tab");
 }
 
 /// #10142: releases from separate ribbon passes can share a single app command drain.
