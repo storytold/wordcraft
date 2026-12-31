@@ -179,25 +179,29 @@ pub(crate) fn with_pin<T>(
     margin_area: Option<(f32, f32)>,
     f: impl FnOnce(&mut Ctx) -> T,
 ) -> (T, Vec<Placed>, Vec<Placed>) {
+    let saved = (std::mem::take(&mut ctx.counters), std::mem::take(&mut ctx.eq_count));
     let tables = ctx.doc.parts.get(&id).is_some_and(|p| p.blocks.iter().any(|b| matches!(**b, Block::Table(_))));
-    if !tables {
-        return (f(ctx), Vec::new(), Vec::new());
-    }
-    let pin = Pin {
-        story: StoryRef::Part(id),
-        sect: sect.clone(),
-        margin_area,
-        number,
-        mirror: ctx.mirror,
-        behind: Vec::new(),
-        front: Vec::new(),
-        seen: HashSet::new(),
+    let result = if !tables {
+        (f(ctx), Vec::new(), Vec::new())
+    } else {
+        let pin = Pin {
+            story: StoryRef::Part(id),
+            sect: sect.clone(),
+            margin_area,
+            number,
+            mirror: ctx.mirror,
+            behind: Vec::new(),
+            front: Vec::new(),
+            seen: HashSet::new(),
+        };
+        let outer = ctx.pin.replace(pin);
+        let out = f(ctx);
+        let pin = std::mem::replace(&mut ctx.pin, outer);
+        let (behind, front) = pin.map(|p| (p.behind, p.front)).unwrap_or_default();
+        (out, behind, front)
     };
-    let outer = ctx.pin.replace(pin);
-    let out = f(ctx);
-    let pin = std::mem::replace(&mut ctx.pin, outer);
-    let (behind, front) = pin.map(|p| (p.behind, p.front)).unwrap_or_default();
-    (out, behind, front)
+    (ctx.counters, ctx.eq_count) = saved;
+    result
 }
 
 /// Picture outlines by media name, bytes (address and length) and crop ([`LayoutCache`]), each

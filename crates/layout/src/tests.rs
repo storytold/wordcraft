@@ -26677,3 +26677,44 @@ fn bare_code_wingdings_bullet_draws_its_square() {
     // own glyph at the private-use code, keeping Word's line height) or not.
     assert_eq!(label.text, "\u{25AA}");
 }
+
+#[test]
+fn header_and_footer_list_and_equation_counters_do_not_leak_to_body_or_across_pages() {
+    use wordcraft_doc::{PartKind, para_block};
+    crate::test_fonts();
+    let eq = |s: &str| InlineObject::Equation {
+        linear: s.into(),
+        display: true,
+        math: wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear(s), ..Default::default() },
+    };
+    let mut d = Document::from_text("Body item\nPage two");
+    let id = Arc::make_mut(&mut d.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    d.format_paragraphs(&Pos::body(0, 0), &Pos::body(0, 0), &|p| p.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 })).unwrap();
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+
+    let mut hp = Paragraph::with_text("Header item", Default::default());
+    hp.props.numbering = Some(wordcraft_doc::props::NumRef { num: id, level: 0 });
+    let hid = d.add_part(PartKind::Header, vec![para_block(hp)]);
+    d.last_section.headers.default = Some(hid);
+
+    let mut fp = Paragraph::with_text("", Default::default());
+    fp.insert_object(0, eq("a=b#"), &Default::default()).unwrap();
+    let fid = d.add_part(PartKind::Footer, vec![para_block(fp)]);
+    d.last_section.footers.default = Some(fid);
+
+    let n = d.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(n, eq("c=d#"), &Default::default()).unwrap();
+
+    let l = lay(&d);
+    assert_eq!(l.pages.len(), 2);
+    let body_label =
+        l.pages[0].items.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.label.as_ref()?.text.clone()) } else { None });
+    assert_eq!(body_label.as_deref(), Some("1."), "header list must not advance body list counter");
+    let hdr_labels: Vec<Option<String>> = l
+        .pages
+        .iter()
+        .map(|pg| pg.header.iter().find_map(|it| if let Placed::Lines { para, .. } = it { Some(para.label.as_ref()?.text.clone()) } else { None }))
+        .collect();
+    assert_eq!(hdr_labels, vec![Some("1.".into()), Some("1.".into())], "header list counter must reset per page");
+    assert_eq!(equation_numbers(&l), ["(1)"], "footer equation must not advance body equation counter");
+}
