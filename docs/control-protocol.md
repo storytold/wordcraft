@@ -200,6 +200,11 @@ language… or Refresh buttons. An install or a refresh runs in the background
 (`"started": true`); `proof.packs` reports its progress, then the result.
 `ui.dialog {"name": "languageData"}` opens About › Language data.
 
+`ui.dialog {"name":"searchSelection"}` asks whether to search the web for the selected phrase.
+Select up to 120 characters of plain text on one line. The prompt shows the phrase and destination.
+Cancel is the default. Choosing Search the Web opens duckduckgo.com in the browser with the phrase
+shown in the prompt, even if the selection has since changed.
+
 ### Open documents
 
 Several documents can be open at once. Each has an id, a whole number that stays the same while

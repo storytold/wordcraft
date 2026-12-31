@@ -1,5 +1,5 @@
 use craft::text::ui::hyperlink::{CurrentLink, HyperlinkAnswer, HyperlinkDialog, HyperlinkParts, LinkPlace, LinkPlaceGroup, LinkTarget};
-use craft::ui::dialog::DialogId;
+use craft::ui::dialog::{DialogId, DialogResult, PromptChoice, StandardPrompt};
 use craft::ui::runtime::env::Label;
 
 use super::host::{DialogHooks, Keyed, Settle, open_with};
@@ -36,7 +36,7 @@ fn link_places(app: &mut WordApp) -> Option<(Vec<LinkPlaceGroup>, Vec<PlaceRef>)
     Some((groups, refs))
 }
 
-/// `s` percent-encoded for a `mailto:` query.
+/// `s` percent-encoded as one URL query parameter.
 fn percent_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
@@ -112,6 +112,56 @@ pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Opti
     let (groups, _) = link_places(app)?;
     let dialog = HyperlinkDialog::new(CurrentLink::None, Some(display_text(app))).place_groups(groups).parts(HyperlinkParts::NoScreenTip).held_ok();
     Some(open_with(app, parent, Keyed::new("link", dialog), DialogHooks { prepare: None, settle }))
+}
+
+/// Offer lookup only for a short plain-text selection that can be shown in full.
+/// Never include a deleted run or a hidden part of the phrase in a search.
+pub(crate) fn search_query(app: &WordApp) -> Option<&str> {
+    let s = &app.session;
+    if s.sel.is_collapsed() || s.cell_range().is_some() || !wordcraft_engine::cmd::insert::selection_is_one_line(s) {
+        return None;
+    }
+    let (a, b) = s.sel.ordered();
+    let para = s.doc.para_at(&a)?;
+    let query = para.text.get(a.off..b.off)?.trim();
+    if query.is_empty() || query.chars().take(121).count() > 120 || query.chars().any(char::is_control) {
+        return None;
+    }
+    if para.run_ranges().any(|(range, props)| {
+        range.start < b.off && range.end > a.off && (props.del.is_some() || s.doc.styles.resolve_char(para.props.style.as_deref(), props).hidden)
+    }) {
+        return None;
+    }
+    Some(query)
+}
+
+pub(crate) fn search_selection(app: &mut WordApp, parent: Option<DialogId>) -> Option<DialogId> {
+    let Some(query) = search_query(app) else {
+        app.status(tl!("Select up to 120 characters of visible text on one line to search the web."));
+        return None;
+    };
+    // Keep the address with the question. A changed selection must never send different text.
+    let prompt = StandardPrompt::custom(tl!("Send this text to duckduckgo.com in your browser?"))
+        .title(tl!("Search the Web"))
+        .paragraph(query.to_string())
+        .button(PromptChoice::Proceed, tl!("Search the Web"))
+        .button(PromptChoice::Cancel, tl!("Cancel"))
+        .default_choice(PromptChoice::Cancel)
+        .tag(format!("https://duckduckgo.com/?q={}", percent_encode(query)));
+    Some(open_with(app, parent, Keyed::new("searchSelection", prompt), DialogHooks { prepare: None, settle: settle_search }))
+}
+
+fn settle_search(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    if let DialogResult::Ok(mut answer) = result
+        && answer.choice == PromptChoice::Proceed
+        && let Some(url) = answer.take_tag::<String>()
+    {
+        crate::canvas::follow_link(app, url);
+    }
+    Settle::Done
 }
 
 #[cfg(test)]

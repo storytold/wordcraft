@@ -3895,3 +3895,18 @@ fn special_characters_uses_the_dialog_width_for_names_and_shortcuts() {
     let right = dialog.right() - table.right();
     assert!(right <= left * 2.0, "table {table:?} leaves unused space in {dialog:?}");
 }
+
+#[test]
+fn web_search_omits_hidden_text_and_refuses_an_oversized_query() {
+    let mut app = app_with("Shown hidden");
+    app.run("select.text", json!({"text":"hidden"})).unwrap();
+    app.run("format.hidden", json!({"value":true})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    assert!(open(&mut app, "searchSelection", &json!({})).is_none());
+    app.run("select.text", json!({"text":"Shown"})).unwrap();
+    assert_eq!(search_query(&app), Some("Shown"));
+
+    let mut long = app_with(&"字".repeat(121));
+    long.run("select.all", json!({})).unwrap();
+    assert!(open(&mut long, "searchSelection", &json!({})).is_none());
+}
