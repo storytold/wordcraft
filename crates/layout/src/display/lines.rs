@@ -75,8 +75,9 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
         let bottom = top + line.height;
         let ctx = LineContext { doc, story, path, pl, para, line, li, x, top, base, bottom, opts, authors, alpha, down, auto };
         comment_backgrounds(&ctx, out);
+        let under = out.len();
         character_backgrounds(&ctx, out);
-        draw_label_and_hyphen(&ctx, out);
+        draw_label_and_hyphen(&ctx, under, out);
         draw_glyph_runs(&ctx, out);
         proofing_marks(&ctx, out);
         tab_leaders(&ctx, out);
@@ -617,7 +618,85 @@ fn character_fills(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
-fn draw_label_and_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
+/// Where a list number's highlight, shading and border end: the line's text start when that lies
+/// right of the number (`gx + width`), else the number's own right edge.
+fn label_box_end(ctx: &LineContext<'_, '_, '_>, gx: f32, width: f32) -> f32 {
+    let right = gx + width;
+    let text = (ctx.line.c0..ctx.line.c1)
+        .filter(|&k| ctx.pl.clusters.get(k).is_some_and(|c| c.kind != ClKind::Marker))
+        .filter_map(|k| ctx.line.cl_left(k))
+        // The leftmost letter: in mixed-direction text it need not be the first one read.
+        .fold(f32::INFINITY, f32::min);
+    if text.is_finite() { right.max(ctx.x + text) } else { right }
+}
+
+/// A list number's highlight or shading and its border, from its left edge to the text; painted
+/// before the number's glyphs. The fill goes in at `under`, below the text's own backgrounds: it
+/// reaches the text, whose border it must not cover.
+fn label_backgrounds(
+    ctx: &LineContext<'_, '_, '_>,
+    (gx, width): (f32, f32),
+    st: &crate::para::StyleRun,
+    fill: Option<Rgb>,
+    under: usize,
+    out: &mut Vec<Draw>,
+) {
+    if fill.is_none() && st.rc.border.is_none() {
+        return;
+    }
+    let end = label_box_end(ctx, gx, width);
+    if let Some(color) = fill {
+        out.insert(under, Draw::Fill { rect: Rect::new(gx, ctx.top, (end - gx).max(0.0), ctx.line.height), color, alpha: ctx.alpha, text_bg: true });
+    }
+    if let Some(border) = &st.rc.border {
+        char_box(border, gx, end, ctx.top, ctx.bottom, ctx.alpha, out);
+    }
+}
+
+/// A list number's underline and strikethrough, over its characters only (a words-only underline
+/// is one line), worked out as [`draw_glyph_runs`] does for text: a tracked deletion's mark,
+/// `deletion`, takes the place of the number's own line there, so each is drawn once, in the
+/// deletion's colour. `size` is the style the lines are measured by.
+fn label_decorations(
+    ctx: &LineContext<'_, '_, '_>,
+    (x0, width): (f32, f32),
+    (st, size): (&crate::para::StyleRun, &crate::para::StyleRun),
+    fill: Option<Rgb>,
+    deletion: (Option<DeleteMark>, Option<Rgb>),
+    out: &mut Vec<Draw>,
+) {
+    let rc = &st.rc;
+    let (del_mark, del_color) = deletion;
+    let underline = match del_mark {
+        Some(DeleteMark::Underline) => Underline::Single,
+        Some(DeleteMark::DoubleUnderline) => Underline::Double,
+        _ => rc.underline,
+    };
+    let double = rc.double_strike || del_mark == Some(DeleteMark::DoubleStrikethrough);
+    let struck = rc.strike || double || del_mark == Some(DeleteMark::Strikethrough);
+    if (underline == Underline::None && !struck) || width.is_nan() || width <= 0.0 {
+        return;
+    }
+    let x1 = x0 + width;
+    let color = del_color.unwrap_or_else(|| ctx.ink(&rc.color, fill));
+    let thick = (size.size / 18.0).max(0.5);
+    if underline != Underline::None {
+        let uy = ctx.base - size.shift + size.size * 0.12;
+        let w = if underline == Underline::Thick { thick * 2.0 } else { thick };
+        let stroke = if underline == Underline::Words { Stroke::Solid } else { stroke_of(underline) };
+        // The level's underline colour is for its own underline, not for the deletion's.
+        let marked = matches!(del_mark, Some(DeleteMark::Underline | DeleteMark::DoubleUnderline));
+        let ucolor = rc.underline_color.filter(|_| !marked).unwrap_or(color);
+        out.push(Draw::Line { x0, y0: uy, x1, y1: uy, width: w, color: ucolor, stroke, alpha: ctx.alpha, text_bg: fill });
+    }
+    if struck {
+        let sy = ctx.base - size.shift - size.size * 0.28;
+        let stroke = if double { Stroke::Double } else { Stroke::Solid };
+        out.push(Draw::Line { x0, y0: sy, x1, y1: sy, width: thick, color, stroke, alpha: ctx.alpha, text_bg: fill });
+    }
+}
+
+fn draw_label_and_hyphen(ctx: &LineContext<'_, '_, '_>, under: usize, out: &mut Vec<Draw>) {
     // A list number goes with its paragraph mark: when the mark is a tracked deletion the number
     // is drawn as deleted text is, in the deletion's colour and with its mark (struck through by
     // default, a caret, #s, bold…), and not at all where deletions aren't shown (#4828). Only
@@ -648,9 +727,15 @@ fn draw_label_and_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             }
             return draw_hyphen(ctx, out);
         }
+        // A level with no number text has nothing to decorate.
+        let decor = ctx.pl.styles.get(label.style as usize).filter(|_| !label.runs.is_empty());
+        let fill = decor.and_then(|st| st.rc.highlight.or(st.rc.shading));
+        if let Some(st) = decor {
+            label_backgrounds(ctx, (gx, label.width), st, fill, under, out);
+        }
         for run in &label.runs {
             let Some(style) = ctx.pl.styles.get(run.style as usize) else { continue };
-            let color = del_color.unwrap_or_else(|| ctx.ink(&style.rc.color, None));
+            let color = del_color.unwrap_or_else(|| ctx.ink(&style.rc.color, fill));
             // Each deleted character shows as #.
             let hash = (del_mark == Some(DeleteMark::Hash)).then(|| style.face.glyph_for('#'));
             out.push(Draw::Glyphs {
@@ -670,25 +755,13 @@ fn draw_label_and_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 text: run.text.clone(),
                 link: None,
                 ranges: Vec::new(),
-                text_bg: None,
+                text_bg: fill,
                 x_scale: 1.0,
             });
         }
         // Struck through or underlined once, across the whole number, in its first run's size.
-        if let (Some(color), Some(mark), Some(style)) = (del_color, del_mark, first) {
-            let strike_y = ctx.base - style.shift - style.size * 0.28;
-            let under_y = ctx.base - style.shift + style.size * 0.12;
-            let line = match mark {
-                DeleteMark::Strikethrough => Some((strike_y, Stroke::Solid)),
-                DeleteMark::DoubleStrikethrough => Some((strike_y, Stroke::Double)),
-                DeleteMark::Underline => Some((under_y, Stroke::Solid)),
-                DeleteMark::DoubleUnderline => Some((under_y, stroke_of(Underline::Double))),
-                _ => None,
-            };
-            if let Some((y, stroke)) = line {
-                let width = (style.size / 18.0).max(0.5);
-                out.push(Draw::Line { x0: gx, y0: y, x1: gx + label.width, y1: y, width, color, stroke, alpha: ctx.alpha, text_bg: None });
-            }
+        if let Some(st) = decor {
+            label_decorations(ctx, (gx, label.width), (st, first.unwrap_or(st)), fill, (del_mark, del_color), out);
         }
     }
     draw_hyphen(ctx, out);
