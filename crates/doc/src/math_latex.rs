@@ -525,7 +525,13 @@ impl Lp {
             }
             "|" => vec![run("‖")],
             name if FUNCTION_NAMES.contains(&name) => {
-                let limits = matches!(name, "lim" | "liminf" | "limsup" | "max" | "min" | "sup" | "inf" | "det" | "gcd" | "Pr");
+                let mut limits = matches!(name, "lim" | "liminf" | "limsup" | "max" | "min" | "sup" | "inf" | "det" | "gcd" | "Pr");
+                while let Some(Tok::Cmd(c)) = self.peek().cloned()
+                    && matches!(c.as_str(), "limits" | "nolimits")
+                {
+                    limits = c == "limits";
+                    self.i += 1;
+                }
                 let named = self.apply_scripts(vec![MNode::Run(MRun::plain(name))], limits);
                 self.apply(named)
             }
@@ -551,7 +557,15 @@ impl Lp {
         while let Some(t @ (Tok::Sup | Tok::Sub)) = self.peek().cloned() {
             self.i += 1;
             let s = self.arg();
-            if limits && t == Tok::Sub && matches!(e.as_slice(), [MNode::Run(_)]) {
+            if limits
+                && t == Tok::Sub
+                && let [MNode::Script { kind: ScriptKind::Sup, base, sup, .. }] = e.as_mut_slice()
+                && matches!(base.as_slice(), [MNode::Run(_)])
+            {
+                let lower = MNode::Lim { upper: false, e: std::mem::take(base), lim: s };
+                let upper = std::mem::take(sup);
+                e = vec![MNode::Lim { upper: true, e: vec![lower], lim: upper }];
+            } else if limits && t == Tok::Sub && matches!(e.as_slice(), [MNode::Run(_)]) {
                 e = vec![MNode::Lim { upper: false, e, lim: s }];
             } else if limits && t == Tok::Sup && matches!(e.as_slice(), [MNode::Lim { upper: false, .. }]) {
                 e = vec![MNode::Lim { upper: true, e, lim: s }];
@@ -1241,19 +1255,86 @@ mod tests {
     #[test]
     fn function_names_keep_both_scripts() {
         let log = parse_latex(r"\log_2^3 x");
-        let MNode::Func { name, e } = &log[0] else { panic!("{log:#?}") };
-        assert_eq!(log.len(), 1);
-        assert!(matches!(name.as_slice(), [MNode::Script { kind: ScriptKind::SubSup, .. }]), "{name:#?}");
-        assert_eq!(crate::math::to_linear(e), "x");
+        assert_eq!(
+            log,
+            vec![MNode::Func {
+                name: vec![MNode::Script {
+                    kind: ScriptKind::SubSup,
+                    base: vec![MNode::Run(MRun::plain("log"))],
+                    sub: parse_latex("2"),
+                    sup: parse_latex("3"),
+                }],
+                e: parse_latex("x"),
+            }]
+        );
 
         let sin = parse_latex(r"\sin^2_\theta x");
-        let MNode::Func { name, e } = &sin[0] else { panic!("{sin:#?}") };
-        assert!(matches!(name.as_slice(), [MNode::Script { kind: ScriptKind::SubSup, .. }]), "{name:#?}");
-        assert_eq!(crate::math::to_linear(e), "x");
+        assert_eq!(
+            sin,
+            vec![MNode::Func {
+                name: vec![MNode::Script {
+                    kind: ScriptKind::SubSup,
+                    base: vec![MNode::Run(MRun::plain("sin"))],
+                    sub: parse_latex(r"\theta"),
+                    sup: parse_latex("2"),
+                }],
+                e: parse_latex("x"),
+            }]
+        );
 
         let lim = parse_latex(r"\lim_{a}^{b} x");
-        let MNode::Func { name, e } = &lim[0] else { panic!("{lim:#?}") };
-        assert!(matches!(name.as_slice(), [MNode::Lim { upper: true, .. }]), "{name:#?}");
-        assert_eq!(crate::math::to_linear(e), "x");
+        assert_eq!(
+            lim,
+            vec![MNode::Func {
+                name: vec![MNode::Lim {
+                    upper: true,
+                    e: vec![MNode::Lim { upper: false, e: vec![MNode::Run(MRun::plain("lim"))], lim: parse_latex("a") }],
+                    lim: parse_latex("b"),
+                }],
+                e: parse_latex("x"),
+            }]
+        );
+
+        assert_eq!(parse_latex(r"\lim^b_a x"), lim);
+        assert_eq!(parse_latex(r"\lim\limits_{a}^{b} x"), lim);
+        assert_eq!(parse_latex(r"\lim\limits^b_a x"), lim);
+
+        assert_eq!(
+            parse_latex(r"\lim\nolimits_{a}^{b} x"),
+            vec![MNode::Func {
+                name: vec![MNode::Script {
+                    kind: ScriptKind::SubSup,
+                    base: vec![MNode::Run(MRun::plain("lim"))],
+                    sub: parse_latex("a"),
+                    sup: parse_latex("b"),
+                }],
+                e: parse_latex("x"),
+            }]
+        );
+
+        assert_eq!(
+            parse_latex(r"\sin\limits_{a}^{b} x"),
+            vec![MNode::Func {
+                name: vec![MNode::Lim {
+                    upper: true,
+                    e: vec![MNode::Lim { upper: false, e: vec![MNode::Run(MRun::plain("sin"))], lim: parse_latex("a") }],
+                    lim: parse_latex("b"),
+                }],
+                e: parse_latex("x"),
+            }]
+        );
+
+        assert_eq!(
+            parse_latex(r"\max^2 x"),
+            vec![MNode::Func {
+                name: vec![MNode::Script {
+                    kind: ScriptKind::Sup,
+                    base: vec![MNode::Run(MRun::plain("max"))],
+                    sub: Vec::new(),
+                    sup: parse_latex("2"),
+                }],
+                e: parse_latex("x"),
+            }]
+        );
     }
 }
