@@ -613,6 +613,21 @@ fn a_note_with_other_text_stays_when_its_citation_leaves() {
 }
 
 #[test]
+fn convert_placeholders_in_header_refuses_without_deleting_link_text() {
+    let mut z = Z::new("Body.", 5);
+    let hid = z.s.doc.add_part(wordcraft_doc::PartKind::Header, vec![std::sync::Arc::new(wordcraft_doc::Block::Para(Default::default()))]);
+    let header_story = StoryRef::Part(hid);
+    z.s.doc
+        .para_mut(header_story, &Path::top(0))
+        .unwrap()
+        .insert_text(0, "KeepMe", &wordcraft_doc::CharProps { link: Some("https://www.zotero.org/?p_hdr".into()), ..Default::default() })
+        .unwrap();
+
+    assert!(z.call("Document_convertPlaceholdersToFields", json!([1, ["p_hdr"], 0, "ReferenceMark", 0])).is_err());
+    assert_eq!(z.s.doc.plain_text(header_story), "KeepMe", "header placeholder text must not be deleted");
+}
+
+#[test]
 fn a_note_with_a_picture_stays_when_its_citation_leaves() {
     let mut z = Z::new("Text.", 5);
     z.begin();
