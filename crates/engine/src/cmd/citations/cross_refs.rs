@@ -41,7 +41,11 @@ pub(super) fn cross_ref(s: &mut Session, v: &Value) -> CmdResult {
         let (_, pos) = find(ref_targets(s, to)).ok_or_else(|| CmdError::Params(format!("no {to} `{target}`")))?;
         ref_bookmark(s, &pos, show == "number", at)?
     };
-    let instr = format!("{} {name} \\h", if show == "page" { "PAGEREF" } else { "REF" });
+    let instr = match show {
+        "page" => format!("PAGEREF {name} \\h"),
+        "aboveBelow" => format!("REF {name} \\p \\h"),
+        _ => format!("REF {name} \\h"),
+    };
     let end = s.doc.insert_object(
         &at,
         InlineObject::Field { instr, result: result.clone(), locked: false, dirty: false, code: false, form: String::new() },

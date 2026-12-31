@@ -1208,3 +1208,21 @@ fn heading_page_follows_a_break_inside_a_comment_or_editable_range() {
         }
     }
 }
+
+#[test]
+fn cross_reference_above_below_keeps_result_on_update() {
+    let mut s = Session::new(Document::from_text("Above\nSee \nBelow"));
+    for heading in ["Above", "Below"] {
+        s.run("select.text", &json!({"text": heading})).unwrap();
+        s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    }
+    s.sel = Selection::caret(Pos { story: StoryRef::Body, path: Path::top(1), off: 4 });
+    s.run("insert.crossReference", &json!({"to": "heading", "target": "Above", "show": "aboveBelow"})).unwrap();
+    s.run("insert.crossReference", &json!({"to": "heading", "target": "Below", "show": "aboveBelow"})).unwrap();
+    assert_eq!(fields(&s).iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>(), vec!["above", "below"]);
+    for (instr, _) in fields(&s) {
+        assert!(instr.contains("\\p"), "expected \\p switch in `{instr}`");
+    }
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(fields(&s).iter().map(|(_, r)| r.as_str()).collect::<Vec<_>>(), vec!["above", "below"]);
+}
