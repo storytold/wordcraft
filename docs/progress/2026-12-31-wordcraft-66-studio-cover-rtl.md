@@ -1,0 +1,1 @@
+- 2026-12-31 · The Studio cover uses right-to-left paragraphs when the first section runs right to left, even if inserted from a later section (#66).

@@ -999,3 +999,26 @@ fn a_heading_keeps_its_style_when_paragraphs_are_pasted_in_front_of_it() {
     s.run("edit.paste", &json!({})).unwrap();
     assert_eq!(bullets(&s), [true, true, true, false]);
 }
+
+#[test]
+fn studio_cover_follows_the_first_section_even_when_inserted_from_the_last() {
+    for first_rtl in [true, false] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Body"));
+        s.set_selection(Selection::caret(s.doc.end_of(StoryRef::Body)));
+        s.run("layout.sectionRtl", &json!({"value":first_rtl})).unwrap();
+        s.run("layout.break", &json!({"kind":"nextPage"})).unwrap();
+        s.run("text.insert", &json!({"text":"Last"})).unwrap();
+        s.run("layout.sectionRtl", &json!({"value":!first_rtl})).unwrap();
+        s.run("insert.coverPage", &json!({"title":"2026","subtitle":"I","author":"A"})).unwrap();
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [&s.doc, &reopened] {
+            let paragraphs = || doc.body.iter().filter_map(|b| b.as_para());
+            let find = |text: &str| paragraphs().find(|p| p.text == text).unwrap();
+            assert_eq!(doc.sections().iter().map(|(_, sec)| sec.rtl).collect::<Vec<_>>(), [first_rtl, !first_rtl]);
+            for text in ["2026", "I", "A"] {
+                assert_eq!(doc.styles.resolve_para(&find(text).props).bidi, first_rtl, "{text}");
+            }
+            assert!(!doc.styles.resolve_para(&find("Body").props).bidi);
+        }
+    }
+}
