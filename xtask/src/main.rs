@@ -220,9 +220,34 @@ fn nextest_available() -> bool {
 const I18N_AUDIT: &str = "i18n::audit::untranslated_interface_text";
 const I18N_AUDIT_FILTER: &str = "package(wordcraft-ui-egui) & test(=i18n::audit::untranslated_interface_text)";
 
-/// Every test. One run for all of them keeps every core busy during the audit, which takes minutes.
+/// The tests of a pull request's gate, as craft-common-actions' `select-tests` picked them: the crates its
+/// changes reach. `None` runs every test, as on main, at night and on this computer.
+fn selected_tests(tests: Option<&str>, filter: Option<&str>) -> Option<String> {
+    match (tests, filter.map(str::trim).filter(|f| !f.is_empty())) {
+        (Some("none"), _) => Some("none()".into()),
+        (Some("some"), Some(filter)) => Some(filter.into()),
+        _ => None,
+    }
+}
+
+/// Every test, or a pull request's selection of them. One run for all of them keeps every core busy during
+/// the audit, which takes minutes. The build is the same either way: Cargo would resolve other features for
+/// some of the crates, and compile again what the cache holds.
 fn cmd_test() -> Result<(), String> {
-    test_run(&["--profile", "ci"], &["--skip", I18N_AUDIT])?;
+    let var = |name| std::env::var(name).ok();
+    let selected = selected_tests(var("GATE_TESTS").as_deref(), var("GATE_TEST_FILTER").as_deref()).filter(|_| nextest_available());
+    match selected.as_deref() {
+        Some("none()") => {
+            println!("no crate's tests reach this change: none run");
+            return Ok(());
+        }
+        Some(filter) => {
+            println!("this change reaches: {filter}");
+            test_run(&["--profile", "ci", "-E", filter], &[])?;
+            return if filter.contains("package(=wordcraft-ui-egui)") { check_audit_ran() } else { Ok(()) };
+        }
+        None => test_run(&["--profile", "ci"], &["--skip", I18N_AUDIT])?,
+    }
     if nextest_available() { check_audit_ran() } else { cmd_i18n_report() }
 }
 
@@ -628,6 +653,17 @@ mod tests {
         let config = std::fs::read_to_string(root().join(".config/nextest.toml")).unwrap();
         let block = config.split("[[profile.ci.overrides]]").skip(1).find(|block| block.contains(I18N_AUDIT_FILTER));
         assert!(block.is_some_and(|block| block.contains("success-output = \"immediate\"")), "{config}");
+    }
+
+    /// A value nobody expects must run every test, never none.
+    #[test]
+    fn only_a_clear_selection_leaves_tests_out() {
+        let filter = Some("package(=wordcraft-validate) | package(=wordcraft-cli)");
+        assert_eq!(selected_tests(Some("some"), filter).as_deref(), filter);
+        assert_eq!(selected_tests(Some("none"), None).as_deref(), Some("none()"));
+        for (tests, filter) in [(None, filter), (Some("all"), Some("all()")), (Some("some"), None), (Some("some"), Some(" ")), (Some(""), filter)] {
+            assert_eq!(selected_tests(tests, filter), None, "{tests:?} {filter:?}");
+        }
     }
 
     #[test]

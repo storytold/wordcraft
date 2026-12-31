@@ -36,7 +36,7 @@ jobs:
         libgtk-3-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
       # The cache also keeps the compiled workspace crates, so a pull request compiles only the
       # crates its changes reach. Each run on main saves a new entry and deletes the one it replaced:
-      # the repository's caches share 10 GB, and GitHub evicts entries that runs still need.
+      # the repository's caches share 20 GB, and GitHub evicts entries that runs still need.
       cache-workspace-crates: true
       cache-replace: true
       # These depend on nearly every crate, so almost every change links their tests again anyway.
@@ -44,7 +44,13 @@ jobs:
       # Test binaries without debug info, as in printing.yml: a smaller entry and faster links.
       # Panics keep their file:line; backtraces lose function names.
       dev-strip: true
+      # A pull request runs the tests of the crates it changes and of every crate that depends on them; a
+      # change of the build setup runs them all, as main, the nightly run and the label `full-ci` do. A crate
+      # whose tests read another crate's files declares that in its Cargo.toml, or the selection fails.
+      select-tests: true
       cold-build: ${{ github.event_name == 'schedule' }}
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      egress-policy: block
 
   # The gate deletes the entry its own save replaced. When a push to main saved one during the nightly
   # run, another is left; cache-prune.yml follows pushes only.
@@ -63,7 +69,7 @@ jobs:
           egress-policy: audit
       # The revision cache-prune.yml pins.
       - name: Prune replaced cache entries
-        uses: storytold/craft-common-actions/actions/cache-prune@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9 # craft-common-actions PR #407 merge (reviewed)
+        uses: storytold/craft-common-actions/actions/cache-prune@main
         continue-on-error: true
 
   # A failed nightly build saves nothing, so pull requests go on with the entry it was meant to check.
