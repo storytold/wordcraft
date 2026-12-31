@@ -129,12 +129,32 @@ pub fn list(doc: &Document) -> Vec<ZField> {
     out
 }
 
-/// Whether a citation can go at `p`: the body, a footnote or an endnote.
+/// Whether a citation can go at `p`: the body, a footnote or an endnote. Not a note Track Changes
+/// holds as deleted: [`list`] leaves its citations out, so Zotero could not find the new one.
 pub fn can_insert_at(doc: &Document, p: &Pos) -> bool {
     match p.story {
         StoryRef::Body => true,
-        StoryRef::Part(id) => doc.parts.get(&id).is_some_and(|part| matches!(part.kind, PartKind::Footnote | PartKind::Endnote)),
+        StoryRef::Part(id) => {
+            doc.parts.get(&id).is_some_and(|part| matches!(part.kind, PartKind::Footnote | PartKind::Endnote)) && !note_is_deleted(doc, id)
+        }
     }
+}
+
+/// Whether note `id` has reference marks and all of them are tracked deletions.
+fn note_is_deleted(doc: &Document, id: u32) -> bool {
+    let mut deleted = false;
+    for path in doc.para_paths(StoryRef::Body) {
+        let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
+        for (off, obj) in p.object_offsets().into_iter().zip(&p.objects) {
+            if matches!(obj, InlineObject::NoteRef { id: note, .. } if *note == id) {
+                if p.props_of_char(off).del.is_none() {
+                    return false;
+                }
+                deleted = true;
+            }
+        }
+    }
+    deleted
 }
 
 fn pref_index(name: &str) -> Option<usize> {

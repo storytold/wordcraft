@@ -783,6 +783,23 @@ fn a_tracked_deletion_of_a_note_mark_hides_the_citations_in_the_note() {
 
 /// A citation added right after struck text is new text, not part of the deletion.
 #[test]
+fn a_note_whose_mark_is_a_tracked_deletion_takes_no_new_citation() {
+    let mut z = Z::new("One. Two.", 4);
+    z.begin();
+    z.cite(1, r"{\rtf Doe, 2020.}");
+    z.ok("Document_complete", json!([1]));
+    let mark = z.s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text.find(OBJ).unwrap();
+    delete_tracked(&mut z, mark, mark + OBJ.len_utf8());
+    let note = StoryRef::Part(*z.s.doc.parts.keys().next().unwrap());
+    let before = z.s.doc.plain_text(note);
+    z.s.sel = Selection::caret(Pos::new(note, Path::top(0), 0));
+    z.begin();
+    assert_eq!(z.ok("Document_canInsertField", json!([1, "ReferenceMark"])), json!(false));
+    assert!(z.call("Document_insertField", json!([1, "ReferenceMark", 1])).is_err());
+    assert_eq!(z.s.doc.plain_text(note), before, "the refused call leaves the note as it was");
+}
+
+#[test]
 fn a_citation_added_beside_a_tracked_deletion_is_not_deleted() {
     let mut z = Z::new("One two.", 0);
     delete_tracked(&mut z, 3, 7);
