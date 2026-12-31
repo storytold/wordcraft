@@ -30,7 +30,9 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"value"?: bool (show/hide the pane)}"#)
         .key("Shift+F1")
         .pure(),
-        CommandSpec::new("styles.inspect", "Inspect Styles at Selection", "Home › Styles › Style Inspector", |s, _| Ok(inspect(s))).pure(),
+        CommandSpec::new("styles.inspect", "Inspect Styles at Selection", "Home › Styles › Style Inspector", |s, _| Ok(inspect(s)))
+            .params("paragraph.pagination reports keepNext, keepLines, pageBreakBefore and widowControl with value and source, plus the number of manualBreaks in the paragraph.")
+            .pure(),
         CommandSpec::new("styles.inspectorClear", "Clear Formatting Level", "Home › Styles › Style Inspector", clear)
             .params(r#"{"level": "paragraphStyle|paragraphFormatting|characterStyle|characterFormatting"}"#),
     ]
@@ -100,6 +102,7 @@ pub fn inspect(s: &Session) -> Value {
 
     json!({
         "paragraph": {
+            "pagination": pagination(s, &pp, &pstyle),
             "style": pstyle,
             "styleName": style_name(s, &pstyle),
             "direct": pdiff,
@@ -109,6 +112,40 @@ pub fn inspect(s: &Session) -> Value {
             "styleName": cstyle.as_deref().map(|c| style_name(s, c)),
             "direct": cdiff,
         },
+    })
+}
+
+/// Trace each switch independently. An explicit off still has a source, even
+/// when it makes no difference to the current inherited value.
+fn pagination(s: &Session, props: &ParaProps, id: &str) -> Value {
+    let at = s.sel.ordered().0;
+    let styles = &s.doc.styles;
+    let table = super::para::table_style_para(&s.doc, at.story, &at.path);
+    let resolved = styles.resolve_para_in(props, table.as_ref());
+    let chain = styles.chain(if styles.get(id).is_some() { id } else { "Normal" });
+    let setting = |value: bool, get: fn(&ParaProps) -> Option<bool>| {
+        if get(props).is_some() {
+            return json!({"value": value, "source": "direct"});
+        }
+        if let Some(style) = chain.iter().rev().find(|st| st.kind == wordcraft_doc::StyleKind::Paragraph && get(&st.para).is_some()) {
+            return json!({"value": value, "source": "style", "style": style.id, "styleName": style.name});
+        }
+        let source = if table.as_ref().and_then(get).is_some() {
+            "table"
+        } else if get(&styles.default_para).is_some() {
+            "document"
+        } else {
+            "default"
+        };
+        json!({"value": value, "source": source})
+    };
+    let breaks = s.doc.para_at(&at).map_or(0, |p| p.text.matches(wordcraft_doc::para::PAGE_BREAK).count());
+    json!({
+        "keepNext": setting(resolved.keep_next, |p| p.keep_next),
+        "keepLines": setting(resolved.keep_lines, |p| p.keep_lines),
+        "pageBreakBefore": setting(resolved.page_break_before, |p| p.page_break_before),
+        "widowControl": setting(resolved.widow_control, |p| p.widow_control),
+        "manualBreaks": breaks,
     })
 }
 

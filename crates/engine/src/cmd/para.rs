@@ -18,9 +18,9 @@ mod styles;
 mod tabs_borders;
 mod tools;
 
-pub(super) use format::drop_direct_indents;
 use format::{align, asian_typography, cancel_line_spacing, cur, direction, line_spacing, ls, set_align, set_props, tog};
 pub use format::{cur as selection_para, fmt, indent, outdent};
+pub(super) use format::{drop_direct_indents, table_style_para};
 pub use lists::{ListButtons, list_buttons, manage_list, touch_all};
 pub(crate) use lists::{apply_to_list_targets, fmt_list, list_target_paths};
 use lists::{list, restart_numbering};

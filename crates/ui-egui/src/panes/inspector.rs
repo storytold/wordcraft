@@ -21,11 +21,11 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
     let pstyle = para["styleName"].as_str().unwrap_or("Normal").to_string();
     let cstyle = chr["styleName"].as_str().map(str::to_string);
     // Built-in style names show in the interface language; the document keeps the English ones.
-    let shown = |id: &Value, name: &str| {
+    let shown = |app: &WordApp, id: &Value, name: &str| {
         id.as_str().and_then(|id| app.session.doc.styles.get(id)).map(crate::i18n::style_name).unwrap_or_else(|| name.to_string())
     };
-    let pstyle_shown = shown(&para["style"], &pstyle);
-    let cstyle_shown = cstyle.as_deref().map(|n| shown(&chr["style"], n));
+    let pstyle_shown = shown(app, &para["style"], &pstyle);
+    let cstyle_shown = cstyle.as_deref().map(|n| shown(app, &chr["style"], n));
     let pdirect = direct_list(&para["direct"]);
     let cdirect = direct_list(&chr["direct"]);
     let mut clear: Option<&str> = None;
@@ -60,6 +60,26 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
             }
             if Button::new(tl!("Styles Pane").to_owned()).show(ui).clicked() {
                 let _ = app.run("view.stylesPane", json!({"value": true}));
+            }
+        });
+        let page = &para["pagination"];
+        GroupBox::new(tl!("Pagination").to_owned(), None).show(ui, |ui, _| {
+            for prop in ["keepNext", "keepLines", "pageBreakBefore", "widowControl"] {
+                let setting = &page[prop];
+                let label = tl!(label_for(prop).unwrap_or(prop));
+                let state = if setting["value"] == true { tl!("On") } else { tl!("Off") };
+                let source = match setting["source"].as_str() {
+                    Some("style") => shown(app, &setting["style"], setting["styleName"].as_str().unwrap_or_default()),
+                    Some("direct") => tl!("Direct formatting").to_owned(),
+                    Some("table") => tl!("Table style").to_owned(),
+                    Some("document") => tl!("Document defaults").to_owned(),
+                    _ => tl!("Default").to_owned(),
+                };
+                Text::new(crate::i18n::fmt(tl!("{setting} — {state} ({source})"), &[("setting", label), ("state", state), ("source", &source)]))
+                    .show(ui);
+            }
+            if let Some(count) = page["manualBreaks"].as_u64().filter(|n| *n > 0) {
+                Text::new(crate::i18n::fmt(tl!("Manual page breaks in paragraph — {count}"), &[("count", &count.to_string())])).show(ui);
             }
         });
     });

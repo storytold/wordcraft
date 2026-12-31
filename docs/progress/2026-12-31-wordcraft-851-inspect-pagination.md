@@ -1,0 +1,1 @@
+- 2026-12-31 · Style Inspector and styles.inspect trace paragraph pagination settings to their source and count manual page breaks (#851).

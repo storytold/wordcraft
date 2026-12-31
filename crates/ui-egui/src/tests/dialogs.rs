@@ -34,6 +34,23 @@ fn fields_of(a: &WordApp, key: &str) -> Option<Value> {
     a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some(key)).and_then(|d| d.fields)
 }
 
+#[test]
+fn style_inspector_reads_pagination_sources_at_the_caret() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = typed();
+    a.ui.language = "en".into();
+    a.run("para.heading1", json!({})).unwrap();
+    a.run("para.keepLines", json!({"value":false})).unwrap();
+    a.run("styles.inspector", json!({"value":true})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(4);
+    assert!(h.query_by_label("Keep with next — On (Heading 1)").is_some());
+    assert!(h.query_by_label("Keep lines together — Off (Direct formatting)").is_some());
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Keep lines together — On (Heading 1)").is_some());
+}
+
 /// #4857: with the whole table selected, a row check box the rows differ in shows as mixed and
 /// changes nothing left alone; clicked, OK sets it for every selected row.
 #[test]
