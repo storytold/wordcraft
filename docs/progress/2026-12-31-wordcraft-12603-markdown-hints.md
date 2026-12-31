@@ -1,0 +1,1 @@
+- 2026-12-31 · Formatting commands now warn in their tooltips when saving as Markdown may discard font, paragraph or page formatting (#12603).
