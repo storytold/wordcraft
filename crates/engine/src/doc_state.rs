@@ -226,6 +226,7 @@ pub(super) struct Undo {
     pub(super) pending: Option<CharProps>,
     /// Where that formatting applies, if Backspace carried it over (`Session::pending_at`).
     pub(super) pending_at: Option<Pos>,
+    pub(super) typing_choice: crate::session::TypingChoice,
     /// Bold waiting at the math caret (`MathEdit::bold`), which Undo takes back the same way,
     /// with the equation it waits in.
     pub(super) math_bold: Option<(Pos, bool)>,

@@ -22,18 +22,36 @@ Equation structure insertion, typing and caret-triggered build-up share a conser
 
 `text.deleteSentenceBack` is a WordCraft extension requested for Ctrl+Shift+Backspace
 (Cmd+Shift+Backspace on macOS), not an observed Word default. It deletes from the caret
-back to the start of its sentence; at the start of a sentence it deletes the previous
-sentence, including its trailing spaces. It uses the same boundaries as Select Sentence
-(`.`, `!`, `?` and following spaces), not a new language-specific sentence segmenter.
-An existing selection is deleted normally. At the start of a paragraph or table cell it
-does nothing: paragraph marks and cell boundaries are preserved. Deletion uses the normal
-undo, tracked-changes and protection paths. The shortcut can be reassigned in Customize Keyboard.
+back to the start of its **visible** sentence. At a sentence boundary it takes the
+preceding visible sentence, including its trailing spaces. It looks back one visible
+character and uses Select Sentence's rules (`.`, `!`, `?` and following spaces).
+Hidden text inside the range goes with it, but hidden text at either end stays put.
+With no visible character before the caret in this paragraph it does nothing, even
+in a table cell. With a selection it deletes just that selection, including when it
+is a column block. The usual Undo, Track Changes and protection rules apply.
 
-Evidence: `crates/engine/src/tests/typing.rs::delete_previous_sentence_respects_caret_boundaries_and_unicode`,
+When the view hides Hidden text, typing after deletion does not pick up Hidden
+from a retained edge. A formatting choice at a visible word boundary applies to
+new text, not the word alongside it. A further sentence deletion keeps choices
+such as Bold or Hidden, not properties that Backspace carried or that the caret
+copied from the previous run. Choosing Hidden off is undoable even if typing was
+already visible. A `null` in `format.set` leaves that property alone.
+
+Evidence: `delete_previous_sentence_respects_caret_boundaries_and_unicode`,
 `delete_previous_sentence_keeps_paragraph_boundaries_and_deletes_selections`,
 `delete_previous_sentence_tracks_changes_and_respects_read_only`,
-`delete_previous_sentence_does_not_cross_a_table_cell_boundary`, and
-`crates/ui-egui/src/keys/tests.rs::delete_previous_sentence_shortcut_dispatches_and_can_be_reassigned`.
+`delete_previous_sentence_does_not_cross_a_table_cell_boundary`,
+`delete_previous_sentence_follows_the_visible_full_stop`,
+`delete_previous_sentence_leaves_hidden_edges_and_stops_at_the_caret`,
+`delete_previous_sentence_removes_only_the_selected_column`,
+`delete_previous_sentence_does_not_pass_on_hidden_table_formatting`,
+`delete_previous_sentence_keeps_new_choices_after_backspace`,
+`delete_previous_sentence_keeps_only_the_chosen_format_after_a_refusal`,
+`delete_previous_sentence_distinguishes_hidden_off_from_no_choice` and
+`null_only_format_does_not_pick_up_the_retained_letters_bold`.
+In `crates/ui-egui/src/keys/tests.rs`, `sentence_keys_follow_the_visible_sentence_on_the_page`
+checks F8 and Delete Previous Sentence on the page. `user_assignments_become_overrides`
+checks that the deletion shortcut can be reassigned in Customize Keyboard.
 
 ## Finding smart-quoted text (#5388)
 
@@ -187,8 +205,16 @@ of the line (#8746). This includes body deletions shown in balloons and revision
 by the Hidden deletion or moved-from mark. Deletions still shown inline keep their caret stops,
 including in headers and notes when the body uses balloons. Shift extends across the same stops.
 
+Show/Hide ¶ or the **Hidden text** display option reveals text with Hidden formatting,
+including formatting inherited from a style. Neither reveals a tracked deletion in
+No Markup. Showing a run inline restores its usual stops and selection boundaries.
+
 | Keys | Word's result | Test |
 |---|---|---|
+| Left / Right and Ctrl+Left / Right across Hidden formatting (#12511) | Within a paragraph, character and word moves skip text that the view hides, with or without Shift. A character step can stop at a visible edge but not inside a hidden span, even when part of a grapheme is hidden. | `arrows_cross_hidden_text_in_a_single_step`, `visible_units_and_arrows_skip_text_hidden_by_a_table_style`, `grapheme_steps_preserve_hidden_span_edges_but_never_stop_inside`, `grapheme_steps_cross_adjoining_hidden_and_deleted_runs_without_splitting_a_cluster`, `grapheme_steps_walk_hidden_runs_linearly_in_both_directions` |
+| Double-click, Select Sentence and dragging by word or sentence (#12511) | WordCraft finds the word or sentence in visible text, including its usual trailing spaces. Hide the full stop and space in `Rain. drop`: either half selects `Raindrop`. Hidden text between the ends is included, but hidden text just outside them is not. A combining accent belongs to the word for selection and formatting. | `visible_units_join_a_word_and_sentence_across_hidden_punctuation`, `visible_units_leave_hidden_text_at_their_edges_out`, `visible_word_formatting_agrees_with_select_word_across_a_hidden_letter` |
+| Bold and other word formats at a caret (#12511) | Inside a visible word, including at a hidden separator that joins two halves, WordCraft formats the whole word without trailing spaces or hidden text at either outer edge. At the start or end of the visible word the choice applies to typing instead. An explicit selection keeps its own ends. | `format_visible_word_crosses_the_same_separator_as_select_word`, `format_visible_word_stops_before_hidden_letters_and_spaces`, `format_visible_word_in_a_cell_depends_on_whether_the_separator_is_shown` |
+| F8 (Extend Selection) | A selected visible sentence grows to the paragraph, including its mark where there is one. When the paragraph is already selected, F8 selects the whole story. | `f8_grows_a_visible_sentence_to_the_paragraph`, `f8_adds_the_paragraph_mark_after_a_full_visible_sentence`, `f8_in_no_markup_grows_past_a_deleted_sentence_prefix` |
 | Backspace, then type | the typed text takes the formatting of the character Backspace deleted, not of the one now left of the caret: in `Abc abc` with `Abc` bold, Backspace after the space then `X` gives a plain X; Backspace after a bold letter that follows a plain space gives a bold X. The Bold button shows it before typing, also with the caret inside a word (where it otherwise shows the word). Several Backspaces: the last deleted character's formatting. A Backspace that changes nothing (at the start of the document) keeps it, and keeps formatting set at the caret too. Typing goes on with it (in `ab Cd` with `C` bold, Backspace after the C then `YX` gives a bold YX), and undoing that typing brings it back. Moving the caret any way drops it, not only with the caret keys: a click elsewhere (also one that comes back to the same place), Go To, Find (typing over the found word takes that word's formatting; a Find with no match keeps it) and a paste, whose text never takes it (formatted or plain; a paste with nothing on the clipboard keeps it); typing then takes the formatting where the caret is. A command that is refused (a Backspace into a content control locked against editing) keeps it, and formatting set at the caret too. Forward Delete, a deleted selection, a paragraph join, an object or a break carry nothing. With Track Changes on Backspace carries it too: the character stays, marked deleted (or goes, when it is the author's own tracked insertion), and the typed text is a tracked insertion with that formatting, never marked deleted; moving the caret away and back drops it. Ctrl+Backspace that deletes a word or joins paragraphs drops formatting carried by an earlier Backspace (one that deletes nothing, at the start of the document, keeps it, like Backspace). Undo takes the carried formatting back with the Backspace. Observed in Word for Windows (#6518) | `typing_after_backspace_takes_the_deleted_characters_formatting`, `backspace_formatting_is_dropped_by_a_caret_move_and_delete_does_not_carry`, `backspace_at_the_document_start_keeps_waiting_formatting`, `ctrl_backspace_at_the_document_start_keeps_waiting_formatting`, `backspace_formatting_is_not_kept_past_a_paste`, `backspace_formatting_is_not_kept_past_find_or_go_to`, `backspace_formatting_survives_a_paste_of_an_empty_clipboard`, `backspace_formatting_is_not_kept_past_a_direct_caret_move_and_back`, `a_refused_backspace_keeps_the_formatting_waiting_at_the_caret`, `backspace_formatting_follows_typing_and_comes_back_with_undo`, `tracked_backspace_carries_the_deleted_characters_formatting` |
 | select text right to left (from its end), type | the new text takes the first selected character's formatting (font, size…), as with a selection made left to right; not the text's before it (#2879) | `typing_over_backward_selection_keeps_its_font` |
 | click on the caret, or navigate leaving the caret in place, after setting font or size | keeps the pending font and size for subsequent typing; moving the caret to a different position clears it (observed in Word, #5580) | `setting_caret_to_same_position_preserves_pending_formatting` |
@@ -729,6 +755,7 @@ DOCX and Undo/Redo (Leaf #152). No new Word or native UI comparison was run.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2027-01-01 | trivial | #12511: WordCraft follows visible text for character and word moves, word and sentence selection, word formatting, F8 and Delete Previous Sentence. Command and keyboard tests, no new comparison with Word. |
 | 2026-12-25 | trivial | Track Changes records inserted inline fields (#11824). |
 | 2026-12-19 | minor | AutoCorrect recognizes a word-finishing delimiter delivered in the same IME commit as the word (#11595). |
 | 2026-12-19 | trivial | Insert Table carries the caret’s direct font and size into the new cell marks, including after DOCX reopen (#11536) |

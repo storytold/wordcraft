@@ -40,6 +40,10 @@ pub use snapshot_types::EditSnapshot;
 use snapshot_types::{LayoutSlots, RunSnapshot};
 pub use view::{StylesPaneDock, ViewState};
 
+/// Just the properties picked for typing, without the rest of the caret's formatting.
+/// Shared by undo steps and command snapshots until the next formatting command.
+pub(crate) type TypingChoice = Option<Arc<CharProps>>;
+
 /// An editing session: the app-wide state (clipboard, preferences, macros, the command registry…)
 /// and the open documents. The active document's state is in the session's own fields, which
 /// every command works on; the other open documents wait in [`DocState`] values and are swapped
@@ -50,11 +54,13 @@ pub struct Session {
     pub view: ViewState,
     /// Formatting picked with a collapsed caret, applied to the next typed text.
     pub pending: Option<CharProps>,
-    /// Where the caret was when Backspace carried [`Self::pending`] over from the character it
-    /// deleted (#6518), moved on as typing advances the caret. That formatting is for typing
+    /// Where Backspace carried formatting from a deleted character (#6518), or sentence
+    /// deletion kept typing visible. This moves on as typing advances the caret. It is for typing
     /// there only: once the caret is anywhere else (a paste, Find, Go To or a click put it
     /// there) it is dropped (see [`Self::waiting`]). `None` for formatting picked at the caret.
     pub(crate) pending_at: Option<Pos>,
+    /// The part of `pending` to reapply when deleting back to a different sentence.
+    pub(crate) typing_choice: TypingChoice,
     /// Last highlighter choice for the shortcut; palette state, outside document undo.
     pub(crate) last_highlight: wordcraft_doc::props::Highlight,
     pub path: Option<std::path::PathBuf>,

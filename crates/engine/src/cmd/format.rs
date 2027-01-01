@@ -21,6 +21,8 @@ struct StateKey {
     sel: Selection,
     pending: Option<CharProps>,
     pending_at: Option<Pos>,
+    show_hidden: bool,
+    hide_deleted: wordcraft_layout::HideDeleted,
     column: Option<ColumnBlock>,
     font_gen: u64,
     math: Option<MathEdit>,
@@ -45,6 +47,8 @@ fn state_key(s: &Session) -> StateKey {
         sel: s.sel.clone(),
         pending: s.pending.clone(),
         pending_at: s.pending_at.clone(),
+        show_hidden: s.view.marks || s.prefs.marks.hidden,
+        hide_deleted: s.layout_hides_deleted(s.sel.focus.story),
         column: s.column.clone(),
         font_gen: wordcraft_fonts::FontDb::global().generation(),
         math: s.math.clone(),
@@ -220,17 +224,12 @@ fn target(s: &Session) -> Option<(Pos, Pos)> {
         return Some((a, b));
     }
     let p = s.doc.para_at(&a)?;
-    // Word takes a typographic apostrophe (’) like `'` here (#6517).
-    let is_w = |c: char| c.is_alphanumeric() || matches!(c, '\'' | '’' | '_');
-    let before = p.text.get(..a.off)?.chars().next_back();
-    let after = p.text.get(a.off..)?.chars().next();
-    if before.is_some_and(is_w) && after.is_some_and(is_w) {
-        let (x, y) = p.word_at(a.off);
-        // word_at includes trailing spaces; Word formats just the word.
-        let word_end = p.text.get(x..y).map(|w| x + w.trim_end().len()).unwrap_or(y);
-        return Some((Pos { off: x, ..a.clone() }, Pos { off: word_end, ..a }));
+    if a.off == 0 || a.off >= p.len() {
+        return None;
     }
-    None
+    // At either visible edge, format what is typed next, not the neighbouring word.
+    let (start, end) = super::caret::visible_word(s, p, &a, false);
+    (start < a.off && a.off < end).then(|| (Pos { off: start, ..a.clone() }, Pos { off: end, ..a }))
 }
 
 /// A text box selected as an object (its frame, not text in it): all its text, which Word's Font
@@ -304,6 +303,15 @@ fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn
             }
         }
     }
+    // The full typing format can include properties copied from a run or carried by
+    // Backspace. Only the changes picked here should follow a sentence deletion.
+    if s.sel.is_collapsed() && s.waiting().is_some() {
+        let choice = Arc::make_mut(s.typing_choice.get_or_insert_default());
+        f(choice);
+        if choice.is_empty() {
+            s.typing_choice = None;
+        }
+    }
     sel_result(s)
 }
 
@@ -335,7 +343,8 @@ fn resolved(s: &Session) -> Vec<ResolvedChar> {
     // Formatting waiting at a caret is what the caret shows, also inside a word: after Backspace
     // it is the deleted character's (#6518), as Word's buttons show it.
     let waiting = s.sel.is_collapsed() && s.waiting().is_some();
-    let Some((a, b)) = selected_text_box(s).or_else(|| target(s)).filter(|_| !waiting) else {
+    let range = if waiting { None } else { selected_text_box(s).or_else(|| target(s)) };
+    let Some((a, b)) = range else {
         let f = &s.sel.focus;
         let style = s.doc.para_at(f).and_then(|p| p.props.style.clone());
         out.push(s.doc.styles.resolve_char(style.as_deref(), &s.typing_props()));
@@ -976,6 +985,10 @@ fn char_style(s: &mut Session, v: &Value) -> CmdResult {
 
 fn set(s: &mut Session, v: &Value) -> CmdResult {
     let mut props: CharProps = p::props(v, "props")?.ok_or_else(|| CmdError::Params("`props` is required".into()))?;
+    // Null leaves a property alone. An empty patch must not arm a typing format.
+    if props.is_empty() {
+        return sel_result(s);
+    }
     // The font dialog and callers supplying one value format both scripts. Explicit
     // complex-script values still take precedence; importing a DOCX never uses this command.
     props.size_cs = props.size_cs.or(props.size);

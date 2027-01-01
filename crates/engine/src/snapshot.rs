@@ -17,6 +17,7 @@ pub struct EditSnapshot {
     /// gets back the formatting it had, carried by Backspace or set there (#6518).
     pub(super) pending: Option<wordcraft_doc::props::CharProps>,
     pub(super) pending_at: Option<wordcraft_doc::Pos>,
+    pub(super) typing_choice: crate::session::TypingChoice,
     pub(super) history_len: usize,
     /// `Session::undo_evicted` when the snapshot was taken.
     pub(super) evicted: u64,

@@ -44,6 +44,7 @@ pub struct DocState {
     pub(super) view: ViewState,
     pub(super) pending: Option<CharProps>,
     pub(super) pending_at: Option<Pos>,
+    pub(super) typing_choice: super::TypingChoice,
     pub(super) path: Option<PathBuf>,
     pub(super) disk_stamp: Option<crate::io::FileStamp>,
     pub(super) file_name: Option<String>,
@@ -105,6 +106,7 @@ impl DocState {
             view,
             pending: None,
             pending_at: None,
+            typing_choice: None,
             path: None,
             disk_stamp: None,
             file_name: None,
@@ -213,6 +215,7 @@ impl Session {
             view: _,
             pending: _,
             pending_at: _,
+            typing_choice: _,
             path: _,
             disk_stamp: _,
             file_name: _,
@@ -327,6 +330,7 @@ impl Session {
             view,
             pending,
             pending_at,
+            typing_choice,
             path,
             disk_stamp,
             file_name,
@@ -381,6 +385,7 @@ impl Session {
         self.swap_view_state(view);
         swap(&mut self.pending, pending);
         swap(&mut self.pending_at, pending_at);
+        swap(&mut self.typing_choice, typing_choice);
         swap(&mut self.path, path);
         swap(&mut self.disk_stamp, disk_stamp);
         swap(&mut self.file_name, file_name);

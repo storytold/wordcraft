@@ -9,6 +9,7 @@ use super::{
     Block, CharProps, CmdError, CommandSpec, InlineObject, NumRef, Paragraph, Selection, StoryRef, Value, delete_selection, json, p, para_block,
     sel_result,
 };
+use crate::cmd::caret::{Unit, unit_range};
 use crate::cmd::table_style::table_style_id;
 use std::sync::Arc;
 
@@ -377,14 +378,19 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("select.extend", "Extend Selection", "Editing › Selection", |s, _| {
             // F8 grows the selection: word → sentence → paragraph → document.
-            let (a, b) = s.sel.ordered();
-            let para_len = s.doc.para_at(&a).map(|x| x.len()).unwrap_or(0);
+            let range = s.sel.ordered();
+            let (a, b) = &range;
             let id = if a == b {
                 "select.word"
-            } else if a.path == b.path && (a.off > 0 || b.off < para_len) {
-                if s.doc.para_at(&a).map(|x| x.sentence_at(a.off)) == Some((a.off, b.off)) { "select.paragraph" } else { "select.sentence" }
-            } else {
+            } else if a.path != b.path {
                 "select.all"
+            } else if unit_range(s, a, Unit::Sentence) == range {
+                // One sentence can fill the paragraph without including its mark.
+                if unit_range(s, a, Unit::Paragraph) == range { "select.all" } else { "select.paragraph" }
+            } else if a.off == 0 && s.doc.para_at(a).is_some_and(|p| b.off == p.len()) {
+                "select.all"
+            } else {
+                "select.sentence"
             };
             let params = if id == "select.all" { json!({"whole": true}) } else { json!({}) };
             s.run(id, &params)

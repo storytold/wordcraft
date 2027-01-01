@@ -516,6 +516,31 @@ fn key_event(key: Key, pressed: bool, modifiers: Modifiers) -> egui::Event {
     egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }
 }
 
+#[test]
+fn sentence_keys_follow_the_visible_sentence_on_the_page() {
+    let mut h = alt_frame_app();
+    run(&mut h, "document.setText", json!({"text": "First. Rain. drop falls. End.\nNext."}));
+    run(&mut h, "view.marks", json!({"value": false}));
+    run(&mut h, "select.text", json!({"text": ". ", "occurrence": 2}));
+    run(&mut h, "format.hidden", json!({"value": true}));
+    caret(&mut h, 18);
+    run(&mut h, "select.sentence", json!({}));
+    let (start, end) = h.state().session.sel.ordered();
+    assert_eq!((start.off, end.off), (7, 25));
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::F8, true, Modifiers::NONE)]);
+    alt_frame(&mut h, vec![key_event(Key::F8, false, Modifiers::NONE)]);
+    let paragraph = h.state().session.sel.ordered();
+
+    caret(&mut h, end.off);
+    let held = Modifiers { shift: true, ..mod_held() };
+    mods_frame(&mut h, held, vec![key_event(Key::Backspace, true, held)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::Backspace, false, Modifiers::NONE)]);
+    let s = &h.state().session;
+    let text = &s.doc.para_at(&start).unwrap().text;
+    assert_eq!((paragraph, text.as_str()), ((wordcraft_doc::Pos::body(0, 0), wordcraft_doc::Pos::body(1, 0)), "First. End."));
+    assert_eq!(s.sel, wordcraft_engine::Selection::caret(start));
+}
+
 /// Mod+V keeps the HTML's bold; with a picture on the clipboard it pastes the picture once,
 /// whether V or Ctrl is released first, and a plain V is no paste.
 #[test]

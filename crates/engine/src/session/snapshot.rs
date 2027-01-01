@@ -26,6 +26,7 @@ impl Session {
         self.sel = Selection::caret(self.doc.start_of(StoryRef::Body));
         self.pending = None;
         self.pending_at = None;
+        self.typing_choice = None;
         self.typing = None;
         self.also_selected.clear();
         self.member = None;
@@ -70,8 +71,8 @@ impl Session {
     /// A snapshot to put back with [`Session::restore`], for a caller that runs a command and
     /// may want to take it back without a trace (cheap: the document's blocks are shared).
     ///
-    /// Covered: `doc`, `sel`, `pending` with `pending_at`, the undo stack (its length, and its oldest steps when it is near
-    /// the limit), `redo`, the open typing group, the pending `join_next_undo`,
+    /// Covered: `doc`, `sel`, `pending` with `pending_at` and `typing_choice`, the undo stack (its length,
+    /// and its oldest steps when it is near the limit), `redo`, the open typing group, the pending `join_next_undo`,
     /// `join_next_equation_edit` and body replacement promises, whether the typing group has a
     /// step of its own, and `dirty`. `rev`,
     /// `cache` and `layout` are derived (`restore` bumps `rev`). The other fields are not
@@ -92,6 +93,7 @@ impl Session {
             view: _,
             pending,
             pending_at,
+            typing_choice,
             last_highlight: _,
             path: _,
             // How the file looked when read or saved: like the file path, not an edit.
@@ -220,6 +222,7 @@ impl Session {
             sel: sel.clone(),
             pending: pending.clone(),
             pending_at: pending_at.clone(),
+            typing_choice: typing_choice.clone(),
             history_len: history.len(),
             evicted: *undo_evicted,
             head,
@@ -245,6 +248,7 @@ impl Session {
             sel,
             pending,
             pending_at,
+            typing_choice,
             history_len,
             evicted,
             head,
@@ -270,6 +274,7 @@ impl Session {
         self.sel = sel;
         self.pending = pending;
         self.pending_at = pending_at;
+        self.typing_choice = typing_choice;
         self.also_selected.clear();
         self.member = None;
         self.history.truncate(history_len);

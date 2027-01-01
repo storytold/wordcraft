@@ -290,6 +290,30 @@ fn hidden_runs<'a>(s: &'a Session, para: &'a Paragraph, at: &'a Pos, deleted: Hi
     })
 }
 
+/// Inherit at the new caret, not from the previous sentence or a Backspace.
+/// Reapply the user's choices, but keep a retained Hidden run from hiding new text.
+pub(super) fn after_sentence_delete(s: &mut Session) {
+    let choice = s.typing_choice.as_deref();
+    if s.pending_at.take().is_some() || choice.is_some() {
+        s.pending = None;
+    }
+    let mut props = s.typing_props();
+    if let Some(patch) = choice {
+        props.overlay(patch);
+    }
+    let at = &s.sel.focus;
+    if choice.is_none_or(|p| p.hidden.is_none())
+        && let Some(p) = s.doc.para_at(at)
+        && hidden_runs(s, p, at, HideDeleted::default()).is_some_and(|hides| hides(&props))
+    {
+        props.hidden = Some(false);
+        s.pending_at = Some(at.clone());
+    }
+    if choice.is_some() || s.pending_at.is_some() {
+        s.pending = Some(props);
+    }
+}
+
 /// Run position for one logical step. A cluster can cross several runs, and a
 /// hidden span can lead into another cluster. Neither needs a new run search.
 struct RunCursor {
@@ -767,18 +791,54 @@ impl Unit {
     }
 }
 
-/// Find a word or sentence in the text the user clicked, keeping inline objects as
-/// single markers just as `word_at` and `sentence_at` do in the unfiltered paragraph.
-fn text_unit(s: &Session, p: &Paragraph, at: &Pos, unit: Unit) -> (usize, usize) {
-    let range = |p: &Paragraph, off| if unit == Unit::Word { p.word_at(off) } else { p.sentence_at(off) };
-    let Some(hides) = hidden_runs(s, p, at, s.layout_hides_deleted(at.story)) else { return range(p, at.off) };
+/// Selection takes the spaces after the word. Formatting stops at the last
+/// visible letter, so drop the spaces *before* mapping back across hidden runs.
+pub(super) fn visible_word(s: &Session, p: &Paragraph, at: &Pos, trailing_spaces: bool) -> (usize, usize) {
+    let word = |p: &Paragraph, off| {
+        let (start, end) = p.word_at(off);
+        let end = if trailing_spaces { end } else { start + p.text.get(start..end).unwrap_or_default().trim_end().len() };
+        (start, end)
+    };
+    let stored = p.clamp(at.off);
+    let (start, end) = word(p, stored);
+    // Live formatting queries needn't project a paragraph for a gap elsewhere.
+    // Check both neighbours too: hiding a separator can join two stored words.
+    let Some(hides) = hidden_runs(s, p, at, s.layout_hides_deleted(at.story)) else { return (start, end) };
+    if let Some((i, r)) = run_at_byte(p, start.saturating_sub(1)) {
+        let mut from = r.start;
+        for run in &p.runs[i..] {
+            if from > end {
+                break;
+            }
+            if hides(&run.props) {
+                return projected_range(p, stored, hides, word);
+            }
+            from += run.len;
+        }
+    }
+    (start, end)
+}
+
+/// Find a range in the visible text and map both ends back to the paragraph.
+/// Inline objects stay single markers, as in `word_at` and `sentence_at`.
+pub(super) fn visible_text_range(s: &Session, p: &Paragraph, at: &Pos, range: fn(&Paragraph, usize) -> (usize, usize)) -> (usize, usize) {
+    let stored = p.clamp(at.off);
+    let Some(hides) = hidden_runs(s, p, at, s.layout_hides_deleted(at.story)) else { return range(p, stored) };
+    projected_range(p, stored, hides, range)
+}
+
+fn projected_range(
+    p: &Paragraph,
+    stored: usize,
+    hides: impl Fn(&CharProps) -> bool,
+    range: impl Fn(&Paragraph, usize) -> (usize, usize),
+) -> (usize, usize) {
     let gaps: Vec<_> = p.run_ranges().filter(|(_, c)| hides(c)).map(|(r, _)| r).collect();
     if gaps.is_empty() {
-        return range(p, at.off);
+        return range(p, stored);
     }
     let mut shown = Paragraph::new();
     let mut from = 0;
-    let stored = p.clamp(at.off);
     let mut off = stored;
     for r in &gaps {
         shown.text.push_str(p.text.get(from..r.start).unwrap_or_default());
@@ -812,7 +872,8 @@ pub fn unit_range(s: &mut Session, at: &Pos, unit: Unit) -> (Pos, Pos) {
         _ => Pos { off: len, ..at.clone() },
     };
     let (a, b) = match unit {
-        Unit::Word | Unit::Sentence => text_unit(s, p, at, unit),
+        Unit::Word => visible_word(s, p, at, true),
+        Unit::Sentence => visible_text_range(s, p, at, Paragraph::sentence_at),
         Unit::Paragraph => return (Pos { off: 0, ..at.clone() }, mark_end(s)),
         Unit::Document => return (s.doc.start_of(at.story), s.doc.end_of(at.story)),
         Unit::Line => {

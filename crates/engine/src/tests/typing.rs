@@ -2263,13 +2263,19 @@ fn backspace_formatting_is_not_kept_past_a_paste() {
     assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "hello wWorld!ld World");
     assert!(bold_at(&s, 7) && bold_at(&s, 12), "! takes the pasted bold, not the deleted plain r");
     // "ab Cd", "C" bold: Backspace the bold C, paste plain text: it takes the plain space before
-    // it, and so does ! after it.
-    let mut s = with_bold("ab Cd", 3, 4, 4);
-    typ(&mut s, "\u{8}");
-    run(&mut s, "edit.paste", json!({"text": "zz"}));
-    typ(&mut s, "!");
-    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "ab zz!d");
-    assert!((3..6).all(|i| !bold_at(&s, i)), "pasted text and ! are plain");
+    // it, and so does ! after it, even if Hidden was switched on and off before the paste.
+    for toggle_hidden in [false, true] {
+        let mut s = with_bold("ab Cd", 3, 4, 4);
+        typ(&mut s, "\u{8}");
+        if toggle_hidden {
+            run(&mut s, "format.hidden", json!({}));
+            run(&mut s, "format.hidden", json!({}));
+        }
+        run(&mut s, "edit.paste", json!({"text": "zz"}));
+        typ(&mut s, "!");
+        assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().text, "ab zz!d");
+        assert!((3..6).all(|i| !bold_at(&s, i)), "pasted text and ! are plain");
+    }
 }
 
 /// #6518 review: Find, Go To and a click elsewhere move the caret without the caret commands;
@@ -2785,20 +2791,25 @@ fn arrow(s: &mut Session, key: &str) {
     run(s, id, if extend { json!({"extend": true}) } else { json!({}) });
 }
 
+fn hidden_sentence_separator(tracked: bool) -> Session {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "First. Rain. drop falls. End."}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 11), "focus": Pos::body(0, 13)}));
+    if tracked {
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "text.delete", json!({}));
+        run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    } else {
+        run(&mut s, "format.hidden", json!({"value": true}));
+        run(&mut s, "view.marks", json!({"value": false}));
+    }
+    s
+}
+
 #[test]
 fn visible_units_join_a_word_and_sentence_across_hidden_punctuation() {
     for tracked in [true, false] {
-        let mut s = s();
-        run(&mut s, "text.insert", json!({"text": "First. Rain. drop falls. End."}));
-        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 11), "focus": Pos::body(0, 13)}));
-        if tracked {
-            run(&mut s, "review.trackChanges", json!({"value": true}));
-            run(&mut s, "text.delete", json!({}));
-            run(&mut s, "review.markup", json!({"value": "noMarkup"}));
-        } else {
-            run(&mut s, "format.hidden", json!({"value": true}));
-            run(&mut s, "view.marks", json!({"value": false}));
-        }
+        let mut s = hidden_sentence_separator(tracked);
         // With the full stop and space out of sight, both halves belong to “Raindrop”.
         for at in [9, 15] {
             for (cmd, end) in [("select.word", 18), ("select.sentence", 25)] {
@@ -2828,6 +2839,119 @@ fn visible_units_join_a_word_and_sentence_across_hidden_punctuation() {
 }
 
 #[test]
+fn format_visible_word_crosses_the_same_separator_as_select_word() {
+    for tracked in [false, true] {
+        let mut s = hidden_sentence_separator(tracked);
+        if tracked {
+            run(&mut s, "review.trackChanges", json!({"value": false}));
+            run(&mut s, "view.marks", json!({"value": true})); // Does not reveal a deletion in No Markup.
+        }
+        // Either half, either edge of the gap and a stored position inside it.
+        for off in [9, 11, 12, 13, 15] {
+            let at = Pos::body(0, off);
+            run(&mut s, "caret.set", json!({"pos": at}));
+            run(&mut s, "select.word", json!({}));
+            assert_eq!(s.selected_text(), "Rain. drop ");
+            run(&mut s, "caret.set", json!({"pos": at}));
+            let before = s.doc.para_at(&at).unwrap().runs.clone();
+            run(&mut s, "format.bold", json!({}));
+            assert_eq!(s.sel, crate::Selection::caret(at.clone()));
+            let p = s.doc.para_at(&at).unwrap();
+            assert_eq!(p.text, "First. Rain. drop falls. End.");
+            for (i, _) in p.text.char_indices() {
+                assert_eq!(bold_at(&s, i), (7..17).contains(&i), "caret at {off}, character at {i}");
+                let props = p.props_of_char(i);
+                assert_eq!(props.del.is_some(), tracked && (11..13).contains(&i));
+                assert_eq!(props.hidden == Some(true), !tracked && (11..13).contains(&i));
+            }
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc.para_at(&at).unwrap().runs, before);
+        }
+    }
+}
+
+#[test]
+fn format_visible_word_stops_before_hidden_letters_and_spaces() {
+    let text = "雪Cafe\u{301}・sy  end";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(text));
+    for hidden in ["雪", "・", "y"] {
+        run(&mut s, "select.text", json!({"text": hidden}));
+        run(&mut s, "format.hidden", json!({"value": true}));
+    }
+    let start = "雪".len();
+    let end = "雪Cafe\u{301}・s".len();
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, "雪Ca".len())}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    for (i, c) in text.char_indices() {
+        assert_eq!(bold_at(&s, i), (start..end).contains(&i), "{c} at {i}");
+    }
+    // The space is part of the selection, not the formatting target. An explicit
+    // selection still takes the command as it stands, including the space and y.
+    run(&mut s, "select.word", json!({}));
+    assert_eq!(s.selected_text(), "Cafe\u{301}・sy  ");
+    run(&mut s, "format.italic", json!({"value": true}));
+    let p = s.doc.para_at(&s.sel.focus).unwrap();
+    for (i, _) in text.char_indices() {
+        assert_eq!(p.props_of_char(i).italic == Some(true), (start..end + 3).contains(&i));
+    }
+}
+
+#[test]
+fn format_visible_word_in_a_cell_depends_on_whether_the_separator_is_shown() {
+    let mut s = hidden_table_separator();
+    run(&mut s, "caret.right", json!({})); // a|. b, with only the separator hidden by the row style
+    for shown in [true, false] {
+        s.prefs.marks.hidden = shown;
+        run(&mut s, "format.bold", json!({"value": true}));
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.props_of_char(0).bold == Some(true), !shown);
+        assert_eq!(p.props_of_char(3).bold == Some(true), !shown);
+        assert_eq!(s.typing_props().bold, Some(true));
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn f8_grows_a_visible_sentence_to_the_paragraph() {
+    let mut s = hidden_sentence_separator(false);
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 18)}));
+    run(&mut s, "select.sentence", json!({}));
+    assert_eq!(s.sel.ordered(), (Pos::body(0, 7), Pos::body(0, 25)));
+    press(&mut s, "F8").unwrap();
+    assert_eq!(s.sel.ordered(), (Pos::body(0, 0), Pos::body(0, 29)));
+}
+
+#[test]
+fn f8_adds_the_paragraph_mark_after_a_full_visible_sentence() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Rain. drop falls.\nNext."));
+    run(&mut s, "select.text", json!({"text": ". "}));
+    run(&mut s, "format.hidden", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 2)}));
+    run(&mut s, "select.sentence", json!({}));
+    assert_eq!(s.sel.ordered(), (Pos::body(0, 0), Pos::body(0, "Rain. drop falls.".len())));
+    press(&mut s, "F8").unwrap();
+    assert_eq!(s.sel.ordered(), (Pos::body(0, 0), Pos::body(1, 0)));
+    press(&mut s, "F8").unwrap();
+    assert_eq!(s.sel.ordered(), (Pos::body(0, 0), Pos::body(1, "Next.".len())));
+}
+
+#[test]
+fn f8_in_no_markup_grows_past_a_deleted_sentence_prefix() {
+    let mut s = typed("One. Old Café! Fin.\nNext.");
+    run(&mut s, "select.text", json!({"text": "Old "}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, "One. Old Ca".len())}));
+    run(&mut s, "select.sentence", json!({}));
+    assert_eq!(s.sel.ordered(), (Pos::body(0, "One. Old ".len()), Pos::body(0, "One. Old Café! ".len())));
+    press(&mut s, "F8").unwrap();
+    assert_eq!(s.sel.ordered(), (Pos::body(0, 0), Pos::body(1, 0)), "include the paragraph mark, not the next paragraph");
+    press(&mut s, "F8").unwrap();
+    assert_eq!(s.sel.ordered(), (Pos::body(0, 0), s.doc.end_of(StoryRef::Body)));
+}
+
+#[test]
 fn visible_units_leave_hidden_text_at_their_edges_out() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "éblue雪"}));
@@ -2840,8 +2964,7 @@ fn visible_units_leave_hidden_text_at_their_edges_out() {
     assert_eq!((s.sel.anchor.off, s.sel.focus.off), ("é".len(), "éblue".len()));
 }
 
-#[test]
-fn visible_units_and_arrows_skip_text_hidden_by_a_table_style() {
+fn hidden_table_separator() -> Session {
     use wordcraft_doc::styles::TableStyleParts;
     use wordcraft_doc::{Block, CharProps, Document, Paragraph, Style, StyleKind, Table, para_block};
 
@@ -2859,7 +2982,12 @@ fn visible_units_and_arrows_skip_text_hidden_by_a_table_style() {
         table: Some(TableStyleParts { header_chr: CharProps { hidden: Some(true), ..Default::default() }, ..Default::default() }),
         ..Default::default()
     });
-    let mut s = Session::new(doc);
+    Session::new(doc)
+}
+
+#[test]
+fn visible_units_and_arrows_skip_text_hidden_by_a_table_style() {
+    let mut s = hidden_table_separator();
     run(&mut s, "caret.right", json!({}));
     assert_eq!(s.sel.focus.off, 1);
     run(&mut s, "caret.right", json!({}));
@@ -5495,6 +5623,411 @@ fn delete_previous_sentence_respects_caret_boundaries_and_unicode() {
             run(&mut s, "edit.redo", json!({}));
             assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, expected);
         }
+    }
+}
+
+#[test]
+fn delete_previous_sentence_follows_the_visible_full_stop() {
+    for tracked in [false, true] {
+        let mut s = hidden_sentence_separator(tracked);
+        let at = Pos::body(0, 25);
+        run(&mut s, "caret.set", json!({"pos": at}));
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        let p = s.doc.para_at(&at).unwrap();
+        assert_eq!(p.final_text(), "First. End.");
+        assert_eq!(s.sel.focus, Pos::body(0, 7));
+        if tracked {
+            assert_eq!(p.text, "First. Rain. drop falls. End.");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.sel.focus, at);
+        let p = s.doc.para_at(&at).unwrap();
+        if tracked {
+            assert_eq!(p.final_text(), "First. Raindrop falls. End.", "the earlier tracked deletion remains");
+        } else {
+            assert_eq!(p.text, "First. Rain. drop falls. End.");
+            assert_eq!(p.props_of_char(11).hidden, Some(true));
+            run(&mut s, "view.marks", json!({"value": true}));
+            run(&mut s, "text.deleteSentenceBack", json!({}));
+            assert_eq!(s.doc.para_at(&at).unwrap().text, "First. Rain. End.");
+        }
+    }
+}
+
+#[test]
+fn delete_previous_sentence_removes_only_the_selected_column() {
+    let mut s = hidden_sentence_separator(false);
+    let start = Pos::body(0, 25);
+    let block = s.run("select.column", &json!({"anchor": start, "focus": Pos::body(0, 29)})).unwrap();
+    assert_eq!(block["rows"], json!(["End."]));
+    run(&mut s, "text.deleteSentenceBack", json!({}));
+    let p = s.doc.para_at(&start).unwrap();
+    assert_eq!(p.text, "First. Rain. drop falls. ");
+    assert_eq!(p.props_of_char(11).hidden, Some(true));
+    assert_eq!(s.sel, crate::Selection::caret(start.clone()));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.para_at(&start).unwrap().text, "First. Rain. drop falls. End.");
+    assert_eq!(s.selected_text(), "End.");
+
+    // Starting column mode without selecting text still leaves a bare caret.
+    run(&mut s, "caret.set", json!({"pos": start}));
+    run(&mut s, "select.column", json!({"on": true}));
+    run(&mut s, "text.deleteSentenceBack", json!({}));
+    assert_eq!(s.doc.para_at(&start).unwrap().text, "First. End.");
+
+    // At the start of a line, typing would take the formatting of the first remaining run.
+    let mut s = typed("AZ");
+    run(&mut s, "select.text", json!({"text": "Z"}));
+    run(&mut s, "format.hidden", json!({"value": true}));
+    let block = s.run("select.column", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 1)})).unwrap();
+    assert_eq!(block["rows"], json!(["A"]));
+    run(&mut s, "text.deleteSentenceBack", json!({}));
+    typ(&mut s, "X");
+    let p = s.doc.para_at(&s.sel.focus).unwrap();
+    assert_eq!(p.text, "XZ");
+    assert_ne!(p.props_of_char(0).hidden, Some(true));
+    assert_eq!(p.props_of_char(1).hidden, Some(true));
+}
+
+#[test]
+fn delete_previous_sentence_leaves_hidden_edges_and_stops_at_the_caret() {
+    let mut s = typed("Before.\n雪Café! αβFin.");
+    for text in ["雪", "αβ"] {
+        run(&mut s, "select.text", json!({"text": text}));
+        run(&mut s, "format.hidden", json!({"value": true}));
+    }
+    // Mid-sentence, inside the gap, at the far edge, and with the visible sentence selected.
+    for (before, select, expected) in
+        [("雪Café", false, "雪! αβFin."), ("雪Café! α", false, "雪αβFin."), ("雪Café! αβ", false, "雪αβFin."), ("雪C", true, "雪αβFin.")]
+    {
+        let at = Pos::body(1, before.len());
+        run(&mut s, "caret.set", json!({"pos": at}));
+        if select {
+            run(&mut s, "select.sentence", json!({}));
+            assert_eq!(s.sel.ordered(), (Pos::body(1, "雪".len()), Pos::body(1, "雪Café! ".len())));
+        }
+        let selection = s.sel.clone();
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        assert_eq!(s.doc.para_at(&at).unwrap().text, expected, "after {before}");
+        assert_eq!(s.sel.focus, Pos::body(1, "雪".len()));
+        typ(&mut s, "X");
+        let p = s.doc.para_at(&at).unwrap();
+        assert_eq!(p.text, expected.replacen('雪', "雪X", 1));
+        assert_ne!(p.props_of_char("雪".len()).hidden, Some(true), "typing after {before}");
+        assert_eq!(p.props_of_char(0).hidden, Some(true));
+        assert_eq!(p.props_of_char(p.text.find('α').unwrap()).hidden, Some(true));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.sel, selection);
+    }
+    let start = Pos::body(1, "雪".len());
+    run(&mut s, "caret.set", json!({"pos": start}));
+    run(&mut s, "text.deleteSentenceBack", json!({}));
+    assert_eq!(s.sel.focus, start);
+    assert_eq!(s.doc.para_at(&start).unwrap().text, "雪Café! αβFin.");
+    assert!(s.waiting().is_none(), "nothing deleted, so no typing override");
+}
+
+#[test]
+fn visible_word_formatting_agrees_with_select_word_across_a_hidden_letter() {
+    for stem in ["Cafe", "Café", "Cafe\u{301}"] {
+        let mut s = s();
+        let text = format!("{stem}xs");
+        run(&mut s, "document.setText", json!({"text": text}));
+        run(&mut s, "view.marks", json!({"value": false}));
+        run(&mut s, "select.text", json!({"text": "x"}));
+        run(&mut s, "format.hidden", json!({"value": true}));
+        let at = Pos::body(0, stem.len() + 1);
+        run(&mut s, "caret.set", json!({"pos": at}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        assert_eq!(s.sel, crate::Selection::caret(at.clone()));
+        let p = s.doc.para_at(&at).unwrap();
+        assert_eq!(p.text, text);
+        for (i, c) in text.char_indices() {
+            assert!(bold_at(&s, i), "{stem}: {c:?} at {i}");
+            assert_eq!(p.props_of_char(i).hidden == Some(true), c == 'x');
+        }
+        run(&mut s, "select.word", json!({}));
+        assert_eq!(s.sel.ordered(), (Pos::body(0, 0), Pos::body(0, text.len())));
+    }
+}
+
+#[test]
+fn delete_previous_sentence_leaves_a_typing_choice_at_a_visible_word_boundary() {
+    for hide in [true, false] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("A. xB. End."));
+        run(&mut s, "view.marks", json!({"value": false}));
+        run(&mut s, "select.text", json!({"text": "x"}));
+        run(&mut s, "format.hidden", json!({"value": true}));
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 7)}));
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        // A. x|End. in storage, but A. |End. on screen. Neither side is a formatting target.
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 4)));
+        let runs = s.doc.para_at(&s.sel.focus).unwrap().runs.clone();
+        if hide {
+            press(&mut s, "Mod+Shift+H").unwrap();
+        } else {
+            run(&mut s, "format.set", json!({"props": {"hidden": false}}));
+        }
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().runs, runs);
+        typ(&mut s, "X");
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.text, "A. xXEnd.");
+        assert_eq!(p.props_of_char(3).hidden, Some(true));
+        assert_eq!(p.props_of_char(4).hidden == Some(true), hide);
+        assert_ne!(p.props_of_char(5).hidden, Some(true));
+    }
+}
+
+fn after_deleting_sentence_b(hidden: &str) -> Session {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("A. xB."));
+    run(&mut s, "view.marks", json!({"value": false}));
+    run(&mut s, "select.text", json!({"text": hidden}));
+    run(&mut s, "format.hidden", json!({"value": true}));
+    run(&mut s, "caret.docEnd", json!({}));
+    press(&mut s, "Mod+Shift+Backspace").unwrap();
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, "A. x");
+    s
+}
+
+#[test]
+fn delete_previous_sentence_keeps_hidden_chosen_between_deletions() {
+    for choose_hidden in [false, true] {
+        let mut s = after_deleting_sentence_b("x");
+        if choose_hidden {
+            press(&mut s, "Mod+Shift+H").unwrap();
+        }
+        press(&mut s, "Mod+Shift+Backspace").unwrap();
+        assert_eq!(s.sel.focus, Pos::body(0, 0));
+        let waiting = s.waiting().cloned();
+        press(&mut s, "Mod+Shift+Backspace").unwrap(); // nothing more to delete
+        assert_eq!(s.waiting(), waiting.as_ref());
+        typ(&mut s, "X");
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.text, "Xx");
+        assert_eq!(p.props_of_char(0).hidden == Some(true), choose_hidden);
+        assert_eq!(p.props_of_char(1).hidden, Some(true));
+    }
+
+    // Bold is a choice whether or not Hidden was chosen with it.
+    for hide in [false, true] {
+        let mut s = after_deleting_sentence_b("x");
+        if hide {
+            run(&mut s, "format.set", json!({"props": {"bold": true, "hidden": true}}));
+        } else {
+            run(&mut s, "format.bold", json!({"value": true}));
+        }
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        typ(&mut s, "X");
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.text, "Xx");
+        assert_eq!(p.props_of_char(0).hidden == Some(true), hide);
+        assert!(bold_at(&s, 0) && !bold_at(&s, 1));
+        assert_eq!(p.props_of_char(1).hidden, Some(true));
+    }
+}
+
+#[test]
+fn delete_previous_sentence_keeps_chosen_hidden_but_not_bold_carried_by_backspace() {
+    for italic in [false, true] {
+        let mut s = with_bold("A. xC", 4, 5, 5);
+        run(&mut s, "select.text", json!({"text": "x"}));
+        run(&mut s, "format.hidden", json!({"value": true}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "text.backspace", json!({})); // C was bold
+        run(&mut s, "format.hidden", json!({"value": true}));
+        if italic {
+            run(&mut s, "format.italic", json!({"value": true}));
+        }
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        typ(&mut s, "X");
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.text, "Xx");
+        assert_eq!(p.props_of_char(0).hidden, Some(true));
+        assert_eq!(p.props_of_char(0).italic == Some(true), italic);
+        assert!(!bold_at(&s, 0));
+    }
+}
+
+#[test]
+fn delete_previous_sentence_keeps_new_choices_after_backspace() {
+    for backspace in [false, true] {
+        for bold in [true, false] {
+            let mut s = s();
+            let text = if backspace { "A. xB.C" } else { "A. xB." };
+            run(&mut s, "document.setText", json!({"text": text}));
+            run(&mut s, "view.marks", json!({"value": false}));
+            run(&mut s, "select.text", json!({"text": "x"}));
+            run(&mut s, "format.hidden", json!({"value": true}));
+            run(&mut s, "caret.docEnd", json!({}));
+            if backspace {
+                run(&mut s, "text.backspace", json!({}));
+            }
+            run(&mut s, "format.set", json!({"props": {"hidden": false}}));
+            run(&mut s, "text.deleteSentenceBack", json!({}));
+            assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 4)));
+            if bold {
+                run(&mut s, "format.bold", json!({"value": true}));
+            } else {
+                run(&mut s, "format.set", json!({"props": {"italic": true}}));
+            }
+            let state = s.run("format.state", &json!({})).unwrap();
+            assert_eq!(state[if bold { "bold" } else { "italic" }], true);
+            run(&mut s, "text.deleteSentenceBack", json!({}));
+            assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 0)));
+            typ(&mut s, "X");
+            let p = s.doc.para_at(&s.sel.focus).unwrap();
+            assert_eq!(p.text, "Xx");
+            let x = p.props_of_char(0);
+            assert_eq!((x.bold == Some(true), x.italic == Some(true)), (bold, !bold));
+            assert_eq!(x.hidden, Some(false));
+            let retained = p.props_of_char(1);
+            assert_eq!((retained.hidden, retained.bold, retained.italic), (Some(true), None, None));
+        }
+    }
+}
+
+#[test]
+fn delete_previous_sentence_keeps_only_the_chosen_format_after_a_refusal() {
+    let mut s = with_bold("P. A.C", 5, 6, 6);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 6)}));
+    run(&mut s, "developer.richText", json!({"tag": "ctl"}));
+    let marker = wordcraft_doc::para::OBJ.len_utf8();
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, marker + 6)}));
+    run(&mut s, "text.backspace", json!({})); // C carries Bold
+    run(&mut s, "format.italic", json!({"value": true}));
+    run(&mut s, "developer.properties", json!({"control": "ctl", "lockEdit": true}));
+    let depth = s.undo_depth();
+    assert!(s.run("text.backspace", &json!({})).is_err());
+    assert_eq!(s.undo_depth(), depth);
+    let waiting = s.waiting().unwrap();
+    assert_eq!((waiting.bold, waiting.italic), (Some(true), Some(true)));
+    run(&mut s, "developer.properties", json!({"control": "ctl", "lockEdit": false}));
+    run(&mut s, "text.deleteSentenceBack", json!({}));
+    typ(&mut s, "X");
+    let p = s.doc.para_at(&s.sel.focus).unwrap();
+    assert_eq!(&p.text[marker..p.len() - marker], "P. X");
+    let x = p.props_of_char(marker + 3);
+    assert_eq!((x.bold, x.italic), (None, Some(true)));
+}
+
+#[test]
+fn null_only_format_does_not_pick_up_the_retained_letters_bold() {
+    for props in [None, Some(json!({"bold": null})), Some(json!({"hidden": false}))] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": "P. A. xB."}));
+        run(&mut s, "view.marks", json!({"value": false}));
+        run(&mut s, "select.text", json!({"text": "x"}));
+        run(&mut s, "format.set", json!({"props": {"bold": true, "hidden": true}}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        let depth = s.undo_depth();
+        let off = props.as_ref().is_some_and(|p| p["hidden"] == false);
+        if let Some(props) = props {
+            run(&mut s, "format.set", json!({"props": props}));
+        }
+        let after = s.undo_depth();
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        assert_eq!(s.sel, crate::Selection::caret(Pos::body(0, 3)));
+        typ(&mut s, "X");
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.text, "P. Xx");
+        assert_eq!((after, bold_at(&s, 3)), (depth + usize::from(off), false));
+        assert_eq!(p.props_of_char(3).hidden, off.then_some(false));
+        assert!(bold_at(&s, 4));
+        assert_eq!(p.props_of_char(4).hidden, Some(true));
+    }
+}
+
+#[test]
+fn delete_previous_sentence_distinguishes_hidden_off_from_no_choice() {
+    fn check_typing(mut s: Session, hidden: bool) {
+        // With marks on, deleting x leaves a Hidden space that typing normally inherits.
+        run(&mut s, "view.marks", json!({"value": true}));
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        typ(&mut s, "X");
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.text, "A. X");
+        assert_eq!(p.props_of_char(2).hidden, Some(true));
+        assert_eq!(p.props_of_char(3).hidden == Some(true), hidden);
+    }
+
+    let choose_off = || {
+        let mut s = after_deleting_sentence_b(" x");
+        // The same value as the temporary override, but now chosen for typing.
+        run(&mut s, "format.set", json!({"props": {"hidden": false}}));
+        s
+    };
+    check_typing(after_deleting_sentence_b(" x"), true);
+    check_typing(choose_off(), false);
+    for redo in [false, true] {
+        let mut s = choose_off();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, "A. x", "undo the choice, not the deletion");
+        let history = s.run("edit.undoHistory", &json!({})).unwrap();
+        run(&mut s, "format.set", json!({"props": {"hidden": null}}));
+        assert_eq!(s.run("edit.undoHistory", &json!({})).unwrap(), history, "null must not lose Redo");
+        if redo {
+            run(&mut s, "edit.redo", json!({}));
+        }
+        check_typing(s, !redo);
+    }
+}
+
+#[test]
+fn delete_previous_sentence_keeps_bold_but_not_an_inherited_hidden_setting() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("A. x"));
+    run(&mut s, "view.marks", json!({"value": false}));
+    run(&mut s, "select.text", json!({"text": "x"}));
+    run(&mut s, "format.hidden", json!({"value": true}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    run(&mut s, "text.deleteSentenceBack", json!({}));
+    typ(&mut s, "X");
+    let p = s.doc.para_at(&s.sel.focus).unwrap();
+    assert_eq!(p.text, "Xx");
+    assert_eq!(p.props_of_char(0).bold, Some(true));
+    assert_ne!(p.props_of_char(0).hidden, Some(true));
+    assert_eq!(p.props_of_char(1).hidden, Some(true));
+}
+
+#[test]
+fn delete_previous_sentence_keeps_the_visibility_override_local() {
+    let mut s = after_deleting_sentence_b("x");
+    run(&mut s, "format.set", json!({"props": {"bold": true}}));
+    typ(&mut s, "X");
+    let p = s.doc.para_at(&s.sel.focus).unwrap();
+    assert_eq!(p.props_of_char(4).bold, Some(true));
+    assert_ne!(p.props_of_char(4).hidden, Some(true));
+    // A click after the retained x takes its formatting, not the old override.
+    s.set_selection(crate::Selection::caret(Pos::body(0, 4)));
+    typ(&mut s, "Y");
+    let p = s.doc.para_at(&s.sel.focus).unwrap();
+    assert_eq!(p.text, "A. xYX");
+    assert_eq!(p.props_of_char(4).hidden, Some(true));
+}
+
+#[test]
+fn delete_previous_sentence_does_not_pass_on_hidden_table_formatting() {
+    for (hide_typing, column) in [(false, false), (true, false), (true, true)] {
+        let mut s = hidden_table_separator();
+        run(&mut s, "caret.right", json!({})); // a|. b, with the separator hidden by the row style
+        if column {
+            run(&mut s, "select.column", json!({"on": true}));
+        }
+        if hide_typing {
+            // Choose Hidden at a word boundary. With the separator out of sight the
+            // caret is inside “ab” and the command would hide the whole word instead.
+            s.prefs.marks.hidden = true;
+            run(&mut s, "format.hidden", json!({"value": true}));
+            s.prefs.marks.hidden = false;
+            assert_eq!(s.waiting().and_then(|p| p.hidden), Some(true));
+        }
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        typ(&mut s, "X");
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, "X. b");
+        run(&mut s, "select.word", json!({}));
+        assert_eq!(s.selected_text(), if hide_typing { "b" } else { "X. b" });
     }
 }
 

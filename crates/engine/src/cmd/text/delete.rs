@@ -82,7 +82,7 @@ fn deleted_char_props(s: &Session, a: &Pos, f: &Pos) -> Option<wordcraft_doc::pr
 fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
     s.goal_x = None;
     // Kept for a Backspace that changes nothing, which leaves Word's carried formatting alone.
-    let kept = (s.pending.take(), s.pending_at.take());
+    let kept = (s.pending.take(), s.pending_at.take(), s.typing_choice.take());
     if !s.sel.is_collapsed() {
         let effect = delete_text_selection_effect(s)?;
         s.set_ime_edit_outcome(crate::ImeEditOutcome {
@@ -166,7 +166,7 @@ fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
     if i == 0 {
         // Start of a story or cell: nothing changes, so formatting waiting at the caret (carried
         // from a deleted character, or set there) still applies to the next typed text (Word).
-        (s.pending, s.pending_at) = kept;
+        (s.pending, s.pending_at, s.typing_choice) = kept;
         return sel_result(s);
     }
     let prev_path = f.path.with_last(i - 1);
@@ -340,16 +340,29 @@ pub(super) fn delete_word_fwd(s: &mut Session, v: &Value) -> CmdResult {
 /// Delete to the current sentence start, or the preceding sentence when exactly at its boundary.
 /// Sentence boundaries match Select Sentence. Never remove a paragraph or cell boundary.
 pub(super) fn delete_sentence_back(s: &mut Session, v: &Value) -> CmdResult {
-    if !s.sel.is_collapsed() {
-        return backspace(s, v);
+    let changed = if s.sel.is_collapsed() {
+        let at = &s.sel.focus;
+        let Some(para) = s.doc.para_at(at) else { return sel_result(s) };
+        // Look back one visible character. Map only up to the caret, leaving hidden
+        // runs at either outer edge out of the deletion.
+        let (start, end) = crate::cmd::caret::visible_text_range(s, para, at, |shown, off| {
+            let Some((previous, _)) = shown.text.get(..off).and_then(|text| text.char_indices().next_back()) else { return (0, 0) };
+            (shown.sentence_at(previous).0, off)
+        });
+        if start == end {
+            return sel_result(s);
+        }
+        s.sel = Selection { anchor: Pos { off: start, ..at.clone() }, focus: Pos { off: end, ..at.clone() } };
+        let effect = delete_text_selection_effect(s)?;
+        crate::cmd::controls::restore_placeholder(s)?;
+        effect.content_changed
+    } else {
+        // A selection can consist entirely of an already deleted revision.
+        backspace(s, v)?;
+        s.ime_edit_outcome().content_changed
+    };
+    if changed {
+        crate::cmd::caret::after_sentence_delete(s);
     }
-    let mut f = s.sel.focus.clone();
-    let Some(para) = s.doc.para_at(&f) else { return sel_result(s) };
-    f.off = para.clamp(f.off);
-    let Some((previous, _)) = para.text.get(..f.off).and_then(|text| text.char_indices().next_back()) else { return sel_result(s) };
-    let start = para.sentence_at(previous).0;
-    s.sel = Selection { anchor: Pos { off: start, ..f.clone() }, focus: f };
-    delete_text_selection_effect(s)?;
-    crate::cmd::controls::restore_placeholder(s)?;
     sel_result(s)
 }

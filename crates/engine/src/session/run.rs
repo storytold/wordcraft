@@ -8,7 +8,7 @@ struct SuccessContext<'a> {
     id: &'a str,
     spec: &'a CommandSpec,
     before_doc: &'a Option<RunSnapshot>,
-    pending_before: &'a Option<Option<CharProps>>,
+    pending_before: &'a Option<(Option<CharProps>, super::TypingChoice)>,
     /// Bold waiting at the math caret before the command (`MathEdit::bold`).
     math_bold_before: Option<bool>,
     document_id_before: u64,
@@ -95,7 +95,7 @@ impl Session {
         // command is rolled back to: put it back here, so a refused edit (a Backspace into a
         // locked content control) leaves it as it was.
         let document_before = self.document_id;
-        let waiting_before = (self.pending.clone(), self.pending_at.clone());
+        let waiting_before = (self.pending.clone(), self.pending_at.clone(), self.typing_choice.clone());
         let sel_before = self.sel.clone();
         let result = self.run_command(id, params);
         // A command that moves the selection (a caret or select command, Next Comment, Find…)
@@ -112,7 +112,7 @@ impl Session {
         if result.is_ok() {
             self.settle_carried(carried_before);
         } else if self.document_id == document_before {
-            (self.pending, self.pending_at) = waiting_before;
+            (self.pending, self.pending_at, self.typing_choice) = waiting_before;
         }
         result
     }
@@ -184,7 +184,8 @@ impl Session {
         };
         // The formatting waiting at the caret (⌘B with nothing selected): an undo step restores
         // it, so a command that only changes it is an edit.
-        let pending_before = spec.mutates.then(|| self.pending.clone());
+        // Choosing a value already in effect, such as Hidden off, can change the next edit.
+        let pending_before = spec.mutates.then(|| (self.pending.clone(), self.typing_choice.clone()));
         // So is the bold waiting at the math caret.
         let math_bold_before = self.math.as_ref().and_then(|m| m.bold);
         // Which document is open. A command that replaces the document (a mail merge) opens a
@@ -507,9 +508,10 @@ impl Session {
             // it, and `document_id` catches any other that does (through
             // `set_document`, which starts a new history the old one must not overwrite).
             let unchanged = |s: &Session| match (before_doc, pending_before) {
-                (Some((doc, sel, _, _, _, _, (column, _))), Some(pending)) => {
+                (Some((doc, sel, _, _, _, _, (column, _))), Some((pending, typing_choice))) => {
                     !replaces_document
                         && s.document_id == document_id_before
+                        && s.typing_choice == *typing_choice
                         && s.unchanged(doc, sel, column, pending)
                         && s.math.as_ref().is_none_or(|m| m.bold == math_bold_before)
                 }

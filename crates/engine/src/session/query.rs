@@ -380,11 +380,12 @@ impl Session {
     /// whatever moved the caret or selected text — a paste, Find, Go To, a click — leaves the
     /// next typed text the formatting of where it lands, as in Word (#6518).
     pub(crate) fn drop_stale_carried(&mut self) {
-        if self.pending.is_none() {
-            self.pending_at = None;
-        } else if self.pending_at.is_some() && self.waiting().is_none() {
-            self.pending = None;
-            self.pending_at = None;
+        if self.waiting().is_none() {
+            self.forget_carried();
+        }
+        // Moving the caret clears pending; resetting character formatting empties it.
+        if self.typing_choice.is_some() && self.pending.as_ref().is_none_or(CharProps::is_empty) {
+            self.typing_choice = None;
         }
     }
 
@@ -417,6 +418,7 @@ impl Session {
     pub(crate) fn forget_carried(&mut self) {
         if self.pending_at.take().is_some() {
             self.pending = None;
+            self.typing_choice = None;
         }
     }
 

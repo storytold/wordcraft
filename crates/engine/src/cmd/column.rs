@@ -201,11 +201,20 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             delete(s, &segs)?;
             Ok(r)
         }
-        "text.delete" | "text.backspace" | "text.deleteWordBack" | "text.deleteWordForward" => {
+        // Starting column mode without selecting any text leaves a caret. Keep any
+        // formatting chosen there instead of clearing it in `delete`.
+        "text.deleteSentenceBack" if !cells && segs.iter().all(|(a, b)| a == b) => {
+            collapse(s, &segs);
+            run(s, v)
+        }
+        "text.delete" | "text.backspace" | "text.deleteWordBack" | "text.deleteWordForward" | "text.deleteSentenceBack" => {
             let before = super::anchored_text_boxes_before_delete(s);
-            delete(s, &segs)?;
+            let changed = delete(s, &segs)?;
             if let Some(before) = before {
                 super::repair_deleted_text_boxes(s, &before);
+            }
+            if id == "text.deleteSentenceBack" && changed {
+                super::caret::after_sentence_delete(s);
             }
             super::sel_result(s)
         }
@@ -225,9 +234,7 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             r
         }
         _ if mutates => {
-            let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
-            s.sel = Selection::caret(at);
-            s.column = None;
+            collapse(s, &segs);
             run(s, v)
         }
         _ => run(s, v),
@@ -275,8 +282,9 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
 }
 
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at
-/// the block's top-left corner.
-fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
+/// the block's top-left corner. Report whether any row's content changed.
+fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<bool, CmdError> {
+    let mut changed = false;
     for (a, b) in segs.iter().rev() {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
         if a == b || a.path != b.path || a.story != b.story {
@@ -284,15 +292,20 @@ fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
         }
         // Like any selection, so that a content control in it can refuse.
         s.sel = Selection { anchor: a, focus: b };
-        super::delete_selection_effect(s)?;
+        changed |= super::delete_selection_effect(s)?.content_changed;
     }
-    let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
-    s.sel = Selection::caret(at);
-    s.column = None;
+    collapse(s, segs);
     s.column_mode = false;
     s.goal_x = None;
     s.pending = None;
-    Ok(())
+    s.typing_choice = None;
+    Ok(changed)
+}
+
+fn collapse(s: &mut Session, segs: &[(Pos, Pos)]) {
+    let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
+    s.sel = Selection::caret(at);
+    s.column = None;
 }
 
 /// Run a selection command once per non-empty row, then restore the block.
