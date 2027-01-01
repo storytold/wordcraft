@@ -488,7 +488,7 @@ pub(super) fn set_block_lines(
 }
 
 /// Whether the grid column spans `parts` (first, last) cover every column of `a..=z`.
-fn covers(mut parts: Vec<(usize, usize)>, (a, z): (usize, usize)) -> bool {
+pub(super) fn covers(mut parts: Vec<(usize, usize)>, (a, z): (usize, usize)) -> bool {
     parts.sort_unstable();
     let mut next = a;
     for (pa, pz) in parts {

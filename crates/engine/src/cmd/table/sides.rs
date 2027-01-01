@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use super::cells::{cell, in_one_table};
-use super::layout::{BlockCell, block_cells, set_block_lines, side};
+use super::layout::{BlockCell, block_cells, covers, set_block_lines, side};
 use super::{Border, BorderStyle, Borders, CmdError, CmdResult, Session, Table, Value, grid_cols, sel_result};
 use crate::CellRange;
 use crate::cmd::para::border_side;
@@ -67,12 +67,12 @@ fn check(sides: &Value) -> Result<(), CmdError> {
         if line.as_str() == Some("keep") {
             continue;
         }
-        let Some(line) = line.as_object() else { return bad(format!("side `{name}` is an object or \"keep\", not {line}")) };
-        for (key, x) in line {
+        let Some(props) = line.as_object() else { return bad(format!("side `{name}` is an object or \"keep\", not {line}")) };
+        for (key, x) in props {
             let readable = match key.as_str() {
                 // `from_ooxml` reads a style it doesn't know as a single line.
                 "style" => x.as_str().is_some_and(|x| x == "single" || BorderStyle::from_ooxml(x) != BorderStyle::Single),
-                "width" => x.is_number(),
+                "width" => crate::p::f32(line, "width").is_some(),
                 "color" => x.is_null() || x.as_str().is_some_and(|x| super::Rgb::parse(x).is_some()),
                 _ => return bad(format!("unknown `{key}` in side `{name}` (style|width|color)")),
             };
@@ -186,9 +186,18 @@ pub fn block_lines(s: &Session, whole: bool) -> Option<BlockLines> {
     let line = |r: usize, c: usize, i: usize| side(&resolved.of(r, c), i).filter(Border::is_visible);
     // A side shows the cell's own line, or those the cells across it draw there, which can differ.
     let shown = |r: usize, c: usize, i: usize| {
-        let across = || facing(t, r, c, i).into_iter().map(|(r, c)| line(r, c, (i + 2) % 4)).collect::<Vec<_>>();
+        let across = || {
+            let cells = facing(t, r, c, i);
+            // There is no line where no cell lies across: at the table's edge, and beside the grid columns a row skips
+            // (`w:gridBefore`, `w:gridAfter`).
+            let gap = match i {
+                0 | 2 => !covers(cells.iter().map(|&(r, c)| grid_cols(t, r, c)).collect(), grid_cols(t, r, c)),
+                _ => cells.is_empty(),
+            };
+            cells.into_iter().map(|(r, c)| line(r, c, (i + 2) % 4)).chain(gap.then_some(None)).collect()
+        };
         match line(r, c, i) {
-            None => Some(across()).filter(|x| !x.is_empty()).unwrap_or_else(|| vec![None]),
+            None => across(),
             own => vec![own],
         }
     };
