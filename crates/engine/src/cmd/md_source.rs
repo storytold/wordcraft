@@ -103,7 +103,7 @@ fn exact_text(s: &Session) -> Option<String> {
         return res.clone();
     }
     let kept = [s.md_file.latest.as_deref(), s.md_file.saved.as_deref()];
-    let res = kept.into_iter().flatten().find(|text| parse(&s.doc, text).same_content(&s.doc)).map(str::to_string);
+    let res = kept.into_iter().flatten().find(|text| parse(&s.doc, text).is_ok_and(|d| d.same_content(&s.doc))).map(str::to_string);
     *s.md_file.cached_exact.borrow_mut() = Some((s.rev(), res.clone()));
     res
 }
@@ -139,9 +139,9 @@ pub fn is_markdown_file(path: &std::path::Path) -> bool {
     path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
-/// Whether the current session's path points to a Markdown file.
+/// Whether the current session's path or byte-import suggestion points to a Markdown file.
 fn is_markdown_path(s: &Session) -> bool {
-    s.path.as_deref().is_some_and(is_markdown_file)
+    s.path.as_deref().is_some_and(is_markdown_file) || s.import_name().map(std::path::Path::new).is_some_and(is_markdown_file)
 }
 
 /// Checks whether the Markdown Source view can currently be toggled in `s`.
@@ -216,15 +216,16 @@ fn enter(s: &mut Session) -> Result<(), CmdError> {
     // The file's own text when it still says what the document holds, so nothing is lost.
     let (text, loses_content, block_lines) = match exact_text(s) {
         Some(text) => {
-            let (_, lines) = parse_with_lines(&s.doc, &text);
+            let (_, lines) = parse_with_lines(&s.doc, &text)?;
             (text, false, lines)
         }
         None => {
-            let text = wordcraft_formats::markdown::export(&s.doc);
+            let text = wordcraft_formats::markdown::export(&s.doc)
+                .map_err(|e| CmdError::Failed(format!("the document cannot be written as Markdown: {e}")))?;
             if text.len() > MAX_SOURCE_BYTES {
                 return Err(CmdError::Failed(too_long()));
             }
-            let (doc, lines) = parse_with_lines(&s.doc, &text);
+            let (doc, lines) = parse_with_lines(&s.doc, &text)?;
             let loses_content = !doc.same_content(&s.doc);
             (text, loses_content, lines)
         }
@@ -289,7 +290,19 @@ pub fn apply(s: &mut Session) {
         }
         (src.text.clone(), src.entry_text.clone(), src.entry_doc.clone(), src.has_step, src.entry_lines.clone())
     };
-    let (doc, lines) = if text == *entry_text { ((*entry_doc).clone(), entry_lines) } else { parse_with_lines(&s.doc, &text) };
+    let (doc, lines) = if text == *entry_text {
+        ((*entry_doc).clone(), entry_lines)
+    } else {
+        // The text cannot be read as Markdown: the document stays as it is, rather than
+        // becoming an empty one.
+        match parse_with_lines(&s.doc, &text) {
+            Ok(v) => v,
+            Err(e) => {
+                s.status = e.to_string();
+                return;
+            }
+        }
+    };
     let step = if !has_step {
         s.checkpoint(LABEL);
         Some(s.undo_mark())
@@ -313,19 +326,20 @@ pub fn apply(s: &mut Session) {
 
 /// `text` as a document and block lines, with what isn't in Markdown from `current`: its page, settings,
 /// properties and language, as opening the file gave it.
-fn parse_with_lines(current: &Document, text: &str) -> (Document, Vec<usize>) {
-    let (mut doc, lines) = wordcraft_formats::markdown::import_on_with_lines(text, &current.last_section);
+fn parse_with_lines(current: &Document, text: &str) -> Result<(Document, Vec<usize>), CmdError> {
+    let (mut doc, lines) = wordcraft_formats::markdown::import_on_with_lines(text, &current.last_section)
+        .map_err(|e| CmdError::Failed(format!("the Markdown cannot be read: {e}")))?;
     doc.ensure_nonempty();
     doc.settings = current.settings.clone();
     doc.core = current.core.clone();
     Arc::make_mut(&mut doc.styles).default_chr.lang = current.styles.default_chr.lang.clone();
-    (doc, lines)
+    Ok((doc, lines))
 }
 
 /// `text` as a document, with what isn't in Markdown from `current`: its page, settings,
 /// properties and language, as opening the file gave it.
-fn parse(current: &Document, text: &str) -> Document {
-    parse_with_lines(current, text).0
+fn parse(current: &Document, text: &str) -> Result<Document, CmdError> {
+    parse_with_lines(current, text).map(|(doc, _)| doc)
 }
 
 /// The byte offset where `line` starts, or the end of a text with fewer lines.
@@ -447,6 +461,38 @@ mod tests {
         s.run("edit.undo", &json!({})).unwrap();
         assert!(s.doc.same_content(&before), "one undo restores the document");
         assert!(s.can_redo());
+    }
+
+    /// Leaving with edits the document doesn't have yet applies them and drops the text; when a
+    /// hook after the toggle panics, the view stays open with the edits (#3721).
+    #[test]
+    fn a_failed_leave_keeps_the_edited_text() {
+        let mut s = session(SAMPLE);
+        let before = s.doc.clone();
+        s.run(TOGGLE, &json!({})).unwrap();
+        let text = s.run(TEXT, &json!({})).unwrap()["text"].as_str().unwrap().replace("First paragraph.", "Changed paragraph.");
+        set_text(&mut s, &text);
+        crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+        assert!(s.run(TOGGLE, &json!({})).is_err());
+        assert_eq!(s.md_source.as_ref().map(|src| src.text.as_str()), Some(text.as_str()), "the edits are kept");
+        assert!(s.doc.same_content(&before));
+        s.run(TOGGLE, &json!({})).unwrap();
+        assert!(body_text(&s).contains("Changed paragraph."));
+    }
+
+    /// A text edit whose after-command hook panics leaves the text, and the unsaved-changes
+    /// flag, as they were (#3721).
+    #[test]
+    fn a_failed_text_edit_keeps_the_text_as_it_was() {
+        let mut s = session(SAMPLE);
+        s.run(TOGGLE, &json!({})).unwrap();
+        let text = s.run(TEXT, &json!({})).unwrap()["text"].as_str().unwrap().to_string();
+        crate::session::PANIC_AFTER_COMMAND.with(|f| f.set(true));
+        assert!(s.run(TEXT, &json!({"text": text.replace("First paragraph.", "Lost paragraph.")})).is_err());
+        assert_eq!(s.md_source.as_ref().map(|src| src.text.as_str()), Some(text.as_str()));
+        assert!(!s.dirty);
+        s.run(TOGGLE, &json!({})).unwrap();
+        assert!(!body_text(&s).contains("Lost paragraph."));
     }
 
     static TEST_DIR_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -706,15 +752,21 @@ mod tests {
         (s, path)
     }
 
-    /// Verifies a Markdown file opened from handed-over bytes keeps its own text and saves it back
-    /// byte-for-byte, as one opened from its path does.
+    /// Verifies a Markdown file opened from handed-over bytes keeps its own text without
+    /// overwriting a same-named file on ordinary Save, and writes byte-for-byte once saved via
+    /// Save As.
     #[test]
     fn a_file_opened_from_handed_over_bytes_keeps_its_own_text() {
         for (dir, text) in [("plain", OWN.to_string()), ("crlf", OWN.replace('\n', "\r\n"))] {
             let (mut s, path) = open_handed_over(dir, "own.md", text.as_bytes());
             assert!(!s.md_file.is_empty(), "{dir}: the opened text must be kept");
-            assert_eq!(save(&mut s)["rewritten"], false, "{dir}");
-            assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes(), "{dir}");
+            assert!(s.path.is_none(), "{dir}: byte-only import must not adopt the display name as a save path");
+            assert_eq!(save(&mut s)["saved"], false, "{dir}: first Save asks for Save As");
+            assert_eq!(std::fs::read(&path).unwrap(), b"not the opened text", "{dir}: same-named file stays untouched");
+            let out = path.with_file_name("saved.md");
+            assert_eq!(s.run("file.saveAs", &json!({"path": out.to_string_lossy()})).unwrap()["rewritten"], false, "{dir}");
+            assert_eq!(std::fs::read(&out).unwrap(), text.as_bytes(), "{dir}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"not the opened text", "{dir}");
             done(&path);
         }
     }
@@ -893,5 +945,30 @@ mod tests {
         let s = session(SAMPLE);
         let spec = s.registry.get(TEXT).unwrap();
         assert!(spec.mutates, "view.markdownSourceText mutates session and dirty state");
+    }
+
+    /// Verifies entering and applying Markdown Source keep the document intact and report errors
+    /// when Markdown conversion fails.
+    #[test]
+    fn failed_markdown_conversion_keeps_document_and_reports_error() {
+        let mut s = session(SAMPLE);
+        s.md_file = FileText::default();
+        let err = wordcraft_formats::with_shared_conversion_error("bridge failed", || s.run(TOGGLE, &json!({}))).unwrap_err();
+        assert!(err.to_string().contains("bridge failed"), "{err}");
+        assert!(s.md_source.is_none());
+
+        for skip in [1, 2] {
+            let err = wordcraft_formats::with_shared_conversion_error_after(skip, "bridge failed", || s.run(TOGGLE, &json!({}))).unwrap_err();
+            assert!(err.to_string().contains("bridge failed"), "skip={skip}: {err}");
+            assert!(s.md_source.is_none());
+        }
+
+        let mut s = session(SAMPLE);
+        s.run(TOGGLE, &json!({})).unwrap();
+        let before = body_text(&s);
+        set_text(&mut s, "# Replaced\n");
+        wordcraft_formats::with_shared_conversion_error("bridge failed", || apply(&mut s));
+        assert_eq!(body_text(&s), before, "failed apply leaves the document intact");
+        assert!(s.status.contains("bridge failed"), "{}", s.status);
     }
 }

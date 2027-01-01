@@ -10,6 +10,10 @@ pub struct Prefs {
     /// On-screen paper for pages without a document background; excluded from saved documents.
     #[serde(deserialize_with = "lenient_paper_color")]
     pub paper_color: crate::cmd::view::PaperColor,
+    /// How the edges of page text are smoothed on screen (`view.textSmoothing`); excluded from
+    /// saved documents.
+    #[serde(deserialize_with = "lenient_text_smoothing")]
+    pub text_smoothing: crate::cmd::view::TextSmoothing,
     /// Track Changes Options: what markup shows and how revisions are drawn (per user, as in
     /// Word).
     pub markup: wordcraft_layout::display::MarkupOptions,
@@ -25,10 +29,21 @@ pub struct Prefs {
     pub default_language: Option<String>,
     /// Typing over a selection replaces it; off, the typed text goes in front of it.
     pub typing_replaces_selection: bool,
+    /// Paste adds the space missing between a sentence's punctuation and the words pasted after
+    /// it (`word3.` + `word4` → `word3. word4`, #6931), as Word does with its paste spacing option
+    /// on. Off, pasted text goes in exactly as copied, which suits code, addresses and data.
+    pub paste_adjusts_spacing: bool,
     /// The Insert key switches overtype on and off.
     pub insert_key_overtype: bool,
+    /// Home › Paragraph › Numbering and Bullets leave blank paragraphs unnumbered when applying a list.
+    pub skip_blank_list_paragraphs: bool,
     /// Overtype: typed characters replace the ones after the caret.
     pub overtype: bool,
+    /// Preferred zoom for new/opened documents; absent keeps the existing view behavior.
+    #[serde(deserialize_with = "lenient_default_zoom")]
+    pub default_zoom: Option<wordcraft_doc::Zoom>,
+    /// Prefer `default_zoom` even when the document records a zoom of its own.
+    pub override_document_zoom: bool,
     /// The unit rulers and dialogs show lengths in, when the user chose one (File › Options ›
     /// Advanced › Measurement units); `None` follows the region ([`Session::units`]). Saved under
     /// a new key; an older `units` value other than inches (the old default) carries over on load.
@@ -41,10 +56,16 @@ pub struct Prefs {
     /// Language, #1063): an app started from Finder or the Dock doesn't see
     /// `WORDCRAFT_DICTIONARIES`. `None` means no configured folder.
     pub dictionaries_folder: Option<String>,
+    /// A custom dictionary file (.dic or plain text) used for custom words (File › Options › Proofing, #5840).
+    /// `None`: the default `custom-dictionary.txt` in the settings folder.
+    pub custom_dictionary: Option<String>,
     /// The user templates folder File › New lists personal templates from and Save as Word
     /// Template starts in (File › Options › Advanced › File locations, #2852). `None`: the app's
     /// own `Templates` folder in its settings folder.
     pub user_templates_folder: Option<String>,
+    /// The folder Open and Save As start in when nothing names a better one (File › Options ›
+    /// Save › Default local file location, #6721). `None`: the system dialog's own choice.
+    pub default_file_location: Option<String>,
     /// Formatting marks shown even while Show/Hide ¶ is off.
     pub marks: wordcraft_layout::display::FormattingMarks,
     /// Mark grammar errors as you type (with Check spelling as you type on).
@@ -65,19 +86,27 @@ pub struct Prefs {
 }
 
 impl Default for Prefs {
+    /// Start with standard editing preferences and no user override for document zoom.
     fn default() -> Self {
         Prefs {
             paper_color: Default::default(),
+            text_smoothing: Default::default(),
             count_notes: true,
             markup: Default::default(),
             print_markup: false,
             typing_replaces_selection: true,
+            paste_adjusts_spacing: true,
             insert_key_overtype: false,
+            skip_blank_list_paragraphs: true,
             overtype: false,
+            default_zoom: None,
+            override_document_zoom: false,
             units: Default::default(),
             region: None,
             dictionaries_folder: None,
+            custom_dictionary: None,
             user_templates_folder: None,
+            default_file_location: None,
             marks: Default::default(),
             mark_grammar: true,
             check_spelling: true,
@@ -90,6 +119,12 @@ impl Default for Prefs {
             autocorrect: Default::default(),
         }
     }
+}
+
+/// A damaged saved zoom must not discard the remaining editing preferences.
+fn lenient_default_zoom<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<wordcraft_doc::Zoom>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value::<wordcraft_doc::Zoom>(value).ok().filter(|z| (10..=500).contains(&z.percent)))
 }
 
 impl Prefs {
@@ -110,6 +145,12 @@ fn lenient_default_language<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Op
 }
 
 fn lenient_paper_color<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::cmd::view::PaperColor, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Ignore an invalid saved text smoothing without discarding other preferences.
+fn lenient_text_smoothing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::cmd::view::TextSmoothing, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
 }

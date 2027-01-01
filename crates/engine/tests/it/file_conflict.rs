@@ -1220,3 +1220,68 @@ fn markdown_save_versions_follow_their_own_open_document() {
     assert_eq!(std::fs::read(&second).unwrap(), second_before);
     assert_eq!(session.path.as_deref(), Some(first.as_path()));
 }
+
+#[test]
+fn byte_only_open_asks_for_save_as_and_preserves_same_named_file() {
+    let scratch = Scratch::new();
+    let existing = scratch.path("report.docx");
+    io::save_path(&existing, &Document::from_text("Existing disk file")).unwrap();
+    let on_disk = std::fs::read(&existing).unwrap();
+
+    let imported = io::save_bytes("report.docx", &Document::from_text("Imported bytes")).unwrap();
+    let data = wordcraft_engine::cmd::insert::base64_encode(&imported);
+
+    let mut session = Session::new(Document::new());
+    session.run("file.open", &json!({"path": existing, "data": data})).unwrap();
+    assert!(session.path.is_none(), "byte-only import must not record the display name as a save path");
+    assert_eq!(session.import_name(), Some("report.docx"));
+    assert_eq!(session.documents()[0].title, "report");
+    assert!(session.documents()[0].path.is_none());
+    assert_eq!(session.doc.plain_text(StoryRef::Body), "Imported bytes");
+
+    session.run("text.insert", &json!({"text": "Edited "})).unwrap();
+    session.ui_requests.clear();
+    let result = session.run("file.save", &json!({})).unwrap();
+    assert_eq!(result["saved"], false, "first Save on a byte-only import must ask for Save As");
+    assert!(session.ui_requests.iter().any(|req| req["open"] == "saveAs"));
+    assert_eq!(std::fs::read(&existing).unwrap(), on_disk, "same-named file on disk must stay untouched");
+    assert!(session.path.is_none());
+    assert!(session.dirty);
+
+    // Conditional AutoSave must also refuse to write to the display name.
+    session.ui_requests.clear();
+    let autosave = session.run("file.save", &json!({"ifUnchanged": true})).unwrap();
+    assert_eq!(autosave["saved"], false);
+    assert_eq!(std::fs::read(&existing).unwrap(), on_disk);
+
+    // Rename must only rename the unsaved document suggestion, never the file on disk.
+    session.run("file.rename", &json!({"name": "Quarterly"})).unwrap();
+    assert!(existing.is_file());
+    assert_eq!(std::fs::read(&existing).unwrap(), on_disk);
+    assert!(session.path.is_none());
+    assert_eq!(session.documents()[0].title, "Quarterly");
+
+    // Explicit Save As adopts the chosen destination; subsequent ordinary Save writes there.
+    let saved = scratch.path("chosen.docx");
+    session.run("file.saveAs", &json!({"path": saved})).unwrap();
+    assert_eq!(session.path.as_deref(), Some(saved.as_path()));
+    assert!(!session.dirty);
+    assert_eq!(io::open_path(&saved).unwrap().plain_text(StoryRef::Body), "Edited Imported bytes");
+    assert_eq!(std::fs::read(&existing).unwrap(), on_disk);
+
+    session.run("text.insert", &json!({"text": "Again "})).unwrap();
+    session.ui_requests.clear();
+    let second = session.run("file.save", &json!({})).unwrap();
+    assert_eq!(second["saved"], true);
+    assert!(session.ui_requests.is_empty());
+    assert_eq!(io::open_path(&saved).unwrap().plain_text(StoryRef::Body), "Edited Again Imported bytes");
+    assert_eq!(std::fs::read(&existing).unwrap(), on_disk);
+
+    // Opening the real file from disk still adopts it and keeps ordinary Save behavior.
+    let mut disk = Session::new(Document::new());
+    disk.run("file.open", &json!({"path": existing})).unwrap();
+    assert_eq!(disk.path.as_deref(), Some(existing.as_path()));
+    disk.run("text.insert", &json!({"text": "Disk edit "})).unwrap();
+    assert_eq!(disk.run("file.save", &json!({})).unwrap()["saved"], true);
+    assert_eq!(io::open_path(&existing).unwrap().plain_text(StoryRef::Body), "Disk edit Existing disk file");
+}

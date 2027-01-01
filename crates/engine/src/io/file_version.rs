@@ -1,5 +1,5 @@
 //! Content identity for a session's native file. No polling or typing-path filesystem work.
-use super::FileConflict;
+use super::{FileConflict, MAX_DOCUMENT};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
-
-const MAX_BYTES: u64 = 2 << 30;
 
 #[derive(Clone, Debug)]
 pub(crate) struct FileVersion {
@@ -61,15 +59,11 @@ fn resolved_spelling(path: &Path) -> Option<PathBuf> {
 
 /// Unix opens must not wait for a writer if a path turns into a FIFO during lookup.
 fn open_read(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
     #[cfg(unix)]
-    {
-        use rustix::fs::{Mode, OFlags};
-        rustix::fs::open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map(File::from).map_err(Into::into)
-    }
-    #[cfg(not(unix))]
-    {
-        File::open(path)
-    }
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    options.open(path)
 }
 
 #[derive(Clone, Copy)]
@@ -132,16 +126,16 @@ fn regular(path: &Path) -> std::io::Result<File> {
     if !meta.is_file() {
         return Err(std::io::Error::other("not a file (expected a regular file)"));
     }
-    if meta.len() > MAX_BYTES {
-        return Err(std::io::Error::other("file larger than 2 GB"));
+    if meta.len() > MAX_DOCUMENT {
+        return Err(std::io::Error::other("file is larger than 2 GB"));
     }
     let file = open_read(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(std::io::Error::other("not a file (expected a regular file)"));
     }
-    if meta.len() > MAX_BYTES {
-        return Err(std::io::Error::other("file larger than 2 GB"));
+    if meta.len() > MAX_DOCUMENT {
+        return Err(std::io::Error::other("file is larger than 2 GB"));
     }
     Ok(file)
 }
@@ -190,9 +184,9 @@ impl FileVersion {
         let read = || -> std::io::Result<_> {
             let mut file = regular(path)?;
             let mut bytes = Vec::new();
-            (&mut file).take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_BYTES {
-                return Err(std::io::Error::other("file grew beyond 2 GB"));
+            (&mut file).take(MAX_DOCUMENT + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_DOCUMENT {
+                return Err(std::io::Error::other("file is larger than 2 GB"));
             }
             let identity = original_identity(same_file::Handle::from_file(file)?)?;
             let path = absolute(path);
@@ -283,7 +277,7 @@ impl FileVersion {
     pub(super) fn verify(&self, path: &Path) -> Result<(), FileConflict> {
         let check = || -> std::io::Result<bool> {
             let file = regular(path)?;
-            let mut reader = BufReader::new(file).take(MAX_BYTES + 1);
+            let mut reader = BufReader::new(file).take(MAX_DOCUMENT + 1);
             let mut digest = Sha256::new();
             let mut buffer = [0u8; 64 * 1024];
             let mut total = 0u64;
@@ -293,7 +287,7 @@ impl FileVersion {
                     break;
                 }
                 total += n as u64;
-                if total > MAX_BYTES {
+                if total > MAX_DOCUMENT {
                     return Ok(false);
                 }
                 // Read's successful byte count is bounded by the supplied buffer.

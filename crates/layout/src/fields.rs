@@ -43,8 +43,8 @@ pub struct FieldCtx {
     /// empty).
     pub bookmark_error: Arc<str>,
     /// Where a paragraph runs onto later pages: from text offset `.0` on, its fields are on page
-    /// `.1` (ascending offsets). Empty except during the layout of a body paragraph split across
-    /// pages, for its later pages (#1352); nothing else laid out meanwhile sees it.
+    /// `.1` (ascending offsets). Used for a split body paragraph (#1352) or a cell whose
+    /// placement was found on the preceding pass (#12284).
     pub page_from: Vec<(usize, u32)>,
 }
 
@@ -100,10 +100,10 @@ pub fn field_name(instr: &str) -> String {
     instr.split_whitespace().next().unwrap_or("").trim_start_matches('=').to_ascii_uppercase()
 }
 
-/// REF's hyperlink switch links its cached result without updating that result.
+/// REF and PAGEREF use the hyperlink switch to link their displayed text to the bookmark.
 pub(crate) fn reference_link(instr: &str) -> Option<String> {
     let (name, args) = instr.trim_start().split_once(char::is_whitespace)?;
-    if !name.eq_ignore_ascii_case("REF") {
+    if !name.eq_ignore_ascii_case("REF") && !name.eq_ignore_ascii_case("PAGEREF") {
         return None;
     }
     let args = args.trim_start();
@@ -177,15 +177,15 @@ enum CaseSwitch {
     FirstCap,
 }
 
-/// The capitalization switches in a field code, in the order they appear. Quoted text in the code
-/// is not a switch.
+/// The capitalization switches in a field code, in the order they appear. Quoted text and
+/// doubled backslashes cannot start a switch.
 fn case_switches(instr: &str) -> Vec<CaseSwitch> {
     let mut chars = instr.chars().peekable();
     let mut quoted = false;
     let mut cases = Vec::new();
     while let Some(c) = chars.next() {
         match c {
-            '\\' if quoted => {
+            '\\' if quoted || chars.peek() == Some(&'\\') => {
                 chars.next();
             }
             '"' => quoted = !quoted,
@@ -447,6 +447,8 @@ mod tests {
         assert_eq!(text(r"PAGE \* roman \* upper"), "XXI");
         assert_eq!(text(r"TITLE \* FirstCap \* MERGEFORMAT"), "Weekly report on sales");
         assert_eq!(text(r"TITLE \*Caps"), "Weekly Report On Sales");
+        assert_eq!(text(r"TITLE \\*Upper"), "weekly report on sales");
+        assert_eq!(text(r"TITLE \\\*Upper"), "WEEKLY REPORT ON SALES");
         assert_eq!(text(r"FILENAME \* Lower"), "weekly sales report.doc");
         assert_eq!(text(r"AUTHOR \* Upper"), "");
         for (title, caps, first_cap) in [

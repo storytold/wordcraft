@@ -3,7 +3,6 @@
 use super::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::channel;
 use wordcraft_doc::Document;
 use wordcraft_engine::io;
 
@@ -25,12 +24,16 @@ impl Drop for Scratch {
     }
 }
 fn app(d: &Scratch) -> WordApp {
+    app_with_picker(d).0
+}
+fn app_with_picker(d: &Scratch) -> (WordApp, Arc<ScriptedFiles>) {
+    let files = Arc::new(ScriptedFiles::held());
     let p = d.file("original.docx");
     io::save_path(&p, &Document::from_text("Original")).unwrap();
-    let mut a = WordApp::new(Session::new(Document::new()), Services::default());
+    let mut a = app_with_files(files.clone());
     a.execute("file.open", json!({"path": p})).unwrap();
     a.execute("document.setText", json!({"text": "Local edit"})).unwrap();
-    a
+    (a, files)
 }
 fn external(d: &Scratch) -> Vec<u8> {
     let b = io::save_bytes("external.docx", &Document::from_text("External version")).unwrap();
@@ -48,47 +51,41 @@ fn scripts_get_error_user_gets_dialog_and_keep_editing_retains_both_versions() {
     let mut a = app(&d);
     let b = external(&d);
     assert!(a.execute("file.save", json!({})).is_err());
-    assert!(a.dialog.is_none());
+    assert!(a.dialog_host.is_empty());
     assert!(a.run("file.save", json!({})).is_err());
-    assert!(matches!(a.dialog, Some(dialogs::Dialog::SaveConflict { .. })));
+    assert_eq!(prompt(&a), Some("saveConflict"));
     assert_local(&a, &d, &b);
     assert!(a.run("ui.saveConflict", json!({"answer": "overwrite"})).is_err());
-    assert!(a.dialog.is_some());
+    assert_eq!(prompt(&a), Some("saveConflict"));
     a.run("ui.saveConflict", json!({"answer": "cancel"})).unwrap();
-    assert!(a.dialog.is_none());
+    assert!(a.dialog_host.is_empty());
     assert_local(&a, &d, &b);
 }
 #[test]
 fn save_copy_picker_success_cancel_and_changed_document_are_bound_to_the_conflict() {
     for mode in ["copy", "cancel", "new-document", "same-path"] {
         let d = Scratch::new();
-        let mut a = app(&d);
+        let (mut a, files) = app_with_picker(&d);
         let b = external(&d);
-        let (tx, rx) = channel();
-        let rx = std::cell::RefCell::new(Some(rx));
-        a.services.file_dialog = Some(Box::new(move |request| {
-            assert!(matches!(request, file_dialogs::FileDialogRequest::Save { name, dir: None } if name == "original copy.docx"));
-            rx.borrow_mut().take().unwrap()
-        }));
         assert!(a.run("file.save", json!({})).is_err());
         a.run("ui.saveConflict", json!({"answer": "copy"})).unwrap();
         assert!(a.file_dialog_open());
+        assert_eq!(files.requests()[0].file_name.as_deref(), Some("original copy.docx"));
         let copy = d.file("copy.docx");
         if mode == "new-document" {
             a.execute("file.new", json!({})).unwrap();
         }
-        let sent = tx.send(Ok(match mode {
-            "cancel" => Vec::new(),
-            "same-path" => vec![d.file("original.docx").display().to_string()],
-            _ => vec![copy.display().to_string()],
-        }));
+        files.answer(match mode {
+            "cancel" => Picked::Cancelled,
+            "same-path" => Picked::Paths(vec![d.file("original.docx")]),
+            _ => Picked::Paths(vec![copy.clone()]),
+        });
         if mode == "new-document" {
             assert!(a.poll_file_dialog().is_none_or(|result| result.is_err()));
             assert!(!copy.exists());
             assert_eq!(std::fs::read(d.file("original.docx")).unwrap(), b);
             continue;
         }
-        sent.unwrap();
         let result = a.poll_file_dialog().unwrap();
         if mode == "copy" {
             result.unwrap();
@@ -105,23 +102,44 @@ fn save_copy_picker_success_cancel_and_changed_document_are_bound_to_the_conflic
             }
             if mode == "same-path" {
                 assert_local(&a, &d, &b);
-                assert!(matches!(a.dialog, Some(dialogs::Dialog::SaveConflict { .. })));
+                assert_eq!(prompt(&a), Some("saveConflict"));
             }
         }
         assert_eq!(std::fs::read(d.file("original.docx")).unwrap(), b);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_conflict_copy_never_overwrites_the_lossy_spelling_of_the_picked_path() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let d = Scratch::new();
+    let (mut a, files) = app_with_picker(&d);
+    let b = external(&d);
+    let picked = d.0.join(std::ffi::OsString::from_vec(b"copy-\xff.docx".to_vec()));
+    let other = d.file("copy-\u{fffd}.docx");
+    std::fs::write(&other, b"Another document").unwrap();
+    for answer in [Picked::Saved { path: picked.clone(), file_type: None }, Picked::Paths(vec![picked.clone()])] {
+        a.run("file.save", json!({})).unwrap_err();
+        a.run("ui.saveConflict", json!({"answer": "copy"})).unwrap();
+        files.answer(answer);
+        let error = a.poll_file_dialog().unwrap().unwrap_err();
+        assert!(error.contains("Unicode"), "{error}");
+        assert!(!picked.exists());
+        assert_eq!(std::fs::read(&other).unwrap(), b"Another document");
+        assert_local(&a, &d, &b);
+    }
+}
+
 #[test]
 fn single_window_save_copy_remains_bound_to_the_originating_document() {
     for mode in ["save", "cancel", "closed"] {
         let d = Scratch::new();
-        let mut a = app(&d);
+        let (mut a, files) = app_with_picker(&d);
         a.windows.single();
         let original = a.session.document_id();
         let external = external(&d);
-        let (tx, rx) = channel();
-        let rx = std::cell::RefCell::new(Some(rx));
-        a.services.file_dialog = Some(Box::new(move |_| rx.borrow_mut().take().unwrap()));
         a.run("file.save", json!({})).unwrap_err();
         assert_eq!(a.run("ui.saveConflict", json!({"answer": "copy"})).unwrap()["pending"], "saveCopy");
 
@@ -135,8 +153,7 @@ fn single_window_save_copy_remains_bound_to_the_originating_document() {
         }
 
         let copy = d.file("copy.docx");
-        let picked = if mode == "cancel" { Vec::new() } else { vec![copy.display().to_string()] };
-        tx.send(Ok(picked)).unwrap();
+        files.answer(if mode == "cancel" { Picked::Cancelled } else { Picked::Paths(vec![copy.clone()]) });
         let result = a.poll_file_dialog().unwrap();
         if mode == "save" {
             assert_eq!(result.unwrap()["saved"], true);
@@ -148,7 +165,7 @@ fn single_window_save_copy_remains_bound_to_the_originating_document() {
         } else if mode == "closed" {
             let error = result.unwrap_err();
             assert!(error.contains("closed"), "{error}");
-            assert!(a.status_msg.as_ref().is_some_and(|(message, _)| message == &error));
+            assert_eq!(status_text(&a), Some(error.as_str()));
         } else {
             assert_eq!(result.unwrap()["saved"], false);
         }
@@ -169,20 +186,20 @@ fn autosave_pauses_after_conflict_and_pending_close_does_not_discard_edits() {
     a.execute("document.setText", json!({"text": "Local edit"})).unwrap();
     assert!(a.session.dirty, "the conflict must follow a real unsaved edit");
     let b = external(&d);
-    a.autosave_tick(now_ms() + 10_000.0);
+    a.autosave_tick(monotonic_ms() + 10_000.0);
     assert!(!a.autosaves());
-    assert!(matches!(a.dialog, Some(dialogs::Dialog::SaveConflict { .. })));
+    assert_eq!(prompt(&a), Some("saveConflict"));
     assert_local(&a, &d, &b);
     a.run("ui.saveConflict", json!({"answer": "cancel"})).unwrap();
-    a.autosave_tick(now_ms() + 20_000.0);
-    assert!(a.dialog.is_none());
+    a.autosave_tick(monotonic_ms() + 20_000.0);
+    assert!(a.dialog_host.is_empty());
     assert_eq!(a.run("file.close", json!({})).unwrap()["pending"], "saveChanges");
     let error = a.run("ui.saveChanges", json!({"answer": "save"})).unwrap_err();
     assert!(error.contains("file changed or is unavailable"));
-    assert!(
-        matches!(&a.dialog, Some(dialogs::Dialog::SaveChanges { then, message, .. }) if then == "file.close" && message.contains("file changed or is unavailable"))
-    );
-    assert!(a.save_conflict.is_none());
+    assert_eq!(prompt(&a), Some("saveChanges"));
+    assert!(a.closing.as_ref().is_some_and(|c| c.then == "file.close"));
+    assert!(prompt_message(&a).is_some_and(|message| message.contains("file changed or is unavailable")));
+    assert!(!a.dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("saveConflict")));
     assert!(!a.quit_requested);
     assert_local(&a, &d, &b);
 }
@@ -191,65 +208,45 @@ fn autosave_pauses_after_conflict_and_pending_close_does_not_discard_edits() {
 fn dialog_buttons_keep_edits_and_render_selected_direction() {
     use egui_kittest::kittest::Queryable;
     let d = Scratch::new();
-    let mut a = app(&d);
+    let (mut a, files) = app_with_picker(&d);
     let b = external(&d);
     a.run("file.save", json!({})).unwrap_err();
-    let mut fonts = false;
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
-        move |ui, app: &mut WordApp| {
-            let ctx = ui.ctx().clone();
-            crate::i18n::set_current(crate::i18n::Lang::EN);
-            if fonts {
-                dialogs::show(app, &ctx);
-            } else {
-                crate::theme::install_fonts_for(&ctx, false);
-                fonts = true;
-            }
-        },
-        a,
-    );
-    h.run();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|_| a);
+    h.run_steps(4);
     h.get_by_label("Keep editing").click();
-    h.run();
-    assert!(h.state().dialog.is_none());
+    h.run_steps(4);
+    assert!(h.state().dialog_host.is_empty());
     assert_local(h.state(), &d, &b);
     h.state_mut().run("file.save", json!({})).unwrap_err();
-    h.run();
+    h.run_steps(4);
     h.get_by_label("Save copy…").click();
-    h.run();
-    // This harness has no file picker, so Save Copy is cancelled without writing.
-    assert!(h.state().dialog.is_none());
+    h.run_steps(4);
+    assert!(h.state().file_dialog_open());
+    files.answer(Picked::Cancelled);
+    h.run_steps(4);
+    assert!(h.state().dialog_host.is_empty());
     assert_local(h.state(), &d, &b);
 }
 
 #[test]
 fn busy_copy_picker_retains_conflict_and_can_be_retried() {
-    use std::cell::RefCell;
-    use std::collections::VecDeque;
     let d = Scratch::new();
-    let mut a = app(&d);
+    let (mut a, files) = app_with_picker(&d);
     let b = external(&d);
-    let (first_tx, first_rx) = channel();
-    let (copy_tx, copy_rx) = channel();
-    let receivers = RefCell::new(VecDeque::from([first_rx, copy_rx]));
-    a.services.file_dialog = Some(Box::new(move |_| receivers.borrow_mut().pop_front().unwrap()));
     assert!(matches!(
-        a.ask_file(
-            file_dialogs::FileDialogRequest::Save { name: "Unrelated.docx".into(), dir: None },
-            file_dialogs::AfterPick::Export { ext: "docx".into() }
-        ),
+        a.ask_file(PickRequest::save("document").file_name("Unrelated.docx"), file_dialogs::AfterPick::Export { ext: "docx".into() }),
         file_dialogs::Asked::Pending
     ));
     a.run("file.save", json!({})).unwrap_err();
     let result = a.run("ui.saveConflict", json!({"answer":"copy"}));
     assert!(result.is_err(), "Busy must not acknowledge a picker that never opened: {result:?}");
-    assert!(matches!(a.dialog, Some(dialogs::Dialog::SaveConflict { .. })));
+    assert_eq!(prompt(&a), Some("saveConflict"));
     assert_local(&a, &d, &b);
-    first_tx.send(Ok(Vec::new())).unwrap();
+    files.answer(Picked::Cancelled);
     a.poll_file_dialog().unwrap().unwrap();
     assert_eq!(a.run("ui.saveConflict", json!({"answer":"copy"})).unwrap()["pending"], "saveCopy");
     let copy = d.file("retry.docx");
-    copy_tx.send(Ok(vec![copy.display().to_string()])).unwrap();
+    files.answer(Picked::Paths(vec![copy.clone()]));
     a.poll_file_dialog().unwrap().unwrap();
     assert_eq!(io::open_path(&copy).unwrap().plain_text(wordcraft_doc::StoryRef::Body), "Local edit");
     assert!(!a.session.dirty);
@@ -267,21 +264,58 @@ fn autosave_conflict_retains_open_save_changes_and_its_close_command() {
     a.execute("file.autosave", json!({"value":true})).unwrap();
     let b = external(&d);
     assert_eq!(a.run("file.close", json!({})).unwrap()["pending"], "saveChanges");
-    a.autosave_tick(now_ms() + 10_000.0);
+    a.autosave_tick(monotonic_ms() + 10_000.0);
     assert!(!a.autosaves());
-    assert!(matches!(&a.dialog, Some(dialogs::Dialog::SaveChanges { then, .. }) if then == "file.close"));
+    assert_eq!(prompt(&a), Some("saveChanges"));
+    assert!(a.closing.as_ref().is_some_and(|c| c.then == "file.close"));
     assert!(!a.quit_requested);
     assert_local(&a, &d, &b);
     assert!(a.run("ui.saveChanges", json!({"answer":"save"})).is_err());
-    assert!(
-        matches!(&a.dialog, Some(dialogs::Dialog::SaveChanges { then, message, .. }) if then == "file.close" && message.contains("file changed or is unavailable"))
-    );
+    assert_eq!(prompt(&a), Some("saveChanges"));
+    assert!(a.closing.as_ref().is_some_and(|c| c.then == "file.close"));
+    assert!(prompt_message(&a).is_some_and(|message| message.contains("file changed or is unavailable")));
     a.run("ui.saveChanges", json!({"answer":"cancel"})).unwrap();
-    assert!(a.dialog.is_none());
+    assert!(a.dialog_host.is_empty());
     assert!(!a.quit_requested);
     a.window_work(&egui::Context::default());
-    assert!(matches!(&a.dialog, Some(dialogs::Dialog::SaveConflict { document, .. }) if *document == a.session.document_id()));
+    assert_eq!(prompt(&a), Some("saveConflict"));
     assert_local(&a, &d, &b);
+}
+
+// APFS rejects file names that aren't valid UTF-8.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn manual_retry_clears_the_deferred_conflict_and_resumes_autosave_on_the_native_path() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let d = Scratch::new();
+    let path = d.0.join(std::ffi::OsString::from_vec(b"draft-\xff.docx".to_vec()));
+    let other = d.file("draft-\u{fffd}.docx");
+    let original = io::save_bytes("draft.docx", &Document::from_text("Original")).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    std::fs::write(&other, b"Another document").unwrap();
+    let mut a = WordApp::new(Session::new(Document::new()), Services::default());
+    a.open_native_path(&path).unwrap();
+    a.execute("file.autosave", json!({"value": true})).unwrap();
+    a.execute("document.setText", json!({"text": "Local edit"})).unwrap();
+    std::fs::write(&path, b"External version").unwrap();
+    assert_eq!(a.run("file.close", json!({})).unwrap()["pending"], "saveChanges");
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert_eq!(prompt(&a), Some("saveChanges"));
+    assert!(!a.autosaves());
+    assert!(a.pending_autosave_conflict.is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), b"External version");
+
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    std::fs::write(&path, original).unwrap();
+    a.run("file.save", json!({})).unwrap();
+    assert_eq!(io::open_path(&path).unwrap().plain_text(wordcraft_doc::StoryRef::Body), "Local edit");
+    assert!(a.autosaves());
+    a.execute("document.setText", json!({"text": "Next edit"})).unwrap();
+    a.autosave_tick(monotonic_ms() + 20_000.0);
+    assert!(a.dialog_host.is_empty(), "the resolved conflict must not be shown again");
+    assert_eq!(io::open_path(&path).unwrap().plain_text(wordcraft_doc::StoryRef::Body), "Next edit");
+    assert_eq!(std::fs::read(other).unwrap(), b"Another document");
 }
 
 #[test]
@@ -294,26 +328,26 @@ fn deferred_autosave_conflict_follows_its_document() {
     let external = external(&d);
 
     a.run("file.close", json!({})).unwrap();
-    a.autosave_tick(now_ms() + 10_000.0);
-    assert!(matches!(a.dialog, Some(dialogs::Dialog::SaveChanges { .. })));
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert_eq!(prompt(&a), Some("saveChanges"));
     a.execute("file.new", json!({})).unwrap();
     let other = a.session.document_id();
     assert_ne!(other, original);
     a.window_work(&egui::Context::default());
-    assert!(a.dialog.is_none(), "another document must not inherit the conflict");
+    assert!(a.dialog_host.is_empty(), "another document must not inherit the conflict");
 
     a.show_document(original).unwrap();
-    assert!(matches!(a.dialog, Some(dialogs::Dialog::SaveChanges { .. })));
+    assert_eq!(prompt(&a), Some("saveChanges"));
     a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
     a.window_work(&egui::Context::default());
-    assert!(matches!(&a.dialog, Some(dialogs::Dialog::SaveConflict { document, .. }) if *document == original));
+    assert_eq!(prompt(&a), Some("saveConflict"));
     assert!(!a.autosaves());
     assert!(a.session.dirty);
     assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Pending edit");
     assert_eq!(std::fs::read(d.file("original.docx")).unwrap(), external);
     a.run("ui.saveConflict", json!({"answer": "cancel"})).unwrap();
     a.window_work(&egui::Context::default());
-    assert!(a.dialog.is_none(), "Keep editing acknowledges the queued conflict");
+    assert!(a.dialog_host.is_empty(), "Keep editing acknowledges the queued conflict");
 }
 
 #[test]
@@ -330,11 +364,11 @@ fn native_byte_open_keeps_its_baseline_while_a_password_is_pending() {
     assert_eq!(app.open_native_path(&path).unwrap()["pending"], "password");
     assert!(app.open_native_path(&dir.file("missing.docx")).is_err());
     std::fs::write(&path, &external).unwrap();
-    let Some(dialogs::Dialog::Password { then, mut params, .. }) = app.dialog.take() else {
-        panic!("the native open must keep its password prompt");
-    };
+    assert_eq!(prompt(&app), Some("password"));
+    let (_, fields) = open_dialog(&app).unwrap();
+    let mut params = fields["params"].clone();
     params["password"] = json!(password);
-    app.execute_user(&then, params).unwrap();
+    app.execute_user("file.open", params).unwrap();
     assert_ne!(app.session.document_id(), prior);
     assert!(app.session.document_dirty(prior));
     assert_eq!(app.session.path.as_deref(), Some(path.as_path()));
@@ -370,20 +404,20 @@ fn abandoned_native_opens_release_handles_but_pending_dialogs_keep_them() {
     std::fs::write(&path, &bytes).unwrap();
     a.run("text.insert", json!({"text":"Unsaved draft"})).unwrap();
     assert_eq!(a.open_native_path(&path).unwrap()["pending"], "password");
-    let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, app: &mut WordApp| app.logic(ui.ctx()), a);
-    h.run();
+    let mut h = crate::test_harness::builder().build_eframe(|_| a);
+    h.run_steps(4);
     assert_eq!(handles(), 1);
     h.state_mut().run("ui.closeDialog", json!({})).unwrap();
-    h.run();
+    h.run_steps(4);
     assert_eq!(handles(), 0);
     assert!(h.state().session.dirty);
     assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Unsaved draft");
     h.state_mut().execute("file.new", json!({})).unwrap();
     assert_eq!(h.state_mut().open_native_path(&path).unwrap()["pending"], "password");
-    h.run();
+    h.run_steps(4);
     assert_eq!(handles(), 1);
     h.state_mut().run("ui.closeDialog", json!({})).unwrap();
-    h.run();
+    h.run_steps(4);
     assert_eq!(handles(), 0);
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
@@ -438,4 +472,66 @@ fn native_file_versions_leave_windows_destinations_closed_between_commands() {
     let external = external(&d);
     assert!(a.execute("file.save", json!({})).is_err());
     assert_local(&a, &d, &external);
+}
+
+#[test]
+fn byte_only_import_asks_for_save_as_prefilled_and_never_overwrites_same_named_file() {
+    let d = Scratch::new();
+    let existing = d.file("report.docx");
+    io::save_path(&existing, &Document::from_text("Existing disk file")).unwrap();
+    let on_disk = std::fs::read(&existing).unwrap();
+
+    let imported = io::save_bytes("report.docx", &Document::from_text("Imported bytes")).unwrap();
+    let data = wordcraft_engine::cmd::insert::base64_encode(&imported);
+
+    let files = Arc::new(ScriptedFiles::held());
+    let mut a = app_with_files(files.clone());
+    a.run("file.open", json!({"path": existing.to_string_lossy(), "data": data})).unwrap();
+
+    assert!(a.session.path.is_none());
+    assert_eq!(a.title_stem(), "report");
+    assert_eq!(a.default_save_name(), "report.docx");
+    assert!(a.ui.recent.is_empty(), "byte-only display name must not enter Recent");
+    assert!(!a.autosaves());
+    assert_eq!(a.autosave_block(), Some(AutoSaveBlock::Unsaved));
+    assert!(a.run("file.autosave", json!({"value": true})).is_err());
+
+    a.run("text.insert", json!({"text": "Edited "})).unwrap();
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert_eq!(std::fs::read(&existing).unwrap(), on_disk, "AutoSave must never write to the display name");
+
+    // Ordinary Save asks for Save As prefilled with the display name, without touching disk.
+    assert_eq!(a.run("file.save", json!({})).unwrap()["saved"], false);
+    assert!(a.file_dialog_open(), "ordinary Save must open Save As");
+    assert_eq!(files.requests().len(), 1);
+    assert_eq!(files.requests()[0].file_name.as_deref(), Some("report.docx"));
+    assert_eq!(files.requests()[0].directory, None, "display name must not steer the Save As folder");
+    assert_eq!(std::fs::read(&existing).unwrap(), on_disk);
+
+    // Completing Save As writes to the chosen destination and enables subsequent ordinary Save.
+    let saved = d.file("chosen.docx");
+    files.answer(Picked::Paths(vec![saved.clone()]));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["saved"], true);
+    assert_eq!(a.session.path.as_deref(), Some(saved.as_path()));
+    assert!(!a.session.dirty);
+    assert!(a.autosaves());
+    assert_eq!(a.ui.recent, vec![saved.to_string_lossy().to_string()]);
+    assert_eq!(io::open_path(&saved).unwrap().plain_text(wordcraft_doc::StoryRef::Body), "Edited Imported bytes");
+    assert_eq!(std::fs::read(&existing).unwrap(), on_disk);
+
+    let asked = files.requests().len();
+    a.run("text.insert", json!({"text": "Again "})).unwrap();
+    assert_eq!(a.run("file.save", json!({})).unwrap()["saved"], true);
+    assert_eq!(files.requests().len(), asked, "subsequent ordinary Save writes directly");
+    assert_eq!(io::open_path(&saved).unwrap().plain_text(wordcraft_doc::StoryRef::Body), "Edited Again Imported bytes");
+    assert_eq!(std::fs::read(&existing).unwrap(), on_disk);
+
+    // Real disk open keeps ordinary Save writing directly to that file.
+    a.run("file.open", json!({"path": existing.to_string_lossy()})).unwrap();
+    assert_eq!(a.session.path.as_deref(), Some(existing.as_path()));
+    a.run("text.insert", json!({"text": "Disk "})).unwrap();
+    let asked = files.requests().len();
+    assert_eq!(a.run("file.save", json!({})).unwrap()["saved"], true);
+    assert_eq!(files.requests().len(), asked);
+    assert_eq!(io::open_path(&existing).unwrap().plain_text(wordcraft_doc::StoryRef::Body), "Disk Existing disk file");
 }

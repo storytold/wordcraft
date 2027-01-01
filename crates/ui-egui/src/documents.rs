@@ -10,18 +10,24 @@
 use serde_json::{Value, json};
 use wordcraft_engine::DocInfo;
 
-#[cfg(not(target_arch = "wasm32"))]
-use crate::dialogs;
+use craft::ui::contract::Show as _;
+use craft::ui::menu::MenuItem;
+
 use crate::{WordApp, panes};
 
 /// What the window keeps for an open document while another one is shown.
 #[derive(Default)]
 pub(crate) struct Parked {
-    /// [`WordApp`]'s `autosave_path`: the file AutoSave writes this document to.
+    /// [`WordApp`]'s `autosave_path`: the file this document was explicitly saved to.
     autosave_path: Option<std::path::PathBuf>,
+    autosave_choice: Option<bool>,
     pending_autosave_conflict: Option<wordcraft_engine::io::FileConflict>,
-    /// Comment and reply text typed in this document and not yet written to it.
-    comment_drafts: panes::CommentDrafts,
+    /// [`WordApp`]'s `read_from`: the file on disk this document was read from or saved to.
+    read_from: Option<std::path::PathBuf>,
+    /// The comment panel's selection and the comment and reply text typed in this document and not
+    /// yet written to it.
+    pub(crate) comments: craft::review::ui::CommentsPanelState,
+    pub(crate) comment_draft_id: Option<u32>,
 }
 
 impl WordApp {
@@ -46,6 +52,7 @@ impl WordApp {
     /// With native windows ([`crate::windows`]) the window that shows the document comes to the
     /// front instead, or a new one opens for it.
     pub(crate) fn sync_document(&mut self) {
+        self.reconcile_closing();
         let id = self.session.document_id();
         if self.windows.native() {
             self.prune_windows();
@@ -59,28 +66,25 @@ impl WordApp {
         let left = std::mem::replace(&mut self.shown_document, id);
         let seen = self.carry_document_state(left, id);
         self.window_shows(id);
+        self.reconcile_closing();
 
         self.canvas.show_other_document(seen);
-        self.controls = Default::default();
-        self.dialog = None;
+        if let Some(ctx) = self.ctx.clone() {
+            crate::dialogs::host::close_all(self, &ctx);
+        }
         self.spelling_review = None;
-        self.colors = None;
-        self.restrict = crate::dialogs_review::RestrictPane { open: self.restrict.open, ..Default::default() };
-        self.status_msg = None;
-        self.save_as_error = None;
+        self.restrict = crate::restrict_pane::RestrictPane { open: self.restrict.open, ..Default::default() };
+        self.status = None;
+        self.backstage_state.clear_errors();
         self.change_picture_target = None;
         self.recipient_list_pending = false;
-        self.dialog_pick = None;
-        self.focus_ribbon = false;
         self.nav_search_focus = false;
         self.smart_art_item = None;
-        self.smart_art_row_focused = false;
-        self.smart_art_typing = None;
         self.read_aloud_at = None;
         self.info_editing = None;
         // Caches keyed by the revision alone: another document's revision can be the same number.
         self.status_counts = crate::window_ui::NOT_COUNTED;
-        self.find_fonts_for = None;
+        self.chrome.status_words = None;
         self.previews.document_changed();
         // The Start screen's placeholder (#1129) goes once a document is open beside it.
         if let Some(placeholder) = self.no_document
@@ -89,6 +93,12 @@ impl WordApp {
         {
             let _ = self.session.close_document(placeholder);
             self.parked.remove(&placeholder);
+            // The document takes the Start screen's place however it was made (#10709): the New key
+            // left the Start screen up over the new document, so a second press made another.
+            if self.ui.backstage {
+                self.ui.backstage = false;
+                self.canvas.focus_page_after_pass();
+            }
         }
     }
 
@@ -106,8 +116,11 @@ impl WordApp {
         }
         let leaving = Parked {
             autosave_path: self.autosave_path.take(),
+            autosave_choice: self.autosave_choice.take(),
             pending_autosave_conflict: self.pending_autosave_conflict.take(),
-            comment_drafts: std::mem::take(&mut self.comment_drafts),
+            read_from: self.read_from.take(),
+            comments: std::mem::take(&mut self.canvas.comments),
+            comment_draft_id: self.canvas.comment_draft_id.take(),
         };
         if self.session.is_open(from) {
             self.parked.insert(from, leaving);
@@ -116,8 +129,11 @@ impl WordApp {
         let seen = back.is_some();
         let back = back.unwrap_or_default();
         self.autosave_path = back.autosave_path;
+        self.autosave_choice = back.autosave_choice;
         self.pending_autosave_conflict = back.pending_autosave_conflict;
-        self.comment_drafts = back.comment_drafts;
+        self.read_from = back.read_from;
+        self.canvas.comments = back.comments;
+        self.canvas.comment_draft_id = back.comment_draft_id;
         let session = &self.session;
         self.parked.retain(|d, _| session.is_open(*d));
         seen
@@ -161,53 +177,17 @@ impl WordApp {
         }
     }
 
-    /// Open a native path and retain the read through any deferred picker or password prompt.
+    /// A native filename that JSON cannot carry. A password prompt takes its
+    /// own lease on the same read before this command returns.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_native_path(&mut self, path: &std::path::Path) -> Result<Value, String> {
-        let (mut params, guard) = self.session.prepare_native_open(path)?;
-        self.native_opens.insert(guard.id(), guard);
-        let id = if is_word_template(&path.to_string_lossy()) {
+        let (mut params, _read) = self.session.prepare_native_open(path)?;
+        if is_word_template(&path.to_string_lossy()) {
             params["replaceBlank"] = json!(true);
-            "file.newFromTemplate"
+            self.run("file.newFromTemplate", params)
         } else {
-            "file.open"
-        };
-        let result = self.run(id, params);
-        self.retain_native_opens();
-        result
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn retain_native_opens(&mut self) {
-        if self.native_opens.is_empty() {
-            return;
+            self.run("file.open", params)
         }
-        let request_id = |params: &Value| params.get("nativeRead").and_then(Value::as_u64);
-        let dialog_id = |dialog: &Option<dialogs::Dialog>| match dialog {
-            Some(dialogs::Dialog::SaveChanges { params, .. } | dialogs::Dialog::Password { params, .. }) => request_id(params),
-            _ => None,
-        };
-        let browser_id = |browser: &crate::file_browser::State| browser.open.as_ref().and_then(|b| b.after.native_open_id());
-        let retained = [
-            dialog_id(&self.dialog),
-            self.awaiting_save.as_ref().and_then(|s| request_id(&s.params)),
-            self.file_dialog.as_ref().and_then(crate::file_dialogs::PendingDialog::native_open_id),
-            browser_id(&self.file_browser),
-        ];
-        let mut open: std::collections::HashSet<_> = retained.into_iter().flatten().collect();
-        for window in self.other_windows() {
-            open.extend(
-                [
-                    dialog_id(&window.dialog),
-                    window.awaiting_save.as_ref().and_then(|s| request_id(&s.params)),
-                    window.file_dialog.as_ref().and_then(crate::file_dialogs::PendingDialog::native_open_id),
-                    browser_id(&window.file_browser),
-                ]
-                .into_iter()
-                .flatten(),
-            );
-        }
-        self.native_opens.retain(|id, _| open.contains(id));
     }
 
     /// Show open document `id` in the window (View › Window › Switch Windows, quitting).
@@ -232,7 +212,7 @@ impl WordApp {
         if id == self.session.document_id() {
             return panes::has_comment_drafts(self);
         }
-        self.parked.get(&id).is_some_and(|p| !p.comment_drafts.is_empty())
+        self.parked.get(&id).is_some_and(|p| panes::state_has_drafts(&p.comments))
     }
 
     /// The open documents with work that would be lost on quitting: the shown one first, then
@@ -258,22 +238,23 @@ impl WordApp {
         !self.unsaved_documents().is_empty()
     }
 
-    /// Quitting: show the next document with unsaved work and ask Save / Don't Save / Cancel
-    /// about it (its answer goes on with [`WordApp::close_document`]'s `quit`). With none left,
-    /// the app quits.
+    /// Quitting: start the quit guard over the documents with unsaved work, which shows each in
+    /// turn and asks Save / Don't Save / Cancel about it. A guard already running keeps its open
+    /// prompt. With none left, the app quits.
     pub(crate) fn ask_before_quit(&mut self) -> Value {
-        let Some(&next) = self.unsaved_documents().first() else {
+        let documents = self.unsaved_documents();
+        if documents.is_empty() {
             self.quit_requested = true;
             return json!({"quit": true});
-        };
-        if next != self.session.document_id()
-            && let Err(e) = self.show_document(next)
-        {
-            log::error!("quitting: couldn't show document {next}: {e}");
+        }
+        if self.closing.is_some() {
             return json!({"quit": false});
         }
         self.ui.backstage = false;
-        self.run("file.close", json!({"quit": true})).unwrap_or_else(|e| json!({"quit": false, "error": e}))
+        match self.begin_closing(craft::quit::CloseScope::Quit, documents, "file.close".into(), json!({"quit": true})) {
+            Ok(_) => json!({"quit": self.quit_requested}),
+            Err(e) => json!({"quit": false, "error": e}),
+        }
     }
 }
 
@@ -289,10 +270,15 @@ pub fn is_word_template(path: &str) -> bool {
 /// The name an open document goes by in the window: the engine's title, with an untitled
 /// document's `Document2` in the interface language.
 pub fn display_title(d: &DocInfo) -> String {
-    if d.path.is_none() {
-        return untitled_title(&d.title).unwrap_or_else(|| d.title.clone());
+    // NUL cannot go into an X11 window title (C string); a title of only NUL reads as untitled (#3634).
+    let title: String = d.title.chars().filter(|&c| c != '\0').collect();
+    if title.is_empty() && !d.title.is_empty() {
+        return tl!("Document1").into();
     }
-    d.title.clone()
+    if d.path.is_none() {
+        return untitled_title(&title).unwrap_or(title);
+    }
+    title
 }
 
 /// `Document2` (the engine's English name for an untitled document) in the interface language,
@@ -321,13 +307,12 @@ pub(crate) fn switch_windows_menu(ui: &mut egui::Ui, app: &mut WordApp) {
         app.session.documents().into_iter().map(|d| (d.id, format!("{}{}", display_title(&d), if d.dirty { " •" } else { "" }), d.active)).collect()
     };
     for (key, label, current) in entries {
-        if ui.add(egui::Button::selectable(current, label).min_size(egui::vec2(220.0, 0.0))).clicked() {
+        if MenuItem::new(label).radio_mark(current).show(ui).ran {
             if native {
                 app.show_window(key);
             } else {
                 let _ = app.run("view.switchWindows", json!({"id": key}));
             }
-            ui.close();
         }
     }
 }
@@ -345,7 +330,7 @@ mod tests {
     }
 
     fn harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
-        egui_kittest::Harness::builder().with_size(egui::vec2(2560.0, 900.0)).build_ui_state(
+        crate::test_harness::builder().with_size(egui::vec2(2560.0, 900.0)).build_ui_state(
             |ui, app: &mut WordApp| {
                 let ctx = ui.ctx().clone();
                 app.logic(&ctx);
@@ -359,8 +344,11 @@ mod tests {
         a.session.doc.plain_text(StoryRef::Body).trim().to_string()
     }
 
-    fn prompt(a: &WordApp) -> Option<&'static str> {
-        a.dialog.as_ref().map(|d| d.name())
+    /// The Save Changes prompt, when the close operation has one open. The framework's prompt has
+    /// no command key, so it is found by the id `closing` holds, among the open dialogs.
+    fn prompt(a: &WordApp) -> Option<craft::ui::dialog::DialogId> {
+        let id = a.closing.as_ref().and_then(|c| c.prompt)?;
+        a.dialog_host.open_dialogs().into_iter().find(|d| d.id == id).map(|d| d.id)
     }
 
     /// Mod+N with text typed opens a second document beside the first; Switch Windows lists both
@@ -372,27 +360,40 @@ mod tests {
         a.run("text.insert", json!({"text": "First draft"})).unwrap();
         let first = a.session.document_id();
         let mut h = harness(a);
-        h.run_steps(2);
+        // Each frame is given the app's command input, which the Mod+N chord resolves through.
+        crate::test_harness::frames(&mut h, 2);
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::N);
-        h.run_steps(2);
+        crate::test_harness::frames(&mut h, 2);
         assert_ne!(h.state().session.document_id(), first, "Mod+N shows a new document");
         assert_eq!(text(h.state()), "");
-        assert!(h.state().sent_title.starts_with("Document2"), "{}", h.state().sent_title);
+        assert!(h.state().window_title().starts_with("Document2"), "{}", h.state().window_title());
 
         h.state_mut().run("ui.tab", json!({"tab": "View"})).unwrap();
-        h.run_steps(2);
-        h.get_by_label("Switch Windows").click();
-        h.run_steps(2);
-        use egui::accesskit::Role;
-        assert!(h.query_by_role_and_label(Role::Button, "Document1 •").is_some(), "the first document is listed, unsaved");
-        assert!(h.query_by_role_and_label(Role::Button, "Document2").is_some(), "the new one is listed");
-        h.get_by_role_and_label(Role::Button, "Document1 •").click();
-        h.run_steps(2);
+        crate::test_harness::frames(&mut h, 2);
+        // The ribbon's stacked label breaks the line after "Switch".
+        // A split button's main part runs its command; its arrow part, the inner node of the same name (the label
+        // and chevron), opens the menu.
+        let at = h.query_all_by_label("Switch Windows options").next().expect("the Switch Windows arrow").rect().center();
+        // Pressed the way a person does, so the framework opens the menu: the pointer rests a frame over the arrow, and
+        // the press and the release are frames of their own (kittest's `click` sends all three in one).
+        h.event(egui::Event::PointerMoved(at));
+        crate::test_harness::frames(&mut h, 2);
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            crate::test_harness::frames(&mut h, 1);
+        }
+        crate::test_harness::frames(&mut h, 6);
+        // The rows are radio menu items, the shown document marked.
+        use egui::accesskit::Role::MenuItemRadio as Row;
+        assert!(h.query_by_role_and_label(Row, "Document1 •").is_some(), "the first document is listed, unsaved");
+        assert!(h.query_by_role_and_label(Row, "Document2").is_some(), "the new one is listed");
+        h.get_by_role_and_label(Row, "Document1 •").click();
+        crate::test_harness::frames(&mut h, 2);
         let a = h.state();
         assert_eq!(a.session.document_id(), first);
         assert_eq!(text(a), "First draft");
         assert_eq!(a.session.documents().len(), 2);
-        assert!(a.sent_title.starts_with("Document1"), "{}", a.sent_title);
+        assert!(a.window_title().starts_with("Document1"), "{}", a.window_title());
     }
 
     /// Close with two documents open asks about the shown one's changes; after Don't Save the
@@ -406,7 +407,7 @@ mod tests {
         assert!(prompt(&a).is_none(), "New asks nothing: nothing is replaced");
         a.run("text.insert", json!({"text": "Dropped"})).unwrap();
         a.run("file.close", json!({})).unwrap();
-        assert_eq!(prompt(&a), Some("saveChanges"));
+        assert!(prompt(&a).is_some() && a.closing.is_some(), "the close asks about the unsaved document");
         a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
         assert_eq!(a.session.document_id(), kept);
         assert_eq!(text(&a), "Kept");
@@ -424,7 +425,7 @@ mod tests {
         a.run("file.new", json!({})).unwrap();
         assert!(!a.close_requested());
         assert_eq!(a.session.document_id(), behind, "the unsaved document is shown");
-        assert_eq!(prompt(&a), Some("saveChanges"));
+        assert!(prompt(&a).is_some() && a.closing.is_some(), "the quit guard asks about it");
         a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
         assert!(!a.quit_requested);
         assert_eq!(a.session.documents().len(), 2, "nothing closed");
@@ -458,6 +459,25 @@ mod tests {
         assert_eq!(super::untitled_title("Report"), None);
     }
 
+    /// #10709: the New key on the Start screen shows the new document, ready for typing, and makes one
+    /// document, not a hidden one that a second press doubles.
+    #[test]
+    fn the_new_key_on_the_start_screen_shows_one_new_document() {
+        let mut a = app();
+        a.ui.start_screen = true;
+        assert!(a.start_screen());
+        let mut h = harness(a);
+        crate::test_harness::frames(&mut h, 3);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::N);
+        crate::test_harness::frames(&mut h, 3);
+        assert!(h.state().has_document(), "Mod+N makes a document");
+        assert!(!h.state().ui.backstage, "and the Start screen gives way to it");
+        assert_eq!(h.state().session.documents().len(), 1);
+        h.event(egui::Event::Text("Hello".into()));
+        crate::test_harness::frames(&mut h, 3);
+        assert_eq!(text(h.state()), "Hello", "typing goes to the new document");
+    }
+
     /// From the Start screen, Blank document is `Document1` and New after it `Document2`: the
     /// Start screen's stand-in document doesn't use up a name.
     #[test]
@@ -470,5 +490,29 @@ mod tests {
         assert_eq!(titles(&a), ["Document1"]);
         a.run("file.new", json!({})).unwrap();
         assert_eq!(titles(&a), ["Document1", "Document2"]);
+    }
+
+    /// #7672: a template opened from File › Home after Ctrl+W takes typing without a click on the page. The tile's
+    /// press moves egui focus at the end of its pass, so a focus request made in that pass was lost.
+    #[test]
+    fn a_template_opened_from_home_after_closing_takes_typing() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = harness(app());
+        crate::test_harness::frames(&mut h, 3);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::W);
+        crate::test_harness::frames(&mut h, 4);
+        h.state_mut().run("ui.backstage", json!({"page": "home"})).unwrap();
+        crate::test_harness::frames(&mut h, 4);
+        let at = h.get_by_label("Studio handbook").rect().center();
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        h.input_mut().events.extend([egui::Event::PointerMoved(at), button(true)]);
+        crate::test_harness::frames(&mut h, 1);
+        h.event(button(false));
+        crate::test_harness::frames(&mut h, 6);
+        assert!(!h.state().ui.backstage, "the tile opened the template");
+        h.event(egui::Event::Text("QQ".into()));
+        crate::test_harness::frames(&mut h, 3);
+        assert!(text(h.state()).contains("QQ"), "the typing reached the page");
     }
 }

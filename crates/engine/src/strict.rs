@@ -197,6 +197,7 @@ pub(crate) fn pdf_options(opts: &ExportOptions) -> wordcraft_pdf::PdfOptions {
         include_markup: opts.markup,
         comments: opts.markup && opts.comments,
         numeral: opts.numeral,
+        revisions: opts.revisions.clone(),
         bookmark_error: crate::locale::bookmark_error(),
         ..Default::default()
     }
@@ -210,26 +211,35 @@ pub(crate) fn png_display() -> DisplayOptions {
     opts.display
 }
 
+/// The PDF output layout for a strict check or export.
+pub(crate) fn pdf_layout(doc: &Document, pdf: &wordcraft_pdf::PdfOptions) -> DocLayout {
+    wordcraft_layout::layout(doc, &mut LayoutCache::new(), &pdf.layout_options())
+}
+
 /// The strict report of a PDF export of `doc`: every page, laid out as the export lays it out.
 pub(crate) fn pdf_report(doc: &Document, opts: &ExportOptions) -> StrictReport {
     let pdf = pdf_options(opts);
-    let lay = wordcraft_layout::layout(doc, &mut LayoutCache::new(), &pdf.layout_options());
+    let lay = pdf_layout(doc, &pdf);
     strict_report(doc, &lay, &pdf.display_options(), None, StrictOutput::Pdf)
 }
 
 /// The PDF of `doc`; with `opts.strict`, only if nothing is missing, laid out once for the check
 /// and the export.
-pub(crate) fn export_pdf(doc: &Document, opts: &ExportOptions) -> Result<Vec<u8>, String> {
+pub(crate) fn export_pdf(doc: &Document, opts: &ExportOptions, inspect: impl FnOnce(&DocLayout)) -> Result<Vec<u8>, String> {
     let pdf = pdf_options(opts);
-    if !opts.strict {
-        return wordcraft_pdf::export(doc, &pdf).map_err(|e| e.to_string());
-    }
-    let lay = wordcraft_layout::layout(doc, &mut LayoutCache::new(), &pdf.layout_options());
-    let report = strict_report(doc, &lay, &pdf.display_options(), None, StrictOutput::Pdf);
-    if !report.passed() {
-        return Err(report.refusal());
-    }
-    wordcraft_pdf::export_layout(doc, &lay, &pdf).map_err(|e| e.to_string())
+    let (bytes, lay) = if opts.strict {
+        let lay = pdf_layout(doc, &pdf);
+        let report = strict_report(doc, &lay, &pdf.display_options(), None, StrictOutput::Pdf);
+        if !report.passed() {
+            return Err(report.refusal());
+        }
+        let bytes = wordcraft_pdf::export_layout(doc, &lay, &pdf).map_err(|e| e.to_string())?;
+        (bytes, lay)
+    } else {
+        wordcraft_pdf::export_and_layout(doc, &pdf).map_err(|e| e.to_string())?
+    };
+    inspect(&lay);
+    Ok(bytes)
 }
 
 /// Is `path` a PDF or PNG output (the only outputs a strict export applies to)?

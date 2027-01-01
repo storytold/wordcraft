@@ -9,8 +9,10 @@ description = "WordCraft import/export: plain text, Markdown, HTML, RTF, OpenDoc
 workspace = true
 
 [features]
-# `sheet::xls_fixture`, the binary workbook builder other crates' tests share; turned on only as a
-# dev-dependency, so never built into the app.
+# Test helpers shared with other crates: `sheet::xls_fixture` (binary workbook builder via
+# `craft-xls/test-support`) and `with_shared_conversion_error` / `with_shared_conversion_error_after`,
+# which wire thread-local forced-failure hooks into `to_shared` and `from_shared`. Never enable
+# outside dev-dependencies, so those hooks are never built into the app.
 test-support = ["craft-xls/test-support"]
 
 [dependencies]

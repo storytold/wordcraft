@@ -169,6 +169,7 @@ impl StyleIndex {
             styles.entry(st.name.to_lowercase()).or_insert_with(|| v.clone());
             styles.insert(st.id.to_lowercase(), v);
         }
+        let numbering = wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering);
         let mut counters = Counters::default();
         let mut ordinals: HashMap<String, u32> = HashMap::new();
         let mut entries = Vec::new();
@@ -184,21 +185,24 @@ impl StyleIndex {
             let num = p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
             let (mut label, mut levels, mut level) = (None, Vec::new(), 0u8);
             if let Some(n) = num
-                && let Some((l, def)) = counters.next_label(&doc.numbering, n.num, n.level)
+                && let Some((l, def)) = counters.next_label_indexed(&numbering, n.num, n.level)
                 && def.format != NumFormat::Bullet
             {
-                let vals = counters.values(&doc.numbering, n.num).unwrap_or_default();
+                let vals = counters.counted_values_indexed(&numbering, n.num);
                 for (k, v) in vals.iter().enumerate().take(usize::from(n.level.min(8)) + 1) {
-                    let Some(lv) = doc.numbering.level(n.num, k as u8) else { continue };
+                    let Some(lv) = numbering.level(n.num, k as u8) else { continue };
                     if matches!(lv.format, NumFormat::None | NumFormat::Bullet) {
                         continue;
                     }
-                    let v = if *v == 0 { lv.start } else { *v };
+                    let v = v.unwrap_or(lv.start);
                     let fmt = if def.legal && lv.format != NumFormat::DecimalZero { NumFormat::Decimal } else { lv.format };
                     levels.push((k as u8, fmt.format(v), def.text.contains(&format!("%{}", k + 1))));
                 }
                 label = Some(l);
                 level = n.level.min(8);
+            }
+            if p.section.is_some() {
+                counters.section_break(&doc.numbering);
             }
             let mut runs: Vec<(String, String)> = Vec::new();
             let mut off = 0usize;
@@ -266,7 +270,20 @@ impl StyleIndex {
                 .unwrap_or_else(|| format!("Heading{n}"));
             return Some(Target::Para(id));
         }
-        let (id, chr) = self.styles.get(&style.to_lowercase())?;
+        let (id, chr) = self.styles.get(&style.to_lowercase()).or_else(|| {
+            // Localized Word names a built-in style in the field by its display name
+            // (`Título 1`) but stores the English name (`heading 1`) and an id made of the
+            // display name's ASCII letters and digits (`Ttulo1`, `berschrift1`).
+            // Only for a localized (non-ASCII) name with a letter that squeezes to the id of a
+            // built-in `heading N` style, so a misspelling or a name that reduces to digits
+            // does not match another style.
+            let squeezed: String = style.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase();
+            if style.is_ascii() || !squeezed.chars().any(|c| c.is_ascii_alphabetic()) {
+                return None;
+            }
+            let n = squeezed.chars().last().and_then(|c| c.to_digit(10)).filter(|n| (1..=9).contains(n))?;
+            self.styles.get(&format!("heading {n}")).filter(|(id, _)| id.to_lowercase() == squeezed)
+        })?;
         Some(if *chr { Target::Char(id.clone()) } else { Target::Para(id.clone()) })
     }
 
