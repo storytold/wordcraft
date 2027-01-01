@@ -44,7 +44,6 @@ use design::design;
 use draw::draw;
 use home::home;
 use insert::insert;
-#[cfg(test)]
 pub(crate) use language::PROOFING_LANGUAGES;
 #[cfg(test)]
 pub(crate) use language::all_languages;

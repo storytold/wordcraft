@@ -1,5 +1,40 @@
 use super::*;
 
+#[test]
+fn rejecting_tracked_inline_fields_restores_the_original_text_after_reopening() {
+    for (command, params) in
+        [("insert.field", json!({"instr":"PAGE"})), ("insert.pageNumber", json!({"position":"current"})), ("insert.dateTime", json!({"update":true}))]
+    {
+        for protected in [false, true] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text("Before text after"));
+            if protected {
+                s.run("review.restrict", &json!({"mode":"trackedChanges"})).unwrap();
+            } else {
+                s.run("review.trackChanges", &json!({"value":true})).unwrap();
+            }
+            s.run("select.text", &json!({"text":"text"})).unwrap();
+            s.run(command, &params).unwrap();
+            let p = s.doc.para_at(&s.sel.focus).unwrap();
+            let (off, _) = p.objects_with_offsets().find(|(_, obj)| matches!(obj, InlineObject::Field { .. })).expect("inserted field");
+            let changes = s.run("review.changes", &json!({})).unwrap();
+            assert!(
+                changes.as_array().unwrap().iter().any(|change| {
+                    change["kind"] == "insert" && change["start"]["off"] == off && change["end"]["off"] == off + wordcraft_doc::para::OBJ.len_utf8()
+                }),
+                "{command}: {changes}"
+            );
+            let bytes = wordcraft_docx::write(&s.doc).unwrap();
+            let mut reopened = Session::new(wordcraft_docx::read(&bytes).unwrap());
+            if protected {
+                reopened.run("review.restrict", &json!({"stop":true})).unwrap();
+            }
+            reopened.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(reopened.doc.plain_text(StoryRef::Body), "Before text after", "{command}");
+            assert!(reopened.doc.para_at(&Pos::body(0, 0)).unwrap().objects.is_empty());
+        }
+    }
+}
+
 /// #3619: a huge finite width can't make a tall picture's height infinite, which a `.json` save
 /// writes as `null` and can't read back.
 #[test]

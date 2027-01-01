@@ -186,9 +186,9 @@ fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit, addressed_message
                 let _ = app.run("review.reply", json!({"id": id, "text": text.trim_end()}));
             }
         }
-        CommentEdit::Resolve { thread, .. } => {
+        CommentEdit::Mark { thread, marked: resolved, .. } | CommentEdit::Resolve { thread, resolved, .. } => {
             if let Some(id) = app_id(thread) {
-                let _ = app.run("review.resolveComment", json!({"id": id}));
+                let _ = app.run("review.resolveComment", json!({"id": id, "value": resolved}));
             }
         }
         CommentEdit::Delete { index, .. } => {
@@ -327,7 +327,8 @@ fn thread_of(app: &WordApp, id: u32, page: usize, anchor: Pos2, color: Color32) 
         messages,
         statuses: Vec::new(),
         reply_statuses: Vec::new(),
-        marked: false,
+        // The checkmark and Resolve/Reopen show the same saved discussion state.
+        marked: root.resolved,
         locked: false,
         resolved: root.resolved,
     })

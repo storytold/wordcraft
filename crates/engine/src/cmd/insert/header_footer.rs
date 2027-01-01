@@ -269,33 +269,56 @@ pub(crate) fn saved_copy(s: &Session) -> Option<wordcraft_doc::Document> {
     strip_headers(&mut doc, &ids).then_some(doc)
 }
 
+/// Takes every header and footer out of the document: the default, first-page and even-page slot
+/// of every section, and the parts themselves, wherever the caret is. Whether anything was taken.
+pub(crate) fn remove_all_headers_footers(doc: &mut wordcraft_doc::Document) -> bool {
+    let mut ids: Vec<u32> = doc.parts.iter().filter(|(_, p)| matches!(p.kind, PartKind::Header | PartKind::Footer)).map(|(id, _)| *id).collect();
+    // A slot whose part is already gone goes too.
+    for (_, sec) in doc.sections() {
+        for set in [&sec.headers, &sec.footers] {
+            ids.extend([set.default, set.first, set.even].into_iter().flatten());
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    strip_headers(doc, &ids)
+}
+
 /// Takes headers/footers `ids` out of the document and every section that refers to them;
-/// whether anything was taken away.
+/// whether anything was taken away: a part removed or a section's slot cleared (a slot may refer
+/// to a part that is already gone or is no header or footer: the slot is cleared, but only header
+/// and footer parts are removed).
 pub(super) fn strip_headers(doc: &mut wordcraft_doc::Document, ids: &[u32]) -> bool {
     if ids.is_empty() {
         return false;
     }
     let clear = |set: &mut wordcraft_doc::section::HeaderSet| {
+        let mut cleared = false;
         for slot in [&mut set.default, &mut set.first, &mut set.even] {
             if slot.is_some_and(|id| ids.contains(&id)) {
                 *slot = None;
+                cleared = true;
             }
         }
+        cleared
     };
-    clear(&mut doc.last_section.headers);
-    clear(&mut doc.last_section.footers);
+    let mut any = clear(&mut doc.last_section.headers);
+    any |= clear(&mut doc.last_section.footers);
     for path in doc.para_paths(StoryRef::Body) {
         if doc.para(StoryRef::Body, &path).is_some_and(|p| p.section.is_some())
             && let Ok(p) = doc.para_mut(StoryRef::Body, &path)
             && let Some(sec) = p.section.as_mut()
         {
-            clear(&mut sec.headers);
-            clear(&mut sec.footers);
+            any |= clear(&mut sec.headers);
+            any |= clear(&mut sec.footers);
         }
     }
-    let mut any = false;
+    // A slot may name a part that isn't a header or footer (a note, say): the slot goes, the
+    // part stays.
     for id in ids {
-        any |= doc.parts.remove(id).is_some();
+        if doc.parts.get(id).is_some_and(|p| matches!(p.kind, PartKind::Header | PartKind::Footer)) {
+            any |= doc.parts.remove(id).is_some();
+        }
     }
     any
 }

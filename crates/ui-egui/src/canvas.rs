@@ -232,8 +232,10 @@ pub struct CanvasState {
     pub(crate) context_menu_at: Option<Pos2>,
     /// Screen rect of the selection's first line, for the floating mini toolbar.
     pub mini_anchor: Option<Rect>,
-    /// The selection the mini toolbar was put away for by a click outside the document (the
-    /// ribbon, a pane, the status bar); it comes back when the selection changes.
+    /// The selection the mini toolbar is put away for: after a click outside the document (the
+    /// ribbon, a pane, the status bar), or because Find or the accessibility checker made it to
+    /// show text (`mini_toolbar::put_away`). It comes back when the selection changes, on a press
+    /// in the document, or when the user selects with a command, also the same text.
     pub mini_dismissed: Option<wordcraft_engine::Selection>,
     /// Crop mode (Picture Format › Crop) is on for the picture here (`crop`).
     pub(crate) crop: Option<wordcraft_doc::Pos>,

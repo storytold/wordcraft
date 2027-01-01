@@ -353,7 +353,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 l.text = text;
                 l.start = start;
             }
-            crate::cmd::para::fmt(s, &|pp| {
+            crate::cmd::para::fmt_list(s, &|pp| {
                 pp.numbering = Some(NumRef { num: id, level: 0 });
                 pp.style = Some("ListParagraph".into());
             })

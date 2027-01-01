@@ -725,7 +725,7 @@ fn history_lists_open_from_the_toolbar_menu_when_the_bar_has_no_room() {
 }
 
 /// Flattens nested `Shape::Vec` and replayed `Shape::PaintChunk` groups into `out`.
-fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
+pub(crate) fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
     fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
         match shape {
             egui::Shape::Vec(children) => children.iter().for_each(|c| walk(c, out)),

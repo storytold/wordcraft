@@ -3,6 +3,7 @@ use craft::platform::clock::monotonic_ms;
 use craft::theme::variant::Tone;
 use craft::ui::bars::StatusMessage;
 use craft::ui::contract::Bind;
+use craft::ui::runtime::commands::{CommandState, Commands as _, WindowCommand};
 use craft::ui::runtime::env::ShellRegions;
 use craft::ui::shell::{AppShell, ScreenModeSet, Slot, SlotSize};
 
@@ -15,12 +16,17 @@ pub(crate) const STATUS_MS: f64 = 6000.0;
 const STATUS_LONG_MS: f64 = 20000.0;
 
 impl WordApp {
+    /// The same file and cause on the status bar and on the Start screen.
+    pub(crate) fn open_failure_message(path: &str, error: &str) -> String {
+        let dir = crate::chrome::interface_direction();
+        i18n::fmt(crate::tl!("Couldn't open {path}: {error}"), &[("path", &craft::i18n::path(path, dir)), ("error", error)])
+    }
+
     /// A file that wouldn't open (#1103): log it, and say on the status bar which file and why,
     /// whatever handed it over (the command line, a macOS open event, a drop). Returns the message.
     pub fn report_open_failure(&mut self, path: &str, error: &str) -> String {
         log::warn!("{path}: {error}");
-        let dir = crate::chrome::interface_direction();
-        let msg = i18n::fmt(crate::tl!("Couldn't open {path}: {error}"), &[("path", &craft::i18n::path(path, dir)), ("error", error)]);
+        let msg = Self::open_failure_message(path, error);
         self.post_status(msg.clone(), STATUS_MS, Tone::Bad);
         msg
     }
@@ -128,7 +134,12 @@ impl WordApp {
             // the default size (one options bar high) clips it, so a press on it reached nothing.
             .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), |_| None, language_packs::pack_bar)
             .status(true, WordApp::status_bar_slot_version, chrome::status_bar::show)
-            .body(|ui, _cx, app: &mut WordApp| {
+            .body(|ui, cx, app: &mut WordApp| {
+                // The main window isn't moved or sized with the keyboard, so Alt+F7 and Alt+F8 pass on to Spelling and
+                // Macros. A dialog is a window of its own and keeps them.
+                for command in [WindowCommand::Move, WindowCommand::Size] {
+                    cx.publish(command, CommandState::new().enabled(false));
+                }
                 if stale(app) {
                     return;
                 }

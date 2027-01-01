@@ -433,20 +433,115 @@ fn merged_title_table(lock: Option<&str>) -> Session {
     s
 }
 
+/// The second column starts in the title and ends at the table's last position. Copy and Cut
+/// take the whole table, including its control; only a selection of every cell removes it.
+#[test]
+fn cutting_a_column_that_copies_the_whole_table_keeps_the_grid() {
+    use wordcraft_doc::{ContentControl, ControlWrap, Path};
+
+    for (id, track) in [("edit.copy", false), ("edit.cut", false), ("edit.cut", true)] {
+        let mut s = merged_title_table(None);
+        s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap().controls =
+            ControlWrap { open: vec![ContentControl { tag: "wrapped".into(), ..Default::default() }], close: 1 };
+        s.doc.settings.track_changes = track;
+        caret_in(&mut s, 1, 1, 0);
+        run(&mut s, "table.selectColumn", json!({}));
+        let before = s.doc.clone();
+        run(&mut s, id, json!({}));
+        let clip = s.clipboard.as_ref().unwrap();
+        assert_eq!(clip.blocks.as_slice(), std::slice::from_ref(before.body[0].as_ref()), "{id}: the whole table with its control");
+        if id == "edit.cut" {
+            assert_eq!(table(&s).unwrap().rows[0].cells[0].span(), 2);
+            if track {
+                assert_eq!(cells(&s), [vec!["Title"], vec!["A", "B"]]);
+                assert!(cells_deleted(&s, &[(0, 0), (1, 0), (1, 1)]));
+            } else {
+                assert_eq!(cells(&s), [vec![""], vec!["", ""]]);
+            }
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert_eq!(s.doc, before, "{id}, tracking {track}");
+    }
+}
+
+/// A column through the merged title copies all the text. A tracked Paste should link
+/// to this Cut, even if an earlier Cut put exactly the same text on the clipboard.
+#[test]
+fn pasting_a_cut_column_links_the_table_text_not_an_earlier_cut() {
+    for (earlier, moves) in [(true, true), (false, true), (true, false)] {
+        let mut s = merged_title_table(None);
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "text.insert", json!({"text": "Title\rA\tB\r", "raw": true}));
+        s.doc.settings.track_changes = true;
+        if earlier {
+            s.sel = Selection { anchor: Pos::body(1, 0), focus: Pos::body(2, 3) };
+            run(&mut s, "edit.cut", json!({}));
+        }
+        if !moves {
+            run(&mut s, "review.trackingOptions", json!({"trackMoves": false}));
+        }
+        caret_in(&mut s, 1, 1, 0);
+        run(&mut s, "table.selectColumn", json!({}));
+        let pending = s.pending_move.as_ref().map(|_| s.clipboard_text.clone());
+        let before = s.doc.clone();
+        run(&mut s, "edit.cut", json!({}));
+        if earlier {
+            assert_eq!(pending.as_ref(), Some(&s.clipboard_text));
+        }
+        let cut = s.doc.clone();
+        run(&mut s, "caret.docEnd", json!({}));
+        assert!(s.sel.focus.path.cell().is_none());
+        run(&mut s, "edit.paste", json!({}));
+        let changes = run(&mut s, "review.changes", json!({}));
+        let changes = changes.as_array().unwrap();
+        if earlier {
+            let old = changes.iter().find(|c| c["start"]["path"] == json!([1])).unwrap();
+            assert_eq!(old["kind"], "delete", "the earlier cut is not the move source");
+        }
+        // The two tables, not the surrounding paragraph marks. Even A, taken by the
+        // widened copy, belongs to the same move as the title and B.
+        let mut cells = changes.iter().filter(|c| c["start"]["path"].as_array().unwrap().len() > 1);
+        let name = changes[0]["move"].as_str();
+        assert_eq!(name.is_some(), moves);
+        let kinds = if moves { ["moveFrom", "moveTo"] } else { ["delete", "insert"] };
+        for kind in kinds {
+            for text in ["Title", "A", "B"] {
+                let change = cells.next().unwrap();
+                assert_eq!(change["kind"], kind);
+                assert_eq!(change["text"], text);
+                assert_eq!(change["move"].as_str(), name);
+            }
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, cut);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+    }
+}
+
 #[test]
 fn delete_columns_leaves_a_merged_cell_that_keeps_a_column_alone() {
-    // Tracked: only A is marked deleted, not the merged title.
-    let mut s = merged_title_table(None);
-    run(&mut s, "review.trackChanges", json!({"value": true}));
-    run(&mut s, "table.deleteColumn", json!({}));
-    assert!(cells_deleted(&s, &[(1, 0)]));
-    assert!(!cells_deleted(&s, &[(0, 0)]), "the merged title was struck");
-    assert!(!cells_deleted(&s, &[(1, 1)]));
-    // Untracked: a lockDelete control in the title doesn't stop the column going.
-    let mut s = merged_title_table(Some("lockDelete"));
-    run(&mut s, "table.deleteColumn", json!({}));
-    assert_eq!(table(&s).map(|t| t.grid.len()), Some(1));
-    assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1);
+    // With the caret in A, and with A's column selected, which has the title in it.
+    for (selected, command) in [(false, "table.deleteColumn"), (true, "table.deleteColumn"), (true, "text.backspace")] {
+        let delete = |s: &mut Session| {
+            if selected {
+                run(s, "table.selectColumn", json!({}));
+            }
+            run(s, command, json!({}));
+        };
+        // Tracked: only A is marked deleted, not the merged title.
+        let mut s = merged_title_table(None);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        delete(&mut s);
+        assert!(cells_deleted(&s, &[(1, 0)]));
+        assert!(!cells_deleted(&s, &[(0, 0)]), "the merged title was struck");
+        assert!(!cells_deleted(&s, &[(1, 1)]));
+        // Untracked: a lockDelete control in the title doesn't stop the column going.
+        let mut s = merged_title_table(Some("lockDelete"));
+        delete(&mut s);
+        assert_eq!(table(&s).map(|t| t.grid.len()), Some(1));
+        assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), 1);
+    }
 }
 
 #[test]
