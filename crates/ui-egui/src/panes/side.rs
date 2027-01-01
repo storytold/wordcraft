@@ -44,7 +44,47 @@ pub(super) fn clipboard(app: &mut WordApp, ui: &mut Ui) {
                 }
             });
         }
+        saved_passages(app, ui);
     });
+}
+
+/// Only offer entries the insertion commands can address. Session names take precedence
+/// over either document gallery, and within a gallery the first definition wins.
+fn saved_passages(app: &mut WordApp, ui: &mut Ui) {
+    use craft::ui::sections::Section;
+    use wordcraft_doc::{AUTO_TEXT_GALLERY, QUICK_PARTS_GALLERY};
+
+    fn group<'a>(ui: &mut Ui, title: &str, id: &str, names: impl Iterator<Item = &'a String> + Clone) -> Option<String> {
+        let mut names = names.filter(|name| !name.trim().is_empty()).peekable();
+        names.peek()?;
+        let mut insert = None;
+        Section::new(title.to_owned()).id_salt(("passages", id)).initially_open(false).show(ui, |ui, _| {
+            Stack::new().fill_width().show(ui, |ui, _| {
+                let mut seen = std::collections::HashSet::new();
+                for name in names.clone().filter(|name| seen.insert(*name)) {
+                    if Button::new(name.clone()).show(ui).clicked() {
+                        insert = Some(name.clone());
+                    }
+                }
+            });
+        });
+        insert
+    }
+
+    let session = &app.session.building_blocks;
+    let mut insert = group(ui, tl!("This session"), "session", session.keys()).map(|name| ("insert.quickParts", name));
+    for (gallery, title, command) in
+        [(QUICK_PARTS_GALLERY, tl!("Quick Parts"), "insert.quickParts"), (AUTO_TEXT_GALLERY, tl!("AutoText"), "insert.autoText")]
+    {
+        let entries = app.session.doc.glossary.iter().filter(|e| e.gallery == gallery && !session.contains_key(&e.name));
+        if let Some(name) = group(ui, title, gallery, entries.map(|e| &e.name)) {
+            insert = Some((command, name));
+        }
+    }
+    if let Some((command, name)) = insert {
+        let _ = app.run(command, json!({"insert":name}));
+        app.canvas.focus_page(ui.ctx());
+    }
 }
 
 /// The row menu of a list: opened by the row's context request, kept open across passes in `id`'s temp slot until

@@ -164,6 +164,49 @@ fn navigation_keeps_its_scope_and_cleared_state_after_replacement() {
     }
 }
 
+/// Document galleries can share a name, and clipboard actions must leave both available.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn clipboard_browses_saved_passages_by_gallery() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, Queryable};
+    use serde_json::json;
+    use wordcraft_doc::{Document, StoryRef};
+
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::from_text("First Second")), crate::Services::default());
+    for (command, text) in [("insert.quickParts", "First"), ("insert.autoText", "Second")] {
+        app.run("select.text", json!({"text": text})).unwrap();
+        app.run(command, json!({"save":"Saved clause", "in":"document"})).unwrap();
+    }
+    app.run("select.all", json!({})).unwrap();
+    app.run("edit.copy", json!({})).unwrap();
+    app.run("edit.clipboardPane", json!({"value":true})).unwrap();
+    let mut h = pane_harness(app);
+    let button = |label| By::new().role(Role::Button).label(label);
+    h.get(button("Clear All")).click();
+    h.run_steps(4);
+    assert!(h.query(button("Saved clause")).is_none());
+    h.get(button("Quick Parts")).focus();
+    h.run_steps(2);
+    press(&mut h, egui::Key::Space, egui::Modifiers::NONE);
+    h.run_steps(8);
+    for _ in 0..2 {
+        h.get(button("Saved clause")).click();
+        h.run_steps(4);
+        assert!(h.state().canvas.focused(&h.ctx));
+    }
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "FirstFirst");
+    h.get(button("Quick Parts")).click();
+    h.run_steps(8);
+    assert!(h.query(button("Saved clause")).is_none());
+    h.get(button("AutoText")).click();
+    h.run_steps(8);
+    h.get(button("Saved clause")).click();
+    h.run_steps(4);
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), "FirstFirstSecond");
+    assert!(h.state().session.clip_history.items().is_empty());
+}
+
 /// #1902: Clipboard Delete returns focus to the document like paste does.
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
