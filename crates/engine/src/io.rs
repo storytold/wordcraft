@@ -67,6 +67,8 @@ pub struct ExportOptions {
     /// down beside a markup area with the comments in balloons (page images get the area too);
     /// HTML, Markdown and text copies end with the comments.
     pub markup: bool,
+    /// Attach an unencrypted DOCX snapshot to a full PDF without print markup.
+    pub embed_source: bool,
     /// With `markup`, show the comments (Track Changes Options › Comments).
     pub comments: bool,
     /// An `.xml` copy is a Word 2003 XML Document (WordprocessingML 2003) instead of a Word XML
@@ -564,6 +566,9 @@ pub fn save_bytes(name: &str, doc: &Document) -> Result<Vec<u8>, String> {
 /// [`save_bytes`] with export options (Print Markup).
 pub fn save_bytes_opts(name: &str, doc: &Document, opts: &ExportOptions) -> Result<Vec<u8>, String> {
     let ext = ext_of(name);
+    if opts.embed_source && ext != "pdf" {
+        return Err("embedSource applies to PDF output only".into());
+    }
     match ext.as_str() {
         // List paragraphs get their label and a tab, as in Word's plain-text save.
         "txt" | "text" => {

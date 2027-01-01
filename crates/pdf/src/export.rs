@@ -31,6 +31,15 @@ pub fn export_layout(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Resu
 
 /// Validate selected pages and retry embedding failures with outlined fonts.
 fn export_layout_inner(doc: &Document, lay: &DocLayout, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
+    if opts.docx_source.is_some()
+        && (opts.pages.is_some()
+            || opts.include_markup
+            || opts.comments
+            || opts.imposition != imposition::Imposition::Single
+            || opts.sheet_copies != 1)
+    {
+        return Err(PdfError::Write("An editable document requires a full PDF without markup or imposition".into()));
+    }
     let mut adjusted = opts.clone();
     adjusted.tagged &= adjusted.sheet_copies <= 1;
     let opts = &adjusted;
@@ -98,6 +107,20 @@ fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[us
     let titled = meta.title.is_some();
     let mut writer = Writer::new_with_language(settings, meta, language);
     let pdf = writer.document_mut();
+    if let Some(source) = &opts.docx_source {
+        use krilla::embed::{AssociationKind, EmbeddedFile, MimeType};
+        pdf.embed_file(EmbeddedFile {
+            path: "Document.docx".into(),
+            mime_type: MimeType::new("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            description: Some("Editable document".into()),
+            association_kind: AssociationKind::Source,
+            data: source.clone(),
+            modification_date: None,
+            compress: Some(false), // DOCX is already compressed.
+            location: None,
+        })
+        .ok_or_else(|| PdfError::Write("Could not attach Document.docx".into()))?;
+    }
 
     let mut ex = Exporter {
         doc,
@@ -239,6 +262,19 @@ impl Fit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_or_imposed_pages_cannot_include_the_whole_source() {
+        let doc = Document::new();
+        for mut opts in [
+            PdfOptions { pages: Some(vec![0]), ..Default::default() },
+            PdfOptions { imposition: imposition::Imposition::Booklet { reverse: false }, ..Default::default() },
+        ] {
+            assert!(export(&doc, &opts).is_ok());
+            opts.docx_source = Some(vec![1].into());
+            assert!(export(&doc, &opts).is_err());
+        }
+    }
 
     /// N-up fits the whole markup page once, with the same centering as the physical-sheet preview.
     #[test]
