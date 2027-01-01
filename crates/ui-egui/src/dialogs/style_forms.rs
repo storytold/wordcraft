@@ -53,6 +53,8 @@ pub(crate) struct ModifyStyleForm {
     is_char: bool,
     /// Right-to-left paragraph text direction.
     bidi: bool,
+    /// Paragraph style ID to apply on Enter. Absent for other style kinds.
+    next: Option<String>,
     /// Current tab index: 0 Font, 1 Paragraph.
     tab: u8,
     /// Interface measurement unit for length fields.
@@ -97,6 +99,7 @@ impl ModifyStyleForm {
             first: f64::from(rp.indent_first),
             is_char,
             bidi: rp.bidi,
+            next: (st.kind == wordcraft_doc::StyleKind::Paragraph).then(|| st.next.clone().unwrap_or_else(|| st.id.clone())),
             tab: 0,
             unit: app.session.units(),
             new_documents: false,
@@ -193,6 +196,11 @@ impl ModifyStyleForm {
         if name_changed {
             params.insert("name".into(), json!(self.name));
         }
+        if let Some(next) = &self.next
+            && self.start.as_deref().is_none_or(|start| start.next != self.next)
+        {
+            params.insert("next".into(), json!(next));
+        }
         if !chr.is_empty() {
             params.insert("chr".into(), Value::Object(chr));
         }
@@ -214,6 +222,7 @@ pub(crate) struct ModifyStyleDialog {
     id: DialogId,
     form: ModifyStyleForm,
     held: HeldAnswer<ModifyStyleForm>,
+    following: Vec<Entry<String>>,
     catalog: Arc<Catalog>,
     settings: FontPickerSettings,
     requests: Vec<Request>,
@@ -248,7 +257,18 @@ pub(crate) fn open_modify_child(app: &mut WordApp, id: &str, parent: DialogId) -
 fn modify_dialog(app: &mut WordApp, id: &str) -> Option<ModifyStyleDialog> {
     let form = ModifyStyleForm::read(app, id)?;
     // PLAN: assumed `WordApp::font_catalog(&self) -> Arc<Catalog>` and `WordApp::font_picker_settings(&self) -> FontPickerSettings` (ribbon-w11, rb.A5).
+    let mut choices: Vec<_> = app
+        .session
+        .doc
+        .styles
+        .styles
+        .iter()
+        .filter(|st| form.next.is_some() && st.kind == wordcraft_doc::StyleKind::Paragraph)
+        .map(|st| (st.id.clone(), crate::i18n::style_name(st)))
+        .collect();
+    choices.sort_by_cached_key(|(_, name)| name.to_lowercase());
     Some(ModifyStyleDialog {
+        following: choices.into_iter().map(|(id, name)| Entry::new(id, label(name))).collect(),
         id: dialog_id(MODIFY_KEY),
         form,
         held: HeldAnswer::default(),
@@ -276,7 +296,14 @@ pub(super) fn alignment_entries(current: &str) -> Vec<Entry<String>> {
 }
 
 /// Draws the Modify Style dialog body: Name, Font/Paragraph tabs for paragraph styles, and formatting fields.
-fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, settings: &mut FontPickerSettings, requests: &mut Vec<Request>) {
+fn body(
+    ui: &mut Ui,
+    form: &mut ModifyStyleForm,
+    catalog: &Arc<Catalog>,
+    settings: &mut FontPickerSettings,
+    requests: &mut Vec<Request>,
+    following: &[Entry<String>],
+) {
     Field::new(label(tl!("Name:"))).show(ui, |ui, _| TextField::new(label(tl!("Name:")), Bind::bound(&mut form.name)).show(ui));
     if !form.is_char {
         let pages = [0u8, 1u8];
@@ -317,6 +344,12 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
             });
         }
         1 => {
+            if let Some(next) = &mut form.next {
+                let name = label(tl!("Style for following paragraph:"));
+                Field::new(name.clone()).show(ui, |ui, _| {
+                    Select::new(name.clone(), Bind::bound(next), following).show(ui);
+                });
+            }
             Field::new(label(tl!("Alignment:"))).show(ui, |ui, _| {
                 let entries = alignment_entries(&form.align);
                 if let Some(a) = Select::new(label(tl!("Alignment:")), Bind::given(form.align.clone()), &entries).show(ui).value().cloned() {
@@ -376,9 +409,9 @@ impl StackDialog for ModifyStyleDialog {
     }
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<()>> {
-        let ModifyStyleDialog { form, held, catalog, settings, requests, .. } = self;
+        let ModifyStyleDialog { form, held, catalog, settings, requests, following, .. } = self;
         let shown = FormDialog::new(label(tl!("Modify Style")), Bind::bound(form)).held(held).show(ui, |ui, _, form| {
-            body(ui, form, catalog, settings, requests);
+            body(ui, form, catalog, settings, requests, following);
             true
         });
         shown.closed.map(|_| if shown.accepted.is_some() { DialogResult::Ok(()) } else { DialogResult::Cancel })
@@ -419,6 +452,13 @@ impl StackDialog for ModifyStyleDialog {
                 let tab = value.as_u64().and_then(|t| u8::try_from(t).ok()).filter(|&t| t == 0 || (t == 1 && !f.is_char)).ok_or_else(wrong)?;
                 f.tab = tab;
             }
+            "next" => {
+                let id = value.as_str().ok_or_else(wrong)?;
+                if !self.following.iter().any(|entry| entry.value().is_some_and(|key| key == id)) {
+                    return Err(wrong());
+                }
+                f.next = Some(id.to_owned());
+            }
             "newDocuments" => f.new_documents = value.as_bool().ok_or_else(wrong)?,
             _ => return Err(format!("unknown field {field}")),
         }
@@ -443,6 +483,7 @@ impl StackDialog for ModifyStyleDialog {
             "isChar": f.is_char,
             "bidi": f.bidi,
             "tab": f.tab,
+            "next": f.next,
             "newDocuments": f.new_documents,
         }))
     }
