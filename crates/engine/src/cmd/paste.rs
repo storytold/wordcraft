@@ -902,7 +902,11 @@ pub(crate) fn unlink_sections(blocks: &mut [Block]) {
 /// lists and styles it refers to (renumbered so they can't collide with ours). HTML and RTF only
 /// give a link its address, so its text gets the Hyperlink style, as in Word: the formatting it
 /// came with is direct and still wins over the style's.
-fn adopt(s: &mut Session, src: Document) -> Fragment {
+fn adopt(s: &mut Session, mut src: Document) -> Fragment {
+    // Those in its notes and text boxes too.
+    for b in src.body.iter_mut().chain(src.parts.values_mut().flat_map(|part| &mut part.blocks)) {
+        each_para(Arc::make_mut(b), 0, &mut style_links);
+    }
     let mut frag = s.doc.adopt(src);
     // Pasted pictures fit the room where they go, like Insert › Pictures: the table cell, the
     // column, its own section (#5428; layout keeps their size). Measured (a layout) only when
@@ -927,13 +931,17 @@ fn adopt(s: &mut Session, src: Document) -> Fragment {
         each_para(b, 0, &mut |p| {
             for run in &mut p.runs {
                 bold_face_to_flag(&mut run.props);
-                if run.props.link.is_some() && run.props.style.is_none() {
-                    run.props.style = Some("Hyperlink".into());
-                }
             }
         });
     }
     frag
+}
+
+/// A link with no character style looks like one made here.
+fn style_links(p: &mut Paragraph) {
+    for run in p.runs.iter_mut().filter(|r| r.props.link.is_some() && r.props.style.is_none()) {
+        run.props.style = Some("Hyperlink".into());
+    }
 }
 
 /// Another program's bold face named as a font ("Arial-BoldMT", "LiberationSans-BoldItalic")

@@ -59,6 +59,17 @@ fn a_pasted_link_looks_like_one_made_here() {
 }
 
 #[test]
+fn a_link_in_a_pasted_note_looks_like_one_too() {
+    const NOTE: &str = r#"{\rtf1\ansi Text{\footnote See {\field{\*\fldinst HYPERLINK "https://example.org/a"}{\fldrslt the link}}}\par}"#;
+    let s = pasted(json!({"rtf": NOTE}));
+    let notes: Vec<_> = s.doc.parts.values().flat_map(|part| &part.blocks).filter_map(|b| b.as_para()).collect();
+    let p = notes.iter().find(|p| p.text.contains("the link")).unwrap();
+    let link = s.doc.styles.resolve_char(p.props.style.as_deref(), p.props_of_char(p.text.find("the link").unwrap()));
+    let made = made_here();
+    assert_eq!((link.color, link.underline), (made.color, made.underline));
+}
+
+#[test]
 fn the_formatting_a_pasted_link_brings_still_wins() {
     let s = pasted(json!({"html": r#"<p><a href="https://example.org/a" style="color:#ff0000"><b>the link</b></a></p>"#}));
     let link = drawn(&s, "the link");
