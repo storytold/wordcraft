@@ -175,6 +175,7 @@ impl ChartDataForm {
 }
 
 /// The theme's first accents, for previews.
+#[expect(clippy::disallowed_methods, reason = "the document theme's accent colours, and the ones a document without a theme gets")]
 fn accents(app: &WordApp) -> [Color32; 3] {
     let t = &app.session.doc.settings.theme_colors;
     let at = |i: usize, d: Color32| t.get(i).map(|c| Color32::from_rgb(c.0, c.1, c.2)).unwrap_or(d);

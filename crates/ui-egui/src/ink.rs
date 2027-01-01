@@ -315,6 +315,7 @@ impl CanvasTool for InkCanvasTool<'_> {
 
 /// The on-screen colour of ink: on a dark page (View > Switch Modes) it is mapped like every other
 /// document colour, so a stroke looks the same while it is drawn as after it is saved.
+#[expect(clippy::disallowed_methods, reason = "a pen's ink from the document, as the page renderer shows it")]
 fn screen_ink(dark: bool, c: wordcraft_doc::Rgb, alpha: u8) -> Color32 {
     let opts = wordcraft_render::RenderOptions { dark, ..Default::default() };
     let wordcraft_doc::Rgb(r, g, b) = opts.ink(c);
@@ -384,6 +385,7 @@ fn ensure_replay(app: &mut WordApp) -> bool {
             let alpha = (k.freeform.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
             let c = k.color.unwrap_or_default();
             let width = if k.width.is_finite() { k.width.clamp(0.25, 72.0) } else { 1.0 };
+            #[expect(clippy::disallowed_methods, reason = "a stroke's ink from the document")]
             let st = ReplayStroke { page, paths, color: Color32::from_rgba_unmultiplied(c.0, c.1, c.2, alpha), width, start, dur };
             start += dur + REPLAY_GAP;
             st
@@ -692,6 +694,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "the test compares an ink with the colour it must have")]
     fn live_ink_follows_the_dark_page() {
         let black = wordcraft_doc::Rgb(0, 0, 0);
         assert_eq!(screen_ink(false, black, 255), Color32::from_rgba_unmultiplied(0, 0, 0, 255));

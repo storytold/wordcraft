@@ -269,6 +269,7 @@ fn every_control_fits_inside_the_bar() {
 
 /// #7482: Text Highlight Color appearance follows the picked highlight choice.
 #[test]
+#[expect(clippy::disallowed_methods, reason = "the test compares a highlight colour with the colour it must have")]
 fn highlight_button_appearance_follows_the_picked_colour() {
     assert_eq!(crate::colors::highlight_button_appearance("cyan"), ("highlight", Some(egui::Color32::from_rgb(0, 255, 255)), "cyan"));
     assert_eq!(crate::colors::highlight_button_appearance("none"), ("highlightNoColor", None, "none"));

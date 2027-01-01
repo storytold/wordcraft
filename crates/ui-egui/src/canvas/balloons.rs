@@ -58,6 +58,7 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     let shown = shown_comment(app);
     // First author takes the app's accent blue, followed by the theme's categorical data colours.
     let color_tokens = &Env::of(ui).tokens.color;
+    #[expect(clippy::disallowed_methods, reason = "a theme token's colour without its alpha, not a raw colour")]
     let rgb = |c: craft::theme::Rgba| Color32::from_rgb(c.0[0], c.0[1], c.0[2]);
     let mut palette: Vec<Color32> = vec![rgb(color_tokens.accent.solid)];
     palette.extend(color_tokens.data.series.iter().copied().map(rgb));

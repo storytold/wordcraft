@@ -193,6 +193,7 @@ mod tests {
 
         use crate::test_harness::RecordingCandidates;
 
+        #[expect(clippy::disallowed_methods, reason = "the test lays plain text out with egui itself, to see which fonts that asks for")]
         let paint = |ctx: &egui::Context, text: &str| {
             for _ in 0..6 {
                 ctx.run_ui(egui::RawInput::default(), |ui| {

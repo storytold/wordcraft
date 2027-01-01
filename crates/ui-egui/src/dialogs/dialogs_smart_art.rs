@@ -121,6 +121,7 @@ pub fn accent(theme: &[Rgb], n: usize) -> DataColor {
 }
 
 /// A document colour as the colour a painter takes.
+#[expect(clippy::disallowed_methods, reason = "a document colour turned into the painter's colour type, not an interface colour")]
 fn color32(c: Rgb) -> Color32 {
     Color32::from_rgb(c.0, c.1, c.2)
 }

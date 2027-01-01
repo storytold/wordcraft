@@ -378,6 +378,7 @@ fn paint_preview(cx: &ContentPainterCx<'_>, rect: Rect, style: Option<&TableStyl
     let pad_y = (rect.height() * 0.06).clamp(4.0, 10.0);
     let table = rect.shrink2(vec2(pad_x, pad_y));
     let (cw, rh) = (table.width() / COLS as f32, table.height() / ROWS as f32);
+    #[expect(clippy::disallowed_methods, reason = "a document colour turned into the painter's colour type, not an interface colour")]
     let rgb = |c: Rgb| Color32::from_rgb(c.0, c.1, c.2);
     let tb = st.parts.borders.unwrap_or_default();
     let band = (st.parts.band_size.unwrap_or(0), st.parts.col_band_size.unwrap_or(0));

@@ -845,6 +845,7 @@ fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &Pag
 }
 
 /// The paper under each page, as the page raster draws it without a page color.
+#[expect(clippy::disallowed_methods, reason = "the paper colour the page renderer draws, which is document content")]
 fn paper_color(app: &WordApp) -> Color32 {
     let p = page_render_options(app, false).blank_paper();
     Color32::from_rgb(p.0, p.1, p.2)

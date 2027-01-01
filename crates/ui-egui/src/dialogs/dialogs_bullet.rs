@@ -131,6 +131,7 @@ impl DefineBulletForm {
     /// level's aligned-at position (18 pt), aligned there as chosen, and its text starts at the text
     /// indent (36 pt); the bullet itself is laid out by the layout engine, so a symbol font shows the
     /// character the page will.
+    #[expect(clippy::disallowed_methods, reason = "a picture of a page: its edge and its lines of text are the same greys in every theme")]
     fn preview(&self) -> Picture<'static> {
         let (ch, align, preview_pt, chr) = (self.ch.clone(), self.align.clone(), self.preview_pt(), self.chr());
         Picture::painter(
