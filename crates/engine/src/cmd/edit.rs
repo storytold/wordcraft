@@ -74,8 +74,13 @@ fn replacement_target<'a>(s: &Session, v: &'a Value) -> Result<(Selection, &'a s
     }
     let anchor = wordcraft_doc::Pos { story: r.story, path: r.path, off: start };
     let focus = Pos { off: end, ..anchor.clone() };
-    if s.doc.control_at(&anchor).is_some_and(|c| c.control.showing_placeholder) {
-        return Err(conflict("replacing a control placeholder would expand the target"));
+    if let Some(control) = s.doc.control_at(&anchor) {
+        if control.control.showing_placeholder {
+            return Err(conflict("replacing a control placeholder would expand the target"));
+        }
+        if let Some(msg) = super::controls::typing_refusal(&control) {
+            return Err(CmdError::Failed(msg.into()));
+        }
     }
     if let Some(msg) = super::controls::deletion_refusal(s, anchor.story, std::iter::once((&anchor, &focus))) {
         return Err(CmdError::Failed(msg.into()));
@@ -94,6 +99,7 @@ fn check_replacement_target(s: &Session, v: &Value) -> Result<(), CmdError> {
 
 fn replace_text(s: &mut Session, v: &Value) -> CmdResult {
     let (target, text) = replacement_target(s, v)?;
+    s.edit_before = Some(target.clone());
     s.set_selection(target);
     // An explicit target inherits its own formatting, not pending formatting at the old caret.
     let pending = s.pending.take();

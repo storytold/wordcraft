@@ -303,6 +303,19 @@ fn replacement_props(s: &Session, r: &ControlRange) -> CharProps {
 // ---------------------------------------------------------------------------------------------
 // Rules for typing and deleting
 
+/// Why text can't be typed in control `r`, if it can't.
+pub(crate) fn typing_refusal(r: &ControlRange) -> Option<&'static str> {
+    if !r.control.lock.can_edit() {
+        return Some(CANT_EDIT);
+    }
+    match r.control.kind {
+        _ if r.control.kind.takes_typing() => None,
+        ControlKind::CheckBox { .. } => Some(CLICK_CHECK_BOX),
+        ControlKind::DropDown { .. } => Some("Choose an entry from the list."),
+        _ => Some("This content control holds a picture."),
+    }
+}
+
 /// Before text goes in at the selection: refuse what a locked or list-only control doesn't
 /// take; a control showing its placeholder gets the placeholder selected (so it is replaced)
 /// and stops showing it. Returns the formatting the text should get, when it changes.
@@ -334,15 +347,7 @@ pub fn prepare_edit(s: &mut Session) -> Result<Option<CharProps>, CmdError> {
     }
     let (a, b) = s.sel.ordered();
     let Some(r) = s.doc.control_at(&a) else { return Ok(None) };
-    if !r.control.lock.can_edit() {
-        return Err(locked(s, CANT_EDIT));
-    }
-    if !r.control.kind.takes_typing() {
-        let msg = match r.control.kind {
-            ControlKind::CheckBox { .. } => CLICK_CHECK_BOX,
-            ControlKind::DropDown { .. } => "Choose an entry from the list.",
-            _ => "This content control holds a picture.",
-        };
+    if let Some(msg) = typing_refusal(&r) {
         return Err(locked(s, msg));
     }
     if !r.control.showing_placeholder || !r.contains(&b) {

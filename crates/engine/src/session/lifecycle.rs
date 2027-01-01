@@ -179,6 +179,7 @@ impl Session {
             math_normal_text: false,
             also_selected,
             member,
+            edit_before: None,
             edit_after: None,
             prefs: Prefs::default(),
             system_region: Default::default(),

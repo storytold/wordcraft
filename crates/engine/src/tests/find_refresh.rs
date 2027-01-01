@@ -399,3 +399,22 @@ fn edit_snapshot_restore_preserves_retained_undo_metadata_after_joined_edit() {
     assert_eq!(s.find.results_selection, Some((Pos::body(0, 0), Pos::body(0, 3))));
     assert_eq!(offsets(&mut s), [(0, 3)]);
 }
+
+/// `edit.replaceText` edits its own target, not the selection, so a search limited to a selection
+/// follows the text that changed. Repeated letters make the two places easy to confuse.
+#[test]
+fn an_explicit_replacement_keeps_an_unrelated_search_scope() {
+    let mut s = crate::Session::new(Document::from_text("aaaXaa"));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 1)}));
+    run(&mut s, "edit.advancedFind", json!({"text": "a", "in": "selection"}));
+    let sel = s.sel.clone();
+    assert_eq!(offsets(&mut s), [(0, 1)]);
+    let request = json!({"documentId": s.document_id(), "revision": s.rev(), "story": "body", "path": [0], "expected": "aX", "text": ""});
+    run(&mut s, "edit.replaceText", request);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "aaaa");
+    assert_eq!(offsets(&mut s), [(0, 1)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((offsets(&mut s), s.sel.clone()), (vec![(0, 1)], sel));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(offsets(&mut s), [(0, 1)]);
+}

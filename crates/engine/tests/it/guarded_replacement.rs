@@ -343,3 +343,16 @@ fn refused_replacement_preserves_typing_group_join_macro_repeat_and_tracked_move
     assert_eq!(s.last_command.as_ref().unwrap().0, "edit.replaceText");
     assert!(s.pending_move.is_none());
 }
+
+#[test]
+fn a_list_control_refuses_before_the_pending_undo_join_is_spent() {
+    let mut s = Session::new(Document::new());
+    s.run("developer.dropDown", &json!({"tag":"size","items":["Small","Large"]})).unwrap();
+    s.run("developer.chooseItem", &json!({"control":"size","value":"Small"})).unwrap();
+    let depth = s.undo_depth();
+    s.join_next_undo();
+    let request = args(&s, "Small", "Large");
+    refuses(&mut s, request);
+    s.run("format.bold", &json!({})).unwrap();
+    assert_eq!(s.undo_depth(), depth, "the refusal must not consume the pending undo join");
+}

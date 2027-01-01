@@ -25,6 +25,8 @@ struct SuccessContext<'a> {
     ime_caret_before: ImeCaretState,
     rev_before: u64,
     sel_before: &'a Selection,
+    /// What the command edited, when that was not the selection (`Session::edit_before`).
+    edit_before: Option<Selection>,
     /// The selection the command recorded after its edit (`Session::edit_after`).
     edit_after: Option<Selection>,
     results_selection_before: Option<(Pos, Pos)>,
@@ -246,7 +248,7 @@ impl Session {
         {
             self.pending_move = None;
         }
-        let edit_after_before = self.edit_after.take();
+        let edited_before = (self.edit_before.take(), self.edit_after.take());
         let results_selection_before = spec.mutates.then(|| self.find.results_selection.clone()).flatten();
         // Set As Default queues its template change; the outermost command writes the queue once
         // its hooks are done, only if it succeeds. A nested command that succeeds hands its queue
@@ -271,7 +273,8 @@ impl Session {
         // Put back what the command that ran this one had, whatever happens next: only a success
         // passes on this command's own queue and recorded selection.
         let template = std::mem::replace(&mut self.pending_template, template_before);
-        let edit_after = std::mem::replace(&mut self.edit_after, edit_after_before);
+        let edit_before = std::mem::replace(&mut self.edit_before, edited_before.0);
+        let edit_after = std::mem::replace(&mut self.edit_after, edited_before.1);
         let result = result.unwrap_or_else(|p| Err(panicked(id, &*p)));
         let outcome = 'settled: {
             if self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark)) {
@@ -301,6 +304,7 @@ impl Session {
                         ime_caret_before,
                         rev_before: before.rev,
                         sel_before: &before.sel,
+                        edit_before,
                         edit_after,
                         results_selection_before,
                     },
@@ -549,6 +553,7 @@ impl Session {
             ime_caret_before,
             rev_before,
             sel_before,
+            edit_before,
             edit_after,
             results_selection_before,
         } = context;
@@ -615,9 +620,10 @@ impl Session {
             }
         }
         self.clamp_selection();
+        let edit_before = edit_before.as_ref().unwrap_or(sel_before);
         let edit_after = edit_after.unwrap_or_else(|| self.sel.clone());
         if spec.mutates && !no_op && !matches!(id, "edit.undo" | "edit.redo" | "view.markdownSourceText") && self.undo_steps_so_far() == step_depth {
-            self.record_edit_location(pushed, id == "document.setText", sel_before, &edit_after);
+            self.record_edit_location(pushed, id == "document.setText", edit_before, &edit_after);
         }
         if id == "document.setText" {
             if self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
@@ -627,7 +633,7 @@ impl Session {
             && !no_op
             && let Some((before, ..)) = before_doc
         {
-            self.adjust_results_selection(before, Some(sel_before), Some(&edit_after), results_selection_before);
+            self.adjust_results_selection(before, Some(edit_before), Some(&edit_after), results_selection_before);
         }
         let mut ime_outcome = self.ime_edit_outcome;
         if ime_outcome.content_changed {
