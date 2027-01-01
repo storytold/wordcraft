@@ -1274,3 +1274,31 @@ fn middle_clicking_a_style_in_styles_pane_applies_nothing() {
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
 }
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn inspector_follows_paragraph_and_character_base_styles_at_the_caret() {
+    use egui_kittest::kittest::Queryable;
+    use serde_json::json;
+    use wordcraft_doc::Document;
+
+    let mut doc = Document::from_text("Title\nBody");
+    std::sync::Arc::make_mut(&mut doc.styles).get_mut("Heading2").unwrap().based_on = Some("Heading1".into());
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+    app.ui.language = "en".into();
+    app.run("para.heading2", json!({})).unwrap();
+    app.run("select.word", json!({})).unwrap();
+    app.run("format.charStyle", json!({"style": "Emphasis"})).unwrap();
+    let report = app.session.run("styles.inspector", &json!({"value": true})).unwrap();
+    assert_eq!(report["paragraph"]["baseStyles"][0]["id"], "Heading1");
+    assert_eq!(report["paragraph"]["baseStyles"][1]["id"], "Normal");
+    assert_eq!(report["character"]["baseStyles"][0]["id"], "DefaultParagraphFont");
+
+    let mut h = pane_harness(app);
+    h.get_by_label("Based on Heading 1, Normal");
+    h.get_by_label("Based on Default Paragraph Font");
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Based on Heading 1, Normal").is_none());
+    assert!(h.query_by_label("Based on Default Paragraph Font").is_none());
+}

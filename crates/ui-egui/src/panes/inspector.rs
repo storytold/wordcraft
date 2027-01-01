@@ -24,6 +24,12 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
     let shown = |id: &Value, name: &str| {
         id.as_str().and_then(|id| app.session.doc.styles.get(id)).map(crate::i18n::style_name).unwrap_or_else(|| name.to_string())
     };
+    let base_label = |level: &Value| {
+        let bases = level["baseStyles"].as_array().filter(|b| !b.is_empty())?;
+        let names: Vec<_> = bases.iter().map(|st| shown(&st["id"], st["name"].as_str().unwrap_or_default())).collect();
+        Some(crate::i18n::fmt(tl!("Based on {styles}"), &[("styles", &names.join(", "))]))
+    };
+    let (pbases, cbases) = (base_label(para), base_label(chr));
     let pstyle_shown = shown(&para["style"], &pstyle);
     let cstyle_shown = cstyle.as_deref().map(|n| shown(&chr["style"], n));
     let pdirect = direct_list(&para["direct"]);
@@ -33,6 +39,9 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
         GroupBox::new(tl!("Paragraph").to_owned(), None).show(ui, |ui, _| {
             if level_row(ui, "Style", &pstyle_shown, false, "Reset to Normal", pstyle == "Normal" && para["style"] == "Normal") {
                 clear = Some("paragraphStyle");
+            }
+            if let Some(label) = &pbases {
+                Text::new(label.clone()).show(ui);
             }
             let (txt, empty) = if pdirect.is_empty() { (none.clone(), true) } else { (pdirect.join(", "), false) };
             if level_row(ui, "Direct formatting", &txt, empty, "Clear Paragraph Formatting", empty) {
@@ -46,6 +55,9 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
             };
             if level_row(ui, "Style", &txt, empty, "Clear Character Style", empty) {
                 clear = Some("characterStyle");
+            }
+            if let Some(label) = &cbases {
+                Text::new(label.clone()).show(ui);
             }
             let (txt, empty) = if cdirect.is_empty() { (none.clone(), true) } else { (cdirect.join(", "), false) };
             if level_row(ui, "Direct formatting", &txt, empty, "Clear Character Formatting", empty) {
