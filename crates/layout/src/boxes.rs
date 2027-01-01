@@ -152,11 +152,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         return false;
     }
     // Page tables do not contribute to the footer text's intrinsic height.
-    if frame.is_none()
-        && !in_cell
-        && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footer))
-        && t.props.float.is_some_and(|f| f.v_rel == Anchor::Page)
-    {
+    if frame.is_none() && !in_cell && is_footer(ctx, story) && t.props.float.is_some_and(|f| f.v_rel == Anchor::Page) {
         return false;
     }
     let layout = table::layout_table(ctx, story, t, path, width, depth + 1, in_cell);
@@ -198,12 +194,8 @@ fn is_legacy_header(ctx: &Ctx, story: StoryRef) -> bool {
         && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Header))
 }
 
-/// Whether `story` is a footer in a document of Word 2007 to Word 2010's layout (compatibility
-/// modes 12 to 14), whose text keeps its place beside the footer's own floating objects (#6805).
-/// Word 2003's layout (mode 11) places them otherwise, not modelled here.
-fn is_legacy_footer(ctx: &Ctx, story: StoryRef) -> bool {
-    matches!(ctx.doc.settings.effective_compat_mode(), 12..=14)
-        && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footer))
+fn is_footer(ctx: &Ctx, story: StoryRef) -> bool {
+    matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footer))
 }
 
 /// How far a top and bottom object at `r` in such a footer, with its distance above, reaches
@@ -379,6 +371,47 @@ fn frame_area(mut r: Rect, run: &mut [FramedPara<'_>], text: f32, exact: bool) -
     r
 }
 
+/// The footer distance is to the bottom of the footer (ECMA-376 §17.6.11, pgMar).
+/// Only a frame that moves with the footer can lower that edge. Keep its reach above
+/// the anchor separate: it shortens the body but doesn't move the footer.
+#[derive(Default)]
+struct FooterReach {
+    frame_bottom: f32,
+    above: f32,
+}
+
+fn place_frame(
+    page: Option<PageFrame>,
+    (width, y): (f32, f32),
+    (fw, text): (f32, f32),
+    fr: &wordcraft_doc::props::TextFrame,
+    run: &mut [FramedPara<'_>],
+    footer: Option<&mut FooterReach>,
+) -> (Rect, Float) {
+    let h = fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
+    let float = frame_float(fr);
+    let mut r = float_rect(page, (0.0, width), y, fw, h, &float);
+    let moving = footer.filter(|_| float.v_rel == Anchor::Paragraph);
+    if moving.is_some() && page.is_none() {
+        // The height probe has no page origin yet, but it does know the anchor. Align
+        // the stated height just as float_rect does when placing the footer on the page.
+        r.y = align_in((y, 0.0), float.y, r.h, float.v_align);
+    }
+    let r = frame_area(r, run, text, fr.h_exact && fr.h.is_some());
+    if let Some(reach) = moving {
+        reach.frame_bottom = reach.frame_bottom.max(r.bottom());
+        // The outer borders lie outside the frame. A hidden paragraph has neither edge.
+        for part in run.iter().filter(|part| part.shows()) {
+            let top = r.y + part.top;
+            reach.above = reach.above.max(part.edges.top - top);
+            if part.edges.bottom > 0.0 {
+                reach.frame_bottom = reach.frame_bottom.max(top + part.pl.height + part.edges.bottom);
+            }
+        }
+    }
+    (r, float)
+}
+
 /// A trailing blank without room takes no space, but still needs a line for editing. Fit
 /// that line inside the frame, leaving the cached paragraph at its ordinary height.
 fn place_unseen(run: &mut [FramedPara<'_>], h: f32) {
@@ -450,12 +483,13 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let legacy_header_contours = legacy_header && ctx.doc.settings.effective_compat_mode() == 14;
     // Top and bottom objects of such a header: where each starts and ends.
     let mut legacy_reach: Vec<(f32, f32)> = Vec::new();
-    // A footer of Word 2007 to 2010's layout: its text stays put too, an object that would run
-    // off the page is moved up to end at its edge, and only a top and bottom object starting
-    // above the text makes the footer reach higher (#6805).
-    let legacy_footer = !in_cell && is_legacy_footer(ctx, story);
+    let footer = !in_cell && is_footer(ctx, story);
+    let mut reach = FooterReach::default();
+    // A footer of Word 2007 to 2010's layout (modes 12 to 14, not 11): its text stays put too,
+    // an object that would run off the page is moved up to end at its edge, and only a top and
+    // bottom object starting above the text makes the footer reach higher (#6805).
+    let legacy_footer = footer && matches!(ctx.doc.settings.effective_compat_mode(), 12..=14);
     let legacy_footer_contours = legacy_footer && ctx.doc.settings.effective_compat_mode() == 14;
-    let mut reach_above = 0.0f32;
     let mut table_areas = Vec::new();
     let mut page_table_wraps = Vec::new();
     let mut y = 0.0f32;
@@ -524,10 +558,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     let widest = || framed.iter().filter(|part| part.shows() == any).map(|part| natural_width(&part.pl)).fold(0.0, f32::max);
                     let fw = fr.w.unwrap_or_else(widest).clamp(1.0, 1584.0);
                     let text = frame_height(ctx, &mut framed, (width, fw), table, paged, allow_same_style_space);
-                    let h = fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
-                    let float = frame_float(&fr);
-                    let r = float_rect(frame, (0.0, width), y, fw, h, &float);
-                    let r = frame_area(r, &mut framed, text, fr.h_exact && fr.h.is_some());
+                    let (r, float) = place_frame(frame, (width, y), (fw, text), &fr, &mut framed, (footer && any).then_some(&mut reach));
                     for part in framed.drain(..) {
                         push_para(&mut items, (story, &part.path), &part.pl, (0, part.pl.lines.len()), (r.x, r.y + part.top), fw, part.edges);
                     }
@@ -598,7 +629,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         legacy_reach.extend(legacy_reach_of(float, r));
                     } else if keeps_legacy_text(legacy_footer, legacy_footer_contours, float.wrap) {
                         // Nor the legacy footer's.
-                        reach_above = reach_above.max(place_legacy_footer_object(frame, float, &mut r));
+                        reach.above = reach.above.max(place_legacy_footer_object(frame, float, &mut r));
                     } else {
                         let outline = ctx.wrap_outline(o, (r.w, r.h));
                         excl.extend(wrap_area(r, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice)));
@@ -713,7 +744,9 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
+    // Text that wrapped below a frame has already made room for it.
+    let height = y.max(reach.frame_bottom);
+    BoxLayout { items, height, reach_above: reach.above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
 }
 
 /// Where the paragraph's last line starts (the paragraph placed at `top`) when that line holds
@@ -814,9 +847,10 @@ pub(crate) struct BoxLayout {
     pub(crate) items: Vec<Placed>,
     pub(crate) table_areas: Vec<Rect>,
     pub(crate) page_table_wraps: Vec<WrapArea>,
+    /// The text flow, including the lower extent of a footer's paragraph-relative frames.
     pub(crate) height: f32,
-    /// How far the box's own objects reach above its top and take room there: a legacy footer's
-    /// top and bottom object set above its text (#6805). The text stays where `height` puts it.
+    /// How far such a frame or a legacy footer's top and bottom object (#6805) reaches above
+    /// the footer. The text stays where `height` puts it.
     pub(crate) reach_above: f32,
     pub(crate) floats_bottom: f32,
     pub(crate) last_top: f32,

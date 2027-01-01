@@ -102,9 +102,9 @@ pub(crate) struct PageBuilder<'a> {
     pub(crate) sect_beneath: bool,
     /// ... and so do the current page's (set as the page starts).
     pub(crate) beneath: bool,
-    /// Top of the footer of the pages being started: a footer reaching above the bottom margin
-    /// pushes the body up (`f32::MAX`: no footer).
-    pub(crate) foot_top: f32,
+    /// Top of the footer on odd and even pages being started. A footer reaching above the
+    /// bottom margin pushes the body up (`f32::MAX`: no footer).
+    pub(crate) foot_top: [f32; 2],
     /// How low the last line's leading may reach on the current page: the bottom margin, or the
     /// top of a footer reaching above it (set as the page starts, from that page's footer).
     pub(crate) leading_floor: f32,
@@ -406,8 +406,9 @@ impl PageBuilder<'_> {
         let s = self.sect;
         self.number = self.restart_at.take().unwrap_or_else(|| self.number.saturating_add(1));
         let (w, h) = if self.web { (s.page_w, f32::MAX / 4.0) } else { (s.page_w, s.page_h) };
-        let bottom = self.body_bottom(body_top);
-        self.leading_floor = (s.page_h - s.margin_bottom.abs()).min(self.foot_top);
+        let foot = self.footer_top(self.number);
+        let bottom = self.body_bottom(body_top, foot);
+        self.leading_floor = (s.page_h - s.margin_bottom.abs()).min(foot);
         let body = Rect::new(s.margin_left + s.gutter, body_top, s.text_width(), (bottom - body_top).max(36.0));
         let mut decor = Vec::new();
         if !self.web {
@@ -505,16 +506,20 @@ impl PageBuilder<'_> {
     pub(crate) fn at_margin(&self) -> bool {
         self.bottom >= self.leading_floor - 0.01
     }
+    fn footer_top(&self, number: u32) -> f32 {
+        let [odd, even] = self.foot_top;
+        if number.is_multiple_of(2) { even } else { odd }
+    }
     /// The bottom of the body on a page started with its body at `body_top`: a footer taller than
     /// the bottom margin pushes it up (Word: no gap), leaving it at least a little room. A
     /// negative bottom margin is exact: the body ends at its size and the footer overlaps it.
-    fn body_bottom(&self, body_top: f32) -> f32 {
+    fn body_bottom(&self, body_top: f32, foot: f32) -> f32 {
         if self.sect.margin_bottom < 0.0 {
             return self.sect.page_h + self.sect.margin_bottom;
         }
         // ODF keeps the footer's spacing above a footer too tall for the bottom margin.
         let gap = if self.sect.footer_gap.is_finite() { self.sect.footer_gap.clamp(0.0, 1584.0) } else { 0.0 };
-        (self.sect.page_h - self.sect.margin_bottom).min((self.foot_top - gap).max(body_top + 36.0))
+        (self.sect.page_h - self.sect.margin_bottom).min((foot - gap).max(body_top + 36.0))
     }
     /// The room for text in the next column, or on the page [`Self::advance`] starts after the
     /// last: there, below its body top (`body_top`) and above its footer and the notes carried
@@ -525,7 +530,8 @@ impl PageBuilder<'_> {
         } else if self.web {
             f32::MAX / 8.0 - body_top
         } else {
-            self.body_bottom(body_top) - self.stack_h(&self.carry) - body_top
+            let next = self.restart_at.unwrap_or_else(|| self.number.saturating_add(1));
+            self.body_bottom(body_top, self.footer_top(next)) - self.stack_h(&self.carry) - body_top
         }
     }
     /// The bottom of the columns without balancing: above the footnotes.
