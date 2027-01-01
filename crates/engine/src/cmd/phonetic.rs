@@ -1,7 +1,7 @@
 //! Home › Font › Phonetic Guide: ruby text (furigana, pinyin…) over base text, kept as one
 //! [`InlineObject::Ruby`] in the paragraph.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -196,12 +196,16 @@ fn resized_guides((old, old_styles): (&Blocks, &Arc<StyleSheet>), (new, new_styl
     };
     let (old, new) = (guides(old, old_styles), guides(new, new_styles));
     // A block the command left alone is itself wherever it is now; the other guides pair up in order.
-    let known: HashMap<(*const Block, usize), &Guide> = old.iter().map(|g| ((g.block, g.index), g)).collect();
+    // One block can stand in several places (a copy shares it), which pair up in order too.
+    let mut known: HashMap<(*const Block, usize), VecDeque<&Guide>> = HashMap::new();
+    for g in &old {
+        known.entry((g.block, g.index)).or_default().push_back(g);
+    }
     let kept: HashSet<*const Block> = new.iter().map(|g| g.block).collect();
     let (mut pairs, mut changed) = (Vec::new(), Vec::new());
     for g in &new {
-        match known.get(&(g.block, g.index)) {
-            Some(was) => pairs.push((*was, g)),
+        match known.get_mut(&(g.block, g.index)).and_then(VecDeque::pop_front) {
+            Some(was) => pairs.push((was, g)),
             None => changed.push(g),
         }
     }
@@ -309,7 +313,7 @@ pub fn state(s: &Session) -> Value {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use wordcraft_doc::{Document, InlineObject, Paragraph, StoryRef};
+    use wordcraft_doc::{Document, InlineObject, Paragraph, Path, StoryRef};
 
     use crate::Session;
 
@@ -320,7 +324,7 @@ mod tests {
     }
 
     fn para(s: &Session) -> Paragraph {
-        s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).cloned().unwrap()
+        s.doc.para(StoryRef::Body, &Path::top(0)).cloned().unwrap()
     }
 
     /// #2036: a guide over text that starts with a symbol doesn't draw the rest (and the guide)
@@ -483,13 +487,13 @@ mod tests {
         doc.body.push(doc.body[0].clone());
         // As in a file: the same guide over larger text.
         doc.format_range(&wordcraft_doc::Pos::body(1, 0), &wordcraft_doc::Pos::body(1, 3), &|c| c.size = Some(24.0)).unwrap();
-        let guide = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().objects.clone();
+        let guide = doc.para(StoryRef::Body, &Path::top(1)).unwrap().objects.clone();
         let mut s = Session::new(doc);
         s.run("caret.docStart", &json!({})).unwrap();
         s.run("para.moveDown", &json!({})).unwrap();
         assert_eq!(para(&s).props_of_char(0).size, Some(24.0), "the paragraphs changed places");
         for i in 0..2 {
-            assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap().objects, guide);
+            assert_eq!(s.doc.para(StoryRef::Body, &Path::top(i)).unwrap().objects, guide);
         }
     }
 
@@ -516,5 +520,29 @@ mod tests {
         s.run("format.phonetic", &json!({"ruby": "かんじ", "size": 4})).unwrap();
         s.run("format.size", &json!({"size": 18})).unwrap();
         assert!((reading(&s) - 8.0).abs() < 0.01, "9 to 18 pt doubles the reading: {}", reading(&s));
+    }
+
+    /// A paragraph in a cell and its copy in the body are one shared block, in two sizes: a style
+    /// change that leaves both sizes alone leaves both guides alone.
+    #[test]
+    fn a_style_change_leaves_guides_in_a_shared_block_alone() {
+        let mut s = session("漢字");
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.phonetic", &json!({"ruby": "かんじ"})).unwrap();
+        let guide = para(&s).objects.clone();
+        let mut doc = s.doc.clone();
+        let mut style = wordcraft_doc::styles::Style { id: "Small".into(), name: "Small".into(), ..Default::default() };
+        style.kind = wordcraft_doc::styles::StyleKind::Table;
+        style.chr.size = Some(9.0);
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(style);
+        let mut table = wordcraft_doc::Table::new(1, 1, 200.0);
+        table.props.style = Some("Small".into());
+        table.rows[0].cells[0].blocks = doc.body.clone();
+        doc.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(table)));
+        let mut s = Session::new(doc);
+        s.run("styles.modify", &json!({"style": "Normal", "chr": {"bold": true}})).unwrap();
+        for path in [Path(vec![0, 0, 0, 0]), Path::top(1)] {
+            assert_eq!(s.doc.para(StoryRef::Body, &path).unwrap().objects, guide, "{path:?}");
+        }
     }
 }
