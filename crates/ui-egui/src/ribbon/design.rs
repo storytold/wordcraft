@@ -8,7 +8,9 @@ use craft::ui::buttons::{Arrangement, Button};
 use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
+use craft::ui::list::ThumbAspect;
 use craft::ui::menu::MenuItem;
+use craft::ui::primitives::FacePaint;
 
 pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
     row.group(RibbonGroup::new("Themes", crate::tl!("Themes"), IconId::new("themes").into()), |ui| {
@@ -33,8 +35,27 @@ pub(super) fn design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 crate::tl!("Theme Colors"),
                 Some("design.themeColors"),
                 |ui, _| {
-                    for (name, ..) in wordcraft_engine::cmd::design::THEMES {
-                        MenuItem::command(CommandRef::with_params("design.themeColors", json!({"name": name}))).label(crate::tl!(name)).show(ui);
+                    // Unlike Themes, Colors replaces only Accent 1. Show the resulting
+                    // strip, including any custom accents the document keeps.
+                    let current = &app.session.doc.settings.theme_colors;
+                    for (name, _, _, palette) in wordcraft_engine::cmd::design::THEMES {
+                        let label =
+                            crate::i18n::fmt(crate::tl!("{name} — Accent 1 #{rgb}"), &[("name", crate::tl!(name)), ("rgb", &palette[0].hex())]);
+                        let accents: Vec<_> = std::iter::once(palette[0]).chain(current.iter().skip(5).take(5).copied()).collect();
+                        MenuItem::command(CommandRef::with_params("design.themeColors", json!({"name": name})))
+                            .label(label)
+                            .sample(
+                                ThumbAspect::new(4, 1),
+                                FacePaint::new(egui::Id::unique(("theme_colours", &accents)).value(), move |cx, rect| {
+                                    let width = rect.width() / accents.len() as f32;
+                                    for (i, &color) in accents.iter().enumerate() {
+                                        let left = rect.left() + i as f32 * width;
+                                        let cell = egui::Rect::from_x_y_ranges(left..=left + width, rect.y_range());
+                                        cx.painter.rect_filled(cell, 0, crate::colors::color32(color));
+                                    }
+                                }),
+                            )
+                            .show(ui);
                     }
                 },
             );
