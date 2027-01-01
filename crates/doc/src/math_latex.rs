@@ -696,6 +696,22 @@ fn script(base: Option<MNode>, sup: bool, s: Arg) -> MNode {
     }
 }
 
+/// Whether `node` ends an n-ary operand, looking through nested `MNode::Lim` wrappers to their
+/// base so labelled relations/operators (e.g. `\overset{f}{\to}`) stop like unlabelled ones.
+fn ends_nary_operand(mut node: &MNode) -> bool {
+    while let MNode::Lim { e, .. } = node {
+        let [base] = e.as_slice() else { return false };
+        node = base;
+    }
+    matches!(
+        node,
+        MNode::Run(r)
+            if r.text.chars().next().is_some_and(|c| {
+                matches!(math_class(c), crate::math::MClass::Rel | crate::math::MClass::Bin | crate::math::MClass::Punct) || c == '&'
+            })
+    )
+}
+
 /// Big operators without an operand take the atoms after them up to a relation or binary operator.
 /// `depth` is how deep the operators already sit; past [`WRAP_DEPTH`] they stay without operand
 /// (`\sum\sum\sum…` must not nest once per operator).
@@ -707,13 +723,7 @@ fn nary_operands(a: Arg, depth: usize) -> Arg {
             MNode::Nary { chr, lim_loc, grow, sub_hide, sup_hide, sub, sup, e } if e.is_empty() && depth < WRAP_DEPTH => {
                 let mut body = Vec::new();
                 while let Some(next) = it.peek() {
-                    let stop = match next {
-                        MNode::Run(r) => r.text.chars().next().is_some_and(|c| {
-                            matches!(math_class(c), crate::math::MClass::Rel | crate::math::MClass::Bin | crate::math::MClass::Punct) || c == '&'
-                        }),
-                        _ => false,
-                    };
-                    if stop {
+                    if ends_nary_operand(next) {
                         break;
                     }
                     if let Some(x) = it.next() {
@@ -1238,5 +1248,67 @@ mod tests {
         };
         let tex = to_latex(&[delim]);
         assert!(tex.contains(r"\middle\|"), "Expected \\middle\\|, got: {tex}");
+    }
+
+    #[test]
+    fn nary_operand_stops_at_labelled_arrow() {
+        // Plain arrow continues to end the n-ary operand (adjacent trailing runs merge).
+        let plain = parse_latex(r"\sum_i x \to y");
+        assert_eq!(plain.len(), 2, "{plain:#?}");
+        assert!(matches!(&plain[1], MNode::Run(r) if r.text == "→y"), "{plain:#?}");
+        assert_eq!(to_latex(&plain), r"\sum_{i} {x}\rightarrow y");
+
+        // \overset and \underset on a relation end the operand just like \to.
+        for (input, expected_upper, expected_tex) in [
+            (r"\sum_i x \overset{f}{\to} y", true, r"\sum_{i} {x}\overset{f}{\rightarrow }y"),
+            (r"\sum_i x \underset{g}{\to} y", false, r"\sum_{i} {x}\underset{g}{\rightarrow }y"),
+        ] {
+            let nodes = parse_latex(input);
+            assert_eq!(nodes.len(), 3, "{input} -> {nodes:#?}");
+            let MNode::Nary { e, .. } = &nodes[0] else { panic!("{input} -> {nodes:#?}") };
+            assert_eq!(to_latex(e), "x", "{input} operand");
+            assert!(matches!(&nodes[1], MNode::Lim { upper, .. } if *upper == expected_upper), "{input} -> {nodes:#?}");
+            assert!(matches!(&nodes[2], MNode::Run(r) if r.text == "y"), "{input} -> {nodes:#?}");
+            assert_eq!(to_latex(&nodes), expected_tex, "{input}");
+            assert_eq!(parse_latex(&to_latex(&nodes)), nodes, "{input} round-trip");
+        }
+
+        // Nested Lim wrappers (both upper/lower orders) also look through to the arrow base.
+        for input in [r"\sum_i x \overset{f}{\underset{g}{\to}} y", r"\sum_i x \underset{g}{\overset{f}{\to}} y"] {
+            let nodes = parse_latex(input);
+            assert_eq!(nodes.len(), 3, "{input} -> {nodes:#?}");
+            let MNode::Nary { e, .. } = &nodes[0] else { panic!("{input} -> {nodes:#?}") };
+            assert_eq!(to_latex(e), "x", "{input} operand");
+            assert!(matches!(&nodes[1], MNode::Lim { e: inner, .. } if matches!(inner.as_slice(), [MNode::Lim { .. }])), "{input} -> {nodes:#?}");
+            assert!(matches!(&nodes[2], MNode::Run(r) if r.text == "y"), "{input} -> {nodes:#?}");
+            assert_eq!(parse_latex(&to_latex(&nodes)), nodes, "{input} round-trip");
+        }
+
+        // Counter-checks: a labelled non-relation/non-operator stays inside the operand.
+        let over_var = parse_latex(r"\sum_i \overset{n}{x} \to y");
+        assert_eq!(over_var.len(), 2, "{over_var:#?}");
+        let MNode::Nary { e, .. } = &over_var[0] else { panic!("{over_var:#?}") };
+        assert!(matches!(e.as_slice(), [MNode::Lim { upper: true, .. }]), "{e:#?}");
+        assert_eq!(to_latex(&over_var), r"\sum_{i} {\overset{n}{x}}\rightarrow y");
+
+        let under_max = parse_latex(r"\sum_i \underset{k}{\max x_k} \to y");
+        assert_eq!(under_max.len(), 2, "{under_max:#?}");
+        let MNode::Nary { e, .. } = &under_max[0] else { panic!("{under_max:#?}") };
+        assert!(matches!(e.as_slice(), [MNode::Lim { upper: false, .. }]), "{e:#?}");
+
+        let under_var = parse_latex(r"\sum_i \underset{k}{x} \to y");
+        assert_eq!(under_var.len(), 2, "{under_var:#?}");
+        let MNode::Nary { e, .. } = &under_var[0] else { panic!("{under_var:#?}") };
+        assert!(matches!(e.as_slice(), [MNode::Lim { upper: false, .. }]), "{e:#?}");
+
+        let argmin = parse_latex(r"\sum_i \operatorname*{argmin}_{k} x_k \to y");
+        assert_eq!(argmin.len(), 2, "{argmin:#?}");
+        let MNode::Nary { e, .. } = &argmin[0] else { panic!("{argmin:#?}") };
+        assert!(matches!(e.as_slice(), [MNode::Lim { upper: false, .. }, MNode::Script { .. }]), "{e:#?}");
+
+        let nested_var = parse_latex(r"\sum_i \overset{a}{\underset{b}{x}} + y");
+        assert_eq!(nested_var.len(), 2, "{nested_var:#?}");
+        let MNode::Nary { e, .. } = &nested_var[0] else { panic!("{nested_var:#?}") };
+        assert!(matches!(e.as_slice(), [MNode::Lim { upper: true, .. }]), "{e:#?}");
     }
 }
