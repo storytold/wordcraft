@@ -247,4 +247,6 @@ fn shape_effects_menu(ui: &mut Ui, app: &mut WordApp, glow_size: Option<f32>) {
             MenuItem::command(CommandRef::with_params("shape.effects", json!({"softEdge": r}))).label(tl!(label.as_str()).to_string()).show(ui);
         }
     });
+    Divider::horizontal().show(ui);
+    MenuItem::command(CommandRef::new("ui.shapeEffectOptions")).label(tl!("More Effects Options…")).show(ui);
 }

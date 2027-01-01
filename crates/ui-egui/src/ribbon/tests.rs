@@ -3477,3 +3477,27 @@ fn showing_a_ribbon_tab_leaves_values_outside_a_fields_range_alone() {
     assert_eq!(widths(h.state()), before, "the column keeps its width");
     assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
 }
+
+/// #6644: jump to advanced effects without applying a preset, even when the pane is already open.
+#[test]
+fn more_effects_options_focuses_shadow_without_changing_the_shape() {
+    use egui::accesskit::Role;
+
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    assert!(a.execute("ui.shapeEffectOptions", json!({})).is_err());
+    assert!(!a.session.view.format_shape_pane);
+    a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+    let mut h = tab_harness(a, "Shape Format");
+    let depth = h.state().session.undo_depth();
+    for _ in 0..2 {
+        click_button(&mut h, "Shape Effects");
+        click_row(&mut h, "More Effects Options…");
+        let shadow = h.get_by_role_and_label(Role::CheckBox, "Shadow");
+        assert!(shadow.is_focused(), "the Shadow control takes keyboard focus");
+        assert_eq!(shadow.accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+        assert_eq!(h.state().session.undo_depth(), depth);
+        h.key_press(egui::Key::Tab);
+        crate::test_harness::frames(&mut h, 2);
+        assert!(!h.get_by_role_and_label(Role::CheckBox, "Shadow").is_focused(), "Tab can leave Shadow");
+    }
+}

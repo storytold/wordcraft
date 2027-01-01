@@ -184,6 +184,9 @@ Modifiers are `shift`, `alt`, `command` (⌘ on macOS, Ctrl elsewhere) and `ctrl
 
 Any other method name is treated as a command id: `{"method": "format.bold"}` works.
 
+**Shape effects.** With a shape or text box selected, `ui.shapeEffectOptions` opens Format Shape and
+requests keyboard focus on Shadow. It leaves the effects unchanged. Use `shape.effects` to edit them.
+
 **Task pane docking.** `ui.paneDock` and `view.stylesPaneDock` use **physical** `left` / `right`
 (the window's left and right edges), matching Dock Left / Dock Right in the pane menu. That stays
 true in a right-to-left interface language: `{"dock":"left"}` always puts the pane on the physical
