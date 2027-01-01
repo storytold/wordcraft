@@ -1,7 +1,7 @@
 //! Workspace tooling: `cargo xtask <command>`.
 //!
-//! Pure Rust (std + serde_json). External tools (`cargo`, `curl`, `tar`) are
-//! invoked through `std::process::Command`.
+//! Pure Rust (std + serde_json, and the suite's craft-design-lint for `widgets`). External tools
+//! (`cargo`, `curl`, `tar`) are invoked through `std::process::Command`.
 
 mod assets;
 mod cache_units;
@@ -12,6 +12,7 @@ mod parity;
 mod stats;
 mod version;
 mod visual_diff;
+mod widgets;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -23,6 +24,10 @@ usage: cargo xtask <command>
 commands:
   assets          check that every icon/image/font/asset is attributed in ATTRIBUTION.md
   layers          enforce the crate dependency layering (docs/architecture.md, Layers)
+  widgets [--list|--write]
+                  hold the interface's literal sizes, named colour constants, style changes and stock
+                  tooltips at the counts in design-lint.baseline.toml, which may fall and never rise
+                  (--list prints every finding; --write records the counts after removing some)
   wasm            cargo check --target wasm32-unknown-unknown for the wasm-safe crates and their wasm-safe test targets
   test            workspace tests (cargo nextest when installed, else cargo test), the interface
                   audit with its missing-translation report, then doctests
@@ -31,7 +36,7 @@ commands:
   language        the build embeds English Language data plus only what CRAFT_PROOF_EMBED names (`en`: English
                   only), or by default the carry-over locales (de, pl, pt, it, ru) until Language packs ship
   ci              fmt --check, clippy -D warnings, test (with the interface audit and its report),
-                  language, doctest, assets, layers, wasm; prints how long each step took
+                  language, doctest, assets, layers, widgets, wasm; prints how long each step took
                   (stops at first failure)
   corpus [--download]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite
@@ -56,6 +61,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("assets") => assets::run(&root()),
         Some("layers") => cmd_layers(),
+        Some("widgets") => widgets::run(&root(), rest.first().copied()),
         Some("wasm") => cmd_wasm(),
         Some("test") => cmd_test().and_then(|()| cmd_doctest()),
         Some("i18n-report") => cmd_i18n_report(),
@@ -339,6 +345,7 @@ fn cmd_ci() -> Result<(), String> {
         ("doctest", Box::new(cmd_doctest)),
         ("assets", Box::new(|| assets::run(&root()))),
         ("layers", Box::new(cmd_layers)),
+        ("widgets", Box::new(|| widgets::run(&root(), None))),
         ("wasm", Box::new(cmd_wasm)),
     ];
     cache_units::record_xtask()?;

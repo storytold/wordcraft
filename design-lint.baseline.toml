@@ -1,0 +1,103 @@
+# craft-design-lint baseline: finding counts per file and rule.
+# `check --baseline` fails when a count rises; regenerate with `check --write-baseline`.
+
+["crates/ui-egui/src/backstage/new_page.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/vec2" = 1
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/backstage/recent.rs"]
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/backstage/thumbs.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/canvas.rs"]
+"literal-size/vec2" = 2
+
+["crates/ui-egui/src/canvas/balloons.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/canvas/cursor.rs"]
+"raw-colour/const" = 4
+
+["crates/ui-egui/src/canvas/empty.rs"]
+"literal-size/add-space" = 3
+
+["crates/ui-egui/src/canvas/input.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/canvas/rulers.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/font-id" = 1
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/dialogs/chrome.rs"]
+"literal-size/stroke" = 1
+
+["crates/ui-egui/src/dialogs/customize_keyboard.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/dialogs/dialogs_bullet.rs"]
+"literal-size/corner-radius" = 3
+"literal-size/stroke" = 1
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/dialogs/dialogs_lists.rs"]
+"literal-size/corner-radius" = 3
+"literal-size/stroke" = 1
+"raw-colour/const" = 3
+
+["crates/ui-egui/src/dialogs/dialogs_refs/sample.rs"]
+"literal-size/corner-radius" = 2
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/dialogs/dialogs_table_style.rs"]
+"literal-size/corner-radius" = 2
+"literal-size/stroke" = 1
+"literal-size/vec2" = 1
+"raw-colour/const" = 3
+
+["crates/ui-egui/src/dialogs/enclose.rs"]
+"literal-size/corner-radius" = 1
+
+["crates/ui-egui/src/i18n/audit.rs"]
+"literal-size/font-id" = 1
+"literal-size/vec2" = 2
+
+["crates/ui-egui/src/icons/glyphs.rs"]
+"literal-size/corner-radius" = 11
+
+["crates/ui-egui/src/print_page/preview.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/ribbon/home.rs"]
+"literal-size/corner-radius" = 2
+"literal-size/stroke" = 2
+"raw-colour/const" = 2
+
+["crates/ui-egui/src/ribbon/underline.rs"]
+"literal-size/stroke" = 2
+
+["crates/ui-egui/src/rtl.rs"]
+style-mutation = 2
+
+["crates/ui-egui/src/table_mouse.rs"]
+"literal-size/corner-radius" = 1
+
+["crates/ui-egui/src/test_harness.rs"]
+"raw-colour/const" = 1
+
+["crates/ui-egui/src/theme/legacy.rs"]
+"literal-size/corner-radius" = 5
+"literal-size/margin" = 1
+"literal-size/stroke" = 9
+"literal-size/vec2" = 3
+"raw-colour/const" = 10
+
+["crates/ui-egui/src/windows.rs"]
+"literal-size/vec2" = 1
+
+["crates/ui-egui/src/wordart_menus.rs"]
+"literal-size/corner-radius" = 1
+"literal-size/stroke" = 3
