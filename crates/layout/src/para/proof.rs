@@ -10,9 +10,45 @@ pub struct ProofRun {
     pub skip: bool,
 }
 
+/// Contiguous spans using the same proofing tag, with byte ranges relative to `text`.
+/// Use the same script choice as the run's fonts. An absent tag inherits the general language.
+pub fn proof_languages<'a>(text: &'a str, rc: &'a ResolvedChar) -> impl Iterator<Item = (std::ops::Range<usize>, Option<&'a str>)> {
+    let mut start = 0;
+    let general = rc.lang.as_deref();
+    let bidi = rc.lang_bidi.as_deref().or(general);
+    let east_asian = rc.lang_ea.as_deref().or(general);
+    let tag = move |c| {
+        if rc.uses_complex(c) {
+            bidi
+        } else if super::grid::east_asian(c) {
+            east_asian
+        } else {
+            general
+        }
+    };
+    std::iter::from_fn(move || {
+        let mut chars = text[start..].char_indices();
+        let (_, first) = chars.next()?;
+        let lang = tag(first);
+        let end = if bidi == general && east_asian == general {
+            text.len()
+        } else {
+            chars.find(|&(_, c)| tag(c) != lang).map_or(text.len(), |(i, _)| start + i)
+        };
+        let span = start..end;
+        start = end;
+        Some((span, lang))
+    })
+}
+
 impl ProofRun {
-    pub(super) fn of(range: std::ops::Range<usize>, rc: &ResolvedChar) -> ProofRun {
-        ProofRun { range, lang: wordcraft_proof::ProofLang::from_tag(rc.lang.as_deref()), skip: rc.no_proof || rc.hidden || rc.link.is_some() }
+    pub(super) fn append(out: &mut Vec<Self>, start: usize, text: &str, rc: &ResolvedChar) {
+        let skip = rc.no_proof || rc.hidden || rc.link.is_some();
+        out.extend(proof_languages(text, rc).map(|(r, tag)| Self {
+            range: start + r.start..start + r.end,
+            lang: wordcraft_proof::ProofLang::from_tag(tag),
+            skip,
+        }));
     }
 }
 
@@ -20,7 +56,13 @@ impl ProofRun {
 /// formatting ([`CellText::chr`]) for a paragraph in a table, as layout resolves it.
 pub fn proof_runs(doc: &Document, p: &Paragraph, table: Option<&CharProps>) -> Vec<ProofRun> {
     let style = p.props.style.as_deref();
-    p.run_ranges().map(|(r, c)| ProofRun::of(r, &doc.styles.resolve_char_in(style, table, c))).collect()
+    let mut runs = Vec::with_capacity(p.runs.len());
+    for (r, c) in p.run_ranges() {
+        if let Some(text) = p.text.get(r.clone()) {
+            ProofRun::append(&mut runs, r.start, text, &doc.styles.resolve_char_in(style, table, c));
+        }
+    }
+    runs
 }
 
 /// The language of the run holding byte `off` (English past the last run).
