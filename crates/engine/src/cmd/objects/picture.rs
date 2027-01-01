@@ -275,12 +275,7 @@ pub(super) fn adjust_media(
     fx: impl Fn(&mut PicFx),
     f: impl Fn(image::DynamicImage) -> Result<image::DynamicImage, CmdError>,
 ) -> CmdResult {
-    let bytes = s.doc.media.get(base).cloned().ok_or_else(|| CmdError::Failed("picture data missing".into()))?;
-    // Within the budget pictures are drawn within, checked from the header first (#3644, #3647).
-    let img = wordcraft_geom::picture::decode(&bytes, wordcraft_geom::MAX_DECODED_BYTES).map_err(|e| match e {
-        wordcraft_geom::picture::Refusal::TooLarge { .. } => too_large(),
-        e => CmdError::Failed(format!("can't decode the picture: {e}")),
-    })?;
+    let img = decode_bitmap(s, base)?;
     let out = f(img)?;
     let png = wordcraft_geom::picture::encode_png(&out).map_err(CmdError::Failed)?;
     let key = s.doc.add_media(png, "png");
@@ -302,6 +297,15 @@ pub(super) fn adjust_media(
             *media = key.clone();
             fx(pic_fx);
         }
+    })
+}
+
+pub(super) fn decode_bitmap(s: &Session, base: &str) -> Result<image::DynamicImage, CmdError> {
+    let bytes = s.doc.media.get(base).cloned().ok_or_else(|| CmdError::Failed("picture data missing".into()))?;
+    // Within the budget pictures are drawn within, checked from the header first (#3644, #3647).
+    wordcraft_geom::picture::decode(&bytes, wordcraft_geom::MAX_DECODED_BYTES).map_err(|e| match e {
+        wordcraft_geom::picture::Refusal::TooLarge { .. } => too_large(),
+        e => CmdError::Failed(format!("can't decode the picture: {e}")),
     })
 }
 
