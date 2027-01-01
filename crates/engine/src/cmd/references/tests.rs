@@ -2458,3 +2458,123 @@ fn page_ranges_follow_repagination_when_a_long_stale_result_shrinks() {
         assert_eq!(s.doc.para_at(&Pos::body(block, 0)).unwrap().plain_text(), "1");
     }
 }
+
+#[test]
+fn page_range_after_display_equation_across_page_break_uses_visible_result_page() {
+    for show_markup in [true, false] {
+        let mut doc = synthetic_tracked_page_ranges_doc();
+        let lead = Paragraph::with_text("Lead", CharProps::default());
+        let mut p = Paragraph::new();
+        p.props.widow_control = Some(false);
+        p.insert_object(
+            0,
+            InlineObject::Equation {
+                linear: "x+y".into(),
+                display: true,
+                math: wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear("x+y"), ..Default::default() },
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+        append_tracked_page_range(&mut p, "PAGE", false, 0, 1);
+        doc.body = vec![para_block(lead), para_block(p)];
+
+        let mut s = Session::new(doc);
+        s.view.show_markup = show_markup;
+        let initial = s.page_layout();
+        let (page, y, para) = body_para_layout(&initial, &Path::top(1)).unwrap();
+        assert_eq!(page, 0);
+        assert!(para.lines.len() >= 2, "display equation and tracked PAGE result sit on separate lines");
+        let eq_bottom = y + para.lines[0].top + para.lines[0].height;
+        s.doc.last_section.page_h = eq_bottom + s.doc.last_section.margin_bottom + 1.0;
+        s.touch();
+
+        let field_start = Pos::body(1, OBJ.len_utf8());
+        let deleted_char = Pos::body(1, OBJ.len_utf8() * 2);
+        let visible_char = Pos::body(1, OBJ.len_utf8() * 2 + 1);
+        let before = s.page_layout();
+        assert_eq!(before.pages.len(), 2, "show_markup={show_markup}");
+        assert_eq!(before.caret(&field_start).unwrap().page, 0, "FieldStart stays on page 1 (show_markup={show_markup})");
+        if !show_markup {
+            assert_eq!(before.caret(&deleted_char).unwrap().page, 0, "hidden deletion stays on page 1");
+        }
+        assert_eq!(before.caret(&visible_char).unwrap().page, 1, "visible result lands on page 2 (show_markup={show_markup})");
+
+        s.run("references.updateFields", &json!({})).unwrap();
+        let ranges = s.doc.field_ranges(StoryRef::Body);
+        let [field] = ranges.as_slice() else { panic!("expected one PAGE field range") };
+        let updated = s.doc.para_at(&field.start).unwrap();
+        assert_eq!(&updated.text[field.start.off + OBJ.len_utf8()..field.end.off], "2", "one F9 writes page 2 (show_markup={show_markup})");
+        // A second F9 must keep page 2 instead of reverting to the equation's page.
+        s.run("references.updateFields", &json!({})).unwrap();
+        let ranges = s.doc.field_ranges(StoryRef::Body);
+        let [field] = ranges.as_slice() else { panic!("expected one PAGE field range") };
+        let updated = s.doc.para_at(&field.start).unwrap();
+        assert_eq!(&updated.text[field.start.off + OBJ.len_utf8()..field.end.off], "2", "second F9 keeps page 2");
+    }
+}
+
+#[test]
+fn update_fields_refreshes_pageref_and_toc_after_tracked_page_range_repaginates() {
+    let mut doc = synthetic_tracked_page_ranges_doc();
+    let plain = CharProps::default();
+
+    let mut filler = Paragraph::new();
+    append_tracked_page_range(&mut filler, "NUMPAGES", false, 0, 1);
+    filler.insert_text(OBJ.len_utf8() + 1, &"9 ".repeat(4000), &CharProps { ins: Some(1), ..Default::default() }).unwrap();
+
+    let mut heading = Paragraph::with_text("Settled heading", plain.clone()).styled("Heading1");
+    heading.insert_object(0, InlineObject::BookmarkStart { name: "SettledTarget".into() }, &plain).unwrap();
+    heading.insert_object(heading.len(), InlineObject::BookmarkEnd { name: "SettledTarget".into() }, &plain).unwrap();
+
+    let pageref = |result: &str, locked| InlineObject::Field {
+        instr: "PAGEREF SettledTarget".into(),
+        result: result.into(),
+        locked,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    let mut refs = Paragraph::with_text("Open ", plain.clone());
+    refs.insert_object(refs.len(), pageref("99", false), &plain).unwrap();
+    refs.insert_text(refs.len(), "; locked ", &plain).unwrap();
+    refs.insert_object(refs.len(), pageref("77", true), &plain).unwrap();
+
+    doc.body = vec![para_block(filler), para_block(heading), para_block(refs)];
+
+    let mut s = Session::new(doc);
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    let pages_before = s.page_layout().pages.len();
+    assert!(pages_before > 1, "stale tracked NUMPAGES pushes the heading past page 1");
+    let before_doc = s.doc.clone();
+    let undo_before = s.undo_depth();
+
+    s.run("references.updateFields", &json!({})).unwrap();
+
+    assert_eq!(s.undo_depth(), undo_before + 1, "one F9 is a single undo step");
+    assert_eq!(s.page_layout().pages.len(), 1, "shrunk tracked NUMPAGES fits on page 1");
+    let ranges = s.doc.field_ranges(StoryRef::Body);
+    let [numpages] = ranges.as_slice() else { panic!("expected one NUMPAGES range") };
+    assert_eq!(s.doc.para_at(&numpages.start).unwrap().plain_text(), "1");
+
+    let toc_entry = s
+        .doc
+        .para_paths(StoryRef::Body)
+        .into_iter()
+        .filter_map(|path| s.doc.para(StoryRef::Body, &path).map(Paragraph::plain_text))
+        .find(|t| t.starts_with("Settled heading\t"))
+        .expect("TOC entry for Settled heading");
+    assert_eq!(toc_entry, "Settled heading\t1", "one F9 updates the TOC entry to the settled page");
+
+    let ref_para = s.doc.body.last().and_then(|b| b.as_para()).unwrap();
+    assert_eq!(ref_para.plain_text(), "Open 1; locked 77", "one F9 updates unlocked PAGEREF and keeps locked PAGEREF");
+
+    assert!(s.undo());
+    assert_eq!(s.doc, before_doc, "single undo restores tracked range, PAGEREF and TOC together");
+
+    // Tracked-changes protection must still keep the tracked NUMPAGES range intact.
+    s.run("review.restrict", &json!({"mode": "trackedChanges"})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(s.page_layout().pages.len(), pages_before, "trackedChanges protection leaves tracked NUMPAGES unshrunk");
+}

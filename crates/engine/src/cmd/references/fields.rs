@@ -765,13 +765,29 @@ fn protect_page_ranges(blocks: &wordcraft_doc::Blocks, fields: &mut [wordcraft_d
     }
 }
 
-pub(super) fn update_page_ranges(s: &mut Session) -> Result<(), CmdError> {
+/// Locate a tracked page range at its first visible (not deleted) result
+/// character, falling back to just after its start marker. `FieldStart` is a
+/// zero-width marker that stays on a preceding display equation's line even
+/// when the visible result wraps onto the next page.
+fn page_range_pos(doc: &wordcraft_doc::Document, field: &wordcraft_doc::FieldRange) -> Pos {
+    let start = field.start.off + wordcraft_doc::para::OBJ.len_utf8();
+    let end = field.end.off;
+    let off = doc
+        .para_at(&field.start)
+        .filter(|_| start < end)
+        .and_then(|p| p.run_ranges().find_map(|(r, props)| (r.start < end && r.end > start && props.del.is_none()).then_some(r.start.max(start))))
+        .unwrap_or(start);
+    Pos { off, ..field.start.clone() }
+}
+
+pub(super) fn update_page_ranges(s: &mut Session) -> Result<bool, CmdError> {
     use wordcraft_layout::fields::{FieldCtx, field_name, field_text};
 
     let body = StoryRef::Body;
     if s.doc.settings.protection.as_deref() == Some("trackedChanges") {
-        return Ok(());
+        return Ok(false);
     }
+    let mut updated = false;
     // A changed result can move the following fields onto another page. Stop
     // when the results settle, bounding the work if pagination oscillates.
     for _ in 0..3 {
@@ -801,7 +817,8 @@ pub(super) fn update_page_ranges(s: &mut Session) -> Result<(), CmdError> {
         let mut changed = false;
         // Work backwards to keep the layout positions and byte offsets valid.
         for field in fields.into_iter().rev().filter(|f| !f.locked) {
-            let Some(page) = layout.caret(&field.start).and_then(|c| layout.pages.get(c.page)) else { continue };
+            let pos = page_range_pos(&s.doc, &field);
+            let Some(page) = layout.caret(&pos).and_then(|c| layout.pages.get(c.page)) else { continue };
             let Some(&block) = field.start.path.0.first() else { continue };
             let section = formats.partition_point(|(end, _)| *end < block as usize);
             let Some(&(_, page_format)) = formats.get(section) else { continue };
@@ -826,8 +843,9 @@ pub(super) fn update_page_ranges(s: &mut Session) -> Result<(), CmdError> {
         if !changed {
             break;
         }
+        updated = true;
     }
-    Ok(())
+    Ok(updated)
 }
 
 /// Refresh every unlocked `DATE` and `TIME` field to now, as Word does whenever it shows,

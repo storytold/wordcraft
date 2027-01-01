@@ -112,8 +112,15 @@ pub fn specs() -> Vec<CommandSpec> {
             update_fields_in(s, all)?;
             // Only an explicit update may discard old result revisions. Inserting or
             // editing an unrelated field also runs the shared field refresh.
+            // If updated ranges repaginate the body, refresh page-dependent fields
+            // again with a small pass bound so pagination settles in one F9.
             if in_body {
-                fields::update_page_ranges(s)?;
+                for _ in 0..3 {
+                    if !fields::update_page_ranges(s)? {
+                        break;
+                    }
+                    update_fields_in(s, all)?;
+                }
             }
             super::fields::show_results(s)?;
             sel_result(s)
