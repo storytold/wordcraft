@@ -1438,10 +1438,13 @@ impl Document {
         if a.path.parent() == b.path.parent() {
             // Same container: trim the ends, drop the blocks between, join.
             let (ia, ib) = (a.path.last(), b.path.last());
-            // Removing an already-empty paragraph must not impose its style or mark formatting
-            // on the following content. Test before trimming: deleting actual heading text is
-            // still an ordinary merge that keeps the first paragraph's properties.
+            // Removing an already-empty paragraph, or deleting whole paragraphs from offset 0 up
+            // to the start of the following paragraph (e.g. triple-click + Delete), must not
+            // impose the removed paragraph's style, pagination or mark formatting on the
+            // following paragraph (#12894). Partial deletions that keep content before `a.off` or
+            // remove part of the trailing paragraph retain the existing first-paragraph merge rule.
             let empty_start = self.para(a.story, &a.path).is_some_and(Paragraph::is_empty);
+            let keep_tail = empty_start || (a.off == 0 && b.off == 0);
             // Kept markers of the paragraphs in between move to the join.
             let mut moved: Vec<(InlineObject, CharProps)> = Vec::new();
             // `kept` is sorted: one walk of each paragraph's objects and runs (#3614).
@@ -1494,8 +1497,8 @@ impl Document {
             // setup, as in Word (#2127).
             let sect = tail.section.take();
             let pa = self.para_mut(a.story, &a.path)?;
-            let keep_props = if empty_start { tail.props.clone() } else { pa.props.clone() };
-            let keep_mark = empty_start.then(|| tail.mark.clone());
+            let keep_props = if keep_tail { tail.props.clone() } else { pa.props.clone() };
+            let keep_mark = keep_tail.then(|| tail.mark.clone());
             pa.append(tail);
             pa.props = keep_props;
             if let Some(mark) = keep_mark {

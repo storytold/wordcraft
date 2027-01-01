@@ -134,15 +134,58 @@ fn deleting_an_empty_section_paragraph_keeps_format_and_linked_headers() {
     assert_eq!(d.last_section.margin_left, 96.0);
 }
 
-/// Deleting actual text continues to use the first paragraph merge rule.
+/// Joining non-empty paragraphs when text before the deletion survives continues to use the
+/// first-paragraph merge rule.
 #[test]
 fn joining_nonempty_paragraphs_keeps_the_existing_first_paragraph_rule() {
-    for off in [0, 7] {
+    for off in [4, 7] {
         let mut d = fixture("Heading", None);
         let expected = d.para_at(&Pos::body(0, 0)).unwrap().props.clone();
         d.delete_range(&Pos::body(0, off), &Pos::body(1, 0)).unwrap();
         assert_eq!(d.para_at(&Pos::body(0, 0)).unwrap().props, expected);
     }
+}
+
+/// #12894: deleting one or more whole non-empty paragraphs (from offset 0 through the paragraph
+/// mark to offset 0 of the following paragraph) preserves the following paragraph's properties
+/// (including `page_break_before` and style) and mark formatting.
+#[test]
+fn deleting_a_whole_nonempty_paragraph_keeps_the_following_page_break_and_format() {
+    for backwards in [false, true] {
+        let mut d = Document::from_text("Line 1\nLine 2\nLine 3");
+        let p2 = d.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+        p2.props.page_break_before = Some(true);
+        p2.props.align = Some(Align::Center);
+        p2.mark = CharProps { size: Some(14.0), italic: Some(true), ..Default::default() };
+        let expected = p2.clone();
+
+        let (a, b) = (Pos::body(1, 0), Pos::body(2, 0));
+        assert_eq!(d.delete_range(if backwards { &b } else { &a }, if backwards { &a } else { &b }).unwrap(), Pos::body(1, 0));
+        assert_eq!(d.body.len(), 2);
+        assert_eq!(d.para_at(&Pos::body(0, 0)).unwrap().text, "Line 1");
+        let surviving = d.para_at(&Pos::body(1, 0)).unwrap();
+        assert_eq!(surviving.text, "Line 3");
+        assert_eq!(surviving.props.page_break_before, Some(true));
+        assert_format(surviving, &expected);
+    }
+
+    // Deleting a whole Heading 1 paragraph above a Normal body paragraph leaves Body Normal.
+    let mut d = fixture("Heading", None);
+    let expected = d.para_at(&Pos::body(1, 0)).unwrap().clone();
+    assert_eq!(d.delete_range(&Pos::body(0, 0), &Pos::body(1, 0)).unwrap(), Pos::body(0, 0));
+    let surviving = d.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(surviving.text, expected.text);
+    assert_format(surviving, &expected);
+
+    // Deleting multiple whole non-empty paragraphs preserves the following paragraph's page break.
+    let mut d = Document::from_text("Line 1\nLine 2\nLine 3");
+    d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props.page_break_before = Some(true);
+    let expected = d.para_at(&Pos::body(2, 0)).unwrap().clone();
+    assert_eq!(d.delete_range(&Pos::body(0, 0), &Pos::body(2, 0)).unwrap(), Pos::body(0, 0));
+    assert_eq!(d.body.len(), 1);
+    let surviving = d.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(surviving.text, "Line 3");
+    assert_format(surviving, &expected);
 }
 
 /// Removing a soft line break must not change paragraph formatting.
