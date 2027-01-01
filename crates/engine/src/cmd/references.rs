@@ -205,8 +205,16 @@ impl FieldCode {
             let legacy = f.name == "CITATION" && matches!(key, 'p' | 'm');
             let argument = |w: &FieldWord| w.quoted || !w.text.starts_with('\\') || (legacy && w.text == "\\");
             let arg = words.next_if(argument).map(|first| {
-                if !legacy || first.quoted {
+                if !legacy {
                     return first.text;
+                }
+                if first.quoted {
+                    // A suffix touching the closing quote belongs to a verbatim legacy
+                    // tag. Only a complete quoted argument denotes its decoded text.
+                    let attached = |w: &FieldWord| instr.get(..w.start).is_some_and(|s| s.ends_with('"'));
+                    if key != 'm' || words.next_if(attached).is_none() {
+                        return first.text;
+                    }
                 }
                 while words.next_if(argument).is_some() {}
                 let end = words.peek().map_or(instr.len(), |w| w.start);

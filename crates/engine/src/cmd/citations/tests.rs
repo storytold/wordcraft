@@ -49,6 +49,7 @@ fn legacy_literal_citation_tags_keep_their_sources_and_pages() {
     for tag in [
         "Quote\"Tag",
         r"\m",
+        r"\m Name",
         r"\p",
         "\"Quoted\"",
         "\"Quoted Space\"",
@@ -154,6 +155,7 @@ fn missing_legacy_literal_citation_tags_keep_their_cached_results() {
     for tag in [
         "Quote\"Tag",
         r"\m",
+        r"\m Name",
         r"\p",
         "\"Quoted\"Suffix",
         "\"Quoted",
@@ -396,13 +398,15 @@ fn bibliography_discovers_secondary_citation_sources() {
 #[test]
 fn bibliography_discovers_quoted_citation_tags() {
     let mut d = Document::new();
-    for tag in ["Primary Ω", "Second Tag", "third", "THIRD", "prefix", "Second", "Missing", "Extra Source"] {
+    for tag in ["Primary Ω", "Second Tag", "third", "THIRD", "prefix", "Second", "Missing", "Extra Source", "Quoted", r#""Quoted"Suffix"#, "Absent"]
+    {
         d.sources.push(Source { tag: tag.into(), title: tag.into(), ..Default::default() });
     }
     let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
     for instr in [
         r#"citation "Primary Ω" \f prefix \m "Second Tag" \m third \m missing \m third \m"#,
         r#"CITATION third \m Extra Source \m Missing Tag \p 12"#,
+        r#"CITATION third \m "Quoted"Suffix \m "Absent"Suffix \p 12"#,
         "REF THIRD \\m prefix",
     ] {
         p.insert_object(
@@ -420,9 +424,9 @@ fn bibliography_discovers_quoted_citation_tags() {
         .unwrap();
     }
     let order = super::sources::bib_order(&d, style("IEEE"), None);
-    assert_eq!(order, [0, 1, 2, 7]);
+    assert_eq!(order, [0, 1, 2, 7, 9]);
     let sorted = super::sources::bib_order(&d, style("APA"), None);
-    assert_eq!(sorted.len(), 4);
+    assert_eq!(sorted.len(), 5);
     assert!(!sorted.contains(&3));
     assert!(!sorted.contains(&4));
 }

@@ -196,7 +196,7 @@ fn citation_code(instr: &str, has_source: impl Fn(&str) -> bool) -> super::Field
     let Some(rest) = trimmed.find(char::is_whitespace).and_then(|at| trimmed.get(at..)) else { return field };
     let rest = rest.trim_start();
     let quoted_end = quoted_argument_end(rest);
-    if !rest.starts_with('\\') && quoted_end.is_none() {
+    if quoted_end.is_none() {
         // Older insertions also wrote multiword tags verbatim. Keep the whole tag up to
         // the first switch, including when it is missing, rather than citing its prefix.
         let switch = rest.char_indices().find(|(at, c)| {
