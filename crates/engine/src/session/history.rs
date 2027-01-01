@@ -174,40 +174,38 @@ impl Session {
     /// left something out. For a caller that has set `path`, `disk_stamp` and `password` for it.
     pub fn mark_saved(&mut self, written: Option<Document>) {
         let doc = written.unwrap_or_else(|| self.doc.clone());
-        self.saved = Some(super::SavedFile { doc, password: self.password.clone(), unconfirmed: None });
+        let markdown = crate::cmd::md_source::SavedText::File;
+        self.saved = Some(super::SavedFile { doc, password: self.password.clone(), markdown, download_stem: None, unconfirmed: None });
         self.dirty = false;
     }
 
     /// The browser was handed a file to write. It may be any open document's and can't be looked at
-    /// again, so what their files hold is no longer known. `ticket` is this document's own save,
-    /// with no other file being written: [`Self::save_written`] says when its file holds it.
-    pub fn save_handed_over(&mut self, ticket: Option<u64>) {
+    /// again, so what their files hold is no longer known. Only this document's own save, with no
+    /// other write in progress, supplies a ticket and name for [`Self::save_written`].
+    pub fn save_handed_over(&mut self, save: Option<(u64, &str)>) {
         for d in &mut self.others {
             d.saved = None;
         }
-        self.saved = ticket.map(|t| super::SavedFile { doc: self.doc.clone(), password: self.password.clone(), unconfirmed: Some(t) });
+        self.saved = save.map(|(ticket, name)| super::SavedFile {
+            doc: self.doc.clone(),
+            password: self.password.clone(),
+            markdown: crate::cmd::md_source::SavedText::Browser(self.md_file.matching_text(&self.doc).map(str::to_owned)),
+            download_stem: std::path::Path::new(name).file_stem().and_then(|stem| stem.to_str()).map(str::to_owned),
+            unconfirmed: Some(ticket),
+        });
     }
 
-    /// The browser wrote the file of the save `ticket` ([`Self::save_handed_over`]). The active
-    /// document has nothing to save if Undo or Redo had already gone back to what was written.
+    /// The browser wrote the file of the save `ticket` ([`Self::save_handed_over`]). Its document
+    /// may already be back at what was written, whether it is shown or not.
     pub fn save_written(&mut self, ticket: u64) {
-        let own = self.saved.as_ref().is_some_and(|f| f.unconfirmed == Some(ticket));
-        for file in self.saved.iter_mut().chain(self.others.iter_mut().filter_map(|d| d.saved.as_mut())) {
-            if file.unconfirmed == Some(ticket) {
-                file.unconfirmed = None;
+        if self.save_state().confirm(ticket) {
+            return;
+        }
+        for d in &mut self.others {
+            if d.save_state().confirm(ticket) {
+                break;
             }
         }
-        if own && self.is_saved() {
-            self.dirty = false;
-        }
-    }
-
-    /// Whether the document is what its file holds: the content, password and Markdown text are the
-    /// same, and nothing else has written the file since (the check AutoSave makes, #7069).
-    fn is_saved(&self) -> bool {
-        self.saved.as_ref().is_some_and(|f| f.unconfirmed.is_none() && f.password == self.password && f.doc.same_content(&self.doc))
-            && crate::cmd::md_source::text_is_saved(self)
-            && self.path.as_deref().and_then(crate::io::file_stamp) == self.disk_stamp
     }
 
     /// Whether typing is still collecting into one undo step (no other command since).
@@ -357,7 +355,7 @@ impl Session {
         self.note_body_replaced();
         self.refresh_math_session();
         self.touch();
-        self.dirty = !self.is_saved();
+        self.dirty = !self.save_state().is_saved();
         true
     }
 
@@ -395,7 +393,7 @@ impl Session {
         self.note_body_replaced();
         self.refresh_math_session();
         self.touch();
-        self.dirty = !self.is_saved();
+        self.dirty = !self.save_state().is_saved();
         true
     }
 

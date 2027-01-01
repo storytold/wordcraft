@@ -222,6 +222,9 @@ pub struct StashedResults {
 pub(crate) struct SavedFile {
     pub(super) doc: Document,
     pub(super) password: Option<crate::io::Password>,
+    pub(super) markdown: crate::cmd::md_source::SavedText,
+    /// The name sent to the browser, without its extension. A download sets no new path.
+    pub(super) download_stem: Option<String>,
     /// The browser save that is writing it, until it says that the file is written.
     pub(super) unconfirmed: Option<u64>,
 }

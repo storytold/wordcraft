@@ -24,11 +24,14 @@ fn engine_error(e: impl std::fmt::Display) -> CliError {
 /// ([`password_from`]). As in the app, a document opened with one is saved with it again, so
 /// `convert` does not quietly write a copy the password no longer protects.
 fn open(path: &Path, password: Option<&str>) -> Result<Session> {
+    // Before the file is read, as `file.open` does (#7069).
+    open_with_stamp(path, password, wordcraft_engine::io::file_stamp(path))
+}
+
+fn open_with_stamp(path: &Path, password: Option<&str>, disk_stamp: Option<wordcraft_engine::io::FileStamp>) -> Result<Session> {
     // A file that gives no page size (HTML, Markdown, plain text) opens on the system region's
     // paper, as in the app: A4 in Italy, Letter in the US (#1381).
     let region = system_region();
-    // Before the file is read, as `file.open` does (#7069).
-    let disk_stamp = wordcraft_engine::io::file_stamp(path);
     let (doc, encrypted) = wordcraft_engine::io::open_path_in(path, password, &region).map_err(engine_error)?;
     let mut s = session(doc);
     s.path = Some(path.into());
@@ -36,7 +39,10 @@ fn open(path: &Path, password: Option<&str>) -> Result<Session> {
     if encrypted {
         s.password = password.map(wordcraft_engine::io::Password::new);
     }
-    s.mark_saved(None);
+    // Two missing stamps don't tell Undo that the file still holds what we read.
+    if disk_stamp.is_some() {
+        s.mark_saved(None);
+    }
     Ok(s)
 }
 

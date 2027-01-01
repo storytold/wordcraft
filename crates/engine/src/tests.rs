@@ -30,13 +30,14 @@ mod paragraph_sort;
 mod paste_line_breaks;
 mod paste_table_in_cell;
 mod revision_checks;
-#[cfg(not(target_arch = "wasm32"))]
-mod saved_dirty_state;
 mod similar;
 mod table_sort;
 mod typing;
 mod unbold_pasted;
 mod wordart;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod saved_dirty_state;
 
 /// True, after saying so on stderr, when this build lacks the Language data the proofing tests
 /// need (craft-proof built without `CRAFT_I18N_DIR`). The probes are craft-proof's public

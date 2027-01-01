@@ -394,7 +394,7 @@ impl WordApp {
             let ticket = self.host.files().save(request, bytes);
             // With another file still being written, either can end last: what they hold isn't known.
             let alone = self.saves_in_flight.is_empty();
-            self.session.save_handed_over((marked_saved && alone).then_some(ticket.0));
+            self.session.save_handed_over((marked_saved && alone).then_some((ticket.0, &name)));
             if marked_saved {
                 self.session.dirty = false;
                 // PLAN(shell-w8): `settle_saves` sets `session.path` when the answer's `records_file()` is true (S-L159).

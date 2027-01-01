@@ -56,6 +56,42 @@ fn undo_and_redo_to_what_the_file_holds_leave_nothing_to_save() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The Normal template supplies formatting that the Markdown alone cannot reproduce.
+#[test]
+fn undo_to_markdown_opened_with_a_custom_normal_template_leaves_nothing_to_save() {
+    let dir = scratch_dir("saved-markdown-template");
+    let path = dir.join("notes.md");
+    std::fs::write(&path, OPENED).unwrap();
+    let mut s = Session::new(Document::new());
+    s.normal_store = Some(crate::normal_template::MemoryStore::new());
+    run(&mut s, "format.setDefault", json!({"props": {"font": "Georgia", "size": 14.0}}));
+    for source in [false, true] {
+        run(&mut s, "file.open", json!({"path": path}));
+        if source {
+            run(&mut s, "view.markdownSource", json!({"value": true}));
+            run(&mut s, "view.markdownSourceText", json!({"text": "Changed"}));
+            run(&mut s, "view.markdownSource", json!({"value": false}));
+            assert_eq!(text(&s), "Changed");
+            assert!(s.dirty);
+            run(&mut s, "edit.undo", json!({}));
+        } else {
+            edit_and_undo(&mut s);
+        }
+        assert_eq!(text(&s), OPENED);
+        let style = s.doc.styles.resolve_char(Some("Normal"), &Default::default());
+        assert_eq!((style.font.as_str(), style.size), ("Georgia", 14.0));
+        let dirty = s.dirty;
+        let closed = s.run("file.closeDocument", &json!({}));
+        assert!(!dirty && closed.is_ok(), "source={source}, dirty={dirty}, close={closed:?}");
+    }
+    run(&mut s, "file.open", json!({"path": path}));
+    run(&mut s, "format.setDefault", json!({"scope": "document", "props": {"size": 18.0}}));
+    edit_and_undo(&mut s);
+    assert!(s.dirty, "the style was changed after opening");
+    assert!(s.run("file.closeDocument", &json!({})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The file can be written by something other than the document's own save. Undo back to the words
 /// it held then must not let Close drop them.
 #[test]
@@ -152,6 +188,7 @@ fn markdown_text_that_undo_leaves_changed_is_unsaved() {
         run(&mut s, "view.markdownSource", json!({"value": false}));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.dirty, !undone, "{typed:?}");
+        assert_eq!(s.run("file.closeDocument", &json!({})).is_ok(), undone, "{typed:?}");
     }
     // Text still waiting in the view is not in the document yet.
     let mut s = open();

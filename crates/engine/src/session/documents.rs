@@ -170,6 +170,56 @@ impl DocState {
             active: false,
         }
     }
+
+    pub(super) fn save_state(&mut self) -> DocumentSave<'_> {
+        DocumentSave {
+            saved: &mut self.saved,
+            dirty: &mut self.dirty,
+            doc: &self.doc,
+            password: self.password.as_ref(),
+            md_source: self.md_source.as_ref(),
+            md_file: &self.md_file,
+            path: self.path.as_deref(),
+            disk_stamp: self.disk_stamp,
+        }
+    }
+}
+
+/// The fields needed to check a save without activating the document. Switching to it would
+/// apply any pending Markdown Source edits in the document on screen.
+pub(super) struct DocumentSave<'a> {
+    saved: &'a mut Option<super::SavedFile>,
+    dirty: &'a mut bool,
+    doc: &'a Document,
+    password: Option<&'a crate::io::Password>,
+    md_source: Option<&'a crate::cmd::md_source::MdSource>,
+    md_file: &'a crate::cmd::md_source::FileText,
+    path: Option<&'a FsPath>,
+    disk_stamp: Option<crate::io::FileStamp>,
+}
+
+impl DocumentSave<'_> {
+    /// Whether the content, password and Markdown text match the file, with no pending edits
+    /// and the same file stamp that AutoSave checks (#7069).
+    pub(super) fn is_saved(&self) -> bool {
+        let Some(file) = self.saved.as_ref() else { return false };
+        file.unconfirmed.is_none()
+            && file.password.as_ref() == self.password
+            && file.doc.same_content(self.doc)
+            && !self.md_source.is_some_and(crate::cmd::md_source::MdSource::is_pending)
+            && self.md_file.text_is_saved(self.doc, &file.markdown)
+            && self.path.and_then(crate::io::file_stamp) == self.disk_stamp
+    }
+
+    /// Return true if this document owns the ticket, even if it has changed since the save.
+    pub(super) fn confirm(&mut self, ticket: u64) -> bool {
+        let Some(file) = self.saved.as_mut().filter(|f| f.unconfirmed == Some(ticket)) else { return false };
+        file.unconfirmed = None;
+        if self.is_saved() {
+            *self.dirty = false;
+        }
+        true
+    }
 }
 
 /// One open document, as [`Session::documents`] lists it.
@@ -690,6 +740,19 @@ impl Session {
                 self.others.iter().find(|d| d.document_id == id).and_then(|d| d.path.as_deref()).is_some_and(same)
             }
         })
+    }
+
+    pub(super) fn save_state(&mut self) -> DocumentSave<'_> {
+        DocumentSave {
+            saved: &mut self.saved,
+            dirty: &mut self.dirty,
+            doc: &self.doc,
+            password: self.password.as_ref(),
+            md_source: self.md_source.as_ref(),
+            md_file: &self.md_file,
+            path: self.path.as_deref(),
+            disk_stamp: self.disk_stamp,
+        }
     }
 
     /// The files of all open documents, the active one included, for a write that must not

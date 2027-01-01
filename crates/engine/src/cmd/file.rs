@@ -80,6 +80,10 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
             s.relayout();
         }
     } else {
+        // Save may already have used this name, even before Rename (the first words, for example).
+        if s.file_name.as_deref() != Some(name) {
+            s.saved = s.saved.take().filter(|file| file.download_stem.as_deref() == Some(name));
+        }
         s.file_name = Some(name.to_string());
         s.relayout();
     }
