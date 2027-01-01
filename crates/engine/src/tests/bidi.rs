@@ -91,6 +91,35 @@ fn shift_right_extends_across_the_visual_cell_edge() {
 }
 
 #[test]
+fn converted_table_follows_the_first_paragraph_in_either_selection_direction() {
+    for rtl in [true, false] {
+        for reverse in [false, true] {
+            let mut s = session("1\t2\n3\t4", false);
+            Arc::make_mut(&mut s.doc.styles).get_mut("Normal").unwrap().para.bidi = Some(rtl);
+            s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.bidi = Some(!rtl);
+            run(&mut s, "select.all", json!({}));
+            if reverse {
+                std::mem::swap(&mut s.sel.anchor, &mut s.sel.focus);
+            }
+            run(&mut s, "table.fromText", json!({}));
+            let first = caret_x(&mut s);
+            run(&mut s, "text.tab", json!({}));
+            let next = caret_x(&mut s);
+            assert!(if rtl { next < first } else { next > first }, "Tab follows the first row, rtl={rtl} reverse={reverse}");
+
+            let doc = crate::io::open_bytes("x.docx", &crate::io::save_bytes("x.docx", &s.doc).unwrap()).unwrap();
+            let table = doc.body[0].as_table().unwrap();
+            assert_eq!(table.props.bidi_visual, rtl);
+            for (row, text, direction) in [(0, "1", rtl), (1, "3", !rtl)] {
+                let p = table.rows[row].cells[0].blocks[0].as_para().unwrap();
+                assert_eq!(p.text, text);
+                assert_eq!(doc.styles.resolve_para(&p.props).bidi, direction);
+            }
+        }
+    }
+}
+
+#[test]
 fn arrows_follow_visual_order_in_a_right_to_left_table() {
     let mut s = session("مرحبا", true);
     run(&mut s, "caret.docStart", json!({}));
