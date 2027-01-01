@@ -204,7 +204,7 @@ fn special(query: &str, o: &Opts) -> (String, bool) {
         // character matching.
         atoms.push(match c {
             '\'' => "['‘’]".into(),
-            '"' => "[\"“”]".into(),
+            '"' => "[\"“”„]".into(),
             _ => lit(c),
         });
     }
@@ -533,6 +533,17 @@ fn as_inserted(s: &str) -> String {
 /// Fill in Replace with text for one match: `found` is the matched text, `group(n)` a group's.
 /// A typed quote is curled by what goes in before it: the replacement so far, else `before`.
 pub fn expand(pieces: &[Piece], found: &str, group: &dyn Fn(usize) -> Option<String>, clip: &str, quotes: Quotes) -> String {
+    expand_localized(pieces, found, group, clip, quotes, false)
+}
+
+pub(super) fn expand_localized(
+    pieces: &[Piece],
+    found: &str,
+    group: &dyn Fn(usize) -> Option<String>,
+    clip: &str,
+    quotes: Quotes,
+    low_double: bool,
+) -> String {
     let mut out = String::new();
     for p in pieces {
         match p {
@@ -545,7 +556,7 @@ pub fn expand(pieces: &[Piece], found: &str, group: &dyn Fn(usize) -> Option<Str
             Piece::Named(_) => {}
             Piece::Quote(q) => {
                 let curly = match quotes {
-                    Quotes::Smart { before } => super::text::smart_quote(out.chars().next_back().or(before), *q),
+                    Quotes::Smart { before } => super::text::smart_quote(out.chars().next_back().or(before), *q, low_double),
                     Quotes::Straight => None,
                 };
                 match curly {
@@ -570,7 +581,7 @@ pub fn has_typed_quote(pieces: &[Piece]) -> bool {
 pub fn already_curled(found: &str, rep: &str) -> bool {
     let kind = |c: char| match c {
         '\u{2018}' | '\u{2019}' => Some('\''),
-        '\u{201C}' | '\u{201D}' => Some('"'),
+        '\u{201C}' | '\u{201D}' | '\u{201E}' => Some('"'),
         _ => None,
     };
     found.chars().count() == rep.chars().count() && found.chars().zip(rep.chars()).all(|(f, r)| f == r || (kind(f).is_some() && kind(f) == kind(r)))

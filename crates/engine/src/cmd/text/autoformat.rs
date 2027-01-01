@@ -9,23 +9,34 @@ use wordcraft_doc::cluster::{cluster_starts, is_cluster_boundary, next_cluster, 
 
 /// Smart quotes and AutoFormat-as-you-type (lists from "* " / "1. ", dashes).
 fn autoformat(s: &mut Session, text: &str) -> Option<String> {
-    if text.chars().count() != 1 {
-        return None;
-    }
-    let c = text.chars().next()?;
     if !s.prefs.autocorrect.enabled || !s.prefs.autocorrect.smart_quotes {
         return None;
     }
-    let f = &s.sel.focus;
-    let para = s.doc.para_at(f)?;
-    let before = para.text.get(..f.off)?;
-    smart_quote(before.chars().next_back(), c).map(String::from)
+    let c = match text {
+        "\"" => '"',
+        "'" => '\'',
+        _ => return None,
+    };
+    let (start, _) = s.sel.ordered();
+    let para = s.doc.para_at(&start)?;
+    let before = para.text.get(..start.off)?;
+    let low_double = c == '"' && low_double_quotes(s, para.props.style.as_deref(), &s.typing_props());
+    smart_quote(before.chars().next_back(), c, low_double).map(String::from)
+}
+
+/// Hungarian and Polish start a double quotation below the line (#735). As with
+/// AutoCorrect, the editing language only fills in for untagged text.
+pub(crate) fn low_double_quotes(s: &Session, style: Option<&str>, props: &wordcraft_doc::CharProps) -> bool {
+    let resolved = s.doc.styles.resolve_char(style, props);
+    let Some(tag) = resolved.lang.as_deref().or(s.editing_lang.as_deref()) else { return false };
+    let primary = tag.trim().split(['-', '_']).next().unwrap_or_default();
+    primary.eq_ignore_ascii_case("hu") || primary.eq_ignore_ascii_case("pl")
 }
 
 /// The curly form of a straight quote `c` that follows `prev` (`None` at a paragraph's start):
 /// opening after a space, an opening bracket, a dash or the other opening quote, else closing.
 /// A quote typed in Replace with goes in by the same rule (#7307).
-pub(crate) fn smart_quote(prev: Option<char>, c: char) -> Option<&'static str> {
+pub(crate) fn smart_quote(prev: Option<char>, c: char, low_double: bool) -> Option<&'static str> {
     let opening = prev.is_none_or(|p| {
         p.is_whitespace()
             || "([{<\u{2014}\u{2013}\u{00AB}\u{2039}\u{201E}\u{201A}".contains(p)
@@ -33,6 +44,8 @@ pub(crate) fn smart_quote(prev: Option<char>, c: char) -> Option<&'static str> {
             || (c == '\'' && p == '\u{201C}')
     });
     match c {
+        // A second double quote after the low opening mark closes an empty pair.
+        '"' if low_double => Some(if opening && prev != Some('„') { "„" } else { "”" }),
         '"' => Some(if opening { "\u{201C}" } else { "\u{201D}" }),
         '\'' => Some(if opening { "\u{2018}" } else { "\u{2019}" }),
         _ => None,
