@@ -832,10 +832,9 @@ fn overshoot(target: (f32, f32), view: (f32, f32)) -> f64 {
 }
 
 /// Runs the one page tool of this pass: the ink or table pen while one is on, else the text tool.
-fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass) -> ToolHostResponse {
+fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass, tabs: &[usize]) -> ToolHostResponse {
     // Page keys reach the page in every tool mode, once per pass, before the host runs.
-    // PLAN: assumed `keys::page_input(app: &mut WordApp, input: &[EditorInput], pass: &ToolPass, ctx: &egui::Context)` (canvas-w10).
-    crate::keys::page_input(app, &pass.editor_input, pass, ui.ctx());
+    crate::keys::page_input(app, tabs, pass, ui.ctx());
     let host = ToolHost::new().enabled(!app.modal_open());
     if let Some(mut tool) = crate::ink::active_tool(app, body) {
         return host.run(ui, pass, &mut tool);
@@ -972,6 +971,13 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .into_iter()
         .filter(|(_, id)| !crate::app::command_board::command_enabled(app, id))
         .fold(EditSet::NONE, |set, (command, _)| set.with(command));
+    // PageView takes the page's intents before calling the body. For a held table press keep a copy with their
+    // event positions: the editor inputs that the body receives have lost those positions.
+    let mut table_keys = app
+        .canvas
+        .canvas_id()
+        .filter(|_| app.canvas.table_press.is_some() || app.canvas.table_resize.is_some())
+        .map(|id| craft::ui::runtime::keys::intents_of(ui.ctx(), Some(id), false));
     let animations = app.animations_on();
     let out = PageView::new(tl!("Document"), &source, &mut state, paper)
         .options(options)
@@ -998,7 +1004,11 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             crate::crop::show(app, ui, layout, body);
             crate::objects::show(app, ui, layout, body);
             // Ahead of the table controls: they take the button before the page takes the keys of its pass.
-            crate::keys::end_table_press_by_key(app, body.pass, ui.ctx());
+            let tabs = if let (Some(pass), Some(keys)) = (body.pass, &mut table_keys) {
+                crate::keys::table_inputs(app, pass, keys, ui.ctx())
+            } else {
+                Vec::new()
+            };
             // Shown after the selection areas: across controls the later one is on top of a press, and a border
             // beats the area it lies in (the engine's `target_at` answers none where a border is).
             crate::table_mouse::show(app, ui, layout, body);
@@ -1007,7 +1017,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
             crate::dialogs_smart_art::frame_button(app, ui, body.pages, layout);
             if let Some(pass) = body.pass {
                 ran = true;
-                let response = run_page_tool(app, ui, layout, body, pass);
+                let response = run_page_tool(app, ui, layout, body, pass, &tabs);
                 // A right click the page tool left asks for the menu: what it clicked becomes the selection first, so
                 // the menu acts on it (the page tool takes the primary button only).
                 if let Some(request) = response.context.filter(|r| !matches!(r.source, ContextSource::Key)) {

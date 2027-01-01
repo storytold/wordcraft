@@ -63,6 +63,8 @@ struct TableDrag {
     anchor: Option<usize>,
     /// The index of the part the press began on, so the held press is declared under the same part reference.
     index: u64,
+    /// The window supplied an early release. Keep the click count until the real one reaches the page.
+    waiting: Option<u32>,
     /// The press selected the whole document (a triple-click or Ctrl/Cmd+click beside a row): the press is held
     /// only so its part is still declared when the button goes up, which ends the document hold. While the hold
     /// is on, the page counts as dragging and no part is declared otherwise, so the release would never arrive.
@@ -94,6 +96,7 @@ impl Default for TableDrag {
             extend: false,
             anchor: None,
             index: 0,
+            waiting: None,
             document: false,
         }
     }
@@ -115,6 +118,8 @@ pub(crate) enum TablePress {
     Held,
     /// The pointer moved.
     Dragging,
+    /// A tab-character command has taken the selection. Only a move can still finish.
+    MoveOnly,
 }
 
 /// Whether a table drag (a press on a selection area or a move handle) is under way.
@@ -291,6 +296,7 @@ impl<'a> TableMouse<'a> {
                 extend: false,
                 anchor: None,
                 index,
+                waiting: None,
                 document: true,
             });
             return;
@@ -328,6 +334,7 @@ impl<'a> TableMouse<'a> {
                     extend,
                     anchor,
                     index,
+                    waiting: None,
                     document: false,
                 });
             }
@@ -397,6 +404,13 @@ impl<'a> TableMouse<'a> {
     /// moved (one undo step) and selects it otherwise; a selection area ends its selection, and a double-click
     /// along a cell's left edge selects its row, as in Word.
     fn release(&mut self, cx: &mut Cx<'_, Self>, clicks: u32, pos: Pos2) {
+        if self.app.canvas.table_press.is_some()
+            && crate::keys::TableReleases::waiting(&cx.response.ctx)
+            && let Some(d) = cx.press_slot::<TableDrag>()
+        {
+            d.waiting = Some(clicks);
+            return;
+        }
         let Some(mut d) = cx.press_slot::<TableDrag>().take() else {
             // No table drag: the press may have selected the whole document (`press`), which holds until now.
             crate::canvas::release_document_selection(self.app);
@@ -406,9 +420,7 @@ impl<'a> TableMouse<'a> {
             crate::canvas::release_document_selection(self.app);
             return;
         }
-        if self.app.canvas.table_press.take().is_none() {
-            return;
-        }
+        let Some(press) = self.app.canvas.table_press.take() else { return };
         if let Some(placed) = self.pages.iter().find(|placed| placed.page == d.page) {
             d.to = page_point(placed, pos);
         }
@@ -417,10 +429,19 @@ impl<'a> TableMouse<'a> {
         }
         if d.target.spot == Spot::Handle {
             let moved = (d.to.0 - d.from.0).abs() >= 0.5 || (d.to.1 - d.from.1).abs() >= 0.5;
-            let id = if moved && table_mouse::movable(&d.target.geom) { "table.moveDrag" } else { "table.selectAt" };
+            let id = if moved && table_mouse::movable(&d.target.geom) {
+                "table.moveDrag"
+            } else if press == TablePress::MoveOnly {
+                return;
+            } else {
+                "table.selectAt"
+            };
             if let Err(e) = self.app.run_keep_view(id, Self::drag_params(&d)) {
                 self.app.status(e);
             }
+            return;
+        }
+        if press == TablePress::MoveOnly {
             return;
         }
         if d.to != d.sent {
@@ -557,6 +578,12 @@ impl Component for TableMouse<'_> {
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
+        // Craft has already delivered Release for this press. The real button-up has no phase of its own.
+        if let Some(clicks) = cx.press_slot::<TableDrag>().as_ref().and_then(|d| d.waiting)
+            && let Some(up) = crate::table_resize::drag_release(&cx.response.ctx)
+        {
+            self.release(cx, clicks, up);
+        }
         let declared = std::mem::take(&mut self.declared);
         for d in &declared {
             let Some(result) = cx.part_if_declared(d.key.at(d.index)) else { continue };

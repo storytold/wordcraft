@@ -12,12 +12,16 @@ pub(crate) fn table_window() -> H {
 
 /// The same, each step `dt` seconds apart (short enough for a double-click: 1/60).
 pub(crate) fn table_window_stepping(dt: f32) -> H {
+    table_window_with(dt, crate::test_harness::install_spec())
+}
+
+pub(crate) fn table_window_with(dt: f32, spec: craft::ui::InstallSpec) -> H {
     use craft::platform::clipboard::{Clipboard, MemoryClipboard};
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
     a.run("text.insert", json!({"text": "Product"})).unwrap();
     a.run("select.text", json!({"text": "Product"})).unwrap();
-    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let spec = move || spec.clipboard(Clipboard::new(MemoryClipboard::default()));
     let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).with_step_dt(dt).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();

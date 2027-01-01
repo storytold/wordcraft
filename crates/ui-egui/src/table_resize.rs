@@ -280,6 +280,8 @@ struct Grab {
     index: u64,
     key: Option<PartKey>,
     rev: u64,
+    /// Click count saved for a button-up that Craft deferred with the rest of the input.
+    waiting: Option<u32>,
 }
 
 /// The colours of the borders' handle and preview.
@@ -334,7 +336,7 @@ impl<'a> TableBorders<'a> {
         target.limit_to_selection(&self.app.session, from.1);
         self.app.canvas.table_press_frame = cx.response.ctx.cumulative_frame_nr();
         self.app.canvas.table_resize = Some(ResizeDrag { page, from, to: from, target, ruler: false });
-        *cx.press_slot::<Grab>() = Some(Grab { index, key: Some(key), rev: self.app.session.rev() });
+        *cx.press_slot::<Grab>() = Some(Grab { index, key: Some(key), rev: self.app.session.rev(), waiting: None });
     }
 
     /// The drag follows the pointer to `pos` while this control holds the press.
@@ -351,6 +353,13 @@ impl<'a> TableBorders<'a> {
     /// The button went up at `pos` after `clicks` presses in a row: a click without a move changes nothing (a
     /// double-click on a column border fits the column left of it to its contents); a drag applies.
     fn release(&mut self, cx: &mut Cx<'_, Self>, clicks: u32, pos: Pos2, mods: Mods) {
+        if self.app.canvas.table_resize.is_some()
+            && crate::keys::TableReleases::waiting(&cx.response.ctx)
+            && let Some(grab) = cx.press_slot::<Grab>()
+        {
+            grab.waiting = Some(clicks);
+            return;
+        }
         self.follow(cx, pos);
         if cx.press_slot::<Grab>().take().is_none() {
             return;
@@ -475,6 +484,13 @@ impl Component for TableBorders<'_> {
             if target.as_ref() != Some(&d.target) {
                 drop_page_drag(self.app);
             }
+        }
+        // As on the move handle, the early Release already took the phase. Use the actual end point and modifiers.
+        if let Some(clicks) = cx.press_slot::<Grab>().as_ref().and_then(|grab| grab.waiting)
+            && let Some(up) = drag_release(&cx.response.ctx)
+        {
+            let mods = craft::ui::runtime::pointer::frame(&cx.response.ctx).pick_mods;
+            self.release(cx, clicks, up, mods);
         }
         let declared = std::mem::take(&mut self.declared);
         for (key, index, page, target) in &declared {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::table_resize::tests::{H, button, cell, screen, steps, table_window, table_window_stepping};
 use crate::test_harness::AppFrames as _;
+use craft::ui::testing::windows::{FakeSystem, HeldButtons};
 
 /// The direction of the painted selection arrow the last pass settled on, `None` for any other cursor.
 fn arrow_toward(h: &H) -> Option<Vec2> {
@@ -352,12 +353,17 @@ fn dragging_the_move_handle_moves_the_table() {
     assert_eq!(h.state().session.undo_depth(), depth + 1);
 }
 
-/// Presses the first table's move handle and keeps the button down; returns where the press is.
-fn hold_move_handle(h: &mut H) -> Pos2 {
+fn hover_move_handle(h: &mut H) -> Pos2 {
     let a = cell(h, 0, 0);
     let start = screen(h, a.x - 6.0, a.y - 6.0);
     h.event(egui::Event::PointerMoved(start));
     steps(h, 2);
+    start
+}
+
+/// Presses the first table's move handle and keeps the button down; returns where the press is.
+fn hold_move_handle(h: &mut H) -> Pos2 {
+    let start = hover_move_handle(h);
     button(h, start, true);
     h.app_frame();
     start
@@ -485,6 +491,425 @@ fn enter_just_before_a_border_press_cannot_resize_the_wrong_rows() {
     assert_eq!(h.state().status.as_ref().map(|s| s.text.as_str()), None);
     assert_eq!(h.state().session.undo_depth(), depth + 1, "only Enter made an edit");
     assert_eq!(cell(&mut h, 0, 0).w, a.w);
+}
+
+/// The input method's deletion has no key event, but Tab does. If the handle selects the whole table first,
+/// the deletion misses the word and Tab adds a row instead of going to the next cell.
+#[test]
+fn tab_after_an_ime_deletion_still_ends_a_press_on_the_handle() {
+    let mut h = table_window();
+    h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+    let at = hold_move_handle(&mut h);
+    let rows = h.state().session.doc.body[0].as_table().unwrap().rows.len();
+    h.input_mut().events.extend([
+        egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 0 }),
+        key(egui::Key::Tab, egui::Modifiers::NONE),
+        primary(at, false),
+    ]);
+    steps(&mut h, 2);
+    let s = &h.state().session;
+    assert_eq!(s.doc.body[0].as_table().unwrap().rows.len(), rows);
+    assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).split('\t').next(), Some("Produc"));
+    assert_eq!(s.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 1)));
+}
+
+fn drag_move_handle(h: &mut H) -> Pos2 {
+    let end = hold_move_handle(h) + vec2(50.0, 40.0);
+    h.event(egui::Event::PointerMoved(end));
+    h.app_frame();
+    end
+}
+
+fn key_up(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers }
+}
+
+/// The shortcut for a tab character is not the Tab that moves to the next cell after the drop.
+#[test]
+fn a_modified_tab_before_a_drop_does_not_count_as_the_tab_after_it() {
+    let mut h = table_window();
+    let end = drag_move_handle(&mut h);
+    let modifiers = if cfg!(target_os = "macos") { egui::Modifiers::ALT } else { egui::Modifiers::COMMAND };
+    h.input_mut().events.extend([
+        key(egui::Key::Tab, modifiers),
+        key_up(egui::Key::Tab, modifiers),
+        primary(end, false),
+        key(egui::Key::Tab, egui::Modifiers::NONE),
+    ]);
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 1)));
+    assert!(floats(&h));
+}
+
+/// Only the plain Return after the drop starts a new paragraph in the cell.
+#[test]
+fn control_return_before_a_drop_is_not_the_return_after_it() {
+    let mut h = table_window();
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Mac);
+    h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+    let end = drag_move_handle(&mut h);
+    h.input_mut().events.extend([
+        key(egui::Key::Enter, egui::Modifiers::CTRL),
+        key_up(egui::Key::Enter, egui::Modifiers::CTRL),
+        primary(end, false),
+        egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 1, after_bytes: 0 }),
+        key(egui::Key::Enter, egui::Modifiers::NONE),
+    ]);
+    steps(&mut h, 3);
+    let blocks = &h.state().session.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks;
+    assert_eq!(blocks[0].as_para().unwrap().plain_text(), "Produc");
+    assert_eq!(blocks.len(), 2);
+    assert!(floats(&h));
+}
+
+/// The first q belongs to Search Commands. Only the one after the drop reaches the cell.
+#[test]
+fn alt_q_before_a_drop_does_not_move_a_typed_q_ahead_of_it() {
+    use egui_kittest::kittest::Queryable as _;
+    let mut h = table_window();
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Linux);
+    h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+    let end = drag_move_handle(&mut h);
+    h.input_mut().events.extend([
+        key(egui::Key::Q, egui::Modifiers::ALT),
+        egui::Event::Text("q".into()),
+        key_up(egui::Key::Q, egui::Modifiers::ALT),
+        primary(end, false),
+        egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 0 }),
+        key(egui::Key::Q, egui::Modifiers::NONE),
+        egui::Event::Text("q".into()),
+    ]);
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).split('\t').next(), Some("Producq"));
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Search commands and help").is_focused());
+    assert!(floats(&h));
+}
+
+/// A tab character belongs at the original caret, not over the heading that plain Tab selects later.
+/// Exercise the whole window so that the next frame has a chance to run a deferred shortcut too.
+#[test]
+fn a_tab_character_and_a_cell_move_during_a_table_press_keep_their_order() {
+    use egui::{Key, Modifiers};
+    let chord = if cfg!(target_os = "macos") { Modifiers::ALT } else { Modifiers::COMMAND };
+    for (drag, selected, insert_first) in [
+        (drag_move_handle as fn(&mut H) -> Pos2, false, true),
+        (drag_move_handle, true, true),
+        (drag_column_border, true, true),
+        (hold_move_handle, false, true),
+        (drag_move_handle, true, false),
+    ] {
+        let mut h = table_window();
+        h.state_mut().run("text.tab", json!({})).unwrap();
+        h.state_mut().run("text.insert", json!({"text": "Quantity"})).unwrap();
+        h.state_mut().run("select.text", json!({"text": "Product"})).unwrap();
+        if !selected {
+            h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+        }
+        let original = h.state().session.sel.clone();
+        let depth = h.state().session.undo_depth();
+        let end = drag(&mut h);
+        let (first, last) = if insert_first { (chord, Modifiers::NONE) } else { (Modifiers::NONE, chord) };
+        h.input_mut().events.extend([key(Key::Tab, first), key_up(Key::Tab, first), primary(end, false), key(Key::Tab, last)]);
+        steps(&mut h, 3);
+        let s = &h.state().session;
+        let t = s.doc.body[0].as_table().unwrap();
+        assert_eq!(t.rows.len(), 2);
+        let cell_text = |c: usize| t.rows[0].cells[c].blocks[0].as_para().unwrap().plain_text();
+        assert_eq!(cell_text(1), if insert_first { "Quantity" } else { "\t" });
+        assert_eq!(
+            cell_text(0),
+            if !insert_first {
+                "Product"
+            } else if selected {
+                "\t"
+            } else {
+                "Product\t"
+            }
+        );
+        assert_eq!(s.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 1)));
+        assert_eq!(s.sel.focus.off, if insert_first { "Quantity".len() } else { 1 });
+        assert_eq!(s.sel.is_collapsed(), !insert_first);
+        let edits = s.undo_depth() - depth;
+        assert!((2..=3).contains(&edits));
+        for _ in 0..edits {
+            h.state_mut().run("edit.undo", json!({})).unwrap();
+        }
+        let s = &h.state().session;
+        assert_eq!(s.sel, original);
+        assert!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).starts_with("Product\tQuantity\t"));
+        assert!(!floats(&h));
+    }
+}
+
+/// A clipboard delivery has an edit intent but no key press. Tab still counts in its own place.
+#[test]
+fn tab_and_release_keep_their_order_after_a_paste_without_a_key() {
+    for tab_first in [true, false] {
+        let mut h = table_window();
+        h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+        let end = drag_move_handle(&mut h);
+        let tab = key(egui::Key::Tab, egui::Modifiers::NONE);
+        let up = primary(end, false);
+        h.input_mut().events.push(egui::Event::Paste("s".into()));
+        h.input_mut().events.extend(if tab_first { [tab, up] } else { [up, tab] });
+        steps(&mut h, 3);
+        let s = &h.state().session;
+        assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).split('\t').next(), Some("Products"));
+        assert_eq!(s.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 1)));
+        assert_eq!(floats(&h), !tab_first);
+    }
+}
+
+fn drag_column_border(h: &mut H) -> Pos2 {
+    let a = cell(h, 0, 0);
+    let at = screen(h, a.right(), a.y + a.h / 2.0);
+    h.event(egui::Event::PointerMoved(at));
+    steps(h, 2);
+    button(h, at, true);
+    h.app_frame();
+    let end = at + vec2(50.0, 0.0);
+    h.event(egui::Event::PointerMoved(end));
+    h.app_frame();
+    end
+}
+
+fn table_with_button_down(end: bool) -> (H, std::sync::Arc<FakeSystem>) {
+    let system = std::sync::Arc::new(FakeSystem::new());
+    let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), system.clone());
+    let mut h = crate::table_resize::tests::table_window_with(0.25, spec);
+    h.state_mut().run("select.collapse", json!({"end": end})).unwrap();
+    system.set_buttons_held(Some(HeldButtons::PRIMARY));
+    (h, system)
+}
+
+fn check_first_cell(h: &H, text: &str, caret: usize) {
+    let s = &h.state().session;
+    let table = s.doc.body[0].as_table().expect("the edit must leave the table in place");
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), text);
+    assert!(s.cell_range().is_none() && s.sel.is_collapsed());
+    assert_eq!(s.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 0)));
+    assert_eq!(s.sel.focus.off, caret);
+}
+
+/// A deletion without a key must not hide Backspace. Conversely, releasing first selects the table for Backspace.
+#[test]
+fn backspace_at_the_handle_edits_the_cell_only_before_release() {
+    for edit_first in [false, true] {
+        let mut h = table_window();
+        h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+        let at = hold_move_handle(&mut h);
+        let backspace = key(egui::Key::Backspace, egui::Modifiers::NONE);
+        let up = primary(at, false);
+        h.input_mut().events.push(egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 0 }));
+        h.input_mut().events.extend(if edit_first { [backspace, up] } else { [up, backspace] });
+        steps(&mut h, 3);
+        if edit_first {
+            check_first_cell(&h, "Produ", 5);
+        } else {
+            let s = &h.state().session;
+            assert!(s.doc.body.iter().all(|b| b.as_table().is_none()));
+            assert_eq!(s.sel.focus, wordcraft_doc::Pos::body(0, 0));
+        }
+    }
+}
+
+/// After an edit Craft holds F6 and everything after it for the next frame. The handle must not
+/// select the whole table before the edit, even if the window already reports the button up.
+#[test]
+fn deleting_before_a_handle_release_removes_one_letter_even_across_a_pane_change() {
+    use egui::Key::{Backspace, Delete, F6};
+    for (edit, change_pane) in [(Backspace, false), (Backspace, true), (Delete, true)] {
+        let (mut h, system) = table_with_button_down(edit == Backspace);
+        let at = hold_move_handle(&mut h);
+        system.set_buttons_held(Some(HeldButtons::NONE));
+        h.input_mut().events.push(key(edit, egui::Modifiers::NONE));
+        if change_pane {
+            h.input_mut().events.push(key(F6, egui::Modifiers::NONE));
+        }
+        h.input_mut().events.push(primary(at, false));
+        steps(&mut h, 3);
+        if edit == Backspace {
+            check_first_cell(&h, "Produc", 6);
+        } else {
+            check_first_cell(&h, "roduct", 0);
+        }
+        assert_eq!(h.state().canvas.focused(&h.ctx), !change_pane);
+    }
+}
+
+/// Craft takes the press alone first, then Delete, then the pane change and release. The release
+/// belongs to this click even though the window sent it before the handle took the press.
+#[test]
+fn delete_during_a_click_received_in_one_batch_stays_in_the_cell() {
+    let (mut h, system) = table_with_button_down(false);
+    let at = hover_move_handle(&mut h);
+    system.set_buttons_held(Some(HeldButtons::NONE));
+    h.input_mut().events.extend([
+        primary(at, true),
+        key(egui::Key::Delete, egui::Modifiers::NONE),
+        key(egui::Key::F6, egui::Modifiers::NONE),
+        primary(at, false),
+    ]);
+    steps(&mut h, 4);
+    check_first_cell(&h, "roduct", 0);
+    assert!(!h.state().canvas.focused(&h.ctx));
+}
+
+/// The first edit makes the page redraw before Craft delivers the rest of the click. A release
+/// supplied on that redraw must not select the table ahead of the second Backspace.
+#[test]
+fn backspace_on_each_side_of_a_handle_press_deletes_two_letters() {
+    use egui::{Key, Modifiers};
+    for change_pane in [false, true] {
+        let (mut h, system) = table_with_button_down(true);
+        let at = hover_move_handle(&mut h);
+        system.set_buttons_held(Some(HeldButtons::NONE));
+        for down in [true, false] {
+            h.input_mut().events.extend([key(Key::Backspace, Modifiers::NONE), key_up(Key::Backspace, Modifiers::NONE)]);
+            if change_pane {
+                h.input_mut().events.extend([key(Key::F6, Modifiers::NONE), key_up(Key::F6, Modifiers::NONE)]);
+            }
+            h.input_mut().events.push(primary(at, down));
+        }
+        steps(&mut h, 6);
+        check_first_cell(&h, "Produ", 5);
+        assert_eq!(h.state().canvas.focused(&h.ctx), !change_pane);
+    }
+}
+
+/// Redrawing after an edit just before a press must not swallow the movement or the release after it.
+#[test]
+fn a_border_drop_after_an_edit_in_the_same_batch_uses_the_actual_end_point() {
+    for tab_first in [false, true] {
+        let (mut h, system) = table_with_button_down(true);
+        let a = cell(&mut h, 0, 0);
+        let at = screen(&mut h, a.right(), a.y + a.h / 2.0);
+        h.event(egui::Event::PointerMoved(at));
+        steps(&mut h, 2);
+        let end = at + vec2(50.0, 0.0);
+        system.set_buttons_held(Some(HeldButtons::NONE));
+        h.input_mut().events.extend([key(egui::Key::Backspace, egui::Modifiers::NONE), primary(at, true), egui::Event::PointerMoved(end)]);
+        let tab = key(egui::Key::Tab, egui::Modifiers::NONE);
+        let up = primary(end, false);
+        h.input_mut().events.extend(if tab_first { [tab, up] } else { [up, tab] });
+        steps(&mut h, 4);
+        let s = &h.state().session;
+        assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).split('\t').next(), Some("Produc"));
+        assert_eq!(s.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 1)));
+        let width = cell(&mut h, 0, 0).w;
+        if tab_first {
+            assert_eq!(width, a.w);
+        } else {
+            assert!(width > a.w);
+        }
+    }
+}
+
+/// F6 is deferred in both cases. Only a release missing from the original batch precedes the edit.
+#[test]
+fn a_deferred_border_release_is_not_a_missing_release() {
+    for deferred in [true, false] {
+        let (mut h, system) = table_with_button_down(true);
+        let width = cell(&mut h, 0, 0).w;
+        let end = drag_column_border(&mut h);
+        system.set_buttons_held(Some(HeldButtons::NONE));
+        h.input_mut().events.extend([key(egui::Key::Backspace, egui::Modifiers::NONE), key(egui::Key::F6, egui::Modifiers::NONE)]);
+        if deferred {
+            h.input_mut().events.push(primary(end, false));
+        }
+        steps(&mut h, 3);
+        check_first_cell(&h, "Produc", 6);
+        let after = cell(&mut h, 0, 0).w;
+        if deferred {
+            assert_eq!(after, width);
+        } else {
+            assert!(after > width);
+        }
+    }
+}
+
+/// No button event arrives with the edit. The window either finds the button up or still sees it held.
+fn edit_during_drag(drag: fn(&mut H) -> Pos2, held: bool, edit: egui::Event) -> (H, wordcraft_geom::Rect) {
+    let (mut h, system) = table_with_button_down(true);
+    let before = cell(&mut h, 0, 0);
+    let end = drag(&mut h);
+    if !held {
+        system.set_buttons_held(Some(HeldButtons::NONE));
+    }
+    h.input_mut().events.push(edit);
+    h.app_frame();
+    if held {
+        system.set_buttons_held(Some(HeldButtons::NONE));
+        button(&h, end, false);
+    }
+    steps(&mut h, 2);
+    (h, before)
+}
+
+/// Even a key that has a place in the batch comes after a release that the window discovered at its start.
+#[test]
+fn tab_when_the_window_finds_the_button_up_follows_the_drop() {
+    let (h, _) = edit_during_drag(drag_move_handle, false, key(egui::Key::Tab, egui::Modifiers::NONE));
+    assert_eq!(h.state().session.sel.focus.path.cell().map(|(_, r, c)| (r, c)), Some((0, 1)));
+    assert!(floats(&h));
+}
+
+#[test]
+fn a_paste_when_the_window_finds_the_button_up_keeps_the_move() {
+    for held in [true, false] {
+        let (mut h, before) = edit_during_drag(drag_move_handle, held, egui::Event::Paste("s".into()));
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).split('\t').next(), Some("Products"));
+        let after = cell(&mut h, 0, 0);
+        assert_eq!(floats(&h), !held);
+        if held {
+            assert_eq!(after, before);
+        } else {
+            assert!(after.x > before.x && after.y > before.y);
+        }
+    }
+}
+
+#[test]
+fn a_paste_when_the_window_finds_the_button_up_keeps_the_resize() {
+    for held in [true, false] {
+        let (mut h, before) = edit_during_drag(drag_column_border, held, egui::Event::Paste("s".into()));
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).split('\t').next(), Some("Products"));
+        let width = cell(&mut h, 0, 0).w;
+        if held {
+            assert_eq!(width, before.w);
+        } else {
+            assert!(width > before.w);
+        }
+    }
+}
+
+/// The replacement text has its own place relative to the release. Bold before the release is not that text.
+#[test]
+fn an_ime_deletion_does_not_hide_the_order_of_typing_and_a_border_drop() {
+    for text_first in [false, true] {
+        let mut h = table_window();
+        h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+        let a = cell(&mut h, 0, 0);
+        let end = drag_column_border(&mut h);
+        let delete = egui::Event::Ime(egui::ImeEvent::DeleteSurroundingBytes { before_bytes: 1, after_bytes: 0 });
+        let text = egui::Event::Text("ts".into());
+        let up = primary(end, false);
+        if text_first {
+            h.input_mut().events.extend([delete, text, up]);
+        } else {
+            h.input_mut().events.extend([delete, key(egui::Key::B, egui::Modifiers::COMMAND), up, text]);
+        }
+        steps(&mut h, 3);
+        let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+        assert_eq!(text.split('\t').next(), Some("Products"));
+        let width = cell(&mut h, 0, 0).w;
+        if text_first {
+            assert_eq!(width, a.w, "the replacement ended the drag");
+        } else {
+            assert!(width > a.w, "the drag finished before the replacement");
+        }
+    }
 }
 
 /// Bold before the release is not the letter that follows it.
