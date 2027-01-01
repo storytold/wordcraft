@@ -286,7 +286,10 @@ impl Paragraph {
     /// [`Paragraph::object_offsets`] + [`Paragraph::object_at`], which counts the objects before
     /// each offset again, so a loop over a paragraph's objects is quadratic (#3614).
     pub fn objects_with_offsets(&self) -> impl Iterator<Item = (usize, &InlineObject)> + '_ {
-        self.text.char_indices().inspect(|_| crate::work::steps(1)).filter(|(_, c)| *c == OBJ).map(|(i, _)| i).zip(self.objects.iter())
+        // Ask for an object before searching for its marker. Most paragraphs have none,
+        // and there is no need to scan the text following the last marker.
+        let markers = self.text.char_indices().inspect(|_| crate::work::steps(1)).filter(|(_, c)| *c == OBJ);
+        self.objects.iter().zip(markers).map(|(object, (off, _))| (off, object))
     }
 
     /// Insert plain text (U+FFFC is dropped) at `off` with `props`. Returns the inserted length.
@@ -846,6 +849,27 @@ mod tests {
         assert_eq!(p.runs.len(), 1);
         p.delete(0, 4).unwrap();
         assert!(p.runs.is_empty());
+    }
+
+    /// Scanning for drawings during a move should cost the same with a long text
+    /// suffix as with none, including the paragraphs that have no objects at all.
+    #[test]
+    fn object_walk_stops_after_the_last_object() {
+        let steps = |with_object: bool, suffix: &str| {
+            let mut p = Paragraph::with_text("字", CharProps::default());
+            if with_object {
+                p.insert_object(p.len(), InlineObject::BookmarkStart { name: "mark".into() }, &CharProps::default()).unwrap();
+            }
+            p.insert_text(p.len(), suffix, &CharProps::default()).unwrap();
+            crate::work::count(|| {
+                let offsets: Vec<_> = p.objects_with_offsets().map(|(off, _)| off).collect();
+                assert_eq!(offsets, if with_object { vec!["字".len()] } else { vec![] });
+            })
+        };
+        let suffix = "plain text ".repeat(1000);
+        for with_object in [false, true] {
+            assert_eq!(steps(with_object, &suffix), steps(with_object, ""));
+        }
     }
 
     #[test]
