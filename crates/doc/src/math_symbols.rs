@@ -83,7 +83,9 @@ pub const SYMBOLS: &[(&str, char)] = &[
     ("sqcup", '⊔'),
     ("sqcap", '⊓'),
     ("vee", '∨'),
+    ("lor", '∨'),
     ("wedge", '∧'),
+    ("land", '∧'),
     ("setminus", '∖'),
     ("backslash", '\\'),
     ("wr", '≀'),
@@ -376,6 +378,9 @@ mod tests {
     #[test]
     fn names_resolve() {
         assert_eq!(symbol("alpha"), Some('α'));
+        // #11720: `\land` and `\lor` are accepted aliases for `\wedge` and `\vee`.
+        assert_eq!(symbol("land"), Some('∧'));
+        assert_eq!(symbol("lor"), Some('∨'));
         assert_eq!(symbol("doubleR"), Some('ℝ'));
         assert_eq!(symbol("scriptL"), Some('ℒ'));
         assert_eq!(symbol("nonesuch"), None);
