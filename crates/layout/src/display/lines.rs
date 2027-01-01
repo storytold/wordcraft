@@ -759,7 +759,8 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         // A deleted paragraph mark that isn't shown (no markup, or its mark is Hidden) draws no ¶.
         let mark_gone =
             para.is_some_and(|p| p.mark.del.is_some() && (!opts.markup || opts.revisions.hides_deletion(doc.move_name(p.mark.del).is_some())));
-        if line.end == LineEnd::Para && marks.paragraphs && !mark_gone {
+        // A frame can retain a blank's editing position on another line, not a second ¶ there.
+        if line.end == LineEnd::Para && marks.paragraphs && !mark_gone && pl.frame_caret.is_none() {
             // The mark follows the line's visual end, past every glyph, even where the
             // logically last text runs against the paragraph's direction.
             let ex = x + line.visual_end_x();

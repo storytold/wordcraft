@@ -22,6 +22,9 @@ pub struct Caret {
     pub width: f32,
 }
 
+/// The usual minimum even for a tiny mark. A shorter frame can limit it further.
+pub(crate) const LEAST_CARET: f32 = 4.0;
+
 /// An equation as [`DocLayout::equation_box`] finds it, in page coordinates: its left edge
 /// `x` and baseline `base`, the top and bottom of its line, and its layout (`math.width` wide).
 #[derive(Clone, Debug)]
@@ -193,7 +196,7 @@ fn group_boxes_in(items: &[Placed]) -> impl Iterator<Item = GroupBox<'_>> + '_ {
 fn text_at(p: &Page, index: usize, x: f32, y: f32) -> Option<StoryRef> {
     let boxes: Vec<StoryRef> = objects(p, index).filter_map(|o| o.text_box.map(StoryRef::Part)).collect();
     p.items.iter().find_map(|it| match it {
-        Placed::Lines { story, .. } if boxes.contains(story) || *story == crate::DECOR_STORY => None,
+        Placed::Lines { story, para, .. } if para.frame_caret.is_some() || boxes.contains(story) || *story == crate::DECOR_STORY => None,
         Placed::Lines { story, .. } if it.turned_bounds().is_some() => {
             it.turned_bounds().filter(|r| r.expand(2.0).contains(Point::new(x, y))).map(|_| *story)
         }
@@ -303,7 +306,7 @@ fn hf_text_at(p: &Page, id: u32, x: f32, y: f32) -> bool {
         .iter()
         .chain(p.footer.iter())
         .filter_map(|it| match it {
-            Placed::Lines { story: s, para, l0, l1, x: lx, y: ly, .. } if *s == story => Some((para, l0, l1, lx, ly)),
+            Placed::Lines { story: s, para, l0, l1, x: lx, y: ly, .. } if *s == story && para.frame_caret.is_none() => Some((para, l0, l1, lx, ly)),
             _ => None,
         })
         .any(|(para, l0, l1, lx, ly)| {
@@ -317,8 +320,8 @@ fn hf_text_at(p: &Page, id: u32, x: f32, y: f32) -> bool {
         })
 }
 
-/// Every upright line on a page that belongs to `story` (body, or a header/footer part).
-/// Turned lines (see [`turned_hit`]) are left out.
+/// Upright lines of `story` on a page (body, or a header/footer part), for measurement: every
+/// laid-out line. Turned lines (see [`turned_hit`]) are left out.
 pub fn page_lines(page: &Page, story: StoryRef) -> Vec<LineHit<'_>> {
     let mut v = Vec::new();
     for it in items_of(page, story) {
@@ -345,11 +348,64 @@ pub fn page_lines(page: &Page, story: StoryRef) -> Vec<LineHit<'_>> {
     v
 }
 
-/// Whether line `l` is above (`dir < 0`) or below the caret `c`: past the caret's middle, and
-/// not the caret's own line.
-fn beyond(l: &LineHit, c: &Caret, dir: i32) -> bool {
-    let (mid, cur_mid) = ((l.top + l.bottom) / 2.0, c.top + c.height / 2.0);
-    if dir < 0 { mid < cur_mid - 1.0 && l.bottom <= cur_mid } else { mid > cur_mid + 1.0 && l.top >= cur_mid }
+/// Of [`page_lines`], the lines a click or a line step can go to: a paragraph with only a caret on
+/// another line of a shared frame keeps its line for measurement, but is no one's destination.
+pub fn line_targets(page: &Page, story: StoryRef) -> Vec<LineHit<'_>> {
+    page_lines(page, story).into_iter().filter(|l| l.para.frame_caret.is_none()).collect()
+}
+
+/// From a caret-only paragraph use the neighbouring line of its frame. Where the text
+/// runs past the frame, the line below meets that text, not the frame edge. A step back
+/// at a shared line boundary goes to the last line, not the one ending at its top.
+fn frame_step<'a, 'b>(lines: &'a [LineHit<'b>], i: usize, dir: i32) -> Option<&'a LineHit<'b>> {
+    let from = lines.get(i)?;
+    let target = |l: &&LineHit| l.para.frame_caret.is_none();
+    let to = if dir < 0 { lines[..i].iter().rev().find(target) } else { lines[i + 1..].iter().find(target) }?;
+    if from.path.parent() != to.path.parent() {
+        return None;
+    }
+    if from.para.frame_caret.is_some() && from.para.rp.frame == to.para.rp.frame {
+        return Some(to);
+    }
+    let (a, b) = if dir < 0 { (to, from) } else { (from, to) };
+    let fr = a.para.rp.frame.as_ref()?;
+    let spills = fr.h_exact && fr.wrap == "notBeside" && fr.h.is_some_and(|h| a.para.height > h + 0.01);
+    (spills && a.path < b.path && b.para.rp.frame.is_none() && (a.bottom - b.top).abs() < 0.01).then_some(to)
+}
+
+/// A step normally starts at the caret's middle. A page step can go past the adjacent
+/// line towards `y`, but not back into the frame it has just left.
+fn beyond<'a, 'b>(lines: &'a [LineHit<'b>], pos: &Pos, c: &Caret, dir: i32, y: Option<f32>) -> impl Iterator<Item = &'a LineHit<'b>> {
+    let mid = c.top + c.height / 2.0;
+    let own = lines.iter().find(|l| l.path == &pos.path).map(|l| l.para.line_of(pos.off));
+    let i = lines.iter().position(|l| l.path == &pos.path && Some(l.li) == own);
+    let here = i.and_then(|i| lines.get(i));
+    let adjacent = i.and_then(|i| frame_step(lines, i, dir));
+    lines.iter().filter(move |l| {
+        if l.para.frame_caret.is_some() {
+            return false;
+        }
+        if let Some(next) = adjacent {
+            if l.path == next.path && l.li == next.li {
+                return true;
+            }
+            if y.is_none_or(|y| y >= next.top && y <= next.bottom) {
+                return false;
+            }
+        }
+        if let Some(here) = here {
+            if here.para.frame_caret.is_some() && dir > 0 {
+                let earlier = l.path < here.path && l.path.parent() == here.path.parent() && l.para.rp.frame == here.para.rp.frame;
+                return !earlier && l.top >= c.top + c.height - 0.01;
+            }
+            // A minimum-height caret can extend past a short line.
+            if here.para.rp.frame.is_some() && mid >= here.bottom && here.bottom > here.top {
+                return if dir < 0 { l.bottom <= here.top + 0.01 } else { l.top >= here.bottom - 0.01 };
+            }
+        }
+        let other = (l.top + l.bottom) / 2.0;
+        if dir < 0 { other < mid - 1.0 && l.bottom <= mid } else { other > mid + 1.0 && l.top >= mid }
+    })
 }
 
 /// Of `lines`, the one nearest the caret moving up (`dir < 0`) or down: the lowest above it or
@@ -388,7 +444,7 @@ fn between(a: &Path, b: &Path, l: &Path) -> bool {
 fn turned_hit(page: &Page, story: StoryRef, x: f32, y: f32, skip: &dyn Fn(&Path) -> bool) -> Option<Pos> {
     items_of(page, story).find_map(|it| {
         let Placed::Lines { story: s, path, para, l0, l1, x: ox, y: oy, turn } = it else { return None };
-        if *s != story || skip(path) || !it.turned_bounds()?.expand(2.0).contains(Point::new(x, y)) {
+        if *s != story || para.frame_caret.is_some() || skip(path) || !it.turned_bounds()?.expand(2.0).contains(Point::new(x, y)) {
             return None;
         }
         let (u, v) = crate::unturn_point(*turn, *ox, *oy, x, y);
@@ -407,7 +463,7 @@ fn turned_hit(page: &Page, story: StoryRef, x: f32, y: f32, skip: &dyn Fn(&Path)
 fn nearest_turned(page: &Page, story: StoryRef, x: f32, y: f32, skip: &dyn Fn(&Path) -> bool) -> Option<Pos> {
     let dist = |r: Rect| band_dist(x, r.x, r.w).hypot(band_dist(y, r.y, r.h));
     let it = items_of(page, story)
-        .filter(|it| matches!(it, Placed::Lines { story: s, path, .. } if *s == story && !skip(path)))
+        .filter(|it| matches!(it, Placed::Lines { story: s, path, para, .. } if *s == story && para.frame_caret.is_none() && !skip(path)))
         .filter_map(|it| it.turned_bounds().map(|r| (it, dist(r))))
         .min_by(|a, b| a.1.total_cmp(&b.1))?
         .0;
@@ -424,7 +480,7 @@ fn nearest_turned(page: &Page, story: StoryRef, x: f32, y: f32, skip: &dyn Fn(&P
 /// The body line on `page` whose band is nearest height `y` (the leftmost on a tie, so in
 /// columns the first column wins); only top-level paragraphs' lines when `top_only`.
 fn nearest_line_at<'a>(page: &'a Page, y: f32, top_only: bool) -> Option<LineHit<'a>> {
-    page_lines(page, StoryRef::Body)
+    line_targets(page, StoryRef::Body)
         .into_iter()
         .filter(|l| !top_only || l.path.0.len() <= 1)
         .min_by(|a, b| band_dist(y, a.top, a.bottom - a.top).total_cmp(&band_dist(y, b.top, b.bottom - b.top)).then(a.left.total_cmp(&b.left)))
@@ -476,7 +532,7 @@ impl DocLayout {
         if let Some(pos) = turned_hit(p, story, x, y, &skip_turned) {
             return Some(pos);
         }
-        let lines = page_lines(p, story);
+        let lines = line_targets(p, story);
         let nearest = |a: &&LineHit, b: &&LineHit| score(a, x, y).total_cmp(&score(b, x, y));
         let at = |l: &LineHit| Pos { story: l.story, path: l.path.clone(), off: l.para.off_at_x(l.li, x - l.x) };
         if let Some((table, row, col)) = cell {
@@ -785,10 +841,15 @@ impl DocLayout {
             // In the lines' own frame (turned text turns it onto the page).
             let top = l.top - first.top;
             // Caret spans the text height (ascent + descent), not the full line spacing.
-            let (asc, desc) = para.caret_metrics(li);
-            let base = top + (l.baseline - l.top);
-            let ctop = (base - asc).max(top);
-            let r = crate::turn_rect(*turn, *x, *y, Rect::new(cx, ctop, 0.0, (base + desc - ctop).max(4.0)));
+            let (ctop, height) = if let Some(h) = para.frame_caret {
+                (top, h)
+            } else {
+                let (asc, desc) = para.caret_metrics(li);
+                let base = top + (l.baseline - l.top);
+                let ctop = (base - asc).max(top);
+                (ctop, (base + desc - ctop).max(LEAST_CARET))
+            };
+            let r = crate::turn_rect(*turn, *x, *y, Rect::new(cx, ctop, 0.0, height));
             return Some(Caret { page: pi, x: r.x, top: r.y, height: r.h, width: r.w });
         }
         None
@@ -847,6 +908,8 @@ impl DocLayout {
                     }
                     _ => None,
                 })
+                // A paragraph with only a caret can be the starting point, not a destination.
+                .filter(|(path, para, ..)| para.frame_caret.is_none() || *path == &pos.path)
                 .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
                 .collect()
         };
@@ -885,7 +948,7 @@ impl DocLayout {
         let gx = goal_x.unwrap_or(c.x);
         let page = self.pages.get(c.page)?;
         let lines = page_lines(page, pos.story);
-        let cands: Vec<&LineHit> = lines.iter().filter(|l| beyond(l, &c, dir)).collect();
+        let cands: Vec<&LineHit> = beyond(&lines, pos, &c, dir, None).collect();
         let across: Vec<&LineHit> = cands.iter().copied().filter(|l| gx >= l.left - 2.0 && gx <= l.right + 2.0).collect();
         let target = match nearest(&across, dir) {
             // The nearest line across `gx`, unless lines between the caret's paragraph and that
@@ -909,7 +972,7 @@ impl DocLayout {
         // Next/previous page.
         let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
         let p = self.pages.get(np)?;
-        let lines = page_lines(p, pos.story);
+        let lines = line_targets(p, pos.story);
         let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
         let off = l.para.off_at_x(l.li, gx - l.x);
         Some((Pos { story: l.story, path: l.path.clone(), off }, gx, np))
@@ -925,7 +988,7 @@ impl DocLayout {
         let lines = page_lines(page, pos.story);
         let dy = |l: &LineHit| band_dist(y, l.top, l.bottom - l.top);
         let dx = |l: &LineHit| (l.left - x).max(x - l.right).max(0.0);
-        let l = lines.iter().filter(|l| beyond(l, &c, dir)).min_by(|a, b| dy(a).total_cmp(&dy(b)).then(dx(a).total_cmp(&dx(b))))?;
+        let l = beyond(&lines, pos, &c, dir, Some(y)).min_by(|a, b| dy(a).total_cmp(&dy(b)).then(dx(a).total_cmp(&dx(b))))?;
         let off = l.para.off_at_x(l.li, x - l.x);
         Some(Pos { story: l.story, path: l.path.clone(), off })
     }

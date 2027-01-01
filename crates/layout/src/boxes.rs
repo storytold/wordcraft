@@ -263,6 +263,20 @@ struct FramedPara<'a> {
     edges: Edges,
 }
 
+impl FramedPara<'_> {
+    /// Whether it shows. One whose text and mark are left out (hidden, say) has no height: it takes
+    /// no part in the frame's size, spacing, boxes and shading, and only its caret line is placed.
+    fn shows(&self) -> bool {
+        self.pl.height > 0.0
+    }
+
+    /// Whether it draws anything: an empty line without a number, borders or shading doesn't.
+    fn draws(&self) -> bool {
+        let rp = &self.pl.rp;
+        self.pl.label.is_some() || rp.borders.is_some() || rp.shading.is_some() || self.pl.clusters.iter().any(para::takes_room)
+    }
+}
+
 /// Lay the paragraphs out at one width and stack them, those of one border group joined in one
 /// box. Returns the frame's height: their text, with the space and the border room *between*
 /// them (the outer borders lie outside the frame, as a single paragraph's do). The frame itself
@@ -277,28 +291,35 @@ fn frame_height(
 ) -> f32 {
     let (width, fw) = widths;
     let cell = table.map(|t| &t.para);
-    // Borders join only when their paragraphs' sides are at the same place: the indents as laid
-    // out, which count characters in each paragraph mark's font size and a list level's indent.
-    let grouped: Vec<bool> = run
-        .windows(2)
-        .map(|w| {
-            matches!(w, [a, b] if border_group(ctx.doc, a.p, b.p, cell)
-                && (a.pl.rp.borders.is_none() || (a.pl.rp.indent_left == b.pl.rp.indent_left && a.pl.rp.indent_right == b.pl.rp.indent_right)))
+    if (fw - width).abs() > 0.01 {
+        for part in run.iter_mut() {
+            let label = part.label.take();
+            let layout = |ctx: &mut Ctx| ctx.para_labelled(part.p, fw, table, &[], 0.0, label);
+            part.pl = again(ctx, part.eq_start, |ctx| if paged { crate::table_flow::with_cell_pages(ctx, &part.path, layout) } else { layout(ctx) });
+        }
+    }
+    // Borders join only when their paragraphs' sides are at the same place, as laid out: the
+    // indents count characters in each paragraph mark's font size, a list level's indent and a
+    // hanging first line.
+    let visible = run.iter().filter(|part| part.shows());
+    let grouped: Vec<bool> = visible
+        .clone()
+        .zip(visible.skip(1))
+        .map(|(a, b)| {
+            border_group(ctx.doc, a.p, b.p, cell) && (a.pl.rp.borders.is_none() || text_sides(&a.pl, 0.0, fw) == text_sides(&b.pl, 0.0, fw))
         })
         .collect();
     // Where the last paragraph's text ends, and where its bottom border's room does.
     let mut height = 0.0;
     let mut end = 0.0;
+    // The bottom of its lines, and its shading, if it has no borders.
+    let mut lines_end = 0.0;
+    let mut band = None;
     let mut previous = None;
     let mut listed = false;
     let mut auto = false;
     let mut after = 0.0;
-    for (i, part) in run.iter_mut().enumerate() {
-        if (fw - width).abs() > 0.01 {
-            let label = part.label.take();
-            let layout = |ctx: &mut Ctx| ctx.para_labelled(part.p, fw, table, &[], 0.0, label);
-            part.pl = again(ctx, part.eq_start, |ctx| if paged { crate::table_flow::with_cell_pages(ctx, &part.path, layout) } else { layout(ctx) });
-        }
+    for (i, part) in run.iter_mut().filter(|part| part.shows()).enumerate() {
         let rp = &part.pl.rp;
         let mut y = end + after;
         let (contextual, before) = paragraph_spacing(ParagraphSpacing {
@@ -325,8 +346,14 @@ fn frame_height(
             edges.bottom = 0.0;
         }
         edges.joined = [above, below];
-        part.edges = edges;
         part.top = if i == 0 { 0.0 } else { y + before.max(0.0) + edges.top };
+        // A group's shading and side borders run on through the space between its paragraphs.
+        if above && Band::reaches_up(band, &part.pl, 0.0, fw, None) {
+            edges.up = (part.top - lines_end).max(0.0);
+        }
+        part.edges = edges;
+        lines_end = part.top + part.pl.lines.last().map_or(0.0, |l| l.top + l.height);
+        band = Band::of(&part.pl, 0.0, fw, None);
         height = part.top + part.pl.height;
         end = height + edges.bottom;
         previous = Some((rp.style.clone(), contextual));
@@ -335,6 +362,55 @@ fn frame_height(
         after = rp.space_after;
     }
     height
+}
+
+/// Fit editing positions to the frame itself. The row and wrapping must also clear what
+/// actually prints past its edge: the first paragraph can wrap onto another line just as
+/// a later paragraph can. An empty line at the end adds no ink.
+fn frame_area(mut r: Rect, run: &mut [FramedPara<'_>], text: f32, exact: bool) -> Rect {
+    if !exact {
+        // The text can be taller than the limit in `float_rect`.
+        r.h = r.h.max(text);
+    }
+    place_unseen(run, r.h);
+    if exact && let Some(last) = run.iter().rfind(|part| part.draws()) {
+        r.h = r.h.max(last.top + last.pl.height);
+    }
+    r
+}
+
+/// A trailing blank without room takes no space, but still needs a line for editing. Fit
+/// that line inside the frame, leaving the cached paragraph at its ordinary height.
+fn place_unseen(run: &mut [FramedPara<'_>], h: f32) {
+    if !run.iter().any(FramedPara::shows) {
+        return;
+    }
+    let mut last_top = 0.0;
+    for part in run {
+        let hidden = !part.shows();
+        if !hidden && (part.top == 0.0 || part.top + part.pl.height <= h + 0.01 || part.draws()) {
+            last_top = part.top + part.pl.lines.last().map_or(0.0, |l| l.top);
+            continue;
+        }
+        let pl = Arc::make_mut(&mut part.pl);
+        let text = if hidden { 0.0 } else { pl.lines.first().map_or(0.0, |l| l.text_asc + l.text_desc) };
+        // The first paragraph can overflow the frame itself. Limit the caret by the
+        // frame, not just by the (possibly shorter) band below its last line's top.
+        let caret = text.min(h - last_top).max(crate::hit::LEAST_CARET).min(h);
+        part.top = if hidden { last_top.min(h - caret) } else { h - caret };
+        pl.frame_caret = Some(caret);
+        if !hidden {
+            // Selection and accessibility use the line box, and composition uses its baseline.
+            // Fit the ascent and descent together, even in a frame shorter than the font.
+            pl.height = caret;
+            for line in &mut pl.lines {
+                line.top = 0.0;
+                line.height = caret;
+                line.baseline = caret * line.text_asc / (line.text_asc + line.text_desc).max(f32::EPSILON);
+                line.leading = 0.0;
+            }
+        }
+    }
 }
 
 /// Lay out a block list into a free-standing box of `width` (no page breaks): table cells,
@@ -443,26 +519,17 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     {
                         continue;
                     }
-                    let fw = fr.w.unwrap_or_else(|| framed.iter().map(|p| natural_width(&p.pl)).fold(0.0, f32::max)).clamp(1.0, 1584.0);
+                    // The widest paragraph that shows; where none does, the widest of all.
+                    let any = framed.iter().any(FramedPara::shows);
+                    let widest = || framed.iter().filter(|part| part.shows() == any).map(|part| natural_width(&part.pl)).fold(0.0, f32::max);
+                    let fw = fr.w.unwrap_or_else(widest).clamp(1.0, 1584.0);
                     let text = frame_height(ctx, &mut framed, (width, fw), table, paged, allow_same_style_space);
                     let h = fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
                     let float = frame_float(&fr);
-                    let mut r = float_rect(frame, (0.0, width), y, fw, h, &float);
-                    // The paragraphs are drawn at their full stacked height, so the area the cell
-                    // and the text around count reaches as low as they do: past an exact height
-                    // that is too short for them, and past what `float_rect` caps a frame at.
-                    r.h = r.h.max(text);
-                    // A group's shading and side borders run on through the space between them.
-                    let (mut end, mut band) = (r.y, None);
+                    let r = float_rect(frame, (0.0, width), y, fw, h, &float);
+                    let r = frame_area(r, &mut framed, text, fr.h_exact && fr.h.is_some());
                     for part in framed.drain(..) {
-                        let (pf, top) = (part.pl, r.y + part.top);
-                        let mut edges = part.edges;
-                        if edges.joined[0] && Band::reaches_up(band, &pf, r.x, fw, None) {
-                            edges.up = (top - end).max(0.0);
-                        }
-                        let pushed = items.len();
-                        let bottom = push_para(&mut items, (story, &part.path), &pf, (0, pf.lines.len()), (r.x, top), fw, edges);
-                        (end, band) = Band::after((end, band), (bottom, &pf), items.get(pushed..).unwrap_or_default(), (r.x, fw, None));
+                        push_para(&mut items, (story, &part.path), &part.pl, (0, part.pl.lines.len()), (r.x, r.y + part.top), fw, part.edges);
                     }
                     excl.extend(wrap_area(r, &float, None));
                     float_tables.push(r);

@@ -122,6 +122,9 @@ pub struct ParaLayout {
     /// It goes on from the last line of the paragraph before, whose mark is hidden, and shares
     /// that line ([`ParaEnv::joined`]).
     pub joined: bool,
+    /// A hidden paragraph or trailing blank without room in a shared frame keeps an
+    /// editing position of this height, but no mark, click target or line stop.
+    pub frame_caret: Option<f32>,
     /// How tall the line breaker takes a row to be when it checks it against wrap areas.
     pub(crate) row_est: f32,
 }

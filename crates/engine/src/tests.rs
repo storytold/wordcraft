@@ -18874,6 +18874,221 @@ fn an_inserted_or_pasted_picture_fits_where_it_goes() {
     let mut s = Session::new(wordcraft_doc::Document::new());
     run(&mut s, "insert.picture", json!({"data": png(1000, 200)}));
     assert!((widths(&s)[0].0 - text_w).abs() < 0.5);
+    // Even a blank without a line to click still gives pictures the width of its frame.
+    let image = png(1000, 200);
+    let html = format!("<p><img src=\"data:image/png;base64,{image}\"></p>");
+    let width = 96.0;
+    assert!(text_w > 200.0);
+    let sizes = [
+        ("insert.picture", json!({"data": image, "width": 200})),
+        ("edit.paste", json!({"html": html})),
+        ("edit.pasteSpecial", json!({"as": "html", "html": html})),
+    ]
+    .map(|(command, params)| {
+        let mut s = frame_cell(&["Name", ""], width, 14.0, false);
+        run(&mut s, "caret.set", json!({"pos": frame_pos(0, 4)}));
+        run(&mut s, "caret.right", json!({}));
+        assert_eq!(s.sel.focus, frame_pos(1, 0));
+        run(&mut s, command, params);
+        (command, widths(&s))
+    });
+    assert!(
+        sizes.iter().all(|(_, got)| matches!(got.as_slice(), [(w, h)] if (w - width).abs() < 0.5 && (h * 5.0 - w).abs() < 0.1)),
+        "{sizes:?}: pictures keep their proportions and fit the frame ({width}), not the column ({text_w})"
+    );
+}
+
+fn frame_pos(i: u32, off: usize) -> Pos {
+    Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, i]), off)
+}
+
+/// An exact frame and the text below it in the same cell.
+fn frame_cell(texts: &[&str], width: f32, height: f32, turned: bool) -> Session {
+    use wordcraft_doc::props::{LineSpacing, TextDirection, TextFrame};
+    use wordcraft_doc::{Block, Document, Paragraph, Table, para_block};
+    let frame = TextFrame {
+        w: Some(width),
+        h: Some(height),
+        h_exact: true,
+        h_anchor: "text".into(),
+        v_anchor: "text".into(),
+        wrap: "notBeside".into(),
+        y: 0.05,
+        ..Default::default()
+    };
+    let mut t = Table::new(1, 1, 300.0);
+    let row = &mut t.rows[0];
+    if turned {
+        row.props.height = Some(100.0);
+        row.cells[0].props.text_direction = TextDirection::Down;
+    }
+    let mut blocks = Vec::new();
+    for text in texts {
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.frame = Some(frame.clone());
+        p.props.line_spacing = Some(LineSpacing::Exactly(14.0));
+        p.props.space_before = Some(0.0);
+        p.props.space_after = Some(0.0);
+        blocks.push(para_block(p));
+    }
+    let mut after = Paragraph::with_text("After", Default::default());
+    after.props.space_before = Some(0.0);
+    blocks.push(para_block(after));
+    row.cells[0].blocks = blocks;
+    let mut d = Document::new();
+    d.body = vec![Arc::new(Block::Table(t)), para_block(Paragraph::new())];
+    Session::new(d)
+}
+
+/// Right (Down in downward text) can still enter the blank. A line step passes it,
+/// from there as well as from the last visible line, and a step back reaches that line.
+#[test]
+fn arrow_keys_from_a_blank_without_room_reach_the_text_after_its_frame() {
+    use wordcraft_doc::props::LineSpacing::{Exactly, Multiple};
+    for turned in [false, true] {
+        let (along, next, back) = if turned { ("caret.down", "caret.left", "caret.right") } else { ("caret.right", "caret.down", "caret.up") };
+        for (texts, last_height, spacing, size) in [
+            (&["Name", "Town", ""][..], 14.0, Multiple(2.0), None),
+            (&["Name", "Town", ""], 1.0, Exactly(14.0), None),
+            (&["Name", ""], 14.0, Exactly(28.0), Some(1.0)),
+            (&["Name", ""], 14.0, Exactly(1.0), None),
+            (&["Name", ""], 14.0, Exactly(28.0), None),
+        ] {
+            let last = texts.len() as u32 - 2;
+            let blank = frame_pos(last + 1, 0);
+            let after = frame_pos(last + 2, 0);
+            let height = 14.0 * last as f32 + last_height;
+            let mut s = frame_cell(texts, 96.0, height, turned);
+            s.doc.para_mut(StoryRef::Body, &frame_pos(last, 0).path).unwrap().props.line_spacing = Some(Exactly(last_height));
+            let empty = s.doc.para_mut(blank.story, &blank.path).unwrap();
+            empty.props.line_spacing = Some(spacing);
+            empty.mark.size = size;
+            let end = frame_pos(last, texts[last as usize].len());
+            run(&mut s, "caret.set", json!({"pos": end}));
+            run(&mut s, along, json!({}));
+            assert_eq!(s.sel.focus, blank, "{along} enters the blank");
+            let l = s.layout();
+            let caret = l.caret(&blank).unwrap();
+            let start = l.pages[0].items.iter().find_map(|it| match it {
+                wordcraft_layout::Placed::Lines { path, x, y, .. } if *path == frame_pos(0, 0).path => Some(if turned { *x } else { *y }),
+                _ => None,
+            });
+            let start = start.unwrap();
+            let offset = if turned { start - caret.x - caret.width } else { caret.top - start };
+            assert!(offset >= -0.01 && offset + caret.width + caret.height <= height + 0.01, "{caret:?} in {height} pt at {start}");
+            for from in [blank, end] {
+                if s.sel.focus != from {
+                    run(&mut s, "caret.set", json!({"pos": from}));
+                }
+                run(&mut s, next, json!({}));
+                assert_eq!(s.sel.focus.path, after.path, "{next} from {from:?}, last line {last_height} pt");
+                run(&mut s, back, json!({}));
+                assert_eq!(s.sel.focus.path, frame_pos(last, 0).path, "{back} to the last visible line");
+            }
+        }
+    }
+}
+
+/// A location fits until an edit sends part of it to a second line. Whether it wraps or the
+/// author starts the line, it must stay clear of the text below it, also with a trailing empty paragraph.
+#[test]
+fn editing_a_framed_paragraph_keeps_its_last_line_clear_of_the_next_paragraph() {
+    let location = "Meet at the potting shed";
+    for texts in [&[location][..], &[location, ""]] {
+        let after = frame_pos(texts.len() as u32, 0);
+        for hard in [false, true] {
+            let mut s = frame_cell(texts, 202.0, 24.7, false);
+            for i in 0..=texts.len() {
+                let p = s.doc.para_mut(StoryRef::Body, &frame_pos(i as u32, 0).path).unwrap();
+                p.props.line_spacing = None;
+                p.props.space_before = None;
+                p.props.space_after = None;
+            }
+            let end = frame_pos(0, location.len());
+            run(&mut s, "caret.set", json!({"pos": end}));
+            let before = s.layout();
+            let start = before.caret(&end).unwrap().top;
+            let below = before.caret(&after).unwrap().top;
+            assert!((below - start - 24.7).abs() < 0.01);
+            if hard {
+                run(&mut s, "text.lineBreak", json!({}));
+            }
+            run(&mut s, "text.insert", json!({"text": if hard { "By the glasshouse" } else { " by the glasshouse" }}));
+            let layout = s.layout();
+            let last = layout.caret(&s.sel.focus).unwrap();
+            let following = layout.caret(&after).unwrap();
+            assert!(last.top > start, "the location now takes a second line");
+            assert!(following.top >= last.top + last.height - 0.01, "{texts:?}, line break {hard}: {last:?} reaches into {following:?}");
+            let (line, _) = layout.line_bounds(&s.sel.focus, 0).unwrap();
+            assert_eq!(layout.vertical(&after, None, -1, 0).unwrap().0, line);
+            assert_eq!(layout.vertical(&line, None, 1, 0).unwrap().0, after);
+        }
+    }
+}
+
+/// In a short frame the last line can start at or below the frame's bottom. The step back
+/// from the text below must find that line, not the first line of the same paragraph.
+#[test]
+fn line_keys_cross_an_overflowing_frame_in_both_directions() {
+    for turned in [false, true] {
+        let (next, back) = if turned { ("caret.left", "caret.right") } else { ("caret.down", "caret.up") };
+        for (text, height, off) in [("Name", 5.0, 0), ("Name\nTown", 14.0, 5), ("Name\nTown", 2.0, 5)] {
+            for texts in [&[text, ""][..], &[text]] {
+                let mut s = frame_cell(texts, 96.0, height, turned);
+                let last = frame_pos(0, off);
+                let after = frame_pos(texts.len() as u32, 0);
+                run(&mut s, "caret.set", json!({"pos": last}));
+                run(&mut s, next, json!({}));
+                assert_eq!(s.sel.focus, after, "{next} from {last:?}, {height} pt");
+                run(&mut s, back, json!({}));
+                assert_eq!(s.sel.focus, last, "{back} from {after:?}, {height} pt");
+                run(&mut s, "caret.end", json!({}));
+                assert_eq!(s.sel.focus, frame_pos(0, text.len()));
+                run(&mut s, "caret.home", json!({}));
+                assert_eq!(s.sel.focus, last);
+            }
+        }
+    }
+}
+
+/// Selecting just the blank's break highlights it at the caret. Typing in the blank, or
+/// replacing the break, still edits that paragraph even though a click cannot reach it.
+#[test]
+fn a_frame_break_keeps_its_selection_and_typing_baseline() {
+    for turned in [false, true] {
+        let along = if turned { "caret.down" } else { "caret.right" };
+        let mut s = frame_cell(&["Name", ""], 96.0, 14.0, turned);
+        let blank = frame_pos(1, 0);
+        run(&mut s, "caret.set", json!({"pos": frame_pos(0, 4)}));
+        run(&mut s, along, json!({}));
+        assert_eq!(s.sel.focus, blank);
+        let l = s.layout();
+        let c = l.caret(&blank).unwrap();
+        if !turned {
+            let (_, base) = l.typing_style(&blank, 0).unwrap();
+            assert!(base > c.top && base < c.top + c.height, "typing baseline {base} in {c:?}");
+        }
+        run(&mut s, along, json!({"extend": true}));
+        assert_eq!(s.sel.anchor, blank);
+        assert_eq!(s.sel.focus, frame_pos(2, 0));
+        let rects = crate::cmd::table_mouse::selection_rects(&l, &s.doc, &s.sel.anchor, &s.sel.focus, 0);
+        let [(0, r)] = rects.as_slice() else { panic!("expected just the selected break: {rects:?}") };
+        assert!(r.w > 0.0 && r.h > 0.0, "{r:?}");
+        if turned {
+            assert!((r.x - c.x).abs() < 0.01 && (r.w - c.width).abs() < 0.01);
+        } else {
+            assert!((r.y - c.top).abs() < 0.01 && (r.h - c.height).abs() < 0.01);
+        }
+        run(&mut s, "text.insert", json!({"text": "New "}));
+        assert_eq!(s.doc.para_at(&blank).unwrap().text, "New After");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "caret.set", json!({"pos": blank}));
+        run(&mut s, "text.insert", json!({"text": "Line"}));
+        assert_eq!(s.doc.para_at(&blank).unwrap().text, "Line");
+        let l = s.layout();
+        let c = l.caret(&blank).unwrap();
+        assert_eq!(l.hit(0, c.x + c.width / 2.0, c.top + c.height / 2.0, StoryRef::Body), Some(blank));
+    }
 }
 
 /// #5428 review: a page can hold several continuous sections; a picture goes by the section of the
