@@ -20364,7 +20364,7 @@ fn captured_warnings<R>(prefix: &str, f: impl FnOnce() -> R) -> (R, Vec<String>)
 #[test]
 fn markdown_head_read_failure_logs_no_path_and_falls_back() {
     let path = std::env::temp_dir().join("wordcraft-secret-client-name/missing.md").to_string_lossy().into_owned();
-    let (text, logs) = captured_warnings("file.open:", || cmd::file::markdown_file_text(&path, &json!({})));
+    let (text, logs) = captured_warnings("file.open:", || cmd::file::markdown_file_text(&path, None));
     assert!(text.is_empty(), "falls back to no kept text");
     assert_eq!(logs, ["WARN: file.open: cannot read the head of the Markdown file"]);
     for l in &logs {
