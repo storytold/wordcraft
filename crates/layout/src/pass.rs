@@ -311,17 +311,6 @@ fn turned_sections(ctx: &mut Ctx, sections: &[(usize, &SectionProps)], web: bool
         .collect()
 }
 
-/// A frame moving with one footer must neither overlap the body on that page nor shorten the
-/// body on pages that show another footer. Otherwise keep the usual shared measurement.
-fn framed_footer(doc: &Document, id: u32) -> bool {
-    doc.parts.get(&id).is_some_and(|part| {
-        part.blocks
-            .iter()
-            .filter_map(|b| b.as_para())
-            .any(|p| doc.styles.resolve_para(&p.props).frame.is_some_and(|fr| boxes::frame_float(&fr).v_rel == super::Anchor::Paragraph))
-    })
-}
-
 /// Where section `si`'s pages start and end. Headers and footers left out are linked to the
 /// previous section's, and take its room. `fixed`: the margins are the room (continuous views and
 /// turned sections).
@@ -335,12 +324,9 @@ fn section_tops(ctx: &mut Ctx, hf: &HfLinks, (si, sect): (usize, &SectionProps),
     let measure = |ctx: &mut Ctx, id| with_pct_base(ctx, fb(id), |c| foot_top_for(c, sect, id));
     let odd = if fixed { f32::MAX } else { measure(ctx, feet.default) };
     let mut foot = [odd; 2];
-    if !fixed
-        && ctx.doc.settings.even_odd_headers
-        && feet.even.is_some()
-        && feet.even != feet.default
-        && [feet.default, feet.even].into_iter().flatten().any(|id| framed_footer(ctx.doc, id))
-    {
+    // Measure a distinct even footer in its own right. A frame in a table cell can make
+    // either footer taller, just as ordinary paragraphs can.
+    if !fixed && ctx.doc.settings.even_odd_headers && feet.even.is_some() && feet.even != feet.default {
         // A probe for a different page must not use up the body's labels, equations or boxes.
         let counters = std::mem::take(&mut ctx.counters);
         let boxes = std::mem::take(&mut ctx.boxes);
