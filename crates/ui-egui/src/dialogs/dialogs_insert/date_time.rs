@@ -20,6 +20,19 @@ use crate::dialogs::host::{Asks, Filed, WordForm};
 
 const DAY_FIRST_DATE: &str = "dd/MM/yyyy";
 
+const UK_DATE_FORMATS: &[&str] = &[
+    DAY_FIRST_DATE,
+    "dddd d MMMM yyyy",
+    "d MMMM yyyy",
+    "dd/MM/yy",
+    "yyyy-MM-dd",
+    "d MMM yyyy",
+    "dd/MM/yyyy HH:mm",
+    "dd/MM/yyyy HH:mm:ss",
+    "HH:mm",
+    "HH:mm:ss",
+];
+
 /// Predefined Portuguese (Brazil) date and time format pictures.
 const PT_DATE_FORMATS: &[&str] = &[
     DAY_FIRST_DATE,
@@ -39,7 +52,11 @@ const PT_DATE_FORMATS: &[&str] = &[
 
 /// Offer the day-first numeric picture in the English picker as well.
 fn date_formats(language: &str) -> impl Iterator<Item = &'static str> + Clone + use<> {
-    let (pictures, extra) = if language == "pt-BR" { (PT_DATE_FORMATS, None) } else { (DATE_FORMATS, Some(DAY_FIRST_DATE)) };
+    let (pictures, extra) = match language {
+        "pt-BR" => (PT_DATE_FORMATS, None),
+        "en-GB" => (UK_DATE_FORMATS, None),
+        _ => (DATE_FORMATS, Some(DAY_FIRST_DATE)),
+    };
     let (default, other) = pictures.split_at(1);
     default.iter().copied().chain(extra).chain(other.iter().copied())
 }
@@ -47,7 +64,7 @@ fn date_formats(language: &str) -> impl Iterator<Item = &'static str> + Clone + 
 /// Exact preset pictures are document data in the Date and Time dialog, not interface strings.
 #[cfg(test)]
 pub(crate) fn is_date_time_preset_picture(text: &str) -> bool {
-    date_formats("en-US").chain(date_formats("pt-BR")).any(|picture| picture == text)
+    date_formats("en-US").chain(date_formats("en-GB")).chain(date_formats("pt-BR")).any(|picture| picture == text)
 }
 
 /// What the Date and Time preview list shows at the instant `unix`: document values, not
@@ -56,7 +73,7 @@ pub(crate) fn is_date_time_preset_picture(text: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn date_time_previews_at(unix: u64) -> impl Iterator<Item = String> {
     let offset = wordcraft_engine::cmd::local_offset_secs(unix);
-    ["pt-BR", "en-US"].into_iter().flat_map(move |lang| {
+    ["pt-BR", "en-US", "en-GB"].into_iter().flat_map(move |lang| {
         date_formats(lang).map(move |picture| wordcraft_engine::cmd::insert::format_date_at_in(picture, Some(lang), unix, offset))
     })
 }
@@ -77,6 +94,8 @@ impl DateTimeForm {
     pub fn new(app: &WordApp) -> Self {
         let language = if app.ui.date_time_language.is_empty() {
             if crate::i18n::current().code().to_ascii_lowercase().starts_with("pt") { "pt-BR" } else { "en-US" }.to_string()
+        } else if app.ui.date_time_language.replace('_', "-").eq_ignore_ascii_case("en-GB") {
+            "en-GB".to_string()
         } else if app.ui.date_time_language.to_ascii_lowercase().starts_with("pt") {
             "pt-BR".to_string()
         } else {
@@ -127,23 +146,22 @@ impl WordForm for DateTimeForm {
                 }
             });
             Stack::new().show(ui, |ui, _| {
-                let entries = [Entry::new(0u8, word("Portuguese (Brazil)")), Entry::new(1u8, word("English (United States)"))];
-                let current = Mixed::Same(if self.language == "pt-BR" { 0u8 } else { 1u8 });
+                let entries = [
+                    Entry::new("pt-BR", word("Portuguese (Brazil)")),
+                    Entry::new("en-US", word("English (United States)")),
+                    Entry::new("en-GB", word("English (United Kingdom)")),
+                ];
+                let active = entries.iter().filter_map(|entry| entry.value().copied()).find(|tag| *tag == self.language);
+                let current = Mixed::Same(active.unwrap_or("en-US"));
                 let picked = Field::new(word("Language"))
                     .show(ui, |ui, _| Select::new(word("Language"), Bind::given(current), &entries).show(ui).value().copied())
                     .inner
                     .flatten();
-                // A language change starts the format over from that language's first picture.
-                match picked {
-                    Some(0) if self.language != "pt-BR" => {
-                        self.language = "pt-BR".into();
-                        self.format = PT_DATE_FORMATS[0].into();
-                    }
-                    Some(1) if self.language != "en-US" => {
-                        self.language = "en-US".into();
-                        self.format = DATE_FORMATS[0].into();
-                    }
-                    _ => {}
+                if let Some(language) = picked
+                    && language != self.language
+                {
+                    self.format = date_formats(language).next().unwrap_or_default().into();
+                    self.language = language.into();
                 }
                 Checkbox::new(Bind::bound(&mut self.update)).label(word("Update automatically")).show(ui);
             });
