@@ -54,8 +54,10 @@ impl Session {
     /// A command that changes nothing is not an edit: it adds no undo step, marks no
     /// unsaved changes, forces no relayout and leaves the redo stack alone (#23).
     fn unchanged(&self, doc: &Document, sel: &Selection, column: &Option<ColumnBlock>, pending: &Option<CharProps>) -> bool {
-        doc.same_content(&self.doc)
-            && *sel == self.sel
+        // Typing and Backspace usually move the caret. Check that before walking
+        // all the blocks (and, in a table, cells) up to the edit.
+        *sel == self.sel
+            && doc.same_content(&self.doc)
             && *column == self.column
             && *pending == self.pending
             && !self.md_source.as_ref().is_some_and(|src| src.is_pending())
