@@ -486,8 +486,12 @@ impl Session {
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
         let template_command = id.ends_with(".setDefault") || id == "defaults.reset";
+        // Checked replacements carry one-shot document and revision tokens, so replaying them
+        // through Repeat or a recorded macro always fails with replacement_conflict.
+        let checked_replacement = id == "edit.replaceText";
         let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
             && !template_command
+            && !checked_replacement
             && (mutates || id.starts_with("caret.") || id.starts_with("select."));
         // A password never lands in a recorded macro or Repeat.
         let kept = || {
@@ -501,7 +505,9 @@ impl Session {
         if record && let Some((_, steps)) = self.recording.as_mut() {
             steps.push((id.to_string(), kept()));
         }
-        if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
+        if checked_replacement {
+            self.last_command = None;
+        } else if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
             self.last_command = Some((id.to_string(), kept()));
         }
         previous_steps

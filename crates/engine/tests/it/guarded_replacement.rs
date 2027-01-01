@@ -244,9 +244,10 @@ fn protected_refusal_keeps_macro_repeat_and_tracked_move_state() {
     assert_eq!(s.last_command, repeat);
     assert_eq!(format!("{:?}", s.pending_move), tracked_move);
     let request = args(&s, "Editable", "Allowed");
-    s.run("edit.replaceText", &request).unwrap();
-    assert_eq!(s.recording.as_ref().unwrap().1.len(), 1);
-    assert_eq!(s.last_command.as_ref().unwrap().0, "edit.replaceText");
+    let result = s.run("edit.replaceText", &request).unwrap();
+    assert_eq!(result["recorded"], false);
+    assert_eq!(s.recording.as_ref().unwrap().1.len(), 0);
+    assert!(s.last_command.is_none());
     assert!(s.pending_move.is_none());
 }
 
@@ -337,10 +338,11 @@ fn refused_replacement_preserves_typing_group_join_macro_repeat_and_tracked_move
     assert_eq!(s.last_command, repeat);
     assert_eq!(format!("{:?}", s.pending_move), tracked_move);
     let request = args(&s, "Editable", "Allowed");
-    s.run("edit.replaceText", &request).unwrap();
+    let result = s.run("edit.replaceText", &request).unwrap();
+    assert_eq!(result["recorded"], false);
     assert_eq!(s.undo_depth(), depth, "refusals must not consume join_next_undo");
-    assert_eq!(s.recording.as_ref().unwrap().1.len(), 1);
-    assert_eq!(s.last_command.as_ref().unwrap().0, "edit.replaceText");
+    assert_eq!(s.recording.as_ref().unwrap().1.len(), 0);
+    assert!(s.last_command.is_none());
     assert!(s.pending_move.is_none());
 }
 
@@ -355,4 +357,45 @@ fn a_list_control_refuses_before_the_pending_undo_join_is_spent() {
     refuses(&mut s, request);
     s.run("format.bold", &json!({})).unwrap();
     assert_eq!(s.undo_depth(), depth, "the refusal must not consume the pending undo join");
+}
+
+#[test]
+fn successful_replacement_clears_repeat_target() {
+    let mut s = Session::new(Document::from_text("Alpha target."));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text":"!", "raw":true})).unwrap();
+    assert_eq!(s.last_command.as_ref().unwrap().0, "text.insert");
+    let request = args(&s, "target", "done");
+    let result = s.run("edit.replaceText", &request).unwrap();
+    assert!(result.get("recorded").is_none());
+    let before = state(&s);
+    let err = s.run("edit.repeat", &json!({})).unwrap_err();
+    assert!(err.to_string().contains("nothing to repeat"), "expected nothing to repeat, got: {err}");
+    assert!(s.last_command.is_none());
+    assert_eq!(state(&s), before);
+}
+
+#[test]
+fn macro_recording_omits_checked_replacement_and_replays_other_steps() {
+    let mut s = Session::new(Document::from_text("target "));
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("tools.recordMacro", &json!({"name":"editFlow"})).unwrap();
+    s.run("text.insert", &json!({"text":"[", "raw":true})).unwrap();
+    let request = args(&s, "target", "done");
+    let replaced = s.run("edit.replaceText", &request).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text":"]", "raw":true})).unwrap();
+    let stopped = s.run("tools.recordMacro", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "done []");
+    s.run("tools.macros", &json!({"run":"editFlow"})).unwrap();
+    assert_eq!(replaced["recorded"], false);
+    assert_eq!(stopped["steps"], 3);
+    let steps = s.macros.get("editFlow").unwrap();
+    assert!(!steps.iter().any(|(cmd, _)| cmd == "edit.replaceText"));
+    let commands: Vec<&str> = steps.iter().map(|(cmd, _)| cmd.as_str()).collect();
+    assert_eq!(commands, vec!["text.insert", "caret.docEnd", "text.insert"]);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "done [][]");
+    let outside = s.run("edit.replaceText", &args(&s, "done", "final")).unwrap();
+    assert!(outside.get("recorded").is_none());
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "final [][]");
 }

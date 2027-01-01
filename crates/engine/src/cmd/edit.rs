@@ -108,6 +108,9 @@ fn replace_text(s: &mut Session, v: &Value) -> CmdResult {
     result?;
     let mut result = sel_result(s)?;
     result["replaced"] = json!(1);
+    if s.recording.is_some() {
+        result["recorded"] = json!(false);
+    }
     Ok(result)
 }
 
@@ -126,7 +129,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("edit.replaceText", "Replace", "Agents", replace_text)
             .when(|s| (s.math.is_some() || s.column_mode || s.column_segments().is_some()).then_some("leave equation or rectangular selection editing before a checked replacement"))
             .check(check_replacement_target)
-            .params(r#"{"documentId": n, "revision": n, "story": Story, "path": [n], "expected": string, "text": string} (one literal match in raw paragraph text; use document.paragraph tokens; no offset calculation)"#),
+            .params(r#"{"documentId": n, "revision": n, "story": Story, "path": [n], "expected": string, "text": string} (one literal match in raw paragraph text; use document.paragraph tokens; no offset calculation; omitted from macros, returning "recorded": false while recording)"#),
         CommandSpec::new("edit.undo", "Undo", "Quick Access Toolbar", |s, _| {
             if s.step_lifts_protection(false) {
                 return Err(CmdError::Disabled("edit.undo: use Stop Protection to lift the document's protection".into()));
