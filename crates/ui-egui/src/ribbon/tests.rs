@@ -3045,14 +3045,17 @@ fn the_numbering_menu_offers_a_dot_b_dot_c_dot() {
 }
 
 #[test]
-fn multilevel_menu_applies_padded_and_statute_headings() {
+fn multilevel_menu_applies_heading_presets() {
     use egui_kittest::kittest::{By, Queryable};
     let mut a = crate::WordApp::new(Session::new(wordcraft_doc::Document::from_text("Clause")), crate::Services::default());
     a.run("para.style", json!({"style": "Heading2"})).unwrap();
     let mut h = app_harness(a, vec2(2560.0, 900.0));
-    for (example, expected) in
-        [("1 Heading 1 / 1.01 Heading 2 / 1.01.01 Heading 3", "1.01"), ("1 Heading 1 / 1(a) Heading 2 / 1(a)(1) Heading 3", "1(a)")]
-    {
+    for (example, expected) in [
+        ("1 Heading 1 / 1.01 Heading 2 / 1.01.01 Heading 3", "1.01"),
+        ("1 Heading 1 / 1(a) Heading 2 / 1(a)(1) Heading 3", "1(a)"),
+        ("Appendix A Heading 1 / A.1 Heading 2 / A.1.1 Heading 3", "A.1"),
+        ("Part I Heading 1 / I.1 Heading 2 / I.1.1 Heading 3", "I.1"),
+    ] {
         h.get(By::new().role(egui::accesskit::Role::Button).label("Multilevel List options")).click();
         crate::test_harness::frames(&mut h, 3);
         h.get(By::new().label(example)).click();

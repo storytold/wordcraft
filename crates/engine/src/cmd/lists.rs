@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"num"?: non-negative 32-bit JSON integer list id (default: the caret's list)} → {"num", "levels": [as list.define]}"#)
             .pure(),
         CommandSpec::new("list.multilevelPreset", "Multilevel List Library", "Home › Paragraph › Multilevel List", preset).params(
-            r#"{"preset": "headings" (1 / 1.1 / 1.1.1) | "paddedHeadings" (1 / 1.01 / 1.01.01) | "statute" (1 / 1(a) / 1(a)(1) / 1(a)(1)A / 1(a)(1)A(i)) | "article" (Article I. / Section 1.01 / (a)) | "outlineHeadings" (I. / A. / 1.) | "chapter" (Chapter 1, lower levels unnumbered)} — a new list whose nine levels are linked to Heading 1–9: every paragraph in those styles is numbered, selected paragraphs already in a Heading style keep it, and any other selected paragraph becomes Heading 1 (the first level)"#,
+            r#"{"preset": "headings" (1 / 1.1 / 1.1.1) | "paddedHeadings" (1 / 1.01 / 1.01.01) | "statute" (1 / 1(a) / 1(a)(1) / 1(a)(1)A / 1(a)(1)A(i)) | "article" (Article I. / Section 1.01 / (a)) | "outlineHeadings" (I. / A. / 1.) | "appendix" (Appendix A / A.1 / A.1.1) | "part" (Part I / I.1 / I.1.1) | "chapter" (Chapter 1, lower levels unnumbered)} — a new list whose nine levels are linked to Heading 1–9: every paragraph in those styles is numbered, selected paragraphs already in a Heading style keep it, and any other selected paragraph becomes Heading 1 (the first level)"#,
         ),
     ]
 }
@@ -375,9 +375,11 @@ fn preset_levels(preset: &str) -> Option<Vec<Level>> {
             // Numbers start at the margin; each level's text a little further in.
             let at = |indent: f32| Level { indent, hanging: indent, style: Some(format!("Heading{n}")), ..Level::default() };
             let (format, text, indent) = match preset {
-                "headings" | "paddedHeadings" => {
+                "appendix" if i == 0 => (F::UpperLetter, "Appendix %1".to_string(), 0.0),
+                "part" if i == 0 => (F::UpperRoman, "Part %1".to_string(), 0.0),
+                "headings" | "paddedHeadings" | "appendix" | "part" => {
                     let format = if preset == "paddedHeadings" && i > 0 { F::DecimalZero } else { F::Decimal };
-                    let indent = if preset == "paddedHeadings" { 21.6 + 14.4 * i as f32 } else { 21.6 + 7.2 * i as f32 };
+                    let indent = if preset == "headings" { 21.6 + 7.2 * i as f32 } else { 21.6 + 14.4 * i as f32 };
                     (format, (1..=n).map(|k| format!("%{k}")).collect::<Vec<_>>().join("."), indent)
                 }
                 "statute" => {
@@ -448,8 +450,9 @@ fn preset_levels(preset: &str) -> Option<Vec<Level>> {
 /// Quote, Title…) becomes Heading 1, as in Word.
 fn preset(s: &mut Session, v: &Value) -> CmdResult {
     let id = p::req_str(v, "preset")?;
-    let levels = preset_levels(id)
-        .ok_or_else(|| CmdError::Params("`preset` must be headings, paddedHeadings, statute, article, outlineHeadings or chapter".into()))?;
+    let levels = preset_levels(id).ok_or_else(|| {
+        CmdError::Params("`preset` must be headings, paddedHeadings, statute, article, outlineHeadings, appendix, part or chapter".into())
+    })?;
     let num = Arc::make_mut(&mut s.doc.numbering).try_add_levels(None, levels)?;
     let mut linked = Vec::new();
     for n in 1..=LEVELS as u8 {
@@ -700,7 +703,7 @@ mod tests {
     /// #7015: the library's examples are live counters, including when a parent changes
     /// and after saving the heading links and level formats in a DOCX.
     #[test]
-    fn padded_and_statute_headings_renumber_and_survive_docx() {
+    fn heading_presets_renumber_and_survive_docx() {
         let show = |preset: &str, levels: &[u8]| {
             let mut s = Session::new(Document::new());
             for (i, level) in levels.iter().enumerate() {
@@ -720,6 +723,9 @@ mod tests {
         assert!(padded.ends_with(&["1.04.09".into(), "1.04.10".into(), "1.05".into(), "1.05.01".into()]));
         let statute = show("statute", &[1, 2, 3, 4, 5, 5, 5, 5, 3, 4, 5]);
         assert!(statute.ends_with(&["1(a)(1)A(iv)".into(), "1(a)(2)".into(), "1(a)(2)A".into(), "1(a)(2)A(i)".into()]));
+        let levels = &[1, 2, 3, 3, 2, 3, 1, 2, 3];
+        assert_eq!(show("appendix", levels), ["Appendix A", "A.1", "A.1.1", "A.1.2", "A.2", "A.2.1", "Appendix B", "B.1", "B.1.1"]);
+        assert_eq!(show("part", levels), ["Part I", "I.1", "I.1.1", "I.1.2", "I.2", "I.2.1", "Part II", "II.1", "II.1.1"]);
     }
 
     /// #1793: the other heading presets of Word's List Library, level by level.
