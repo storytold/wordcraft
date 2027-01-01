@@ -142,6 +142,21 @@ fn size_matching(s: &mut Session, v: &Value, pred: impl Fn(&InlineObject) -> boo
     if targets.is_empty() {
         return Err(CmdError::Disabled(empty_msg.into()));
     }
+    // A resize handle on a floating chart or diagram can fix the far edge. Use its
+    // drawn bounds, since alignment and relative sizing can override the stored frame.
+    let right = p::bool(v, "keepRight").unwrap_or(false);
+    let bottom = p::bool(v, "keepBottom").unwrap_or(false);
+    let fixed = if right || bottom {
+        let [(pos, obj @ InlineObject::Graphic { .. })] = targets.as_slice() else {
+            return Err(CmdError::Disabled("select one floating chart or diagram".into()));
+        };
+        if !obj.is_floating() || pos.path.depth() > 0 || !super::select::movable_story(s, pos.story) {
+            return Err(CmdError::Disabled("the graphic cannot be repositioned here".into()));
+        }
+        Some(s.layout().object(pos, s.page_hint).ok_or_else(|| CmdError::Failed("the graphic isn't laid out".into()))?.rect)
+    } else {
+        None
+    };
     let mut planned = Vec::with_capacity(targets.len());
     for (pos, o) in targets {
         let (w, h) = planned_size(s, &pos, &o, v)?;
@@ -160,6 +175,26 @@ fn size_matching(s: &mut Session, v: &Value, pred: impl Fn(&InlineObject) -> boo
             let saved = o.frame().map(|(_, _, f)| (f.rel_w, f.rel_h));
             o.set_size(*w, *h);
             if let Some(f) = o.float_mut() {
+                if let Some(rect) = fixed {
+                    use super::arrange::MAX_OFFSET;
+                    use wordcraft_doc::para::Anchor;
+                    // Preserve relative offsets. Only an alignment that overrides the
+                    // offset needs replacing with an explicit page coordinate.
+                    if right && clear_w && rect.w != *w {
+                        if f.h_align.take().is_some() {
+                            f.h_rel = Anchor::Page;
+                            f.x = rect.x;
+                        }
+                        f.x = (f.x + (rect.w - w)).clamp(-MAX_OFFSET, MAX_OFFSET);
+                    }
+                    if bottom && clear_h && rect.h != *h {
+                        if f.v_align.take().is_some() {
+                            f.v_rel = Anchor::Page;
+                            f.y = rect.y;
+                        }
+                        f.y = (f.y + (rect.h - h)).clamp(-MAX_OFFSET, MAX_OFFSET);
+                    }
+                }
                 if clear_w {
                     f.rel_w = None;
                 } else if let Some((rw, _)) = saved {

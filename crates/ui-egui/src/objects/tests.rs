@@ -343,6 +343,40 @@ fn charts_get_no_handles_or_drag_but_shapes_do() {
     assert!(!fixed(&app, &hit));
 }
 
+fn drag_graphic(h: &mut crate::table_resize::tests::H, from: Pos2, by: egui::Vec2) {
+    use crate::table_resize::tests::{button, steps};
+    h.event(egui::Event::PointerMoved(from));
+    button(h, from, true);
+    h.step();
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(from + by * (k as f32 / 4.0)));
+        h.step();
+    }
+    button(h, from + by, false);
+    steps(h, 3);
+}
+
+#[test]
+fn resizing_a_floating_chart_from_the_top_left_keeps_the_opposite_corner() {
+    use wordcraft_doc::chart::{ChartSpec, ChartType};
+    use wordcraft_doc::graphic::Graphic;
+    use wordcraft_doc::para::{Anchor, Float};
+    let graphic = Graphic { chart: Some(Arc::new(ChartSpec::sample(ChartType::Column))), ..Default::default() };
+    let float = Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Page, v_rel: Anchor::Page, x: 150.0, y: 180.0, ..Default::default() };
+    let (mut app, hit) = app_with(InlineObject::Graphic { w: 200.0, h: 100.0, alt: String::new(), float, graphic: Arc::new(graphic) });
+    app.run("select.range", json!({"anchor": hit.pos(), "focus": Pos { off: hit.off + OBJ.len_utf8(), ..hit.pos() }})).unwrap();
+    let before = hit.rect;
+    let mut h = rotation_window(app);
+    let at = crate::canvas::page_to_screen(h.state_mut(), hit.page, before.x, before.y).unwrap();
+    drag_graphic(&mut h, at, egui::vec2(36.0, 24.0));
+    let app = h.state_mut();
+    let after = app.session.layout().object(&hit.pos(), hit.page).unwrap().rect;
+    assert!(after.w < before.w && after.h < before.h, "handle shrinks the chart: {after:?}");
+    assert!((after.right() - before.right()).abs() < 0.1 && (after.bottom() - before.bottom()).abs() < 0.1, "{before:?} -> {after:?}");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.layout().object(&hit.pos(), hit.page).unwrap().rect, before);
+}
+
 #[test]
 fn editable_smart_art_takes_resize_handles_but_not_a_move() {
     let mut app = WordApp::new(wordcraft_engine::Session::new(Document::new()), crate::Services::default());
@@ -351,24 +385,13 @@ fn editable_smart_art_takes_resize_handles_but_not_a_move() {
     assert!(!fixed(&app, &hit));
     assert!(size_only(&app, &hit));
     // Its body takes no move and its box has no rotate handle, while a handle still resizes.
-    use crate::table_resize::tests::{H, button, steps};
+    use crate::table_resize::tests::H;
     app.run("view.commentsPane", json!({"value": false})).unwrap();
     let mut h: H = rotation_window(app);
     let at = |h: &mut H, x: f32, y: f32| crate::canvas::page_to_screen(h.state_mut(), hit.page, x, y).unwrap();
-    let drag = |h: &mut H, from: Pos2, by: egui::Vec2| {
-        h.event(egui::Event::PointerMoved(from));
-        button(h, from, true);
-        h.step();
-        for k in 1..=4 {
-            h.event(egui::Event::PointerMoved(from + by * (k as f32 / 4.0)));
-            h.step();
-        }
-        button(h, from + by, false);
-        steps(h, 3);
-    };
     let (cx, cy) = (hit.rect.x + hit.rect.w / 2.0, hit.rect.y + hit.rect.h / 2.0);
     let centre = at(&mut h, cx, cy);
-    drag(&mut h, centre, egui::vec2(40.0, 30.0));
+    drag_graphic(&mut h, centre, egui::vec2(40.0, 30.0));
     let r = h.state_mut().session.layout().object(&Pos::body(0, 0), 0).unwrap();
     assert!((r.rect.x - hit.rect.x).abs() < 0.01 && (r.rect.y - hit.rect.y).abs() < 0.01, "a body drag moves nothing: {:?}", r.rect);
     // Where the rotate handle of a box sits: nothing turns here, while the same drag turns a plain shape.
@@ -382,7 +405,7 @@ fn editable_smart_art_takes_resize_handles_but_not_a_move() {
     assert!(rotate_probe(&mut control).abs() > 1.0, "the same drag turns a shape that has the handle");
     // The right edge's handle resizes.
     let edge = at(&mut h, hit.rect.right(), cy);
-    drag(&mut h, edge, egui::vec2(40.0, 0.0));
+    drag_graphic(&mut h, edge, egui::vec2(40.0, 0.0));
     let r = h.state_mut().session.layout().object(&Pos::body(0, 0), 0).unwrap();
     assert!(r.rect.w > hit.rect.w + 1.0, "a handle resizes it: {:?} -> {:?}", hit.rect, r.rect);
     let app = h.state_mut();

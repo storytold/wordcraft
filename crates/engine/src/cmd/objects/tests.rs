@@ -3376,3 +3376,29 @@ fn a_follower_pasted_over_itself_stays_in_its_chain() {
     let [chain] = &chains[..] else { panic!("one chain after the paste: {chains:?}") };
     assert_eq!((chain.len(), chain[0], chain[2]), (3, ids[0], ids[2]));
 }
+
+#[test]
+fn resizing_a_diagram_keeps_its_drawn_right_edge_and_other_axis() {
+    use wordcraft_doc::para::{FloatAlign, RelSize, SizeFrom};
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.smartArt", &json!({"layout": "pyramid", "items": ["a", "b"]})).unwrap();
+    let resize = json!({"width": 80, "lockAspect": false, "keepRight": true});
+    assert!(s.run("picture.size", &resize).is_err(), "an inline diagram must stay in the text");
+    super::select::with_obj(&mut s, |o| {
+        let f = o.float_mut().unwrap();
+        f.wrap = Wrap::InFrontOfText;
+        f.h_align = Some(FloatAlign::Center);
+        f.v_align = Some(FloatAlign::Start);
+        f.rel_w = Some(RelSize { from: SizeFrom::Page, pct: 25_000 });
+    })
+    .unwrap();
+    s.touch();
+    let before = object_area(&mut s).rect;
+    s.run("picture.size", &resize).unwrap();
+    let after = object_area(&mut s).rect;
+    assert!(after.w < before.w && (after.right() - before.right()).abs() < 0.1);
+    let (_, obj) = selected(&s).unwrap();
+    let (_, _, f) = obj.frame().unwrap();
+    assert_eq!(f.v_align, Some(FloatAlign::Start));
+    assert!(f.rel_w.is_none());
+}
