@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use wordcraft_doc::para::{OBJ, RubyAlign, ruby_offset, ruby_raise};
 use wordcraft_doc::styles::{PartSet, StyleSheet, TableStyleProps};
-use wordcraft_doc::{Block, Blocks, CharProps, Document, InlineObject, Paragraph, Path, Pos, StoryRef, Table};
+use wordcraft_doc::{Block, Blocks, Cell, CharProps, Document, InlineObject, Paragraph, Path, Pos, Row, StoryRef, Table};
 
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
@@ -168,6 +168,7 @@ pub(crate) fn follow_font_size(s: &mut Session, id: &str, before: &Document) {
         return;
     }
     // What a paste puts in is not the guide it replaces, however alike: it keeps the sizes it came with.
+    // The guides around it follow as it goes in (`follow_paste`).
     let inserts = matches!(
         id,
         "edit.paste"
@@ -296,10 +297,11 @@ fn collect_guides<'a>(
             }
             Block::Table(t) => {
                 let style = t.props.style.as_deref().and_then(|id| styles.table_style(id));
+                let ncols = t.cols();
                 for (ri, row) in t.rows.iter().enumerate() {
                     let mut col = row.first_grid();
                     for (ci, cell) in row.cells.iter().enumerate() {
-                        let chr = style.as_ref().map(|st| Rc::new(cell_chr(t, st, (ri, t.rows.len()), (col, cell.span(), t.cols()))));
+                        let chr = style.as_ref().map(|st| Rc::new(cell_chr(t, st, (ri, t.rows.len()), (col, cell.span(), ncols))));
                         col += cell.span();
                         parent.extend([i as u32, ri as u32, ci as u32]);
                         collect_guides(&cell.blocks, (0, 0), styles, parent, chr.as_ref(), out);
@@ -328,6 +330,55 @@ pub(super) fn table_chr_at(doc: &Document, at: &Pos) -> Option<CharProps> {
     let st = doc.styles.table_style(t.props.style.as_deref()?)?;
     let cell = t.rows.get(r)?.cells.get(c)?;
     Some(cell_chr(t, &st, (r, t.rows.len()), (t.grid_col(r, c), cell.span(), t.cols())))
+}
+
+/// The run formatting the table style gives each cell of `t`, by row.
+pub(super) fn cell_chrs(t: &Table, styles: &StyleSheet) -> Vec<Vec<Option<CharProps>>> {
+    let style = t.props.style.as_deref().and_then(|id| styles.table_style(id));
+    let ncols = t.cols();
+    let row = |(ri, row): (usize, &Row)| {
+        let mut col = row.first_grid();
+        let cell = |cell: &Cell| {
+            let chr = style.as_ref().map(|st| cell_chr(t, st, (ri, t.rows.len()), (col, cell.span(), ncols)));
+            col += cell.span();
+            chr
+        };
+        row.cells.iter().map(cell).collect()
+    };
+    t.rows.iter().enumerate().map(row).collect()
+}
+
+/// The guides of the paragraph `at` is in: offset, index among its objects and base text size.
+pub(super) fn guide_sizes(doc: &Document, at: &Pos) -> Vec<(usize, usize, f32)> {
+    let Some(p) = doc.para_at(at) else { return Vec::new() };
+    let guides = p.objects_with_offsets().enumerate().filter(|(_, (_, o))| matches!(o, InlineObject::Ruby { .. }));
+    let guides: Vec<(usize, usize)> = guides.map(|(index, (off, _))| (off, index)).collect();
+    if guides.is_empty() {
+        return Vec::new();
+    }
+    let table = table_chr_at(doc, at);
+    let size = |off| doc.styles.resolve_char_in(p.props.style.as_deref(), table.as_ref(), p.props_of_char(off)).size;
+    guides.into_iter().map(|(off, index)| (off, index, size(off))).collect()
+}
+
+/// After a paste into a paragraph: the guides that were `before` and `after` the caret keep their
+/// proportions when the paste gave their text another size. They now start the paragraph `start`
+/// is in and end the one `end` is in.
+pub(super) fn follow_paste(doc: &mut Document, (before, after): (&[f32], &[f32]), start: &Pos, end: &Pos) {
+    let first = if before.is_empty() { Vec::new() } else { guide_sizes(doc, start) };
+    let last = if after.is_empty() { Vec::new() } else { guide_sizes(doc, end) };
+    let head = before.iter().zip(&first).map(|(was, now)| (start, was, now));
+    let tail = after.iter().rev().zip(last.iter().rev()).map(|(was, now)| (end, was, now));
+    for (at, was, (_, index, now)) in head.chain(tail) {
+        let factor = now / was;
+        if factor.is_finite()
+            && factor > 0.0
+            && factor != 1.0
+            && let Ok(p) = doc.para_mut(at.story, &at.path)
+        {
+            scale_ruby(p, *index, factor);
+        }
+    }
 }
 
 /// Scales the guides of a run whose text went from size `from` to `to`.
@@ -375,7 +426,7 @@ pub fn state(s: &Session) -> Value {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use wordcraft_doc::{Document, InlineObject, Paragraph, Path, Pos, StoryRef};
+    use wordcraft_doc::{CharProps, Document, InlineObject, Paragraph, Path, Pos, StoryRef};
 
     use crate::Session;
 
@@ -686,5 +737,66 @@ mod tests {
         let merged = sizes_at(&s, &Path::top(1));
         assert!(merged.0 < copied.0, "the text took the size where it landed: {copied:?} {merged:?}");
         assert_in_proportion(copied, merged, "merged");
+    }
+
+    /// Pasted paragraphs give the paragraph they land in their formatting: the guides already
+    /// there follow.
+    #[test]
+    fn a_paste_that_resizes_the_text_around_it_resizes_its_guides() {
+        let mut s = session("漢字");
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.phonetic", &json!({"ruby": "かんじ"})).unwrap();
+        let mut doc = s.doc.clone();
+        let guide = doc.body[0].clone();
+        let mut big = wordcraft_doc::styles::Style { id: "Big".into(), name: "Big".into(), ..Default::default() };
+        big.chr.size = Some(36.0);
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(big);
+        for text in ["一", "二"] {
+            let mut p = Paragraph::with_text(text, Default::default());
+            p.props.style = Some("Big".into());
+            doc.body.push(std::sync::Arc::new(wordcraft_doc::Block::Para(p)));
+        }
+        doc.body[0] = guide;
+        let mut s = Session::new(doc);
+        let before = sizes_at(&s, &Path::top(0));
+        s.run("select.range", &json!({"anchor": Pos::body(1, 0), "focus": Pos::body(2, 3)})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        s.run("caret.set", &json!({"pos": Pos::body(0, 3)})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        assert_in_proportion(before, sizes_at(&s, &Path::top(0)), "before the caret");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_restored(before, sizes_at(&s, &Path::top(0)), "undone");
+    }
+
+    /// A copied table brings its style, whose sizes the guides in it are measured by.
+    #[test]
+    fn merge_formatting_measures_a_guide_by_its_table_style() {
+        let mut s = session("漢字");
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.phonetic", &json!({"ruby": "かんじ"})).unwrap();
+        let mut doc = s.doc.clone();
+        let mut style = wordcraft_doc::styles::Style { id: "Small".into(), name: "Small".into(), ..Default::default() };
+        style.kind = wordcraft_doc::styles::StyleKind::Table;
+        style.chr.size = Some(9.0);
+        std::sync::Arc::make_mut(&mut doc.styles).styles.push(style);
+        let mut table = wordcraft_doc::Table::new(1, 1, 200.0);
+        table.props.style = Some("Small".into());
+        table.rows[0].cells[0].blocks = doc.body.clone();
+        doc.body = vec![
+            std::sync::Arc::new(wordcraft_doc::Block::Table(table)),
+            std::sync::Arc::new(wordcraft_doc::Block::Para(Paragraph::with_text("大", CharProps { size: Some(24.0), ..Default::default() }))),
+        ]
+        .into_iter()
+        .collect();
+        let mut s = Session::new(doc);
+        let cell = Path(vec![0, 0, 0, 0]);
+        let before = sizes_at(&s, &cell);
+        s.run("caret.set", &json!({"pos": Pos { story: StoryRef::Body, path: cell, off: 0 }})).unwrap();
+        s.run("table.selectTable", &json!({})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        s.run("caret.set", &json!({"pos": Pos::body(1, 3)})).unwrap();
+        s.run("edit.pasteMerge", &json!({})).unwrap();
+        let at = (1..s.doc.body.len()).find(|i| matches!(&*s.doc.body[*i], wordcraft_doc::Block::Table(_))).expect("the pasted table");
+        assert_in_proportion(before, sizes_at(&s, &Path(vec![at as u32, 0, 0, 0])), "pasted table");
     }
 }

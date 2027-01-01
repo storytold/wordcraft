@@ -440,7 +440,8 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
     base.fmt_change = None;
     let (start, _) = s.sel.ordered();
     let para = s.doc.para_at(&start).map(|p| p.props.clone()).unwrap_or_default();
-    let table = super::phonetic::table_chr_at(&s.doc, &start);
+    // What the table style gives where the text was, and where it goes.
+    let table = (None, super::phonetic::table_chr_at(&s.doc, &start));
     let (filename, filepath) = s.resolved_filenames();
     let fields = FieldCtx {
         title: s.doc.core.title.as_str().into(),
@@ -450,7 +451,7 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
         ..Default::default()
     };
     for b in &mut frag.blocks {
-        each_para(b, 0, &mut |p| {
+        each_para_in_cells(b, 0, (source_styles, &s.doc.styles), &table, &mut |p, (source_table, table)| {
             let (_, source_para) = source_styles.para_style_props(p.props.style.as_deref().unwrap_or("Normal"));
             let source_style = std::mem::replace(&mut p.props, para.clone()).style;
             let mut start: usize = 0;
@@ -482,7 +483,7 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
                 if e.strike == Some(true) {
                     run.props.strike = Some(true);
                 }
-                let from = source_styles.resolve_char(source_style.as_deref(), &src).size;
+                let from = source_styles.resolve_char_in(source_style.as_deref(), source_table.as_ref(), &src).size;
                 let to = s.doc.styles.resolve_char_in(para.style.as_deref(), table.as_ref(), &run.props).size;
                 super::phonetic::scale_guides(run_objects, from, to);
                 run.props.link = src.link;
@@ -835,6 +836,7 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool, norm
         at = s.sel.focus.clone();
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
+    let (guides_before, guides_after): (Vec<_>, Vec<_>) = super::phonetic::guide_sizes(&s.doc, &at).into_iter().partition(|(off, ..)| *off < at.off);
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
     let end = if frag.source == Some(s.document_id()) { s.doc.insert_fragment_linked(&at, &frag)? } else { s.doc.insert_fragment(&at, &frag)? };
     // The first of several pasted paragraphs brings its paragraph mark and formatting.
@@ -848,6 +850,8 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool, norm
         }
         p.touch();
     }
+    let sizes = |guides: Vec<(usize, usize, f32)>| -> Vec<f32> { guides.into_iter().map(|(.., size)| size).collect() };
+    super::phonetic::follow_paste(&mut s.doc, (&sizes(guides_before), &sizes(guides_after)), &at, &end);
     if track && let Some(before) = before_props {
         crate::cmd::fmt_revisions::record_para_props(s, at.story, &at.path, &before)?;
     }
@@ -881,6 +885,36 @@ pub(crate) fn each_para(b: &mut Block, depth: usize, f: &mut dyn FnMut(&mut Para
                 for cell in &mut row.cells {
                     for cb in &mut cell.blocks {
                         each_para(Arc::make_mut(cb), depth + 1, f);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The run formatting a cell's table style gives in the copied text's document and in ours.
+type CellChrs = (Option<CharProps>, Option<CharProps>);
+
+/// [`each_para`], with what the table styles give the cell each paragraph is in; `table` is that
+/// for a paragraph outside the copied tables.
+fn each_para_in_cells(
+    b: &mut Block,
+    depth: usize,
+    styles: (&StyleSheet, &StyleSheet),
+    table: &CellChrs,
+    f: &mut dyn FnMut(&mut Paragraph, &CellChrs),
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    match b {
+        Block::Para(p) => f(p, table),
+        Block::Table(t) => {
+            let chrs = (super::phonetic::cell_chrs(t, styles.0), super::phonetic::cell_chrs(t, styles.1));
+            for (row, chrs) in t.rows.iter_mut().zip(chrs.0.into_iter().zip(chrs.1)) {
+                for (cell, chrs) in row.cells.iter_mut().zip(chrs.0.into_iter().zip(chrs.1)) {
+                    for cb in &mut cell.blocks {
+                        each_para_in_cells(Arc::make_mut(cb), depth + 1, styles, &chrs, f);
                     }
                 }
             }
