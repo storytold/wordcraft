@@ -1954,7 +1954,7 @@ mod tests {
         next.props.borders = Some(Borders::box_(pad));
         crate::pass::with_flow_page(&doc, |ctx, _| {
             let rp = ctx.resolve_spaced(&doc.body[0].as_para().unwrap().props);
-            let nrp = ctx.resolve_spaced_with_odf_padding(&doc.body[1].as_para().unwrap());
+            let nrp = ctx.resolve_spaced_with_odf_padding(doc.body[1].as_para().unwrap());
             let (after, before) = settle_gap(&PrevGap::of(&rp, false), nrp.space_before, &nrp, false, ctx.doc.settings.sum_paragraph_spacing);
             let gap = after + before;
             assert!((gap - 30.0).abs() < 0.01, "the next paragraph's 10 pt before plus 20 pt top padding makes a 30 pt merged gap: {gap}");
@@ -1976,7 +1976,7 @@ mod tests {
         next.props.borders = Some(Borders::box_(pad));
         crate::pass::with_flow_page(&doc, |ctx, _| {
             let rp = ctx.resolve_spaced(&doc.body[0].as_para().unwrap().props);
-            let nrp = ctx.resolve_spaced_with_odf_padding(&doc.body[1].as_para().unwrap());
+            let nrp = ctx.resolve_spaced_with_odf_padding(doc.body[1].as_para().unwrap());
             let (after, before) = settle_gap(&PrevGap::of(&rp, false), nrp.space_before, &nrp, false, ctx.doc.settings.sum_paragraph_spacing);
             let gap = after + before;
             assert!((gap - 20.0).abs() < 0.01, "hidden collapsed padding is not subtracted from the previous after: {gap}");
