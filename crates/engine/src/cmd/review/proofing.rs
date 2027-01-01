@@ -144,7 +144,8 @@ pub(super) fn ignore_once(s: &mut Session, v: &Value) -> CmdResult {
     let para = s.doc.para_mut(a.story, &a.path)?;
     para.ignored_issues.push((a.off, b.off, issue.kind == wordcraft_proof::IssueKind::Grammar));
     let result = json!({"ignored": para.text.get(a.off..b.off)});
-    s.relayout();
+    // Ignored issues are in the paragraph cache key, not in the document revision.
+    s.invalidate_document_layout();
     Ok(result)
 }
 

@@ -283,9 +283,14 @@ impl Session {
         if room.is_finite() && room >= 1.0 { room } else { first }
     }
 
-    /// Invalidate the cached layout (fonts changed etc.).
-    pub fn relayout(&mut self) {
+    /// Forget both views of the document, keeping paragraph layouts whose keys still match.
+    pub(crate) fn invalidate_document_layout(&mut self) {
         self.layout = Default::default();
+    }
+
+    /// Invalidate the cached layout, including all paragraphs (fonts changed etc.).
+    pub fn relayout(&mut self) {
+        self.invalidate_document_layout();
         self.cache.clear();
     }
 
@@ -321,6 +326,26 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignore_once_reuses_the_other_paragraphs_layout() {
+        use wordcraft_layout::hit::page_lines;
+
+        let _dict_guard = crate::custom_dict::dict_test_lock();
+        let mut s = Session::new(Document::from_text("The helo.\nThe helo."));
+        s.sel = Selection::caret(wordcraft_doc::Pos::body(0, 4));
+        let warm = s.layout();
+        let before = page_lines(&warm.pages[0], StoryRef::Body);
+        assert_eq!(before[0].para.issues, [(4, 8, false)]);
+        assert_eq!(before[1].para.issues, before[0].para.issues);
+
+        s.run("review.ignoreOnce", &serde_json::json!({})).unwrap();
+        let next = s.layout();
+        let after = page_lines(&next.pages[0], StoryRef::Body);
+        assert!(after[0].para.issues.is_empty());
+        assert_eq!(after[1].para.issues, before[1].para.issues);
+        assert!(std::ptr::eq(before[1].para, after[1].para), "the second paragraph should be a cache hit");
+    }
 
     #[test]
     fn layout_drops_stale_revision_slot_but_keeps_same_revision_mode() {
