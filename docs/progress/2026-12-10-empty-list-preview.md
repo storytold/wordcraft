@@ -1,0 +1,1 @@
+- 2026-12-10 · Loading an empty recipient list now turns off preview and restores field placeholders. Readiness estimates unchanged.

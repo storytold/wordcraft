@@ -9,7 +9,7 @@
 //! or not (a repeated name), data is checked before it's copied, and nesting and elements are
 //! capped as the XML tree reader caps a part's.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use base64::Engine as _;
 use quick_xml::events::{BytesStart, Event};
@@ -295,7 +295,7 @@ fn store(
     }
     *total = total.saturating_add(len);
     if *total > MAX_TOTAL {
-        return Err(DocxError::Limit("the package is larger than the size limit".into()));
+        return Err(DocxError::Limit(format!("the parts add up to more than {} MiB in all", MAX_TOTAL >> 20)));
     }
     if name.is_empty() || files.contains_key(name) {
         return Ok(());
@@ -340,14 +340,21 @@ fn with_scope(frag: &[u8], scope: &[Vec<(String, String)>]) -> Vec<u8> {
     let rest = frag.get(open..).unwrap_or_default();
     let name_end = rest.iter().position(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/').unwrap_or(rest.len());
     let tag_end = rest.iter().position(|b| *b == b'>').unwrap_or(rest.len());
-    let tag = rest.get(..tag_end).unwrap_or_default();
+    let tag = String::from_utf8_lossy(rest.get(1..tag_end).unwrap_or_default());
+    let start = BytesStart::from_content(tag.as_ref(), name_end.saturating_sub(1));
+    let declared: HashSet<Vec<u8>> = start
+        .attributes()
+        .with_checks(false)
+        .flatten()
+        .filter(|a| a.key.as_ref() == b"xmlns" || a.key.as_ref().starts_with(b"xmlns:"))
+        .map(|a| a.key.as_ref().to_vec())
+        .collect();
     let mut out = Vec::with_capacity(rest.len() + 256);
     out.extend_from_slice(rest.get(..name_end).unwrap_or_default());
     // Innermost declarations win: walk from the data element out, skipping prefixes seen.
     let mut seen: Vec<&str> = Vec::new();
     for (k, v) in decls.iter().rev() {
-        let declared = tag.windows(k.len() + 1).any(|w| w.get(..k.len()) == Some(k.as_bytes()) && matches!(w.last(), Some(b'=' | b' ')));
-        if declared || seen.contains(&k.as_str()) {
+        if declared.contains(k.as_bytes()) || seen.contains(&k.as_str()) {
             continue;
         }
         seen.push(k);
@@ -464,6 +471,15 @@ mod tests {
     }
 
     #[test]
+    fn inherited_namespaces_do_not_rescan_a_long_root_tag() {
+        let scope = vec![(0..256).map(|i| (format!("xmlns:p{i}"), format!("urn:{i}"))).collect::<Vec<_>>()];
+        let frag = format!("<w:document{}><w:body/></w:document>", " a=\"1\"".repeat(4_000_000));
+        let out = with_scope(frag.as_bytes(), &scope);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.matches("xmlns:p").count(), 256);
+    }
+
+    #[test]
     fn nesting_is_capped_where_the_xml_tree_reader_stops() {
         let inline = |levels: usize| format!("{}<b/>{}", "<a>".repeat(levels), "</a>".repeat(levels));
         let package = |levels: usize| {
@@ -489,6 +505,7 @@ mod tests {
         total = MAX_TOTAL - 5;
         assert_eq!(room(total), 5);
         assert_eq!(max_base64(5), 8);
-        assert!(matches!(store("/b.bin", "", vec![0; 6], &mut files, &mut types, &mut total), Err(DocxError::Limit(_))));
+        let Err(DocxError::Limit(e)) = store("/b.bin", "", vec![0; 6], &mut files, &mut types, &mut total) else { panic!("over the total") };
+        assert_eq!(e, format!("the parts add up to more than {} MiB in all", MAX_TOTAL >> 20));
     }
 }

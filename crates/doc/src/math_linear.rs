@@ -1,15 +1,20 @@
 //! The linear format (UnicodeMath, the plain text Word builds equations from) → math tree.
 //!
 //! Grammar, informally: an expression is a sequence of atoms and operators. Atoms are characters,
-//! bracket groups (`(…)`, `[…]`, `{…}`, `|…|`, `〖…〗` invisible, `├…┤` one-sided, `│`
+//! numbers (`10`, `2.5`, `1,000`: a `.` or `,` only before a digit), bracket groups (`(…)`, `[…]`, `{…}`, `|…|`, `〖…〗` invisible, `├…┤` one-sided, `│`
 //! separators), prefix structures (`√x`, `∑_a^b▒x`, `█(…)`, `■(…)`, `▭x`, `□x`, `¯x`, `▁x`,
 //! `⏞x`, `⏟x`, `⟡x`), function names (`sin x`, `log_2 x`, `lim┬(n→∞) x`) and placeholders (`⬚`).
 //! Postfix operators apply to the atom before them: `^` `_` scripts, combining accents, `┬` `┴`
 //! limits. `/` `⁄` `∕` `¦` take the operands on either side (an operand is a run of atoms up to
 //! an operator or space; a parenthesised operand loses its parentheses). `^`/`_` with nothing
-//! before them are pre-scripts. A top-level `#` numbers the equation (`E=mc^2#(1)`).
+//! before them are pre-scripts. `〖…〗` right before `^`/`_` only groups the script base and leaves no
+//! delimiter (`〖a^b〗^c`, `〖a+b〗^2`); elsewhere it is an invisible bracket group. Fraction bars, `▒`
+//! and U+2061 alone in `〖…〗` are those characters (`〖/〗^2`). A top-level `#` numbers the equation
+//! (`E=mc^2#(1)`).
 
-use crate::math::{Arg, FracKind, MAX_DEPTH, MClass, MNode, MRun, ScriptKind, any_too_deep, is_nary_char, math_class, merge_runs, too_deep};
+use crate::math::{
+    Arg, FracKind, MAX_DEPTH, MClass, MNode, MRun, ScriptKind, WRAP_DEPTH, any_too_deep, is_nary_char, math_class, merge_runs, too_deep,
+};
 
 /// Function names set upright and applied to the following operand.
 pub const FUNCTION_NAMES: &[&str] = &[
@@ -17,6 +22,18 @@ pub const FUNCTION_NAMES: &[&str] = &[
     "gcd", "hom", "inf", "ker", "lg", "lim", "liminf", "limsup", "ln", "log", "max", "min", "mod", "Pr", "sec", "sech", "sin", "sinh", "sup", "tan",
     "tanh",
 ];
+
+/// Length of the longest of [`FUNCTION_NAMES`].
+const MAX_NAME: usize = {
+    let (mut max, mut i) = (0, 0);
+    while i < FUNCTION_NAMES.len() {
+        if FUNCTION_NAMES[i].len() > max {
+            max = FUNCTION_NAMES[i].len();
+        }
+        i += 1;
+    }
+    max
+};
 
 /// Function names whose subscripts go underneath (`lim_(n→∞)`).
 const LIMIT_NAMES: &[&str] = &["lim", "liminf", "limsup", "max", "min", "sup", "inf", "det", "gcd", "Pr"];
@@ -64,8 +81,28 @@ pub fn closer(c: char) -> Option<char> {
     })
 }
 
-fn is_closer(c: char) -> bool {
+pub(crate) fn is_closer(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '⟩' | '〉' | '⌉' | '⌋' | '⟧' | '〗' | '┤')
+}
+
+/// Whether `s` has a closer that no opener in it takes: it would end a `〖…〗` written around `s`.
+pub(crate) fn has_stray_closer(s: &str) -> bool {
+    let mut open: Vec<char> = Vec::new();
+    // Brackets inside `├…┤` belong to that delimiter.
+    let mut explicit = 0usize;
+    for c in s.chars() {
+        match c {
+            '├' => explicit += 1,
+            '┤' if explicit > 0 => explicit -= 1,
+            _ if explicit > 0 => {}
+            c if is_closer(c) => match open.iter().rposition(|&o| o == c) {
+                Some(k) => open.truncate(k),
+                None => return true,
+            },
+            c => open.extend(closer(c)),
+        }
+    }
+    false
 }
 
 /// Prefix characters that make a structure from the operand after them.
@@ -79,7 +116,7 @@ pub fn is_combining(c: char) -> bool {
 }
 
 /// Characters that end an operand.
-fn is_boundary(c: char) -> bool {
+pub(crate) fn is_boundary(c: char) -> bool {
     matches!(c, ' ' | '&' | '@' | '#' | '▒' | '│' | '/' | '⁄' | '∕' | '¦' | '\u{2061}')
         || is_closer(c)
         || matches!(math_class(c), MClass::Bin | MClass::Rel | MClass::Punct)
@@ -103,6 +140,23 @@ impl P {
     }
     fn peek_at(&self, k: usize) -> Option<char> {
         self.c.get(self.i + k).copied()
+    }
+    /// Length of the number at the cursor (0 if none), as Word reads one: digits, where a `.` or `,`
+    /// continues it only when a digit follows (`2.5`, `3.14`, `1,000`), and a leading `.` before a
+    /// digit starts one (`.5`). A trailing point (`2.`) isn't part of it.
+    fn number_len(&self) -> usize {
+        let digit = |k: usize| self.peek_at(k).is_some_and(|c| c.is_ascii_digit());
+        if !digit(0) && !(self.peek() == Some('.') && digit(1)) {
+            return 0;
+        }
+        let mut k = 0;
+        loop {
+            match self.peek_at(k) {
+                Some(c) if c.is_ascii_digit() => k += 1,
+                Some('.' | ',') if digit(k + 1) => k += 1,
+                _ => return k,
+            }
+        }
     }
     fn tired(&mut self) -> bool {
         self.steps += 1;
@@ -153,20 +207,22 @@ impl P {
                 '^' | '_' => {
                     let pre = match out.last() {
                         None => true,
-                        Some(MNode::Run(r)) => r.text == " " || r.text.chars().all(|c| is_boundary(c) && c != '#'),
+                        // A script after a stray closer is the closer's (`)^2`), not a pre-script.
+                        Some(MNode::Run(r)) => r.text == " " || r.text.chars().all(|c| is_boundary(c) && c != '#' && !is_closer(c)),
                         _ => false,
                     };
                     if pre {
                         out.push(self.prescript(stops));
                     } else {
+                        let group = self.after_group();
                         self.i += 1;
-                        let s = self.script_operand(stops);
+                        let s = self.script_chain(c, stops, 0);
                         if out.last().is_some_and(too_deep) {
                             out.push(text(c));
                             out.extend(s);
                         } else {
                             let base = out.pop();
-                            out.push(attach_script(base, c == '^', s));
+                            out.push(attach_script(base, c == '^', s, group));
                         }
                     }
                 }
@@ -205,7 +261,7 @@ impl P {
         out
     }
 
-    /// One atom (a character, a bracket group, a structure or a function application).
+    /// One atom (a character, a number, a bracket group, a structure or a function application).
     fn atom(&mut self, stops: &[char]) -> Arg {
         let Some(c) = self.peek() else { return Vec::new() };
         if let Some(close) = closer(c) {
@@ -230,12 +286,30 @@ impl P {
         if c.is_ascii_alphabetic() {
             return self.word(stops);
         }
+        // A number is one item, so a script or a fraction takes all of it (`10^3`, `2.5/3`), as Word
+        // reads it (#6229).
+        let n = self.number_len();
+        if n > 0 {
+            let t: String = self.c.get(self.i..self.i + n).unwrap_or(&[]).iter().collect();
+            self.i += n;
+            return vec![MNode::Run(MRun::new(t))];
+        }
         self.i += 1;
         vec![text(c)]
     }
 
+    /// The character just before the cursor closed a `〖…〗` group.
+    fn after_group(&self) -> bool {
+        self.i.checked_sub(1).and_then(|k| self.c.get(k)) == Some(&'〗')
+    }
+
     /// A bracket group after its opening character; `closers` end it.
     fn group(&mut self, open: Option<char>, closers: &[char]) -> MNode {
+        if open == Some('〖')
+            && let Some(literal) = self.literal_group()
+        {
+            return literal;
+        }
         let mut stops: Vec<char> = closers.to_vec();
         stops.extend(['┤', '│']);
         let mut elems = Vec::new();
@@ -265,6 +339,21 @@ impl P {
         let end = end.filter(|c| *c != '〗');
         let sep = if elems.len() > 1 { Some('|') } else { None };
         MNode::Delim { beg, end, sep, grow: true, shp_match: false, elems }
+    }
+
+    /// `〖/〗`: fraction bars, `▒` or U+2061 with nothing else in invisible brackets are those
+    /// characters, as `to_linear` writes such a script base. The cursor is just after `〖`; `None`
+    /// (cursor unchanged) for any other content. Not `│`: `〖│〗` is two empty elements.
+    fn literal_group(&mut self) -> Option<MNode> {
+        let rest = self.c.get(self.i..)?;
+        let n = rest.iter().take_while(|c| matches!(c, '/' | '⁄' | '∕' | '¦' | '▒' | '\u{2061}')).count();
+        if n == 0 || rest.get(n) != Some(&'〗') {
+            return None;
+        }
+        let t: String = rest.iter().take(n).collect();
+        self.i += n + 1;
+        let elems = vec![vec![MNode::Run(MRun::new(t))]];
+        Some(MNode::Delim { beg: None, end: None, sep: None, grow: true, shp_match: false, elems })
     }
 
     /// `├X … Y┤`: brackets given explicitly (any bracket characters, either side optional), the
@@ -339,7 +428,7 @@ impl P {
     /// A prefix structure after its character.
     fn prefix(&mut self, c: char, stops: &[char]) -> MNode {
         match c {
-            '√' | '∛' | '∜' => {
+            '√'..='∜' => {
                 let mut deg = match c {
                     '∛' => vec![text('3')],
                     '∜' => vec![text('4')],
@@ -410,10 +499,12 @@ impl P {
     fn word(&mut self, stops: &[char]) -> Arg {
         let start = self.i;
         let mut end = start;
-        while self.c.get(end).is_some_and(|c| c.is_ascii_alphabetic()) {
+        // Look no further than the longest name (and one past it, to see the run is longer): a
+        // scan to the end of every run made a long run of letters quadratic (CWE-407).
+        while end - start <= MAX_NAME && self.c.get(end).is_some_and(char::is_ascii_alphabetic) {
             end += 1;
         }
-        let word: String = self.c.get(start..end).unwrap_or(&[]).iter().collect();
+        let word: String = if end - start > MAX_NAME { String::new() } else { self.c.get(start..end).unwrap_or(&[]).iter().collect() };
         if !FUNCTION_NAMES.contains(&word.as_str()) {
             self.i = start + 1;
             return vec![text(self.c.get(start).copied().unwrap_or(' '))];
@@ -435,12 +526,15 @@ impl P {
             }
             Some(c @ ('^' | '_')) => {
                 self.i += 1;
-                let s = self.script_operand(stops);
-                let mut n = attach_script(Some(MNode::Run(MRun::plain(word.clone()))), c == '^', s);
-                if let Some(c2 @ ('^' | '_')) = self.peek() {
+                // `sin^2^3` nests to the right like any other script (#6074).
+                let s = self.script_chain(c, stops, 0);
+                let mut n = attach_script(Some(MNode::Run(MRun::plain(word.clone()))), c == '^', s, false);
+                // Only the other script joins it, and it nests the same way (`log_2^3`, `sin^2_a_b`);
+                // the same one again is what the chain left at its depth cap.
+                if let Some(c2 @ ('^' | '_')) = self.peek().filter(|&c2| c2 != c) {
                     self.i += 1;
-                    let s2 = self.script_operand(stops);
-                    n = attach_script(Some(n), c2 == '^', s2);
+                    let s2 = self.script_chain(c2, stops, 0);
+                    n = attach_script(Some(n), c2 == '^', s2, false);
                 }
                 vec![n]
             }
@@ -451,7 +545,11 @@ impl P {
             self.i += 1;
         }
         let next = self.peek();
-        let applies = next.is_some_and(|c| !stops.contains(&c) && !is_closer(c) && (!is_boundary(c) || c == '(' || matches!(c, '−' | '-' | '+')));
+        // A `^`/`_` here is one the name did not take (the chain's depth cap, a space before it, a
+        // limit name, a mixed pair that already has both scripts): text for `expr`, not an operand.
+        let applies = next.is_some_and(|c| {
+            !stops.contains(&c) && !is_closer(c) && !matches!(c, '^' | '_') && (!is_boundary(c) || c == '(' || matches!(c, '−' | '-' | '+'))
+        });
         if !applies {
             return name;
         }
@@ -501,8 +599,12 @@ impl P {
         } else if self.peek() == Some('〖') {
             self.i += 1;
             let g = self.group(Some('〖'), &['〗']);
+            // Before a script the closed group stays whole, so `attach_script` takes it as the
+            // grouping it is: `〖a_b〗^c` is a_b with a superscript, and in `〖〖a〗〗^2` only the
+            // outer pair goes. Elsewhere the brackets are dropped here.
+            let scripted = self.after_group() && matches!(self.peek(), Some('^' | '_'));
             out = match g {
-                MNode::Delim { elems, .. } if elems.len() == 1 => elems.into_iter().next().unwrap_or_default(),
+                MNode::Delim { elems, .. } if elems.len() == 1 && !scripted => elems.into_iter().next().unwrap_or_default(),
                 other => vec![other],
             };
             self.postfix(&mut out, stops, true);
@@ -556,11 +658,12 @@ impl P {
                 }
                 out.pop()
             };
-            if !matches!(c, '^' | '_') && !(matches!(c, '┬' | '┴') && self.no_limits == 0) && !is_combining(c) {
+            if !(matches!(c, '^' | '_') || matches!(c, '┬' | '┴') && self.no_limits == 0 || is_combining(c)) {
                 break;
             }
             // The base is already deep: the operator is text (see `too_deep`).
             let deep = if whole { any_too_deep(out) } else { out.last().is_some_and(too_deep) };
+            let group = self.after_group();
             self.i += 1;
             if deep {
                 let s = if matches!(c, '^' | '_' | '┬' | '┴') { self.script_operand(stops) } else { Vec::new() };
@@ -570,9 +673,9 @@ impl P {
             }
             match c {
                 '^' | '_' => {
-                    let s = self.script_operand(stops);
+                    let s = self.script_chain(c, stops, 0);
                     let b = base(out);
-                    out.push(attach_script(b, c == '^', s));
+                    out.push(attach_script(b, c == '^', s, group));
                 }
                 '┬' | '┴' => {
                     let lim = self.script_operand(stops);
@@ -585,6 +688,33 @@ impl P {
                 }
             }
         }
+    }
+
+    /// A script operand, with the same script operator after it nested inside: `a^b^c` is
+    /// `a^(b^c)`, as Word builds it (#6074). The chain stops at `WRAP_DEPTH` like every other
+    /// wrap, so `x^1^1^1…` stays shallow (#1456); the operator left at the cap is text for the caller,
+    /// and `expr` starts a new chain on the operands after it. The cap holds for the whole tree too:
+    /// when the operands are deep themselves, a level that would make it too deep keeps its operator
+    /// as text, as `expr` does.
+    fn script_chain(&mut self, op: char, stops: &[char], level: usize) -> Arg {
+        let s = self.script_operand(stops);
+        if self.peek() != Some(op) || s.is_empty() || level + 1 >= WRAP_DEPTH || self.tired() || any_too_deep(&s) {
+            return s;
+        }
+        self.i += 1;
+        self.depth += 1;
+        let inner = self.script_chain(op, stops, level + 1);
+        self.depth -= 1;
+        let (kind, sub, sup) = if op == '^' { (ScriptKind::Sup, Vec::new(), inner) } else { (ScriptKind::Sub, inner, Vec::new()) };
+        let node = MNode::Script { kind, base: s, sub, sup };
+        if !too_deep(&node) {
+            return vec![node];
+        }
+        let MNode::Script { base: mut out, sub, sup, .. } = node else { return Vec::new() };
+        out.push(text(op));
+        out.extend(sub);
+        out.extend(sup);
+        out
     }
 
     /// A script or limit: a parenthesised group, a structure, a number, a signed operand, a run of
@@ -610,10 +740,21 @@ impl P {
                 }
             }
             Some(c) if is_prefix(c) || closer(c).is_some() => self.atom(stops),
-            Some(c) if c.is_ascii_digit() => {
+            Some(c) if c.is_ascii_digit() || self.number_len() > 0 => {
+                // A number by `number_len`'s rule (`2.5`, `1,000`, `.5`; `x^2.` keeps the point out),
+                // and letters after it stay in the script (`V_10a`, #1609).
+                // A `,` belongs to the number only before any letter: `x_2a,3` ends at `a`.
                 let start = self.i;
-                while self.peek().is_some_and(|k| k.is_alphanumeric() || k == '.') {
-                    self.i += 1;
+                let mut letters = false;
+                while let Some(k) = self.peek() {
+                    if k.is_alphanumeric() {
+                        letters |= !k.is_ascii_digit();
+                        self.i += 1;
+                    } else if (k == '.' || (k == ',' && !letters)) && self.peek_at(1).is_some_and(|n| n.is_ascii_digit()) {
+                        self.i += 2;
+                    } else {
+                        break;
+                    }
                 }
                 let t: String = self.c.get(start..self.i).unwrap_or(&[]).iter().collect();
                 vec![MNode::Run(MRun::new(t))]
@@ -628,7 +769,7 @@ impl P {
                 // Word (#1609): the whole run of letters and digits up to a space or operator, so
                 // `V_dd` is V with a subscript `dd`, exactly like `V_(dd)`.
                 let start = self.i;
-                while self.peek().is_some_and(|k| k.is_alphanumeric()) {
+                while self.peek().is_some_and(char::is_alphanumeric) {
                     self.i += 1;
                 }
                 let t: String = self.c.get(start..self.i).unwrap_or(&[]).iter().collect();
@@ -669,10 +810,21 @@ pub fn strip_parens(mut a: Arg) -> Arg {
     a
 }
 
-fn attach_script(base: Option<MNode>, sup: bool, s: Arg) -> MNode {
+/// `group`: the base was just closed by `〗`, so a characterless delimiter around it is that grouping
+/// (and dropped), not an explicit `├…┤` one (kept).
+fn attach_script(base: Option<MNode>, sup: bool, s: Arg, group: bool) -> MNode {
     match base {
         Some(MNode::Script { kind: ScriptKind::Sub, base, sub, .. }) if sup => MNode::Script { kind: ScriptKind::SubSup, base, sub, sup: s },
         Some(MNode::Script { kind: ScriptKind::Sup, base, sup: sp, .. }) if !sup => MNode::Script { kind: ScriptKind::SubSup, base, sub: s, sup: sp },
+        // `〖…〗` only groups: as a script base it leaves no delimiter, as Word builds it (#6075).
+        Some(MNode::Delim { beg: None, end: None, mut elems, .. }) if group && elems.len() == 1 => {
+            let base = elems.pop().unwrap_or_default();
+            if sup {
+                MNode::Script { kind: ScriptKind::Sup, base, sub: Vec::new(), sup: s }
+            } else {
+                MNode::Script { kind: ScriptKind::Sub, base, sub: s, sup: Vec::new() }
+            }
+        }
         b => {
             let base = b.map(|b| vec![b]).unwrap_or_default();
             if sup {
