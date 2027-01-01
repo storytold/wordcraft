@@ -373,12 +373,16 @@ impl CanvasTool for PageTextTool<'_> {
         }
         // Off the paper a held drag keeps its pointer. The selection bar takes precedence
         // over the Format Painter there too (#8434).
-        let arrow = if let Some((page, x, y)) = page_of(self.body.pages, pointer.pos) {
-            self.app.session.sel.focus.story == StoryRef::Body && !pointer.mods.alt && self.layout.selection_bar_at(page, x, y).is_some()
-        } else {
-            self.app.canvas.unit_drag.as_ref().map_or(!self.app.canvas.dragging, |drag| drag.from_bar)
-        };
-        if arrow {
+        if let Some((page, x, y)) = page_of(self.body.pages, pointer.pos) {
+            if self.app.session.sel.focus.story == StoryRef::Body && !pointer.mods.alt && self.layout.selection_bar_at(page, x, y).is_some() {
+                // Point into the line. In the right margin of an RTL paragraph the system arrow
+                // already points left.
+                if self.layout.pages.get(page).is_some_and(|p| x < p.body.x) {
+                    return PaintedCursor::arrow_toward(egui::vec2(1.0, -1.0).normalized()).into();
+                }
+                return Cursor::System(CursorIcon::Default);
+            }
+        } else if self.app.canvas.unit_drag.as_ref().map_or(!self.app.canvas.dragging, |drag| drag.from_bar) {
             return Cursor::System(CursorIcon::Default);
         }
         if self.app.session.painter.is_some() {
