@@ -960,15 +960,13 @@ impl Acc {
         let count = self.rule_counts.entry(rule).or_insert(0);
         if *count >= cap {
             if *count == cap {
+                *count = cap.saturating_add(1);
                 self.incomplete = true;
                 let msg = format!("more than {cap} {rule} findings were found; further ones were not recorded");
                 if self.coverage.len() < self.limits.notes {
                     self.coverage.push(msg);
-                } else {
-                    *count = cap.saturating_add(1);
-                    if !self.notes_exhausted && !self.coverage.iter().any(|n| n == &msg) {
-                        self.note(msg);
-                    }
+                } else if !self.notes_exhausted && !self.coverage.iter().any(|n| n == &msg) {
+                    self.note(msg);
                 }
             }
             return false;
@@ -1274,6 +1272,26 @@ impl Acc {
 mod tests {
     use super::*;
     use crate::{Acc, classify_doctype_entry, package, resolve_doctype_cell, scan};
+
+    #[test]
+    fn repeated_overflow_leaves_room_for_other_rules_and_later_notes() {
+        let mut acc = Acc::with_limits(Limits { findings_per_rule: 1, notes: 3, ..Limits::default() });
+        let rules = [&ID_DOCPR_DUP, &STYLE_DUP_ID];
+        for rule in rules {
+            for i in 0..4 {
+                acc.add(rule, None, format!("duplicate {i}"));
+            }
+        }
+        let later = "A later part could not be checked";
+        acc.note(later.into());
+        let report = acc.finish();
+        assert_eq!(report.verdict, Verdict::Incomplete);
+        for rule in rules {
+            assert_eq!(report.findings.iter().filter(|f| f.rule == rule.id()).count(), 1);
+            assert_eq!(report.coverage_notes.iter().filter(|n| n.contains(rule.id())).count(), 1);
+        }
+        assert!(report.coverage_notes.iter().any(|n| n == later));
+    }
 
     fn doctype_roles() -> impl Iterator<Item = DoctypeRole> {
         use DoctypeRole::*;

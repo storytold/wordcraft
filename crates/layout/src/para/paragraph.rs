@@ -751,6 +751,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
     let b = Builder {
         env,
         db,
+        exact_lines: matches!(rp.line_spacing, wordcraft_doc::props::LineSpacing::Exactly(_)),
         styles: Vec::new(),
         style_index: Default::default(),
         glyphs: Vec::new(),

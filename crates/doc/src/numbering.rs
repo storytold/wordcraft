@@ -358,6 +358,8 @@ pub struct Counters {
 struct CountedLabel {
     label: Option<String>,
     levels: Vec<usize>,
+    /// Whether the template that rendered the label starts with literal text.
+    prefixed: bool,
 }
 
 /// Whether a level has counted yet, and the value its next item takes if a start override says so.
@@ -484,9 +486,9 @@ impl Counters {
         // A "none" level shows its literal text, but has no number of its own for a reference to
         // show (#4985): it is kept as one that shows none.
         let counted = if def.format == NumFormat::None {
-            CountedLabel { label: None, levels: Vec::new() }
+            CountedLabel { label: None, levels: Vec::new(), prefixed: false }
         } else {
-            CountedLabel { label: numeric.then(|| label.clone()), levels: template_levels(&def.text) }
+            CountedLabel { label: numeric.then(|| label.clone()), levels: template_levels(&def.text), prefixed: template_prefixed(&def.text) }
         };
         self.labels.insert((abs.id, lv as u8), counted);
         Some((label, def))
@@ -525,6 +527,17 @@ impl Counters {
             return last.levels.clone();
         }
         numbering.level(num, level.min(8)).map(|def| template_levels(&def.text)).unwrap_or_default()
+    }
+
+    /// Whether the template that rendered the last label at `level` starts with literal text
+    /// ("Item %2"), or the current definition's for an implicit level.
+    pub fn current_template_prefixed(&self, numbering: &Numbering, num: u32, level: u8) -> bool {
+        if let Some(abs) = numbering.abstract_of(num)
+            && let Some(last) = self.labels.get(&(abs.id, level.min(8)))
+        {
+            return last.prefixed;
+        }
+        numbering.level(num, level.min(8)).is_some_and(|def| template_prefixed(&def.text))
     }
 
     /// Copy only the counter state needed to advance the list `num`s in `nums`, so replaying
@@ -578,6 +591,12 @@ pub fn template_levels(text: &str) -> Vec<usize> {
         }
     }
     out
+}
+
+/// Whether a label template starts with literal text rather than a `%1`-`%9` placeholder.
+fn template_prefixed(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|c| c != '%' || chars.next().and_then(placeholder_level).is_none())
 }
 
 /// Render a list label without advancing counters, retaining the existing hostile-input caps.

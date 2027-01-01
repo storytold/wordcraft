@@ -266,6 +266,11 @@ pub(crate) trait WordForm: Clone + Default + PartialEq + Serialize + Deserialize
     fn prepare_mut(&mut self, app: &mut WordApp) {
         self.prepare(app);
     }
+    /// Takes from `before` the `#[serde(skip)]` fields that [`prepare`](Self::prepare) does not fill: a field set from
+    /// outside rebuilds the form from its JSON, which loses them.
+    fn keep_on_set(&mut self, before: &Self) {
+        let _ = before;
+    }
     /// Writes app state the body edits in place back to the app; runs after every pass and on the confirmed form in
     /// the pass the dialog finishes.
     fn write_back(&self, app: &mut WordApp) {
@@ -349,7 +354,8 @@ impl<F: WordForm> StackDialog for FormHost<F> {
     }
 
     fn modeless(&self) -> bool {
-        self.form.modeless()
+        // A child such as Mark Entry opened from Index must stay above its modal parent.
+        self.parent.is_none() && self.form.modeless()
     }
 
     fn key(&self) -> Option<&str> {
@@ -363,9 +369,14 @@ impl<F: WordForm> StackDialog for FormHost<F> {
         let buttons_kind = self.form.buttons();
         let buttons = self.form.extra_buttons();
         let collection = self.form.collection_body();
+        let modeless = self.modeless();
         let waiting = self.held.is_waiting();
         let FormHost { form, held, parent, accepts, pending, asks, .. } = self;
         let mut dialog = FormDialog::new(title, Bind::bound(&mut *form)).held(held).buttons(buttons_kind).collection_body(collection);
+        if modeless {
+            // One Escape still cancels the field's draft and the form together.
+            dialog = dialog.shaped(|dialog| dialog.modeless().holds_edits(true));
+        }
         if let Some(label) = ok_label {
             dialog = dialog.ok_label(label);
         }
@@ -422,7 +433,9 @@ impl<F: WordForm> StackDialog for FormHost<F> {
             return Err(format!("no field `{field}` in this dialog"));
         }
         map.insert(field.to_string(), value);
-        self.form = serde_json::from_value(fields).map_err(|e| e.to_string())?;
+        let mut form: F = serde_json::from_value(fields).map_err(|e| e.to_string())?;
+        form.keep_on_set(&self.form);
+        self.form = form;
         Ok(())
     }
 }

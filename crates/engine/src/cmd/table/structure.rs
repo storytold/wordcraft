@@ -73,12 +73,16 @@ pub(super) fn del_col(s: &mut Session, _: &Value) -> CmdResult {
     if ncols <= 1 {
         return del_table(s, &Value::Null);
     }
-    // Every grid column a selected cell covers goes (the caret's alone without a selection).
+    // A short row can end before the selection does, and a merged cell can reach past it.
+    // Delete only the columns both occupied by selected cells and in the selected range.
     let mut cols = std::collections::BTreeSet::new();
     for (rr, cc) in cells {
         let g = t.grid_col(rr, cc);
         let span = t.rows.get(rr).and_then(|x| x.cells.get(cc)).map_or(1, wordcraft_doc::Cell::span);
         cols.extend(g..g.saturating_add(span).min(ncols));
+    }
+    if let Some(range) = s.cell_range().filter(|range| range.story == story && range.table == tp) {
+        cols.retain(|g| (range.cols.0..=range.cols.1).contains(g));
     }
     if cols.is_empty() {
         cols.insert(t.grid_col(r, c));

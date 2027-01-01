@@ -2,6 +2,83 @@ use super::properties::{new_property_value, text_result};
 use super::*;
 
 #[test]
+fn tracking_refuses_unrecorded_caption_and_contents_insertions() {
+    for protected in [false, true] {
+        let mut doc = wordcraft_doc::Document::from_text("before middle after");
+        if protected {
+            // Imported protection can require tracking independently of the flag.
+            doc.settings.protection = Some("trackedChanges".into());
+        } else {
+            doc.settings.track_changes = true;
+        }
+        let mut s = Session::new(doc);
+        s.run("select.text", &json!({"text":"middle"})).unwrap();
+        let before = serde_json::to_value(&s.doc).unwrap();
+        let selection = s.sel.clone();
+        let depth = s.undo_depth();
+        for (command, args) in
+            [("references.caption", json!({"text":"New caption"})), ("references.toc", json!({})), ("references.toc", json!({"levels":2}))]
+        {
+            let error = s.run(command, &args).unwrap_err();
+            assert!(matches!(error, CmdError::Disabled(_)) && error.to_string().contains("Track Changes"), "{command}: {error}");
+            assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+            assert_eq!(s.sel, selection);
+            assert_eq!(s.undo_depth(), depth);
+            assert!(!s.dirty);
+        }
+    }
+}
+
+#[test]
+fn tracking_allows_refresh_but_refuses_replacing_a_table_of_contents() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Heading\nTail"));
+    s.run("styles.apply", &json!({"style":"Heading 1"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    s.run("review.restrict", &json!({"mode":"trackedChanges"})).unwrap();
+    s.run("select.text", &json!({"text":"Heading"})).unwrap();
+    s.run("text.insert", &json!({"text":"Revised"})).unwrap();
+    let before = serde_json::to_value(&s.doc).unwrap();
+    assert!(matches!(s.run("references.toc", &json!({"title":"Other"})), Err(CmdError::Disabled(_))));
+    assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+    s.run("references.toc", &json!({})).unwrap();
+    assert!(toc1(&s).iter().any(|entry| entry.starts_with("Revised")));
+}
+
+#[test]
+fn tracking_refreshes_an_imported_range_toc_but_refuses_replacing_it() {
+    use wordcraft_doc::props::CharProps;
+    let mut d = wordcraft_doc::Document::from_text("Before.\nOld entry\t9\nAlpha\nBeta");
+    {
+        let p = d.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        let n = p.len();
+        p.insert_object(n, InlineObject::FieldEnd, &CharProps::default()).unwrap();
+        p.insert_object(0, InlineObject::FieldStart { instr: r#"TOC \o "1-2" \h"#.into(), locked: false, dirty: false }, &CharProps::default())
+            .unwrap();
+    }
+    d.settings.track_changes = true;
+    let mut s = Session::new(d);
+    s.run("select.text", &json!({"text": "Alpha"})).unwrap();
+    s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+    assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "an imported range field");
+    let before = serde_json::to_value(&s.doc).unwrap();
+    // Replacing is refused before the range is converted, so nothing changes.
+    let error = s.run("references.toc", &json!({"title": "Other"})).unwrap_err();
+    assert!(matches!(error, CmdError::Disabled(_)), "{error}");
+    assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+    assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "the range is not converted");
+    // A refresh converts the range and rebuilds the entries as the one table of contents.
+    s.run("references.toc", &json!({})).unwrap();
+    assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "now the engine's TOC");
+    assert_eq!(toc1(&s).iter().filter(|entry| entry.starts_with("Alpha")).count(), 1);
+    assert!(!s.doc.body.iter().filter_map(|b| b.as_para()).any(|p| p.plain_text().contains("Old entry")));
+    let refreshed = serde_json::to_value(&s.doc).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    assert_eq!(serde_json::to_value(&s.doc).unwrap(), refreshed, "a second refresh finds the same table");
+    assert!(matches!(s.run("references.toc", &json!({"title": "Other"})), Err(CmdError::Disabled(_))));
+}
+
+#[test]
 fn a_toc_title_is_capped() {
     let mut s = Session::new(wordcraft_doc::Document::new());
     let before = s.doc.body.len();
@@ -2049,4 +2126,87 @@ fn one_update_gives_a_list_below_a_growing_contents_table_its_final_pages() {
     let entry = paths.iter().map(|p| text(&s, p)).find(|t| t.starts_with("Figure 1: Kiln\t")).unwrap();
     let page = page_label(&mut s, &Pos { story: StoryRef::Body, path: caption, off: 0 });
     assert_eq!(entry, format!("Figure 1: Kiln\t{page}"));
+}
+
+#[test]
+fn rejecting_a_new_note_leaves_its_story_and_restores_the_body() {
+    for command in ["references.footnote", "references.endnote"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("before after"));
+        let at = Pos::body(0, "before".len());
+        s.set_selection(Selection::caret(at.clone()));
+        s.run("review.trackChanges", &json!({"value":true})).unwrap();
+        s.run(command, &json!({"text":"new note"})).unwrap();
+        let note = s.sel.focus.story;
+        assert_ne!(note, StoryRef::Body);
+        let changes = s.run("review.changes", &json!({})).unwrap();
+        assert!(
+            changes
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|change| { change["kind"] == "insert" && change["start"]["off"] == at.off && change["end"]["off"] == at.off + OBJ.len_utf8() }),
+            "{command}: {changes}"
+        );
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(s.sel.focus, at);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "before after");
+        assert!(!s.doc.shown_stories().contains(&note));
+        let saved = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        assert!(!saved.parts.values().any(|p| matches!(p.kind, PartKind::Footnote | PartKind::Endnote)));
+    }
+}
+
+#[test]
+fn a_protected_note_replacing_text_can_be_reviewed_after_reopening() {
+    for command in ["references.footnote", "references.endnote"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("before word after"));
+        s.run("review.restrict", &json!({"mode":"trackedChanges"})).unwrap();
+        s.run("select.text", &json!({"text":"word"})).unwrap();
+        s.run(command, &json!({"text":"new note", "mark":"*"})).unwrap();
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        for accept in [false, true] {
+            let mut reopened = Session::new(wordcraft_docx::read(&bytes).unwrap());
+            reopened.run("review.restrict", &json!({"stop":true})).unwrap();
+            reopened.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+            let para = reopened.doc.para_at(&Pos::body(0, 0)).unwrap();
+            if accept {
+                let [InlineObject::NoteRef { id, .. }] = para.objects.as_slice() else { panic!("missing {command}") };
+                assert!(reopened.doc.plain_text(StoryRef::Part(*id)).contains("new note"));
+                assert!(!para.text.contains("word"));
+            } else {
+                assert!(para.objects.is_empty(), "{command}");
+                assert_eq!(reopened.doc.plain_text(StoryRef::Body), "before word after");
+            }
+        }
+    }
+}
+
+#[test]
+fn rejecting_a_note_inserted_inside_a_new_note_returns_the_caret_to_the_body() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("before after"));
+    let at = Pos::body(0, "before".len());
+    s.set_selection(Selection::caret(at.clone()));
+    s.run("review.trackChanges", &json!({"value":true})).unwrap();
+    s.run("references.footnote", &json!({"text":"outer"})).unwrap();
+    s.run("references.footnote", &json!({"text":"inner"})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.sel.focus, at);
+    assert!(s.doc.shown_stories().contains(&s.sel.focus.story));
+    s.run("review.trackChanges", &json!({"value":false})).unwrap();
+    s.run("text.insert", &json!({"text":"X"})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "beforeX after");
+}
+
+#[test]
+fn rejecting_one_reference_keeps_the_caret_in_a_still_referenced_note() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("before after"));
+    s.run("review.trackChanges", &json!({"value":true})).unwrap();
+    s.run("references.footnote", &json!({"text":"shared note"})).unwrap();
+    let caret = s.sel.focus.clone();
+    // Model a second reference from the same paragraph that predates tracking.
+    let reference = s.doc.para_at(&Pos::body(0, 0)).unwrap().objects[0].clone();
+    s.doc.insert_object(&s.doc.end_of(StoryRef::Body), reference, &CharProps::default()).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert!(s.doc.shown_stories().contains(&caret.story));
+    assert_eq!(s.sel.focus, caret);
 }

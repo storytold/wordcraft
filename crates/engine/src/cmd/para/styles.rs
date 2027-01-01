@@ -27,7 +27,8 @@ pub(super) fn apply_style(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 /// The dedicated paragraph style shortcuts always target paragraphs.
-pub(super) fn apply_paragraph_style(s: &mut Session, name: &str) -> CmdResult {
+pub(super) fn apply_paragraph_style(s: &mut Session, v: &Value, name: &str) -> CmdResult {
+    p::only_keys(v, &[])?;
     apply_named_style(s, name, false)
 }
 
@@ -188,12 +189,22 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Failed(format!("a style named `{name}` already exists")));
     }
     let id = s.doc.styles.new_id(&name);
-    let based = p::str(v, "basedOn").and_then(|b| s.doc.styles.find(b).map(|x| x.id.clone())).or(Some("Normal".into()));
+    let based = match v.get("basedOn") {
+        None | Some(Value::Null) => "Normal".into(),
+        Some(_) => {
+            // A style stored with padding in its name or ID is found as written; the trimmed text is the fallback.
+            let parent = p::req_str(v, "basedOn")?;
+            if parent.trim().is_empty() {
+                return Err(CmdError::Params("`basedOn` must not be empty".into()));
+            }
+            style_id(s, parent).or_else(|_| style_id(s, parent.trim()))?
+        }
+    };
     let mut st = Style {
         id: id.clone(),
         name,
         kind: StyleKind::Paragraph,
-        based_on: based,
+        based_on: Some(based),
         next: Some(id.clone()),
         quick: true,
         priority: Some(50),

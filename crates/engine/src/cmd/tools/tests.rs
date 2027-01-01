@@ -486,6 +486,52 @@ fn compare_options_ignore_case_and_white_space() {
 }
 
 #[test]
+fn compare_counts_new_formatting_but_keeps_identical_pending_changes() {
+    use wordcraft_doc::props::PropChange;
+    use wordcraft_doc::{Path, Revision};
+
+    let text = "Run\nMark\nParagraph";
+    let mut doc = Document::from_text(text);
+    doc.revisions.push(Revision::new(RevisionKind::Format, "First", "2026-01-02T03:04:05Z"));
+    let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.format(0, p.len(), &|c| {
+        c.fmt_change = PropChange::boxed(0, c.formatting());
+        c.bold = Some(true);
+    })
+    .unwrap();
+    let mark = &mut doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().mark;
+    mark.fmt_change = PropChange::boxed(0, mark.formatting());
+    mark.italic = Some(true);
+    let props = &mut doc.para_mut(StoryRef::Body, &Path::top(2)).unwrap().props;
+    props.fmt_change = PropChange::boxed(0, props.formatting());
+    props.keep_next = Some(true);
+
+    let path = std::env::temp_dir().join(format!("wc-compare-pending-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &doc).unwrap();
+    let mut identical = Session::new(crate::io::open_path(&path).unwrap());
+    let mut plain = Session::new(Document::from_text(text));
+    let params = json!({"path": path.to_string_lossy(), "author": "Reviewer"});
+    let same = identical.run("review.compare", &params).unwrap();
+    let changed = plain.run("review.compare", &params).unwrap();
+    let _ = std::fs::remove_file(path);
+
+    assert_eq!(same["changes"], 0, "restoring the original's revisions is not a difference");
+    assert_eq!(changed["changes"], 3, "three different paragraphs can share one comparison revision");
+    for (s, author) in [(&mut identical, "First"), (&mut plain, "Reviewer")] {
+        let run = s.doc.body[0].as_para().unwrap().props_of_char(0);
+        let mark = &s.doc.body[1].as_para().unwrap().mark;
+        let props = &s.doc.body[2].as_para().unwrap().props;
+        for id in [run.fmt_change.as_ref().unwrap().rev, mark.fmt_change.as_ref().unwrap().rev, props.fmt_change.as_ref().unwrap().rev] {
+            assert_eq!(s.doc.revisions[id as usize].author, author);
+        }
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_ne!(s.doc.body[0].as_para().unwrap().props_of_char(0).bold, Some(true));
+        assert_ne!(s.doc.body[1].as_para().unwrap().mark.italic, Some(true));
+        assert_ne!(s.doc.body[2].as_para().unwrap().props.keep_next, Some(true));
+    }
+}
+
+#[test]
 fn collapse_noise_matches_merges_short_interior_runs_but_keeps_prefix_suffix() {
     // "01.09" vs "19.10": a pure LCS finds a scrambled chain of single-character matches
     // ('1', '.', '0') threaded through what a reader expects to be one clean replacement.
@@ -4488,6 +4534,7 @@ fn compare_ignored_separator_change_survives_accept_and_reject() {
     let tmp = TempTestDir::new("wc-compare-separators");
     let path = tmp.path("revised.docx");
     for (before, after, case_changes) in [
+        ("start old \t same", "start new  same", true),
         ("start old same end", "start new same\t end", true),
         ("start old same\t end", "start new same end", true),
         ("start old same\tend", "start new same\t end", true),
@@ -4535,6 +4582,24 @@ fn compare_ignored_separator_change_survives_accept_and_reject() {
             assert_eq!(p.plain_text(), expected, "{command}: {before:?} → {after:?}");
             assert!(p.run_ranges().all(|(_, props)| props.bold.unwrap_or(false) == bold), "{command}: {before:?} → {after:?}");
             assert_eq!(p.run_ranges().find(|(range, _)| p.text[range.clone()].contains("same")).unwrap().1.italic.unwrap_or(false), !bold);
+        }
+    }
+}
+
+/// #12189: A tab and a space match as individual characters when whitespace
+/// is ignored, including when Compare selects character level for CJK text.
+#[test]
+fn compare_ignored_separator_at_character_level() {
+    for (before, after, mut options) in
+        [("start old same\tend", "start new same end", json!({"level": "character"})), ("会议改到周三\t下午。", "会议改到周四 下午。", json!({}))]
+    {
+        options["text"] = json!(after);
+        options["whiteSpace"] = json!(false);
+        for (command, expected) in [("review.rejectAll", before), ("review.acceptAll", after)] {
+            let mut s = Session::new(Document::from_text(before));
+            s.run("review.compare", &options).unwrap();
+            s.run(command, &json!({})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), expected, "{command}: {before:?} → {after:?}");
         }
     }
 }
