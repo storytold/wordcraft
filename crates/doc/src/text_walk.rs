@@ -185,22 +185,52 @@ pub(crate) fn story_word_count_of(
     if depth > 16 {
         return 0;
     }
+    let empty_on_accept = |p: &para::Paragraph| p.runs.iter().all(|r| r.len == 0 || r.props.del.is_some());
+    // Accept All works backwards. Trailing deletions stop at a section break or the
+    // only paragraph left in this story or cell, which keeps its list properties.
+    let first_para = bl.iter().position(|b| b.as_para().is_some()).unwrap_or(bl.len());
+    let mut blocks = bl.as_slice();
+    while let Some((last, rest)) = blocks.split_last()
+        && rest.len() > first_para
+        && last.as_para().is_some_and(|p| p.mark.del.is_some() && p.section.is_none() && empty_on_accept(p))
+    {
+        blocks = rest;
+    }
+
+    let label_words = |props: &crate::ParaProps, counters: &mut numbering::Counters| {
+        let n = props.numbering.or_else(|| styles.resolve_para(props).numbering).filter(|n| n.num != 0);
+        if let Some(n) = n
+            && let Some((label, def)) = counters.next_label(numbering, n.num, n.level)
+            && !matches!(def.format, section::NumFormat::Bullet | section::NumFormat::None)
+        {
+            count_label_words(&label)
+        } else {
+            0
+        }
+    };
     let mut total = 0usize;
-    for b in bl {
+    let mut prefix = None::<String>;
+    for (i, b) in blocks.iter().enumerate() {
         match &**b {
             Block::Para(p) => {
-                let n = p.props.numbering.or_else(|| styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
-                // The number stays while the item's mark or any of its text does, as on the page. An
-                // item deleted whole is gone once accepted, so it doesn't advance the later numbers.
-                let kept = p.mark.del.is_none() || p.runs.iter().any(|r| r.len > 0 && r.props.del.is_none());
-                if let Some(n) = n
-                    && kept
-                    && let Some((label, def)) = counters.next_label(numbering, n.num, n.level)
-                    && !matches!(def.format, section::NumFormat::Bullet | section::NumFormat::None)
-                {
-                    total = total.saturating_add(count_label_words(&label));
+                // A deleted mark joins only to a following paragraph, never across a table.
+                // The first paragraph supplies the number unless it disappears altogether.
+                let join_next = p.mark.del.is_some() && blocks.get(i + 1).is_some_and(|b| b.as_para().is_some());
+                if join_next && empty_on_accept(p) {
+                    continue;
                 }
-                total = total.saturating_add(count_words(&p.final_text()));
+                let mut text = p.final_text();
+                if let Some(mut start) = prefix.take() {
+                    start.push_str(&text);
+                    text = start;
+                } else {
+                    total = total.saturating_add(label_words(&p.props, counters));
+                }
+                if join_next {
+                    prefix = Some(text);
+                    continue;
+                }
+                total = total.saturating_add(count_words(&text));
                 if p.section.is_some() {
                     counters.section_break(numbering);
                 }
@@ -213,6 +243,11 @@ pub(crate) fn story_word_count_of(
                 }
             }
         }
+    }
+    // Removing the paragraph after a table leaves a new, default paragraph
+    // (`Document::remove_block`). Its style can supply a number too.
+    if blocks.len() < bl.len() && blocks.last().is_some_and(|b| b.as_table().is_some()) {
+        total = total.saturating_add(label_words(&crate::ParaProps::default(), counters));
     }
     total
 }

@@ -111,19 +111,20 @@ fn word_count_includes_numbered_labels_with_nothing_suffix() {
     assert_eq!(d.word_count(), 5);
 }
 
-/// #4828: a list item's number goes only with an item deleted whole. A deleted mark alone joins the
-/// item to the next paragraph, and an item without its text is an empty item.
+/// #4828: a deleted item can go away before a following paragraph, but not on its own.
 #[test]
 fn word_count_leaves_out_the_number_of_an_item_deleted_whole() {
     let mut d = Document::new();
     let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
     let (kept, deleted) = (CharProps::default(), CharProps { del: Some(0), ..Default::default() });
-    for (text, mark, words) in [(&kept, &deleted, 2), (&deleted, &kept, 1), (&deleted, &deleted, 0)] {
+    for (text, mark, alone, followed) in [(&kept, &deleted, 2, 2), (&deleted, &kept, 1, 1), (&deleted, &deleted, 1, 0)] {
         let mut p = Paragraph::with_text("Apple", text.clone());
         p.mark = mark.clone();
         p.props.numbering = Some(props::NumRef { num, level: 0 });
-        d.body = vec![Arc::new(Block::Para(p))];
-        assert_eq!(d.word_count(), words);
+        d.body = vec![para_block(p)];
+        assert_eq!(d.word_count(), alone);
+        d.body.push(para_block(Paragraph::new()));
+        assert_eq!(d.word_count(), followed);
     }
 }
 

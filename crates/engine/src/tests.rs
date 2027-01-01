@@ -8801,6 +8801,61 @@ fn word_count_with_an_object_selected_counts_the_document() {
     assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"].as_u64(), Some(1));
 }
 
+#[test]
+fn word_count_keeps_the_number_of_the_paragraph_that_survives_accept_all() {
+    use wordcraft_doc::{Block, CharProps, Document, ListKind, Paragraph, Revision, RevisionKind, Table, para_block, props::NumRef};
+
+    let deleted = |numbered: bool| {
+        let mut p = Paragraph::with_text("Apple", CharProps { del: Some(0), ..Default::default() });
+        p.mark.del = Some(0);
+        p.props.style = numbered.then(|| "ListParagraph".into());
+        para_block(p)
+    };
+    let mut table = Table::new(1, 1, 150.0);
+    table.rows[0].cells[0].blocks = vec![deleted(true)];
+    let mut prefix = Paragraph::with_text("Pine", CharProps::default());
+    prefix.mark.del = Some(0);
+    let mut item = Paragraph::with_text("apple", CharProps::default());
+    item.props.style = Some("ListParagraph".into());
+    for (body, words) in [
+        (vec![deleted(true)], 1),
+        (vec![deleted(true), deleted(false)], 1),
+        (vec![deleted(false), deleted(true)], 0),
+        (vec![Arc::new(Block::Table(table)), para_block(Paragraph::with_text("Banana", CharProps::default()))], 2),
+        (vec![para_block(prefix), deleted(true), para_block(item)], 1), // Pineapple, without a number.
+    ] {
+        let mut d = Document::new();
+        d.body = body;
+        d.revisions.push(Revision::new(RevisionKind::Delete, "Writer", ""));
+        let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+        Arc::make_mut(&mut d.styles).get_mut("ListParagraph").unwrap().para.numbering = Some(NumRef { num, level: 0 });
+        let mut s = Session::new(d);
+        let count = |s: &mut Session| {
+            run(s, "caret.docStart", json!({}));
+            assert!(s.sel.is_collapsed());
+            run(s, "review.wordCount", json!({}))["words"].clone()
+        };
+        let tracked = count(&mut s);
+        run(&mut s, "review.acceptAll", json!({}));
+        assert_eq!(count(&mut s), words);
+        assert_eq!(tracked, words);
+    }
+}
+
+#[test]
+fn word_count_takes_the_selected_box_when_a_field_shows_only_an_object_marker() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "red blue"}));
+    run(&mut s, "insert.field", json!({"instr": "DOCVARIABLE test", "result": " \u{fffc} "}));
+    run(&mut s, "insert.textBox", json!({"text": "mint"}));
+    // The field and the box each occupy three bytes in the body.
+    for (from, to, text) in [(0, 14, "red blue \u{fffc} "), (8, 11, " \u{fffc} "), (8, 14, "mint")] {
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, from), "focus": Pos::body(0, to)}));
+        assert_eq!(s.selected_text(), text);
+        assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"], wordcraft_doc::count_words(text));
+    }
+}
+
 /// Word Count leaves tracked deletions out: the document and a selection already count what they
 /// will once the changes are accepted.
 #[test]

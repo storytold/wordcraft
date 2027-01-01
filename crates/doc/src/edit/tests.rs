@@ -510,6 +510,8 @@ fn fragment_extracts_text_box_stories_in_object_order() {
     p.format(0, OBJ.len_utf8(), &|c| c.del = Some(0)).unwrap();
     f.blocks = vec![Block::Para(p)];
     assert_eq!(f.counted_text(), "Second");
+    f.blocks.clear();
+    assert!(f.counted_text().is_empty(), "parts without anchors don't count");
 }
 
 #[test]

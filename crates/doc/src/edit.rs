@@ -139,13 +139,17 @@ impl Fragment {
         ids
     }
 
+    /// Look in the text boxes only when the body has nothing but whitespace or object markers.
+    fn use_text_boxes(&self, text: &str) -> bool {
+        !self.parts.is_empty() && text.chars().all(|c| c.is_whitespace() || c == OBJ)
+    }
+
     /// The plain text representation of the fragment's body, falling back to text box part stories
     /// when the body text has no real text (empty or only whitespace/object markers).
     pub fn plain_text(&self) -> String {
         let d = self.to_document();
         let text = d.plain_text(crate::StoryRef::Body);
-        let has_body_text = text.chars().any(|c| !c.is_whitespace() && c != OBJ);
-        if !has_body_text && !self.parts.is_empty() {
+        if self.use_text_boxes(&text) {
             let parts: Vec<String> =
                 self.text_box_ids().into_iter().map(|id| d.plain_text(crate::StoryRef::Part(id))).filter(|s| !s.is_empty()).collect();
             if !parts.is_empty() {
@@ -160,7 +164,7 @@ impl Fragment {
     pub fn counted_text(&self) -> String {
         let d = self.to_document();
         let text = d.final_text(crate::StoryRef::Body);
-        if !text.trim().is_empty() {
+        if !self.use_text_boxes(&text) {
             return text;
         }
         let mut ids: Vec<u32> = Vec::new();
@@ -221,8 +225,7 @@ impl Fragment {
     pub fn clipboard_text(&self) -> String {
         let d = self.to_document();
         let text = d.shown_text(crate::StoryRef::Body);
-        let has_body_text = text.chars().any(|c| !c.is_whitespace() && c != OBJ);
-        if !has_body_text && !self.parts.is_empty() {
+        if self.use_text_boxes(&text) {
             let parts: Vec<String> =
                 self.text_box_ids().into_iter().map(|id| d.shown_text(crate::StoryRef::Part(id))).filter(|s| !s.is_empty()).collect();
             if !parts.is_empty() {
