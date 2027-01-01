@@ -10482,6 +10482,45 @@ fn html_pictures_load_relative_to_the_file() {
     assert!(!text.contains("Logo") && text.contains('T') && text.contains("Web"), "{text:?}");
 }
 
+/// An ordinary save can reuse all the pages. Changing even the spelling of the path
+/// can change what an uncached FILENAME field displays.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn saving_reuses_layout_until_the_displayed_path_changes() {
+    let dir = scratch_dir("save-layout");
+    let mut doc = wordcraft_doc::Document::new();
+    let field = wordcraft_doc::InlineObject::Field {
+        instr: r"FILENAME \p".into(),
+        result: String::new(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(0, field, &Default::default()).unwrap();
+    let mut s = Session::new(doc);
+    let path = dir.join("book.docx");
+    run(&mut s, "file.save", json!({"path":path}));
+    run(&mut s, "text.insert", json!({"text":" draft"}));
+    let before = s.layout();
+    run(&mut s, "file.save", json!({}));
+    let saved = s.layout();
+    let renamed = dir.join(".").join("book.docx");
+    run(&mut s, "file.saveAs", json!({"path":renamed}));
+    let after = s.layout();
+    std::fs::remove_dir_all(dir).unwrap();
+    let shows = |layout: &wordcraft_layout::DocLayout, path: &std::path::Path| {
+        layout.pages[0].items.iter().any(|item| {
+            matches!(item,
+                wordcraft_layout::Placed::Lines { para, .. } if para.shown.iter().any(|(_, text, _)| *text == path.to_string_lossy())
+            )
+        })
+    };
+    assert!(shows(&before, &path));
+    assert!(Arc::ptr_eq(&before, &saved), "saving the same file discarded the laid-out pages");
+    assert!(shows(&after, &renamed));
+}
+
 /// A fresh, empty scratch folder for one test.
 #[cfg(not(target_arch = "wasm32"))]
 fn scratch_dir(name: &str) -> std::path::PathBuf {
