@@ -1253,7 +1253,7 @@ mod tests {
             let mut got = 0.0;
             crate::pass::with_flow_page(&doc, |ctx, pb| got = table_start_need(ctx, t, 1, 468.0, pb.bottom - pb.top, None));
             let mut want = 0.0;
-            crate::pass::with_flow_page(&doc, |ctx, pb| want = full_table_start_need(ctx, t, 1, 468.0, pb.bottom - pb.top, None));
+            crate::pass::with_flow_page(&doc, |ctx, pb| want = full_table_start_need(ctx, t, 1, 468.0, pb.bottom - pb.top));
             assert!((got - want).abs() < 0.001, "case {i}: got={got}, want={want}");
         }
     }
