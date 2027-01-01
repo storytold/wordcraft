@@ -7,7 +7,7 @@
 //! The template path comes from the document, so it is never read on its own (not on open
 //! either): only an explicit `tools.updateStyles` or `tools.attachTemplate` with `update` reads it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("tools.updateStyles", "Update Styles from Template", LOC, update_styles)
             .params(r#"{"path"?: string (default: the attached template), "data"?: base64 (the file's bytes; `path` then only names it)} → {"added", "replaced"}"#),
         CommandSpec::new("styles.organizer", "Organizer", "View › Templates › Organizer", organizer)
-            .params(r#"{"path"?: string, "data"?: base64} → {"document": [style], "file"?: {"path", "styles": [style]}}"#)
+            .params(r#"{"path"?: string, "data"?: base64, "compare"?: source style name or id (requires path)} → {"document": [style], "file"?: {"path", "styles": [style]}, "preview"?: {"added", "replaced", "skipped", "targetId", "changes": {property: {"before", "after"}}}} (direct definition of the requested style after copying, null for absent values)"#)
             .pure(),
         CommandSpec::new("styles.copyFrom", "Copy Styles", "View › Templates › Organizer", copy_from)
             .params(r#"{"path": string, "data"?: base64, "styles": [name or id]} → {"added", "replaced", "skipped"}"#),
@@ -108,15 +108,54 @@ pub fn apply_template_styles(doc: &mut Document, src: &Document) -> Value {
 }
 
 fn organizer(s: &mut Session, v: &Value) -> CmdResult {
+    let compare = v.get("compare").map(|_| p::req_str(v, "compare")).transpose()?;
     let mut out = json!({"document": style_list(&s.doc)});
     if let Some(path) = p::str(v, "path") {
-        let base = s.path.clone();
-        let other = load_other(path, p::str(v, "data"), base.as_deref())?;
-        if let Some(o) = out.as_object_mut() {
-            o.insert("file".into(), json!({"path": path, "styles": style_list(&other)}));
+        let other = load_other(path, p::str(v, "data"), s.path.as_deref())?;
+        if let Some(name) = compare {
+            let style = other.styles.find(name).ok_or_else(|| CmdError::Params(format!("`{path}` has no style `{name}`")))?;
+            out["preview"] = preview_copy(&s.doc, &other, style)?;
         }
+        out["file"] = json!({"path": path, "styles": style_list(&other)});
+    } else if compare.is_some() {
+        return Err(CmdError::Params("`compare` needs a source `path`".into()));
     }
     Ok(out)
+}
+
+/// A source ID can mean something else in this document. Copy matches display names only.
+fn matching_style<'a>(doc: &'a Document, source: &Style) -> Option<&'a Style> {
+    doc.styles.styles.iter().find(|st| st.name.eq_ignore_ascii_case(&source.name))
+}
+
+/// Run the same import on the two stores it edits, including dependency and list ID remapping.
+/// The copy report covers dependencies, but property changes concern only the requested style.
+fn preview_copy(doc: &Document, src: &Document, style: &Style) -> CmdResult {
+    let mut scratch = Document::new();
+    scratch.styles = doc.styles.clone();
+    scratch.numbering = doc.numbering.clone();
+    let mut report = copy_styles(&mut scratch, src, std::slice::from_ref(&style.id));
+    let target = matching_style(&scratch, style).ok_or_else(|| CmdError::Failed("the copied style was not found".into()))?;
+    let definition = |st: Option<&Style>| serde_json::to_value(st).map_err(|e| CmdError::Failed(e.to_string()));
+    let before = definition(matching_style(doc, style))?;
+    let after = definition(Some(target))?;
+    let mut changes = json!({});
+    for group in ["", "chr", "para"] {
+        let (old, new) = if group.is_empty() { (&before, &after) } else { (&before[group], &after[group]) };
+        let keys: BTreeSet<_> = [old, new].into_iter().filter_map(Value::as_object).flat_map(|o| o.keys()).collect();
+        for key in keys {
+            if group.is_empty() && matches!(key.as_str(), "chr" | "para") {
+                continue;
+            }
+            if old[key] != new[key] {
+                let name = if group.is_empty() { key.clone() } else { format!("{group}.{key}") };
+                changes[name] = json!({"before":old[key], "after":new[key]});
+            }
+        }
+    }
+    report["targetId"] = json!(target.id);
+    report["changes"] = changes;
+    Ok(report)
 }
 
 /// A document's styles for the Organizer, by name: `[{id, name, type, builtIn}]`.
@@ -303,7 +342,7 @@ fn percent_decode(s: &str) -> String {
 /// Returns `{"added": [name], "replaced": [name], "skipped": [name]}`.
 pub fn copy_styles(doc: &mut Document, src: &Document, ids: &[String]) -> Value {
     let sheet = &src.styles;
-    let same_name = |doc: &Document, st: &Style| doc.styles.styles.iter().find(|d| d.name.eq_ignore_ascii_case(&st.name)).map(|d| d.id.clone());
+    let same_name = |doc: &Document, st: &Style| matching_style(doc, st).map(|d| d.id.clone());
     // What to copy: the asked-for styles, their linked halves, and missing bases.
     let mut want: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -472,6 +511,58 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(s.doc.styles, before);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn organizer_previews_the_actual_style_copy_without_editing() {
+        let data = crate::cmd::insert::base64_encode(&wordcraft_docx::write(&template()).unwrap());
+        let mut s = Session::new(Document::new());
+        // The source ID is already in use for an unrelated style. Copy matches display names.
+        let styles = Arc::make_mut(&mut s.doc.styles);
+        styles.upsert(Style { id: "Callout".into(), name: "Other".into(), ..Default::default() });
+        styles.upsert(Style {
+            id: "Local".into(),
+            name: "Callout".into(),
+            kind: StyleKind::Paragraph,
+            chr: CharProps { italic: Some(false), bold: Some(true), ..Default::default() },
+            ..Default::default()
+        });
+        let before = s.doc.clone();
+        let args = json!({"path":"Source.dotx", "data":data, "compare":"Callout"});
+        let preview = s.run("styles.organizer", &args).unwrap()["preview"].clone();
+        assert_eq!(preview["targetId"], "Local");
+        assert_eq!(preview["changes"]["chr.italic"], json!({"before":false, "after":true}));
+        assert_eq!(preview["changes"]["chr.bold"], json!({"before":true, "after":null}));
+        assert_eq!(preview["changes"]["basedOn"]["after"], "Box");
+        assert!(s.run("styles.organizer", &json!({"compare":"Callout"})).is_err());
+        assert!(s.run("styles.organizer", &json!({"path":"Source.dotx", "data":data, "compare":"Missing"})).is_err());
+        assert_eq!(s.doc, before);
+        assert_eq!(s.undo_depth(), 0);
+        let copied = s.run("styles.copyFrom", &json!({"path":"Source.dotx", "data":data, "styles":["Callout"]})).unwrap();
+        assert_eq!(preview["added"], copied["added"]);
+        assert_eq!(preview["replaced"], copied["replaced"]);
+        assert_eq!(s.doc.styles.get("Local").unwrap().chr.italic, Some(true));
+        assert_eq!(s.run("styles.organizer", &args).unwrap()["preview"]["changes"], json!({}));
+    }
+
+    #[test]
+    fn organizer_distinguishes_a_missing_style_from_an_incompatible_one() {
+        let data = crate::cmd::insert::base64_encode(&wordcraft_docx::write(&template()).unwrap());
+        let mut s = Session::new(Document::new());
+        let args = json!({"path":"Source.dotx", "data":data, "compare":"Callout"});
+        let added = s.run("styles.organizer", &args).unwrap();
+        assert_eq!(added["preview"]["changes"]["chr.italic"], json!({"before":null, "after":true}));
+        assert!(s.doc.styles.get("Box").is_none());
+        Arc::make_mut(&mut s.doc.styles).upsert(Style {
+            id: "Inline".into(),
+            name: "Callout".into(),
+            kind: StyleKind::Character,
+            ..Default::default()
+        });
+        let skipped = s.run("styles.organizer", &args).unwrap();
+        assert_eq!(skipped["preview"]["skipped"], json!(["Callout"]));
+        assert_eq!(skipped["preview"]["changes"], json!({}));
+        assert!(s.doc.styles.get("Box").is_none());
     }
 
     #[test]
