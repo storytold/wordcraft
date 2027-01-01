@@ -1,5 +1,8 @@
+use std::ops::Range;
+use unicode_bidi::BidiClass;
+
 use super::ParaLayout;
-use super::model::{ClKind, Line, VisCl};
+use super::model::{ClKind, Line, LineEnd, VisCl};
 
 /// The bidi levels a piece of text is shaped by.
 #[derive(Clone, Copy)]
@@ -29,14 +32,326 @@ pub(super) fn strong_rtl(c: char) -> Option<bool> {
 /// Bidi embedding levels per byte of `text` (UAX #9 rules up to I2), or empty when the
 /// paragraph is left to right and has no right-to-left characters.
 pub fn bidi_levels(text: &str, rtl_para: bool) -> Vec<u8> {
+    bidi_levels_in(text, rtl_para, &DirectionHints::default())
+}
+
+/// What a paragraph's runs and objects say about the direction of its text (see
+/// [`bidi_levels_in`]).
+#[derive(Clone, Debug, Default)]
+pub struct DirectionHints {
+    /// Every run (byte range) and whether it is marked right to left (`w:rtl`, ECMA-376 Part 1
+    /// §17.3.2.30). The runs shouldn't overlap.
+    pub runs: Vec<(Range<usize>, bool)>,
+    /// Text that isn't shown, in any order: zero-width objects (bookmarks, comment anchors, field
+    /// marks), hidden text while it isn't shown and deletions while they are hidden.
+    pub unshown: Vec<Range<usize>>,
+}
+
+/// [`bidi_levels`] for a paragraph's text with what its runs and objects say about direction.
+///
+/// Text that isn't shown takes no part in the ordering, as boundary neutrals (UAX #9 rule X9): a
+/// bookmark, a hidden letter or a hidden deletion inside "7,350,000" doesn't split the number,
+/// and two Latin words around a hidden Hebrew one stay one run.
+///
+/// In a paragraph with runs marked right to left, characters without a direction of their own
+/// take their run's, as in Word:
+/// - at the edges of a `w:rtl` run, before its first letter or digit or after its last, spaces,
+///   punctuation and invisible characters are laid out right to left: a space or comma that is a
+///   `w:rtl` run of its own between two Latin runs splits them, and they read in right-to-left
+///   order (`Stone River`). Inside the run, between its letters and digits (`www.example.org` in
+///   a Hebrew run), UAX #9 decides as usual. The separators and terminators of a number
+///   (`1,000`, `5-10`, `50%`) stay with its digits, and after Arabic text its digits stay Arabic
+///   numbers (rule W2);
+/// - in the same way, at the edges of a Latin run without `w:rtl` (typed with a Latin keyboard)
+///   its spaces and punctuation are laid out left to right: `apple /` before Hebrew keeps its
+///   slash after `apple`, where UAX #9 by itself would send it to the Hebrew side;
+/// - direction marks (LRM, RLM, ALM) and inline pictures take the direction of their run, right
+///   to left in a `w:rtl` run and left to right in another one, so a picture in a Latin run
+///   between two numbers or after a Latin word stays with them.
+pub fn bidi_levels_in(text: &str, rtl_para: bool, hints: &DirectionHints) -> Vec<u8> {
     if !rtl_para && !text.chars().any(wordcraft_fonts::is_rtl) {
         return Vec::new();
     }
     let level = if rtl_para { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() };
-    let info = unicode_bidi::ParagraphBidiInfo::new(text, Some(level));
+    let shadow = direction_shadow(text, hints);
+    let source = shadow.as_deref().unwrap_or(text);
+    let info = unicode_bidi::ParagraphBidiInfo::new(source, Some(level));
     let mut levels: Vec<u8> = info.levels.iter().map(|l| l.number()).collect();
-    keep_latin_text_together(text, level.number(), &mut levels);
-    levels
+    keep_latin_text_together(source, level.number(), &mut levels);
+    let Some(shadow) = shadow else { return levels };
+    // Each character takes the level of the character standing in for it.
+    let mut out = vec![level.number(); text.len()];
+    for ((i, c), (j, _)) in text.char_indices().zip(shadow.char_indices()) {
+        if let (Some(o), Some(&l)) = (out.get_mut(i..i + c.len_utf8()), levels.get(j)) {
+            o.fill(l);
+        }
+    }
+    out
+}
+
+/// A right-to-left letter standing in for a character laid out right to left.
+const RTL_STAND_IN: char = '\u{05D0}';
+/// An Arabic letter standing in for a character laid out right to left after Arabic text (see
+/// [`direction_shadow`]).
+const ARABIC_STAND_IN: char = '\u{0627}';
+/// A left-to-right mark standing in for a character laid out left to right.
+const LTR_STAND_IN: char = '\u{200E}';
+/// A boundary neutral (WORD JOINER) standing in for text that isn't shown.
+const UNSHOWN_STAND_IN: char = '\u{2060}';
+
+/// A direction mark: LRM, RLM or ALM.
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}')
+}
+
+/// A character of a paragraph's text: its byte offset, its bidi class and whether it is shown.
+#[derive(Clone, Copy)]
+struct Ch {
+    at: usize,
+    c: char,
+    class: BidiClass,
+    shown: bool,
+}
+
+/// The characters of `text`, each shown when `shown` is set.
+fn chars_of(text: &str, shown: bool) -> Vec<Ch> {
+    text.char_indices().map(|(at, c)| Ch { at, c, class: unicode_bidi::bidi_class(c), shown }).collect()
+}
+
+/// The character index range of the byte range `r` in `chars`; empty when `r` is outside the
+/// text or inside out.
+fn char_span(chars: &[Ch], r: &Range<usize>) -> Range<usize> {
+    chars.partition_point(|ch| ch.at < r.start)..chars.partition_point(|ch| ch.at < r.end)
+}
+
+/// The class of the nearest shown character before and after each of `chars`.
+fn shown_neighbours(chars: &[Ch]) -> (Vec<Option<BidiClass>>, Vec<Option<BidiClass>>) {
+    let mut prev = None;
+    let before = chars
+        .iter()
+        .map(|ch| {
+            let b = prev;
+            if ch.shown {
+                prev = Some(ch.class);
+            }
+            b
+        })
+        .collect();
+    let mut next = None;
+    let mut after: Vec<Option<BidiClass>> = chars
+        .iter()
+        .rev()
+        .map(|ch| {
+            let a = next;
+            if ch.shown {
+                next = Some(ch.class);
+            }
+            a
+        })
+        .collect();
+    after.reverse();
+    (before, after)
+}
+
+/// Whether each of `chars` is a terminator (`%`, `$`, `#`…) in a run of terminators that touches
+/// a European number, which it joins (UAX #9 rule W5). One pass, however long the runs are.
+fn terminators_by_number(chars: &[Ch], before: &[Option<BidiClass>], after: &[Option<BidiClass>]) -> Vec<bool> {
+    let mut out = vec![false; chars.len()];
+    let mut k = 0;
+    while k < chars.len() {
+        let len = chars.get(k..).unwrap_or_default().iter().take_while(|ch| ch.class == BidiClass::ET).count();
+        if len == 0 {
+            k += 1;
+            continue;
+        }
+        let end = k + len;
+        let joins = before.get(k) == Some(&Some(BidiClass::EN)) || after.get(end - 1) == Some(&Some(BidiClass::EN));
+        if let Some(run) = out.get_mut(k..end) {
+            run.fill(joins);
+        }
+        k = end;
+    }
+    out
+}
+
+/// Whether a character of class `class` has no direction of its own, so the text around it orders
+/// it: whitespace, other neutrals and boundary neutrals, and a separator or terminator that isn't
+/// part of a number. `before` and `after` are the classes of the shown characters around it (a
+/// separator between two digits joins them, UAX #9 rule W4); `by_number` says whether it is a
+/// terminator joining a number ([`terminators_by_number`]).
+fn orders_by_context(class: BidiClass, before: Option<BidiClass>, after: Option<BidiClass>, by_number: bool) -> bool {
+    use unicode_bidi::BidiClass::{AN, BN, CS, EN, ES, ET, ON, WS};
+    let digit = |c: Option<BidiClass>| matches!(c, Some(EN | AN));
+    match class {
+        WS | ON | BN => true,
+        CS | ES => !(digit(before) && digit(after)),
+        ET => !by_number,
+        _ => false,
+    }
+}
+
+/// The characters of `text`, with the text `hints` says isn't shown marked.
+fn shown_chars(text: &str, hints: &DirectionHints) -> Vec<Ch> {
+    let mut chars = chars_of(text, true);
+    for r in &hints.unshown {
+        let span = char_span(&chars, r);
+        for ch in chars.get_mut(span).unwrap_or_default() {
+            ch.shown = false;
+        }
+    }
+    chars
+}
+
+/// How a shown character is ordered by its run (see [`bidi_levels_in`]).
+#[derive(Clone, Copy, Default)]
+struct RunOrder {
+    /// The direction of its run (`true`: right to left) if the character takes it where the run
+    /// ends: it is a space or punctuation in a `w:rtl` or Latin run, a direction mark or a picture.
+    dir: Option<bool>,
+    /// Whether it takes that direction where it is: at an edge of its run, or anywhere for a mark
+    /// or picture.
+    here: bool,
+}
+
+/// How each of `chars` is ordered by the run in `hints` that holds it. Linear in the text's
+/// length for runs that don't overlap (plus a binary search per run); ranges outside the text,
+/// inside out or overlapping give some order, never a panic.
+fn run_orders(chars: &[Ch], hints: &DirectionHints) -> Vec<RunOrder> {
+    use unicode_bidi::BidiClass::{AL, AN, EN, L, R};
+    let mut out = vec![RunOrder::default(); chars.len()];
+    let (before, after) = shown_neighbours(chars);
+    let by_number = terminators_by_number(chars, &before, &after);
+    // The letters and digits that bound a run's edges; marks don't, though their class is L, R
+    // or AL.
+    let anchor = |ch: &Ch| ch.shown && !is_direction_mark(ch.c) && matches!(ch.class, L | R | AL | EN | AN);
+    for (run, rtl) in &hints.runs {
+        let span = char_span(chars, run);
+        let Some(run_chars) = chars.get(span.clone()) else { continue };
+        // The run's edges: the characters before its first letter or digit and after its last
+        // (all of it when it has none).
+        let first = run_chars.iter().position(anchor).map_or(span.end, |n| span.start + n);
+        let last = run_chars.iter().rposition(anchor).map_or(span.end, |n| span.start + n + 1);
+        // The edges of a run without `w:rtl` are laid out left to right when it is Latin text: a
+        // Latin letter and no right-to-left one. Text typed in WordCraft has no `w:rtl` either,
+        // whatever its letters, so a Hebrew word or a lone full stop typed into the paragraph
+        // keeps the order UAX #9 gives it.
+        let latin = !*rtl
+            && run_chars.iter().any(|ch| ch.shown && ch.class == L && !is_direction_mark(ch.c))
+            && !run_chars.iter().any(|ch| ch.shown && matches!(ch.class, R | AL));
+        for ((k, ch), o) in (span.start..).zip(run_chars).zip(out.get_mut(span.clone()).unwrap_or_default()) {
+            if !ch.shown {
+                continue;
+            }
+            let always = is_direction_mark(ch.c) || ch.c == wordcraft_doc::para::OBJ;
+            let neutral = (*rtl || latin)
+                && orders_by_context(
+                    ch.class,
+                    before.get(k).copied().flatten(),
+                    after.get(k).copied().flatten(),
+                    by_number.get(k).copied().unwrap_or(false),
+                );
+            if always || neutral {
+                *o = RunOrder { dir: Some(*rtl), here: always || k < first || k >= last };
+            }
+        }
+    }
+    out
+}
+
+/// `text` with the characters [`bidi_levels_in`] describes replaced by stand-ins of the
+/// direction they take: [`UNSHOWN_STAND_IN`] for text that isn't shown, [`RTL_STAND_IN`] (or
+/// [`ARABIC_STAND_IN`]) or [`LTR_STAND_IN`] for the characters that take their run's direction. `None` when nothing is
+/// replaced. Each character gets one stand-in, so the shadow has as many characters as `text`.
+/// Linear in the text's length (see [`run_orders`]).
+fn direction_shadow(text: &str, hints: &DirectionHints) -> Option<String> {
+    use unicode_bidi::BidiClass::{AL, B, FSI, L, LRE, LRI, LRO, PDF, PDI, R, RLE, RLI, RLO};
+    let directed = hints.runs.iter().any(|(_, rtl)| *rtl);
+    if !directed && hints.unshown.is_empty() {
+        return None;
+    }
+    let chars = shown_chars(text, hints);
+    let mut stand_in: Vec<Option<char>> = chars.iter().map(|ch| (!ch.shown).then_some(UNSHOWN_STAND_IN)).collect();
+    if directed {
+        for (s, o) in stand_in.iter_mut().zip(run_orders(&chars, hints)) {
+            if let (true, Some(rtl)) = (o.here, o.dir) {
+                *s = Some(if rtl { RTL_STAND_IN } else { LTR_STAND_IN });
+            }
+        }
+    }
+    let replaced = stand_in.iter().flatten().count();
+    if replaced == 0 {
+        return None;
+    }
+    // A stand-in is at most two bytes longer than the character it replaces.
+    let mut shadow = String::with_capacity(text.len().saturating_add(replaced.saturating_mul(2)));
+    // Rule W2 makes a European digit after an Arabic letter an Arabic one, which changes how `%`
+    // and separators join it. So a right-to-left stand-in after Arabic text (or for an ALM) is an
+    // Arabic letter, and the digits after it keep the type they had; elsewhere it is a Hebrew
+    // letter, which keeps them European. W2 looks back no further than the start of an embedding
+    // or isolate, and past one that has ended.
+    let mut after_arabic = false;
+    let mut outer: Vec<bool> = Vec::new();
+    for (ch, s) in chars.iter().zip(&stand_in) {
+        let c = match *s {
+            Some(RTL_STAND_IN) if after_arabic || ch.class == AL => ARABIC_STAND_IN,
+            Some(s) => s,
+            None => ch.c,
+        };
+        match if s.is_some() { unicode_bidi::bidi_class(c) } else { ch.class } {
+            AL => after_arabic = true,
+            L | R | B => after_arabic = false,
+            LRE | RLE | LRO | RLO | LRI | RLI | FSI => {
+                outer.push(after_arabic);
+                after_arabic = false;
+            }
+            PDF | PDI => after_arabic = outer.pop().unwrap_or(false),
+            _ => {}
+        }
+        shadow.push(c);
+    }
+    Some(shadow)
+}
+
+/// The level each of `clusters` takes when it ends a line that wraps or breaks in Word 2013
+/// layout (compatibility mode 15), or `None` when it keeps its paragraph level.
+///
+/// There, Word ends a line as it ends a run ([`bidi_levels_in`]): spaces and punctuation at the
+/// end of the line take their run's direction. `Lua / Perl / Ruby /` in a `w:rtl` run, wrapping
+/// after its last slash, ends its line with the slash at the left, where the line's right-to-left
+/// order puts it; in a Latin run the slash stays after `Ruby`. Older layout keeps the paragraph's
+/// order at a line end.
+///
+/// Empty when no cluster takes a level, or when the text has explicit embeddings or isolates,
+/// whose levels this doesn't track, so those lines keep their order.
+pub(super) fn line_end_levels(text: &str, rtl_para: bool, hints: &DirectionHints, clusters: &[super::Cluster]) -> Vec<Option<u8>> {
+    use unicode_bidi::BidiClass::{FSI, LRE, LRI, LRO, PDF, PDI, RLE, RLI, RLO};
+    if !hints.runs.iter().any(|(_, rtl)| *rtl) {
+        return Vec::new();
+    }
+    let chars = shown_chars(text, hints);
+    if chars.iter().any(|ch| matches!(ch.class, LRE | RLE | LRO | RLO | PDF | LRI | RLI | FSI | PDI)) {
+        return Vec::new();
+    }
+    let orders = run_orders(&chars, hints);
+    // Outside embeddings a character laid out right to left is at level 1, and one laid out left
+    // to right at the paragraph's level, or the next even one above it (UAX #9 rules I1 and I2).
+    let level = |rtl: bool| if rtl { 1 } else { 2 * u8::from(rtl_para) };
+    let out: Vec<Option<u8>> = clusters
+        .iter()
+        .map(|cl| {
+            let span = char_span(&chars, &(cl.start..cl.end));
+            let mut dirs = chars
+                .get(span.clone())
+                .unwrap_or_default()
+                .iter()
+                .zip(orders.get(span).unwrap_or_default())
+                .filter(|(ch, _)| ch.shown)
+                .map(|(_, o)| o.dir);
+            let first = dirs.next().flatten()?;
+            dirs.all(|d| d == Some(first)).then(|| level(first))
+        })
+        .collect();
+    if out.iter().all(Option::is_none) { Vec::new() } else { out }
 }
 
 /// Latin text keeps the digits, spaces and punctuation inside it: "2-naphthol" or "Windows 11"
@@ -185,6 +500,25 @@ pub(super) fn reorder_line(pl: &ParaLayout, line: &mut Line, width: f32) {
     }
     let para_level = u8::from(rtl_para);
     let mut levels: Vec<u8> = (c0..c1).map(|k| pl.clusters.get(k).and_then(|c| pl.bidi_levels.get(c.start)).copied().unwrap_or(para_level)).collect();
+    // In Word 2013 layout, the spaces and punctuation ending a line that wraps or breaks take
+    // their run's direction ([`line_end_levels`]); the break itself and the paragraph's last line
+    // keep theirs.
+    if line.end != LineEnd::Para && !pl.line_end_levels.is_empty() {
+        for (i, k) in (c0..c1).enumerate().rev() {
+            match pl.line_end_levels.get(k).copied().flatten() {
+                Some(l) => {
+                    if let Some(v) = levels.get_mut(i) {
+                        *v = l;
+                    }
+                }
+                None if matches!(
+                    pl.clusters.get(k).map(|c| c.kind),
+                    Some(ClKind::Space | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak | ClKind::Marker)
+                ) => {}
+                None => break,
+            }
+        }
+    }
     // L1: tabs and breaks, and the whitespace before them or at the end of the line, take the
     // paragraph level (so trailing spaces stay at the line's end edge).
     let mut trailing = true;

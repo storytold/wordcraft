@@ -1,4 +1,4 @@
-use super::bidi::{Dir, bidi_levels, visual_order};
+use super::bidi::{Dir, DirectionHints, bidi_levels, bidi_levels_in, line_end_levels, visual_order};
 use super::builder::{Builder, left_out, overstrike};
 use super::chars::caps_char;
 use super::grid::{auto_space, snap_chars};
@@ -747,7 +747,25 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
     let doc = env.doc;
     let rp = paragraph_props(p, env);
     let res = Resolver { doc, style: p.props.style.as_deref(), table: env.table.map(|t| &t.chr) };
-    let levels = bidi_levels(&p.text, rp.bidi);
+    // A left-to-right paragraph without right-to-left letters has no bidi levels, so it needs no
+    // hints, and `bidi_levels_in` needn't scan its text again. For the others, collect what the
+    // runs and objects say about direction (see `bidi_levels_in`): which runs are marked right
+    // to left, and what isn't shown, which takes no part in the ordering.
+    let hints = (rp.bidi || p.text.chars().any(wordcraft_fonts::is_rtl)).then(|| {
+        let mut hints = DirectionHints::default();
+        for (range, props) in p.run_ranges() {
+            let rc = res.char(props);
+            if left_out(doc, &rc, env.show_hidden, env.hide_deleted) {
+                hints.unshown.push(range.clone());
+            }
+            hints.runs.push((range, rc.rtl));
+        }
+        let markers = p.objects_with_offsets().filter(|(_, o)| o.is_marker()).map(|(at, _)| at..at + wordcraft_doc::para::OBJ.len_utf8());
+        hints.unshown.extend(markers);
+        hints
+    });
+    let levels = hints.as_ref().map_or_else(Vec::new, |h| bidi_levels_in(&p.text, rp.bidi, h));
+    let levels_empty = levels.is_empty();
     let b = Builder {
         env,
         db,
@@ -808,7 +826,15 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         runs,
         ..
     } = sh;
+    // Word 2013 layout ends a line as it ends a run; older layout keeps the paragraph's order.
+    let line_end_levels = match &hints {
+        Some(h) if !levels_empty && doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT => {
+            line_end_levels(&p.text, rp.bidi, h, &b.clusters)
+        }
+        _ => Vec::new(),
+    };
     let mut pl = ParaLayout {
+        line_end_levels,
         rp,
         substituted: b.substituted,
         font_notices: b.font_notices.sets,
