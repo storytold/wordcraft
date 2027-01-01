@@ -16,7 +16,7 @@ use super::WordApp;
 /// Items collected by Copy and Cut, newest first; clicking one pastes it at the caret.
 pub(super) fn clipboard(app: &mut WordApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
-    let items: Vec<String> = app.session.clip_history.items().iter().map(|i| i.preview()).collect();
+    let items: Vec<String> = app.session.clip_history.previews().map(str::to_owned).collect();
     Stack::new().fill_width().show(ui, |ui, _| {
         Row::new().wrap(true).show(ui, |ui, _| {
             if Button::new(tl!("Paste All").to_owned()).enabled(!items.is_empty()).show(ui).clicked() {
