@@ -182,9 +182,9 @@ pub(crate) fn env_hash(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOpt
 }
 
 /// The hyphenation settings, hashable (the zone as its bits).
-fn hyphenation_key(doc: &Document) -> (bool, u32, bool, u32) {
+fn hyphenation_key(doc: &Document) -> (bool, u32, bool, u32, bool) {
     let s = &doc.settings;
-    (s.auto_hyphenation, s.hyphenation_zone.to_bits(), s.hyphenate_caps, s.consecutive_hyphen_limit)
+    (s.auto_hyphenation, s.hyphenation_zone.to_bits(), s.hyphenate_caps, s.consecutive_hyphen_limit, doc.hyphenate_last_word())
 }
 
 pub(crate) fn has_page_fields(p: &Paragraph) -> bool {

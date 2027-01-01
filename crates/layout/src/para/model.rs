@@ -393,6 +393,7 @@ pub struct CellText {
 
 /// Inputs that change a paragraph's layout beyond its own content.
 pub struct ParaEnv<'a> {
+    pub hyphenate_last_word: bool,
     pub doc: &'a Document,
     /// Column width, points.
     pub width: f32,

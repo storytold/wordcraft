@@ -90,6 +90,7 @@ fn fake_tinos(db: &wordcraft_fonts::FontDb) -> &'static str {
 pub(super) fn test_env<'a>(doc: &'a Document, fields: &'a FieldCtx) -> ParaEnv<'a> {
     ParaEnv {
         doc,
+        hyphenate_last_word: doc.hyphenate_last_word(),
         width: 468.0,
         label: None,
         fields,

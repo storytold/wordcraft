@@ -131,6 +131,7 @@ impl WordForm for LineNumbersForm {
 pub struct HyphenationForm {
     pub auto: bool,
     pub caps: bool,
+    pub last_word: bool,
     pub zone: f32,
     pub limit: u32,
     /// The user's length unit, which only the app knows; read with the form.
@@ -144,6 +145,7 @@ impl HyphenationForm {
         HyphenationForm {
             auto: s.auto_hyphenation,
             caps: s.hyphenate_caps,
+            last_word: app.session.doc.hyphenate_last_word(),
             zone: s.hyphenation_zone.max(0.0),
             limit: s.consecutive_hyphen_limit,
             lengths: Some(crate::options::lengths(app.session.units())),
@@ -152,7 +154,7 @@ impl HyphenationForm {
 
     /// `layout.hyphenation` parameters.
     pub fn params(&self) -> Value {
-        json!({"value": self.auto, "caps": self.caps, "zone": self.zone.max(0.0), "limit": self.limit})
+        json!({"value": self.auto, "caps": self.caps, "lastWord": self.last_word, "zone": self.zone.max(0.0), "limit": self.limit})
     }
 }
 
@@ -169,6 +171,7 @@ impl WordForm for HyphenationForm {
         let lengths = self.lengths.unwrap_or_else(points);
         Checkbox::new(Bind::bound(&mut self.auto)).label(tl!("Automatically hyphenate document").to_string()).show(ui);
         Checkbox::new(Bind::bound(&mut self.caps)).label(tl!("Hyphenate words in CAPS").to_string()).show(ui);
+        Checkbox::new(Bind::bound(&mut self.last_word)).label(tl!("Hyphenate the last word of a paragraph").to_string()).show(ui);
         length_field(ui, tl!("Hyphenation zone:"), &mut self.zone, lengths, 0.0..=22.0 * 72.0, true);
         let mut limit = if self.limit == 0 { NamedOr::Named(NoLimit::NoLimit) } else { NamedOr::Number(f64::from(self.limit)) };
         named_field(ui, tl!("Limit consecutive hyphens to:"), &mut limit, (NoLimit::NoLimit, tl!("No limit")), None, 1.0..=99.0, true);
