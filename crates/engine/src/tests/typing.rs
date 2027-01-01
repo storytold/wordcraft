@@ -974,6 +974,31 @@ fn web_addresses_become_links() {
 }
 
 #[test]
+fn autocorrect_keeps_a_screentip_only_when_the_url_still_points_to_the_same_target() {
+    let url = "https://example.org/log";
+    for (target, expected) in [(url, Some("Log details")), ("https://example.org/other", None)] {
+        for delimiter in [" ", ",", "\n"] {
+            let mut s = s();
+            let props = wordcraft_doc::CharProps { link: Some(target.into()), link_tooltip: Some("Log details".into()), ..Default::default() };
+            let end = s.doc.insert_text(&Pos::body(0, 0), url, &props).unwrap();
+            s.sel = crate::Selection::caret(end);
+            typ(&mut s, delimiter);
+            let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+            for doc in [&s.doc, &reopened] {
+                let p = doc.para_at(&Pos::body(0, 0)).unwrap();
+                for off in [0, url.len() - 1] {
+                    let link = p.props_of_char(off);
+                    assert_eq!(link.link.as_deref(), Some(url), "{target} {delimiter:?}");
+                    assert_eq!(link.link_tooltip.as_deref(), expected, "{target} {delimiter:?}");
+                }
+            }
+            let after = s.typing_props();
+            assert_eq!((after.link.as_deref(), after.link_tooltip.as_deref()), (None, None));
+        }
+    }
+}
+
+#[test]
 fn dashes() {
     let s = typed("a -- b and c - d and e--f and café--g ");
     assert_eq!(s.doc.plain_text(StoryRef::Body), "A – b and c – d and e—f and café—g ");
