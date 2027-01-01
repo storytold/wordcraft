@@ -1,5 +1,8 @@
 //! Undo, clipboard, find & replace, Go To, Format Painter.
 
+mod guides;
+pub use guides::GuideText;
+
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::{Path, Pos, StoryRef};
@@ -628,11 +631,81 @@ fn in_editable_region(ranges: &mut std::iter::Peekable<std::slice::Iter<'_, (Pos
     ranges.peek().is_some_and(|(start, _)| start <= a)
 }
 
+/// A stretch of sibling paragraphs with a map from the live text to the source paragraphs.
+struct SearchChunk<'a> {
+    raw: String,
+    segs: Vec<Seg>,
+    cuts: Vec<usize>,
+    bases: Vec<(usize, &'a str)>,
+}
+
+fn search_chunk<'a>(
+    doc: &'a wordcraft_doc::Document,
+    story: StoryRef,
+    paths: &[Path],
+    chunk: std::ops::Range<usize>,
+    regex: bool,
+    expand_guides: bool,
+) -> SearchChunk<'a> {
+    let mut hay = String::new();
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut bases = Vec::new();
+    // Where the live text breaks (tracked-deleted text, or a paragraph edge when not spanning).
+    let mut cuts: Vec<usize> = Vec::new();
+    let last = chunk.end.saturating_sub(1);
+    for i in chunk {
+        let Some(p) = paths.get(i).and_then(|path| doc.para(story, path)) else {
+            cuts.push(hay.len());
+            continue;
+        };
+        let mut expect = 0;
+        let mut guides = guides::bases(p).peekable();
+        for (r, ch) in p.run_ranges() {
+            let Some(t) = p.text.get(r.clone()).filter(|_| ch.del.is_none()) else { continue };
+            if t.is_empty() {
+                continue;
+            }
+            if r.start != expect {
+                cuts.push(hay.len());
+            }
+            match segs.last_mut() {
+                Some(sg) if !sg.mark && sg.para == i && sg.raw + sg.len == r.start => sg.len += t.len(),
+                _ => segs.push(Seg { hay: hay.len(), para: i, raw: r.start, len: t.len(), mark: false }),
+            }
+            if expand_guides {
+                while let Some((off, base)) = guides.next_if(|(off, _)| *off < r.end) {
+                    if off >= r.start {
+                        bases.push((hay.len() + (off - r.start), base));
+                    }
+                }
+            }
+            hay.push_str(t);
+            expect = r.end;
+        }
+        if i < last {
+            if expect != p.text.len() {
+                cuts.push(hay.len());
+            }
+            segs.push(Seg { hay: hay.len(), para: i, raw: p.text.len(), len: 1, mark: true });
+            hay.push(if regex {
+                '\n'
+            } else if p.section.is_some() {
+                find_pattern::SECT_MARK
+            } else {
+                find_pattern::PARA_MARK
+            });
+        }
+    }
+    cuts.push(hay.len());
+    SearchChunk { raw: hay, segs, cuts, bases }
+}
+
 /// Replace All curls a typed quote by the previous replacement when two matches touch.
 /// Single Replace uses the text as it is, since it changes only the selected match (#7307).
 fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<Vec<Found>, CmdError> {
     use regex_automata::{Input, meta, util::syntax};
     let with_rep = !matches!(mode, SearchMode::Find);
+    let selected = matches!(mode, SearchMode::Replace).then(|| s.sel.ordered());
     let f = &s.find;
     if f.query.is_empty() {
         return Ok(Vec::new());
@@ -651,6 +724,8 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
     // "Straight quotes with smart quotes" curls a quote typed in Replace with (#7307).
     let ac = &s.prefs.autocorrect;
     let smart = ac.enabled && ac.smart_quotes && pieces.as_deref().is_some_and(find_pattern::has_typed_quote);
+    // An explicit object search (^g) still sees the original markers.
+    let expand_guides = !c.pattern.contains(r"\x{FFFC}") && !c.pattern.contains(wordcraft_doc::para::OBJ);
     let paths = s.doc.para_paths(story);
     // Paragraphs read as one text: consecutive siblings when the pattern spans paragraphs.
     let mut chunks: Vec<std::ops::Range<usize>> = Vec::new();
@@ -674,46 +749,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
         _ => None,
     };
     for chunk in chunks {
-        let mut hay = String::new();
-        let mut segs: Vec<Seg> = Vec::new();
-        // Where the live text breaks (tracked-deleted text, or a paragraph edge when not spanning).
-        let mut cuts: Vec<usize> = Vec::new();
-        let last = chunk.end.saturating_sub(1);
-        for i in chunk {
-            let Some(p) = paths.get(i).and_then(|path| s.doc.para(story, path)) else {
-                cuts.push(hay.len());
-                continue;
-            };
-            let mut expect = 0;
-            for (r, ch) in p.run_ranges() {
-                let Some(t) = p.text.get(r.clone()).filter(|_| ch.del.is_none()) else { continue };
-                if t.is_empty() {
-                    continue;
-                }
-                if r.start != expect {
-                    cuts.push(hay.len());
-                }
-                match segs.last_mut() {
-                    Some(sg) if !sg.mark && sg.para == i && sg.raw + sg.len == r.start => sg.len += t.len(),
-                    _ => segs.push(Seg { hay: hay.len(), para: i, raw: r.start, len: t.len(), mark: false }),
-                }
-                hay.push_str(t);
-                expect = r.end;
-            }
-            if i < last {
-                if expect != p.text.len() {
-                    cuts.push(hay.len());
-                }
-                segs.push(Seg { hay: hay.len(), para: i, raw: p.text.len(), len: 1, mark: true });
-                hay.push(if opts.regex {
-                    '\n'
-                } else if p.section.is_some() {
-                    find_pattern::SECT_MARK
-                } else {
-                    find_pattern::PARA_MARK
-                });
-            }
-        }
+        let SearchChunk { raw, segs, cuts, bases } = search_chunk(&s.doc, story, &paths, chunk, opts.regex, expand_guides);
         let pos_of = |x: usize, end: bool| -> Option<Pos> {
             let k = segs.partition_point(|sg| if end { sg.hay + sg.len < x } else { sg.hay + sg.len <= x });
             let sg = segs.get(k)?;
@@ -726,15 +762,17 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
             }
             Some(Pos { story, path: paths.get(sg.para)?.clone(), off: sg.raw + (x - sg.hay) })
         };
-        cuts.push(hay.len());
+        let view = GuideText::new(&raw, bases);
+        let hay = view.text.as_ref();
         let mut from = 0;
         // Where the last match ends and the character that stands there once it is replaced.
         let mut last: Option<(usize, Option<char>)> = None;
         for cut in cuts {
+            let cut = view.displayed(cut);
             if cut <= from {
                 continue;
             }
-            let mut input = Input::new(&hay).range(from..cut);
+            let mut input = Input::new(hay).range(from..cut);
             from = cut;
             loop {
                 re.search_captures(&input, &mut caps);
@@ -752,11 +790,21 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 if m.is_empty() {
                     continue;
                 }
-                let (Some(a), Some(b)) = (pos_of(m.start(), false), pos_of(m.end(), true)) else { continue };
+                let (source, guided) = view.source(m.range());
+                let (Some(a), Some(b)) = (pos_of(source.start, false), pos_of(source.end, true)) else { continue };
+                // Several hits within one base still select the same single object.
+                if guided && out.last().is_some_and(|prev: &Found| prev.a == a && prev.b == b) {
+                    continue;
+                }
                 // A protected match neither uses a replacement slot nor changes the text
                 // that determines the curl of the next quote.
                 if regions.as_mut().is_some_and(|ranges| !in_editable_region(ranges, &a, &b)) {
                     continue;
+                }
+                // Replacing a guide could discard its reading or attach it to unrelated text.
+                // Refuse the selected match, or the whole batch before any story is changed.
+                if guided && with_rep && selected.as_ref().is_none_or(|(start, end)| start == &a && end == &b) {
+                    return Err(CmdError::Failed("Remove the phonetic guide before replacing its text.".into()));
                 }
                 let found = hay.get(m.range()).unwrap_or("");
                 // A quote curls by the character in front of the match as it will read.
@@ -769,7 +817,11 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                 let quotes = if smart { find_pattern::Quotes::Smart { before } } else { find_pattern::Quotes::Straight };
                 let rep = pieces.as_ref().map(|pc| {
                     let captured = |range| {
-                        if opts.regex { regex_capture(&hay, &segs, range) } else { std::borrow::Cow::Borrowed(hay.get(range).unwrap_or("")) }
+                        if opts.regex {
+                            regex_capture(&raw, &segs, view.source(range).0)
+                        } else {
+                            std::borrow::Cow::Borrowed(hay.get(range).unwrap_or(""))
+                        }
                     };
                     let group = |n: usize| caps.get_group(n).map(|g| captured(g.range()).into_owned());
                     find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes)

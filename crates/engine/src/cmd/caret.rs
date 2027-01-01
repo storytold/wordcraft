@@ -820,16 +820,25 @@ fn select_text(s: &mut Session, v: &Value) -> CmdResult {
     let story = super::story_param(s, v);
     for path in s.doc.para_paths(story) {
         let Some(p) = s.doc.para(story, &path) else { continue };
-        for (i, _) in p.text.match_indices(needle) {
+        let view = if needle.contains(OBJ) { super::edit::GuideText::new(&p.text, []) } else { super::edit::GuideText::paragraph(p) };
+        let mut previous = None;
+        for (i, _) in view.text.match_indices(needle) {
+            let (range, _) = view.source(i..i + needle.len());
+            if previous.as_ref() == Some(&range) {
+                continue;
+            }
             count += 1;
             if count == n {
-                s.sel =
-                    Selection { anchor: Pos { story, path: path.clone(), off: i }, focus: Pos { story, path: path.clone(), off: i + needle.len() } };
+                s.sel = Selection {
+                    anchor: Pos { story, path: path.clone(), off: range.start },
+                    focus: Pos { story, path: path.clone(), off: range.end },
+                };
                 // Formatting picked for the old caret doesn't carry over (as `select.word`): what
                 // replaces the selection takes its formatting.
                 s.pending = None;
                 return sel_result(s);
             }
+            previous = Some(range);
         }
     }
     let _ = StoryRef::Body;

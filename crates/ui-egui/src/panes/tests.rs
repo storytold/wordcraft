@@ -1274,3 +1274,23 @@ fn middle_clicking_a_style_in_styles_pane_applies_nothing() {
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
 }
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_labels_a_phonetic_hit_with_its_base_text() {
+    use egui_kittest::kittest::Queryable;
+    use serde_json::json;
+
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("the base here")), Default::default());
+    app.run("select.text", json!({"text": "base"})).unwrap();
+    app.run("format.phonetic", json!({"ruby": "reading"})).unwrap();
+    app.run("view.navigationPane", json!({"value": true})).unwrap();
+    app.run("edit.find", json!({"text": "base"})).unwrap();
+    app.nav_query = "base".into();
+    app.nav_results_gen = Some(app.session.find.results_gen);
+    app.ui.nav_tab = "results".into();
+    let mut h = pane_harness(app);
+    h.run_steps(3);
+    assert_eq!(h.state().session.find.results.len(), 1);
+    assert!(h.query_all_by_label("the base here").next().is_some());
+}

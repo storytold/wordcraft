@@ -156,18 +156,22 @@ fn results(app: &mut WordApp, ui: &mut Ui) {
     Text::new(format!("{} results", results.len())).show(ui);
     // Each hit with its surrounding text, the hit itself marked.
     let mut hits: Vec<Hit> = Vec::new();
-    for (a, b) in results.iter().take(500) {
-        let Some(p) = app.session.doc.para_at(a) else { continue };
-        let from = p.clamp(a.off.saturating_sub(30));
-        let to = p.clamp((b.off + 40).min(p.len())).max(from);
-        let start = p.clamp(a.off).clamp(from, to);
-        let end = p.clamp(b.off).clamp(start, to);
-        let part = |range: std::ops::Range<usize>| p.text.get(range).unwrap_or("").to_owned();
-        let (before, hit, after) = (part(from..start), part(start..end), part(end..to));
-        let text = format!("{before}{hit}{after}");
-        // PLAN: assumed `Span::new(impl Into<Cow<'a, str>>)` and `ListRow::label_spans(Vec<Span<'static>>)` (chrome-w5, S-L267)
-        let spans = vec![Span::new(before), Span::new(hit).highlight(), Span::new(after)];
-        hits.push(Hit { text, spans });
+    // Results are in story order. Expand phonetic guides just once per paragraph.
+    for group in results[..results.len().min(500)].chunk_by(|(a, _), (b, _)| a.story == b.story && a.path == b.path) {
+        let Some(p) = group.first().and_then(|(a, _)| app.session.doc.para_at(a)) else { continue };
+        let view = wordcraft_engine::cmd::edit::GuideText::paragraph(p);
+        for (a, b) in group {
+            let from = p.clamp(a.off.saturating_sub(30));
+            let to = p.clamp((b.off + 40).min(p.len())).max(from);
+            let start = p.clamp(a.off).clamp(from, to);
+            let end = p.clamp(b.off).clamp(start, to);
+            let part = |range: std::ops::Range<usize>| view.slice(range).to_owned();
+            let (before, hit, after) = (part(from..start), part(start..end), part(end..to));
+            let text = format!("{before}{hit}{after}");
+            // PLAN: assumed `Span::new(impl Into<Cow<'a, str>>)` and `ListRow::label_spans(Vec<Span<'static>>)` (chrome-w5, S-L267)
+            let spans = vec![Span::new(before), Span::new(hit).highlight(), Span::new(after)];
+            hits.push(Hit { text, spans });
+        }
     }
     let rows: Vec<Place> = hits.iter().enumerate().map(|(at, hit)| (at, hit.text.clone())).collect();
     let out = List::<usize>::new(tl!("Results").to_owned()).natural_height(true).select(SelectMode::Single).show_items(
