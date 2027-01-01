@@ -722,6 +722,15 @@ fn formatting_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     let marks = opts.always.shown(opts.marks);
     if marks.any() {
         let msize = pl.styles.first().map(|s| s.size).unwrap_or(11.0);
+        // Word's small black square in the margin beside the first line of a paragraph with a
+        // Line and Page Breaks setting (#12895), shown with the paragraph marks.
+        if marks.paragraphs && ctx.li == 0 && (pl.rp.keep_next || pl.rp.keep_lines || pl.rp.page_break_before || pl.rp.suppress_line_numbers) {
+            let size = (msize * 0.5).clamp(3.5, 6.0);
+            let width = mark_text_width("■", size);
+            let gap = 4.0;
+            let mx = if line.rtl { x + line.right + gap } else { x - gap - width };
+            out.push(Draw::Mark { x: mx, baseline: base, size, ch: '■', color: None, font: None });
+        }
         for k in line.c0..line.c1 {
             let Some(c) = pl.clusters.get(k) else { continue };
             let cx = x + line.cl_left(k).unwrap_or(0.0);
