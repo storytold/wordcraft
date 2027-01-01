@@ -140,10 +140,9 @@ fn object_value_from_shared(
     }
 }
 
-/// A group's members. The shared reader keeps a hyperlinked nested group whole; WordCraft's
-/// text box, layout and edit code looks one level deep, so lift its members into this group
-/// (their offsets composed, scaled from the nested group's child space), as the reader does for
-/// an unlinked one. The nested group's own link is dropped.
+/// The shared DOCX reader keeps linked subgroups, with members already in the subgroup's
+/// displayed space. WordCraft edits one level, so lift those members into the parent with
+/// their displayed positions and orientations. The subgroup's own link is still dropped.
 // lean: nested groups are flattened until WordCraft supports them (follow-up issue).
 fn group_children_from_shared(
     children: Vec<craft_wordmodel::para::GroupChild>,
@@ -153,15 +152,40 @@ fn group_children_from_shared(
     for c in children {
         let (x, y) = (c.x, c.y);
         match object_value_from_shared(c.obj, graphics)? {
-            wordcraft_doc::para::InlineObject::Group { w, h, ch_w, ch_h, children, .. } => {
+            wordcraft_doc::para::InlineObject::Group { w, h, float, ch_w, ch_h, children, .. } => {
                 let (kx, ky) = (if ch_w > 0.0 { w / ch_w } else { 1.0 }, if ch_h > 0.0 { h / ch_h } else { 1.0 });
-                // `children` is already flat: the recursion converted the nested group first.
-                out.extend(children.into_iter().map(|m| wordcraft_doc::para::GroupChild { x: x + m.x * kx, y: y + m.y * ky, obj: m.obj }));
+                // Recursion has already flattened the children.
+                for mut member in children {
+                    place_in_subgroup(&mut member, [w, h], [kx, ky], &float);
+                    member.x += x;
+                    member.y += y;
+                    out.push(member);
+                }
             }
             obj => out.push(wordcraft_doc::para::GroupChild { x, y, obj }),
         }
     }
     Ok(out)
+}
+
+/// Scale the frame along with its offset, then turn its centre about the subgroup's centre.
+/// The member's own turn and flips act about its centre before the subgroup's.
+fn place_in_subgroup(member: &mut wordcraft_doc::para::GroupChild, [w, h]: [f32; 2], [kx, ky]: [f32; 2], group: &wordcraft_doc::para::Float) {
+    member.x *= kx;
+    member.y *= ky;
+    let Some((mw, mh, _)) = member.obj.frame() else { return };
+    let (mw, mh) = (mw * kx, mh * ky);
+    member.obj.set_size(mw, mh);
+    let spin = group.spin();
+    if spin.is_identity() {
+        return;
+    }
+    let (cx, cy) = spin.apply(w / 2.0, h / 2.0, member.x + mw / 2.0, member.y + mh / 2.0);
+    member.x = cx - mw / 2.0;
+    member.y = cy - mh / 2.0;
+    if let Some(f) = member.obj.float_mut() {
+        f.set_spin(f.spin().within(spin));
+    }
 }
 
 fn table_value_from_shared(source: craft_wordmodel::table::Table, graphics: &mut GraphicCache) -> Result<wordcraft_doc::table::Table, DocxError> {
