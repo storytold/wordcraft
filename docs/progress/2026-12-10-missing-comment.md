@@ -1,0 +1,1 @@
+- 2026-12-10 · Deleting an unknown comment reports an error and leaves replies intact. Readiness estimates unchanged.

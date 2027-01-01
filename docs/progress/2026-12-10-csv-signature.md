@@ -1,0 +1,1 @@
+- 2026-12-10 · Mail merge finds the first header in CSV text pasted from a spreadsheet. Readiness estimates unchanged.

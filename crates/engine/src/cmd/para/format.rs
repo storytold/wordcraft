@@ -1,7 +1,8 @@
 use super::{Align, CmdError, CmdResult, LineSpacing, NumRef, ParaProps, Pos, Session, Value, json, p, sel_result};
 
-/// Resolved paragraph props at the caret.
-pub(super) fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
+/// Resolved paragraph props of the selection: those of the paragraph the caret is in, or of the
+/// last paragraph a selection covers when it ends at the next paragraph's start.
+pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
     // A selection ending at the next paragraph's start doesn't format that paragraph (#418), so
     // its state comes from the last paragraph it does cover.
     let (a, b) = s.sel.ordered();
@@ -14,6 +15,38 @@ pub(super) fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
     }
     let props = s.doc.para_at(&at).map(|p| p.props.clone()).unwrap_or_default();
     s.doc.styles.resolve_para(&props)
+}
+
+/// The paragraph formatting of the table style of the table the paragraph at `path` is in, as
+/// layout resolves the paragraph with it (`None` outside a table, or for a table without a style).
+fn table_style_para(doc: &wordcraft_doc::Document, story: wordcraft_doc::StoryRef, path: &wordcraft_doc::Path) -> Option<ParaProps> {
+    // [.., table, row, cell, block]: the innermost table is the path less its last three steps.
+    let table = path.0.len().checked_sub(3).filter(|&n| n > 0).and_then(|n| doc.table(story, &wordcraft_doc::Path(path.0[..n].to_vec())))?;
+    Some(doc.styles.table_style(table.props.style.as_deref()?)?.para)
+}
+
+/// After setting the space before/after in points in the selected paragraphs: keep spacing in
+/// lines (each paragraph's own or inherited, from its style or its table's style) from winning
+/// over it, as Word does (`w:beforeLines="0"`). Paragraphs without spacing in lines are left as
+/// they are.
+pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) -> CmdResult {
+    let story = s.sel.focus.story;
+    for path in crate::cmd::selected_paths(s) {
+        let Some(para) = s.doc.para(story, &path) else { continue };
+        let table = table_style_para(&s.doc, story, &path);
+        let [b, a] = s.doc.styles.resolve_para_in(&para.props, table.as_ref()).space_lines;
+        let (b, a) = (before && b != 0.0, after && a != 0.0);
+        if b || a {
+            let para = s.doc.para_mut(story, &path)?;
+            for (on, lines) in [(b, &mut para.props.space_before_lines), (a, &mut para.props.space_after_lines)] {
+                if on {
+                    *lines = Some(0.0);
+                }
+            }
+            para.touch();
+        }
+    }
+    sel_result(s)
 }
 
 pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
@@ -105,7 +138,7 @@ pub(super) fn asian_typography(s: &mut Session, v: &Value) -> CmdResult {
 /// every selected paragraph, then `onPage`'s alignment and indents as seen on the page, each
 /// paragraph's own direction (once `props` is applied) saying which edge is its start.
 pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
-    let props: ParaProps = serde_json::from_value(v.get("props").cloned().unwrap_or(Value::Null)).map_err(|e| CmdError::Params(e.to_string()))?;
+    let props: ParaProps = p::props(v, "props")?.ok_or_else(|| CmdError::Params("`props` is required".into()))?;
     let page = v.get("onPage").cloned().unwrap_or(Value::Null);
     let align = match p::str(&page, "align") {
         None => None,
@@ -122,8 +155,16 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     for path in crate::cmd::selected_paths(s) {
         let Some(para) = s.doc.para(story, &path) else { continue };
         let rtl = s.doc.styles.resolve_para(&para.props.clone().overlaid(&props)).bidi;
+        let anchor_lock = props
+            .frame
+            .as_ref()
+            .filter(|frame| frame.anchor_lock.is_none())
+            .and_then(|_| para.props.frame.as_ref().and_then(|frame| frame.anchor_lock));
         let para = s.doc.para_mut(story, &path)?;
         para.props.overlay(&props);
+        if let (Some(anchor_lock), Some(frame)) = (anchor_lock, para.props.frame.as_mut()) {
+            frame.anchor_lock = Some(anchor_lock);
+        }
         if let Some(a) = align {
             para.props.align = Some(a.visual(rtl));
         }
@@ -135,8 +176,36 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
             para.props.indent_right = Some(x);
         }
         para.touch();
+        // An indent given in points wins over one in characters, the paragraph's own or its
+        // style's, unless `props` gives the characters too: Word's dialog writes
+        // `w:firstLineChars="0"` (and the like) for it. Paragraphs without one stay as they are.
+        let points = |pt: bool, chars: Option<f32>| pt && chars.is_none();
+        let set = [
+            points(props.indent_left.is_some() || start.is_some(), props.indent_left_chars),
+            points(props.indent_right.is_some() || end.is_some(), props.indent_right_chars),
+            points(props.indent_first.is_some(), props.indent_first_chars),
+        ];
+        let Some(para) = s.doc.para(story, &path) else { continue };
+        let chars = s.doc.styles.resolve_para(&para.props).indent_chars;
+        let [l, r, f] = [0, 1, 2].map(|i| set[i] && chars[i] != 0.0);
+        if l || r || f {
+            s.doc.para_mut(story, &path)?.props.cancel_char_indents(l, r, f);
+        }
     }
-    sel_result(s)
+    // The space given in points (the dialog's Before/After) wins over spacing in lines, unless
+    // `props` gives the lines too.
+    let points_only = |pt: Option<f32>, lines: Option<f32>| pt.is_some() && lines.is_none();
+    cancel_line_spacing(s, points_only(props.space_before, props.space_before_lines), points_only(props.space_after, props.space_after_lines))
+}
+
+/// A list item that moves to another level takes that level's indents: a direct indent (a ruler
+/// drag, a pasted block, a Word file's `w:ind`) would otherwise win over them and leave the item
+/// out of line with its level (#4287).
+pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
+    p.indent_left = None;
+    p.indent_first = None;
+    p.indent_left_chars = None;
+    p.indent_first_chars = None;
 }
 
 pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
@@ -150,7 +219,13 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
         };
         let para = s.doc.para_mut(a.story, &path)?;
         match num {
-            Some(n) => para.props.numbering = Some(NumRef { num: n.num, level: n.level.saturating_add(1).min(8) }),
+            Some(n) => {
+                let level = n.level.saturating_add(1).min(8);
+                para.props.numbering = Some(NumRef { num: n.num, level });
+                if level != n.level {
+                    drop_direct_indents(&mut para.props);
+                }
+            }
             None => {
                 para.props.indent_left = Some(((left / tab).floor() + 1.0) * tab);
                 para.props.cancel_char_indents(true, false, false);
@@ -172,7 +247,13 @@ pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
         };
         let para = s.doc.para_mut(a.story, &path)?;
         match num {
-            Some(n) => para.props.numbering = Some(NumRef { num: n.num, level: n.level.saturating_sub(1) }),
+            Some(n) => {
+                let level = n.level.saturating_sub(1);
+                para.props.numbering = Some(NumRef { num: n.num, level });
+                if level != n.level {
+                    drop_direct_indents(&mut para.props);
+                }
+            }
             None => {
                 para.props.indent_left = Some((((left / tab).ceil() - 1.0) * tab).max(0.0));
                 para.props.cancel_char_indents(true, false, false);

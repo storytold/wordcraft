@@ -32,6 +32,9 @@ fn indexed_chains_keep_first_id_missing_parents_cycles_and_depth() {
         );
         assert_eq!(resolver.resolve_char(Some(id), &CharProps::default()), sheet.resolve_char(Some(id), &CharProps::default()));
     }
+    for id in ["TableGrid", "TableNormal", "Duplicate", "Absent"] {
+        assert_eq!(resolver.table_style(id), sheet.table_style(id));
+    }
     assert!(resolver.resolve_char(Some("Duplicate"), &CharProps::default()).bold);
     assert!(resolver.chain("Absent").is_empty());
     assert_eq!(resolver.chain("CycleA").iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["CycleB", "CycleA"]);
