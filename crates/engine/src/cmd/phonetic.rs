@@ -1,12 +1,14 @@
 //! Home › Font › Phonetic Guide: ruby text (furigana, pinyin…) over base text, kept as one
 //! [`InlineObject::Ruby`] in the paragraph.
 
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::para::{OBJ, RubyAlign, ruby_offset, ruby_raise};
-use wordcraft_doc::styles::StyleSheet;
-use wordcraft_doc::{Block, Blocks, Document, InlineObject, Paragraph, Pos};
+use wordcraft_doc::styles::{PartSet, StyleSheet};
+use wordcraft_doc::{Block, Blocks, CharProps, Document, InlineObject, Paragraph, Path, Pos, StoryRef};
 
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
@@ -137,6 +139,26 @@ fn default_size(base: f32) -> f32 {
 /// Tables nested deeper than this keep their guides as they are (hostile documents).
 const MAX_DEPTH: usize = 16;
 
+/// A guide in a story, with what its base text's size comes from.
+struct Guide<'a> {
+    /// The block it is in: commands share the blocks they leave alone, also ones they move.
+    block: *const Block,
+    path: Path,
+    para: &'a Paragraph,
+    /// Which of the paragraph's objects it is, and where it stands.
+    index: usize,
+    off: usize,
+    object: &'a InlineObject,
+    /// The run formatting of the table style in its cell.
+    table: Option<Rc<CharProps>>,
+}
+
+impl Guide<'_> {
+    fn base_size(&self, styles: &StyleSheet) -> f32 {
+        styles.resolve_char_in(self.para.props.style.as_deref(), self.table.as_deref(), self.para.props_of_char(self.off)).size
+    }
+}
+
 /// After a command: a guide whose base text changed size (directly, or through a style, a theme or
 /// a rejected formatting change) keeps its proportions, so its reading's size and raise change by
 /// the same factor. The document from `before` the command says what the size was; the sizes a file
@@ -145,77 +167,126 @@ pub(crate) fn follow_font_size(s: &mut Session, id: &str, before: &Document) {
     if id.starts_with("file.") || matches!(id, "review.compare" | "review.combine" | "edit.undo" | "edit.redo") {
         return;
     }
-    let styles = s.doc.styles.clone();
-    let sheets = (&*before.styles, &*styles);
-    let restyled = !Arc::ptr_eq(&before.styles, &styles);
-    follow_in(&before.body, &mut s.doc.body, sheets, restyled, 0);
-    for (part_id, part) in &mut s.doc.parts {
-        if let Some(b) = before.parts.get(part_id) {
-            follow_in(&b.blocks, &mut part.blocks, sheets, restyled, 0);
+    let stories = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|id| StoryRef::Part(*id)));
+    let resized: Vec<(StoryRef, Path, usize, f32)> = stories
+        .filter_map(|story| Some((story, before.story(story)?, s.doc.story(story)?)))
+        .flat_map(|(story, old, new)| {
+            resized_guides((old, &before.styles), (new, &s.doc.styles)).into_iter().map(move |(path, index, factor)| (story, path, index, factor))
+        })
+        .collect();
+    for (story, path, index, factor) in resized {
+        if let Ok(p) = s.doc.para_mut(story, &path) {
+            scale_ruby(p, index, factor);
         }
     }
 }
 
-fn follow_in(before: &Blocks, after: &mut Blocks, sheets: (&StyleSheet, &StyleSheet), restyled: bool, depth: usize) {
-    if before.len() != after.len() || depth > MAX_DEPTH {
-        return;
-    }
-    for (b, a) in before.iter().zip(after.iter_mut()) {
-        if (!restyled && Arc::ptr_eq(b, a)) || !has_ruby(a, depth) {
-            continue;
-        }
-        match (&**b, &**a) {
-            (Block::Para(pb), Block::Para(pa)) => {
-                let factors = size_factors(pb, pa, sheets);
-                if !factors.is_empty()
-                    && let Block::Para(pa) = Arc::make_mut(a)
-                {
-                    scale_rubies(pa, &factors);
-                }
-            }
-            (Block::Table(tb), Block::Table(ta)) if tb.rows.len() == ta.rows.len() => {
-                let Block::Table(ta) = Arc::make_mut(a) else { continue };
-                for (rb, ra) in tb.rows.iter().zip(ta.rows.iter_mut()).filter(|(rb, ra)| rb.cells.len() == ra.cells.len()) {
-                    for (cb, ca) in rb.cells.iter().zip(ra.cells.iter_mut()) {
-                        follow_in(&cb.blocks, &mut ca.blocks, sheets, restyled, depth + 1);
-                    }
-                }
-            }
-            _ => {}
+/// The guides of a story the command left alone while their base text changed size, and by what
+/// factor it did.
+fn resized_guides((old, old_styles): (&Blocks, &Arc<StyleSheet>), (new, new_styles): (&Blocks, &Arc<StyleSheet>)) -> Vec<(Path, usize, f32)> {
+    let restyled = !Arc::ptr_eq(old_styles, new_styles);
+    // Most commands change a block or two: only what lies between the blocks left alone is read.
+    let same = |(a, b): &(&Arc<Block>, &Arc<Block>)| !restyled && Arc::ptr_eq(a, b);
+    let head = old.iter().zip(new).take_while(same).count();
+    let tail = old.iter().skip(head).rev().zip(new.iter().skip(head).rev()).take_while(same).count();
+    let guides = |blocks, styles| {
+        let mut out = Vec::new();
+        collect_guides(blocks, (head, tail), styles, &mut Vec::new(), None, &mut out);
+        out
+    };
+    let (old, new) = (guides(old, old_styles), guides(new, new_styles));
+    // A block the command left alone is itself wherever it is now; the other guides pair up in order.
+    let known: HashMap<(*const Block, usize), &Guide> = old.iter().map(|g| ((g.block, g.index), g)).collect();
+    let kept: HashSet<*const Block> = new.iter().map(|g| g.block).collect();
+    let (mut pairs, mut changed) = (Vec::new(), Vec::new());
+    for g in &new {
+        match known.get(&(g.block, g.index)) {
+            Some(was) => pairs.push((*was, g)),
+            None => changed.push(g),
         }
     }
-}
-
-fn has_ruby(b: &Block, depth: usize) -> bool {
-    match b {
-        Block::Para(p) => p.objects.iter().any(|o| matches!(o, InlineObject::Ruby { .. })),
-        Block::Table(t) => depth < MAX_DEPTH && t.rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).any(|b| has_ruby(b, depth + 1)),
-    }
-}
-
-/// The guides (by object index) the command left alone while their base text changed size, and by
-/// what factor it did.
-fn size_factors(before: &Paragraph, after: &Paragraph, (old, new): (&StyleSheet, &StyleSheet)) -> Vec<(usize, f32)> {
-    if before.text != after.text {
-        return Vec::new();
-    }
-    let size = |sheet: &StyleSheet, p: &Paragraph, off: usize| sheet.resolve_char(p.props.style.as_deref(), p.props_of_char(off)).size;
-    (before.objects_with_offsets().zip(&after.objects).enumerate())
-        .filter(|(_, ((_, b), a))| matches!(a, InlineObject::Ruby { .. }) && b == a)
-        .map(|(k, ((off, _), _))| (k, size(new, after, off) / size(old, before, off)))
+    let gone: Vec<&Guide> = old.iter().filter(|g| !kept.contains(&g.block)).collect();
+    pairs.extend(pair_up(&gone, &changed));
+    pairs
+        .into_iter()
+        .filter(|(a, b)| restyled || a.block != b.block || a.table != b.table)
+        .map(|(a, b)| (b, b.base_size(new_styles) / a.base_size(old_styles)))
         .filter(|(_, factor)| factor.is_finite() && *factor > 0.0 && *factor != 1.0)
+        .map(|(g, factor)| (g.path.clone(), g.index, factor))
         .collect()
 }
 
-fn scale_rubies(p: &mut Paragraph, factors: &[(usize, f32)]) {
-    for (k, factor) in factors {
-        if let Some(InlineObject::Ruby { size, raise, base_size, .. }) = p.objects.get_mut(*k) {
-            *size = (*size * factor).clamp(1.0, 1584.0);
-            *raise = (*raise * factor).clamp(0.0, 1584.0);
-            *base_size *= factor;
+/// Pairs the same guides of two lists in order. Where guides came or went with the command (an
+/// insertion rejected), the shorter list is looked for in the longer one.
+fn pair_up<'a, 'g>(old: &[&'a Guide<'g>], new: &[&'a Guide<'g>]) -> Vec<(&'a Guide<'g>, &'a Guide<'g>)> {
+    if old.len() == new.len() {
+        return old.iter().copied().zip(new.iter().copied()).filter(|(a, b)| a.object == b.object).collect();
+    }
+    let swap = old.len() > new.len();
+    let (short, long) = if swap { (new, old) } else { (old, new) };
+    let mut rest = long.iter().copied();
+    short.iter().map_while(|g| rest.find(|l| l.object == g.object).map(|l| if swap { (l, *g) } else { (*g, l) })).collect()
+}
+
+/// The guides of `blocks` in document order, without its first `head` and last `tail` blocks.
+fn collect_guides<'a>(
+    blocks: &'a Blocks,
+    (head, tail): (usize, usize),
+    styles: &StyleSheet,
+    parent: &mut Vec<u32>,
+    table: Option<&Rc<CharProps>>,
+    out: &mut Vec<Guide<'a>>,
+) {
+    if parent.len() > MAX_DEPTH * 3 {
+        return;
+    }
+    for (i, b) in blocks.iter().enumerate().take(blocks.len().saturating_sub(tail)).skip(head) {
+        match &**b {
+            Block::Para(p) => {
+                if !p.objects.iter().any(|o| matches!(o, InlineObject::Ruby { .. })) {
+                    continue;
+                }
+                let path = Path(parent.iter().copied().chain([i as u32]).collect());
+                for (index, (off, object)) in p.objects_with_offsets().enumerate() {
+                    if matches!(object, InlineObject::Ruby { .. }) {
+                        out.push(Guide { block: Arc::as_ptr(b), path: path.clone(), para: p, index, off, object, table: table.cloned() });
+                    }
+                }
+            }
+            Block::Table(t) => {
+                let style = t.props.style.as_deref().and_then(|id| styles.table_style(id));
+                let ncols = t.cols();
+                for (ri, row) in t.rows.iter().enumerate() {
+                    let mut col = row.first_grid();
+                    for (ci, cell) in row.cells.iter().enumerate() {
+                        let chr = style.as_ref().map(|st| {
+                            let bands = (st.parts.band_size.unwrap_or(0), st.parts.col_band_size.unwrap_or(0));
+                            let mut chr = CharProps::default();
+                            for part in PartSet::of_cell(&t.props.look, bands, (ri, t.rows.len()), (col, cell.span(), ncols)).iter() {
+                                chr.overlay(&st.part(part).chr);
+                            }
+                            Rc::new(chr)
+                        });
+                        col += cell.span();
+                        parent.extend([i as u32, ri as u32, ci as u32]);
+                        collect_guides(&cell.blocks, (0, 0), styles, parent, chr.as_ref(), out);
+                        parent.truncate(parent.len().saturating_sub(3));
+                    }
+                }
+            }
         }
     }
-    p.touch();
+}
+
+/// Scales a guide. The sizes aren't held to what can be drawn (layout does that), so scaling back
+/// gives the sizes it had.
+fn scale_ruby(p: &mut Paragraph, index: usize, factor: f32) {
+    if let Some(InlineObject::Ruby { size, raise, base_size, .. }) = p.objects.get_mut(index) {
+        *size *= factor;
+        *raise *= factor;
+        *base_size *= factor;
+        p.touch();
+    }
 }
 
 /// What the Phonetic Guide shows for the selection: its ruby, or the selected text with defaults.
@@ -226,7 +297,7 @@ pub fn state(s: &Session) -> Value {
         let bs = if *bs > 0.0 { *bs } else { base_size(s, &at) };
         // `+ 0.0` turns a rounded -0 into 0.
         let tenths = |x: f32| (x * 10.0).round() / 10.0 + 0.0;
-        let (size, offset) = (tenths(*size), tenths(ruby_offset(*raise, bs, *size)));
+        let (size, offset) = (tenths(size.max(1.0)), tenths(ruby_offset(*raise, bs, *size)));
         return json!({"base": base, "ruby": ruby, "align": align.ooxml(), "size": size, "offset": offset, "existing": true});
     }
     let (a, b) = s.sel.ordered();
@@ -372,5 +443,78 @@ mod tests {
         let wordcraft_doc::Block::Para(p) = &*t.rows[0].cells[0].blocks[0] else { panic!("no paragraph") };
         let Some(InlineObject::Ruby { size, raise, .. }) = p.objects.first() else { panic!("{:?}", p.objects) };
         assert_in_proportion(before, (p.props_of_char(0).size.unwrap(), *size, *raise), "table cell");
+    }
+
+    fn assert_restored(before: (f32, f32, f32), after: (f32, f32, f32), what: &str) {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(near(before.0, after.0) && near(before.1, after.1) && near(before.2, after.2), "{what}: {before:?} {after:?}");
+    }
+
+    /// Reject All takes the reading back also when it removes text, guides or paragraphs around
+    /// it, and when the reading became too small to draw in between.
+    #[test]
+    fn rejecting_all_restores_a_guide_whatever_else_it_removes() {
+        for (size, added) in [(48, ""), (48, "新しい"), (48, "一\n二\n"), (6, "")] {
+            let mut s = session("漢字");
+            s.run("select.all", &json!({})).unwrap();
+            s.run("format.phonetic", &json!({"ruby": "かんじ", "size": 1})).unwrap();
+            let before = sizes(&s);
+            s.doc.settings.track_changes = true;
+            s.run("format.size", &json!({"size": size})).unwrap();
+            assert_in_proportion(before, sizes(&s), added);
+            s.run("caret.docStart", &json!({})).unwrap();
+            if !added.is_empty() {
+                s.run("text.insert", &json!({"text": added})).unwrap();
+                s.run("select.text", &json!({"text": added.lines().next().unwrap()})).unwrap();
+                s.run("format.phonetic", &json!({"ruby": "x"})).unwrap();
+            }
+            s.run("review.rejectAll", &json!({})).unwrap();
+            assert_restored(before, sizes(&s), added);
+        }
+    }
+
+    /// Moving a paragraph past one with the same text and guide in another size resizes neither.
+    #[test]
+    fn moving_a_paragraph_leaves_phonetic_guides_alone() {
+        let mut s = session("漢字");
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.phonetic", &json!({"ruby": "かんじ"})).unwrap();
+        let mut doc = s.doc.clone();
+        doc.body.push(doc.body[0].clone());
+        // As in a file: the same guide over larger text.
+        doc.format_range(&wordcraft_doc::Pos::body(1, 0), &wordcraft_doc::Pos::body(1, 3), &|c| c.size = Some(24.0)).unwrap();
+        let guide = doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().objects.clone();
+        let mut s = Session::new(doc);
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("para.moveDown", &json!({})).unwrap();
+        assert_eq!(para(&s).props_of_char(0).size, Some(24.0), "the paragraphs changed places");
+        for i in 0..2 {
+            assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap().objects, guide);
+        }
+    }
+
+    /// The size a table style gives the cell's text is the size the guide was set for.
+    #[test]
+    fn a_phonetic_guide_follows_the_size_its_table_style_gave() {
+        let mut s = session("漢字");
+        let mut style = wordcraft_doc::styles::Style { id: "Small".into(), name: "Small".into(), ..Default::default() };
+        style.kind = wordcraft_doc::styles::StyleKind::Table;
+        style.chr.size = Some(9.0);
+        std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(style);
+        let mut table = wordcraft_doc::Table::new(1, 1, 200.0);
+        table.props.style = Some("Small".into());
+        table.rows[0].cells[0].blocks = s.doc.body.clone();
+        s.doc.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(table)));
+        let mut s = Session::new(s.doc.clone());
+        let reading = |s: &Session| {
+            let wordcraft_doc::Block::Table(t) = &*s.doc.body[0] else { panic!("no table") };
+            let wordcraft_doc::Block::Para(p) = &*t.rows[0].cells[0].blocks[0] else { panic!("no paragraph") };
+            let Some(InlineObject::Ruby { size, .. }) = p.objects.first() else { panic!("{:?}", p.objects) };
+            *size
+        };
+        s.run("select.text", &json!({"text": "漢字"})).unwrap();
+        s.run("format.phonetic", &json!({"ruby": "かんじ", "size": 4})).unwrap();
+        s.run("format.size", &json!({"size": 18})).unwrap();
+        assert!((reading(&s) - 8.0).abs() < 0.01, "9 to 18 pt doubles the reading: {}", reading(&s));
     }
 }
