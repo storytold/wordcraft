@@ -35,6 +35,7 @@ pub mod page;
 pub mod para;
 pub mod paste;
 pub mod paste_cells;
+mod paste_contrast;
 pub mod phonetic;
 pub mod protect;
 pub mod references;
