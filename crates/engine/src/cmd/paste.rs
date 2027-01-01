@@ -427,7 +427,8 @@ pub fn insert_text(s: &mut Session, text: &str) -> Result<(), CmdError> {
 }
 
 /// Merge Formatting (#687): the pasted text takes the formatting where it lands — the paragraph's
-/// and the caret's — keeping only its emphasis (bold, italic, underline, strikethrough).
+/// and the caret's — keeping only its emphasis (bold, italic, underline, strikethrough). A
+/// phonetic guide keeps its proportions to the size its text takes.
 pub fn merge_formatting(s: &Session, frag: &mut Fragment) {
     merge_formatting_from(s, frag, &s.doc.styles);
 }
@@ -439,6 +440,7 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
     base.fmt_change = None;
     let (start, _) = s.sel.ordered();
     let para = s.doc.para_at(&start).map(|p| p.props.clone()).unwrap_or_default();
+    let table = super::phonetic::table_chr_at(&s.doc, &start);
     let (filename, filepath) = s.resolved_filenames();
     let fields = FieldCtx {
         title: s.doc.core.title.as_str().into(),
@@ -450,9 +452,9 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
     for b in &mut frag.blocks {
         each_para(b, 0, &mut |p| {
             let (_, source_para) = source_styles.para_style_props(p.props.style.as_deref().unwrap_or("Normal"));
-            p.props = para.clone();
+            let source_style = std::mem::replace(&mut p.props, para.clone()).style;
             let mut start: usize = 0;
-            let mut objects = p.objects.as_slice();
+            let mut objects = p.objects.as_mut_slice();
             for run in &mut p.runs {
                 let end = start.saturating_add(run.len);
                 let text = p.text.get(start..end).unwrap_or_default();
@@ -460,7 +462,7 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
                 // Objects are ordered by their placeholders. Split once per run instead of
                 // searching the paragraph again for each field.
                 let count = if objects.is_empty() { 0 } else { text.matches(OBJ).count().min(objects.len()) };
-                let (run_objects, rest) = objects.split_at(count);
+                let (run_objects, rest) = std::mem::take(&mut objects).split_at_mut(count);
                 objects = rest;
                 let src = std::mem::replace(&mut run.props, base.clone());
                 let e = emphasis_of(source_styles, &src);
@@ -480,6 +482,9 @@ fn merge_formatting_from(s: &Session, frag: &mut Fragment, source_styles: &Style
                 if e.strike == Some(true) {
                     run.props.strike = Some(true);
                 }
+                let from = source_styles.resolve_char(source_style.as_deref(), &src).size;
+                let to = s.doc.styles.resolve_char_in(para.style.as_deref(), table.as_ref(), &run.props).size;
+                super::phonetic::scale_guides(run_objects, from, to);
                 run.props.link = src.link;
                 // Tracked changes are not formatting: text deleted in the source stays deleted.
                 run.props.ins = src.ins;

@@ -1,14 +1,14 @@
 //! Home › Font › Phonetic Guide: ruby text (furigana, pinyin…) over base text, kept as one
 //! [`InlineObject::Ruby`] in the paragraph.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use wordcraft_doc::para::{OBJ, RubyAlign, ruby_offset, ruby_raise};
-use wordcraft_doc::styles::{PartSet, StyleSheet};
-use wordcraft_doc::{Block, Blocks, CharProps, Document, InlineObject, Paragraph, Path, Pos, StoryRef};
+use wordcraft_doc::styles::{PartSet, StyleSheet, TableStyleProps};
+use wordcraft_doc::{Block, Blocks, CharProps, Document, InlineObject, Paragraph, Path, Pos, StoryRef, Table};
 
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
@@ -167,11 +167,26 @@ pub(crate) fn follow_font_size(s: &mut Session, id: &str, before: &Document) {
     if id.starts_with("file.") || matches!(id, "review.compare" | "review.combine" | "edit.undo" | "edit.redo") {
         return;
     }
+    // What a paste puts in is not the guide it replaces, however alike: it keeps the sizes it came with.
+    let inserts = matches!(
+        id,
+        "edit.paste"
+            | "edit.pasteMerge"
+            | "edit.pasteSpecial"
+            | "edit.pasteNestedTable"
+            | "edit.pasteClipboardItem"
+            | "edit.pasteAllClipboard"
+            | "edit.insertSpike"
+            | "insert.quickParts"
+            | "insert.autoText"
+    );
     let stories = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|id| StoryRef::Part(*id)));
     let resized: Vec<(StoryRef, Path, usize, f32)> = stories
         .filter_map(|story| Some((story, before.story(story)?, s.doc.story(story)?)))
         .flat_map(|(story, old, new)| {
-            resized_guides((old, &before.styles), (new, &s.doc.styles)).into_iter().map(move |(path, index, factor)| (story, path, index, factor))
+            resized_guides((old, &before.styles), (new, &s.doc.styles), inserts)
+                .into_iter()
+                .map(move |(path, index, factor)| (story, path, index, factor))
         })
         .collect();
     for (story, path, index, factor) in resized {
@@ -182,8 +197,12 @@ pub(crate) fn follow_font_size(s: &mut Session, id: &str, before: &Document) {
 }
 
 /// The guides of a story the command left alone while their base text changed size, and by what
-/// factor it did.
-fn resized_guides((old, old_styles): (&Blocks, &Arc<StyleSheet>), (new, new_styles): (&Blocks, &Arc<StyleSheet>)) -> Vec<(Path, usize, f32)> {
+/// factor it did. Where the command `inserts`, only the guides of blocks it left alone are compared.
+fn resized_guides(
+    (old, old_styles): (&Blocks, &Arc<StyleSheet>),
+    (new, new_styles): (&Blocks, &Arc<StyleSheet>),
+    inserts: bool,
+) -> Vec<(Path, usize, f32)> {
     let restyled = !Arc::ptr_eq(old_styles, new_styles);
     // Most commands change a block or two: only what lies between the blocks left alone is read.
     let same = |(a, b): &(&Arc<Block>, &Arc<Block>)| !restyled && Arc::ptr_eq(a, b);
@@ -195,22 +214,40 @@ fn resized_guides((old, old_styles): (&Blocks, &Arc<StyleSheet>), (new, new_styl
         out
     };
     let (old, new) = (guides(old, old_styles), guides(new, new_styles));
-    // A block the command left alone is itself wherever it is now; the other guides pair up in order.
-    // One block can stand in several places (a copy shares it), which pair up in order too.
-    let mut known: HashMap<(*const Block, usize), VecDeque<&Guide>> = HashMap::new();
-    for g in &old {
-        known.entry((g.block, g.index)).or_default().push_back(g);
-    }
-    let kept: HashSet<*const Block> = new.iter().map(|g| g.block).collect();
-    let (mut pairs, mut changed) = (Vec::new(), Vec::new());
+    // One block can stand in several places (a copied cell shares it with the original), and editing
+    // one of them gives that one a block of its own. So a guide is first looked for in its own place.
+    let places: HashMap<(*const Block, usize, &Path), usize> = old.iter().enumerate().map(|(i, g)| ((g.block, g.index, &g.path), i)).collect();
+    let mut left = vec![true; old.len()];
+    let (mut pairs, mut rest) = (Vec::new(), Vec::new());
     for g in &new {
-        match known.get_mut(&(g.block, g.index)).and_then(VecDeque::pop_front) {
-            Some(was) => pairs.push((was, g)),
+        match places.get(&(g.block, g.index, &g.path)) {
+            Some(&i) => {
+                left[i] = false;
+                pairs.push((&old[i], g));
+            }
+            None => rest.push(g),
+        }
+    }
+    // Then a block the command left alone is itself wherever it moved to.
+    let mut moved: HashMap<(*const Block, usize), VecDeque<usize>> = HashMap::new();
+    for (i, g) in old.iter().enumerate().filter(|(i, _)| left[*i]) {
+        moved.entry((g.block, g.index)).or_default().push_back(i);
+    }
+    let mut changed = Vec::new();
+    for g in rest {
+        match moved.get_mut(&(g.block, g.index)).and_then(VecDeque::pop_front) {
+            Some(i) => {
+                left[i] = false;
+                pairs.push((&old[i], g));
+            }
             None => changed.push(g),
         }
     }
-    let gone: Vec<&Guide> = old.iter().filter(|g| !kept.contains(&g.block)).collect();
-    pairs.extend(pair_up(&gone, &changed));
+    // The command rewrote the blocks of the others, which pair up in order.
+    if !inserts {
+        let gone: Vec<&Guide> = old.iter().zip(&left).filter(|(_, left)| **left).map(|(g, _)| g).collect();
+        pairs.extend(pair_up(&gone, &changed));
+    }
     pairs
         .into_iter()
         .filter(|(a, b)| restyled || a.block != b.block || a.table != b.table)
@@ -259,18 +296,10 @@ fn collect_guides<'a>(
             }
             Block::Table(t) => {
                 let style = t.props.style.as_deref().and_then(|id| styles.table_style(id));
-                let ncols = t.cols();
                 for (ri, row) in t.rows.iter().enumerate() {
                     let mut col = row.first_grid();
                     for (ci, cell) in row.cells.iter().enumerate() {
-                        let chr = style.as_ref().map(|st| {
-                            let bands = (st.parts.band_size.unwrap_or(0), st.parts.col_band_size.unwrap_or(0));
-                            let mut chr = CharProps::default();
-                            for part in PartSet::of_cell(&t.props.look, bands, (ri, t.rows.len()), (col, cell.span(), ncols)).iter() {
-                                chr.overlay(&st.part(part).chr);
-                            }
-                            Rc::new(chr)
-                        });
+                        let chr = style.as_ref().map(|st| Rc::new(cell_chr(t, st, (ri, t.rows.len()), (col, cell.span(), t.cols()))));
                         col += cell.span();
                         parent.extend([i as u32, ri as u32, ci as u32]);
                         collect_guides(&cell.blocks, (0, 0), styles, parent, chr.as_ref(), out);
@@ -282,14 +311,47 @@ fn collect_guides<'a>(
     }
 }
 
+/// The run formatting table style `st` gives a cell of `t`, conditional parts included.
+fn cell_chr(t: &Table, st: &TableStyleProps, row: (usize, usize), col: (usize, usize, usize)) -> CharProps {
+    let bands = (st.parts.band_size.unwrap_or(0), st.parts.col_band_size.unwrap_or(0));
+    let mut chr = CharProps::default();
+    for part in PartSet::of_cell(&t.props.look, bands, row, col).iter() {
+        chr.overlay(&st.part(part).chr);
+    }
+    chr
+}
+
+/// The run formatting the table style gives the cell `at` is in.
+pub(super) fn table_chr_at(doc: &Document, at: &Pos) -> Option<CharProps> {
+    let (path, r, c) = at.path.cell()?;
+    let t = doc.table(at.story, &path)?;
+    let st = doc.styles.table_style(t.props.style.as_deref()?)?;
+    let cell = t.rows.get(r)?.cells.get(c)?;
+    Some(cell_chr(t, &st, (r, t.rows.len()), (t.grid_col(r, c), cell.span(), t.cols())))
+}
+
+/// Scales the guides of a run whose text went from size `from` to `to`.
+pub(super) fn scale_guides(objects: &mut [InlineObject], from: f32, to: f32) {
+    let factor = to / from;
+    if factor.is_finite() && factor > 0.0 {
+        objects.iter_mut().for_each(|o| scale_object(o, factor));
+    }
+}
+
 /// Scales a guide. The sizes aren't held to what can be drawn (layout does that), so scaling back
 /// gives the sizes it had.
 fn scale_ruby(p: &mut Paragraph, index: usize, factor: f32) {
-    if let Some(InlineObject::Ruby { size, raise, base_size, .. }) = p.objects.get_mut(index) {
+    if let Some(object) = p.objects.get_mut(index) {
+        scale_object(object, factor);
+        p.touch();
+    }
+}
+
+fn scale_object(object: &mut InlineObject, factor: f32) {
+    if let InlineObject::Ruby { size, raise, base_size, .. } = object {
         *size *= factor;
         *raise *= factor;
         *base_size *= factor;
-        p.touch();
     }
 }
 
@@ -313,7 +375,7 @@ pub fn state(s: &Session) -> Value {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use wordcraft_doc::{Document, InlineObject, Paragraph, Path, StoryRef};
+    use wordcraft_doc::{Document, InlineObject, Paragraph, Path, Pos, StoryRef};
 
     use crate::Session;
 
@@ -544,5 +606,85 @@ mod tests {
         for path in [Path(vec![0, 0, 0, 0]), Path::top(1)] {
             assert_eq!(s.doc.para(StoryRef::Body, &path).unwrap().objects, guide, "{path:?}");
         }
+    }
+
+    /// The base size, reading and raise of the one guide at `path`.
+    fn sizes_at(s: &Session, path: &Path) -> (f32, f32, f32) {
+        let p = s.doc.para(StoryRef::Body, path).unwrap();
+        let (off, object) = p.objects_with_offsets().next().unwrap();
+        let InlineObject::Ruby { size, raise, .. } = object else { panic!("{object:?}") };
+        let table = super::table_chr_at(&s.doc, &Pos { story: StoryRef::Body, path: path.clone(), off });
+        (s.doc.styles.resolve_char_in(p.props.style.as_deref(), table.as_ref(), p.props_of_char(off)).size, *size, *raise)
+    }
+
+    /// A copied cell shares its block with the original. Resizing either takes its own reading
+    /// along and leaves the other's, whatever sizes the table style gives the two.
+    #[test]
+    fn resizing_one_of_two_cells_that_share_a_block_resizes_its_guide_only() {
+        for header_size in [None, Some(9.0)] {
+            for edited in [0, 1] {
+                let mut s = session("漢字");
+                s.run("select.all", &json!({})).unwrap();
+                s.run("format.phonetic", &json!({"ruby": "かんじ"})).unwrap();
+                let mut doc = s.doc.clone();
+                let mut style = wordcraft_doc::styles::Style { id: "Head".into(), name: "Head".into(), ..Default::default() };
+                style.kind = wordcraft_doc::styles::StyleKind::Table;
+                style.table.get_or_insert_default().header_chr.size = header_size;
+                std::sync::Arc::make_mut(&mut doc.styles).styles.push(style);
+                let mut table = wordcraft_doc::Table::new(2, 1, 200.0);
+                table.props.style = Some("Head".into());
+                for row in &mut table.rows {
+                    row.cells[0].blocks = doc.body.clone();
+                }
+                doc.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(table)));
+                let mut s = Session::new(doc);
+                let cells = [Path(vec![0, 0, 0, 0]), Path(vec![0, 1, 0, 0])];
+                let before = cells.each_ref().map(|c| sizes_at(&s, c));
+                s.run("caret.set", &json!({"pos": Pos { story: StoryRef::Body, path: cells[edited].clone(), off: 0 }})).unwrap();
+                s.run("table.selectCell", &json!({})).unwrap();
+                s.run("format.size", &json!({"size": 48})).unwrap();
+                let what = format!("header {header_size:?}, cell {edited}");
+                assert_in_proportion(before[edited], sizes_at(&s, &cells[edited]), &what);
+                assert_restored(before[1 - edited], sizes_at(&s, &cells[1 - edited]), &what);
+            }
+        }
+    }
+
+    /// Two paragraphs, 24 and 12 pt, with guides alike in everything but their text's size (as
+    /// a file can have), and the first one's guide copied.
+    fn copied_guide() -> Session {
+        let mut s = session("漢字");
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.phonetic", &json!({"ruby": "かんじ"})).unwrap();
+        let mut doc = s.doc.clone();
+        doc.body.push(doc.body[0].clone());
+        for (i, size) in [(0, 24.0), (1, 12.0)] {
+            doc.format_range(&Pos::body(i, 0), &Pos::body(i, 3), &|c| c.size = Some(size)).unwrap();
+        }
+        let mut s = Session::new(doc);
+        s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 3)})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        s.run("select.range", &json!({"anchor": Pos::body(1, 0), "focus": Pos::body(1, 3)})).unwrap();
+        s
+    }
+
+    /// A paste over a guide that looks the same keeps the pasted one as it was copied.
+    #[test]
+    fn a_pasted_guide_keeps_its_sizes_over_one_like_it() {
+        let mut s = copied_guide();
+        let copied = sizes_at(&s, &Path::top(0));
+        s.run("edit.paste", &json!({})).unwrap();
+        assert_eq!(sizes_at(&s, &Path::top(1)), copied);
+    }
+
+    /// Merge Formatting gives the text the size where it lands, and the reading follows.
+    #[test]
+    fn merge_formatting_keeps_a_guides_proportions() {
+        let mut s = copied_guide();
+        let copied = sizes_at(&s, &Path::top(0));
+        s.run("edit.pasteMerge", &json!({})).unwrap();
+        let merged = sizes_at(&s, &Path::top(1));
+        assert!(merged.0 < copied.0, "the text took the size where it landed: {copied:?} {merged:?}");
+        assert_in_proportion(copied, merged, "merged");
     }
 }
