@@ -500,7 +500,12 @@ impl Document {
     pub fn story_word_count(&self, s: StoryRef) -> usize {
         let Some(bl) = self.story(s) else { return 0 };
         let mut counters = numbering::Counters::default();
-        story_word_count_of(bl, &self.numbering, &self.styles, &mut counters, 0)
+        story_word_count_of(bl, &self.numbering, &self.styles, &mut counters)
+    }
+
+    /// Final text for character and paragraph counts, including deeply nested cells.
+    pub fn counted_text(&self, s: StoryRef) -> String {
+        self.story(s).map(|bl| super::text_walk::counted_text_of(bl, false)).unwrap_or_default()
     }
 
     /// The body, then the text boxes, footnotes and endnotes it shows (nested ones too), in

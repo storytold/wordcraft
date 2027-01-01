@@ -8857,6 +8857,29 @@ fn word_count_takes_the_selected_box_when_a_field_shows_only_an_object_marker() 
 }
 
 #[test]
+fn word_count_includes_a_deep_cell_and_its_neighbours() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("before\nafter"));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    for _ in 0..=wordcraft_doc::PARA_WALK_DEPTH {
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    }
+    let start = s.sel.focus.clone();
+    run(&mut s, "text.insert", json!({"text": "red apple"}));
+    let end = s.sel.focus.clone();
+    let stats = run(&mut s, "review.wordCount", json!({}));
+    assert_eq!(stats["words"], 4);
+    assert_eq!(stats["characters"], 19);
+    assert_eq!(stats["charactersWithSpaces"], 20);
+    assert_eq!(stats["paragraphs"], 3);
+    run(&mut s, "select.range", json!({"anchor": end, "focus": Pos { off: 4, ..start }}));
+    assert_eq!(s.selected_text(), "apple");
+    let selected = run(&mut s, "review.wordCount", json!({}));
+    assert_eq!(selected["words"], 1);
+    assert_eq!(selected["characters"], 5);
+    assert_eq!(s.word_count(), 4);
+}
+
+#[test]
 fn selected_word_count_joins_across_deleted_marks_without_changing_the_selection() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("a Sun\nflow\ner bed"));
     run(&mut s, "review.trackChanges", json!({"value": true}));

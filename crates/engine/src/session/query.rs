@@ -455,7 +455,7 @@ impl Session {
     /// names, joined with paragraph breaks and without tracked deletions, as the Word Count dialog
     /// counts them.
     pub fn counted_text(&self) -> String {
-        self.counted_stories().iter().map(|st| self.doc.final_text(*st)).collect::<Vec<_>>().join("\n")
+        self.counted_stories().iter().map(|st| self.doc.counted_text(*st)).collect::<Vec<_>>().join("\n")
     }
 
     /// Selected plain text.
