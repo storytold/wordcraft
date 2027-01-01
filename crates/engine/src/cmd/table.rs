@@ -102,7 +102,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"color": "RRGGBB" | null, "applyTo"?: "cells|table" (default cells: the selected ones, or the caret's)}"#)),
         t(CommandSpec::new("table.borders", "Borders", "Table Design › Borders", borders)
-            .params(r#"{"kind"?: "all|outside|inside|none|top|bottom|left|right" (the whole table's), "width"?: pt, "color"?: "RRGGBB", "sides"?: Sides, "applyTo"?: "cells|table"} where Sides = {"top"|"left"|"bottom"|"right"|"insideH"|"insideV": {"style"?, "width"?: pt, "color"?: "RRGGBB"} | "keep"}: exactly these lines (a side not named is off, "keep" leaves it as it is), instead of `kind`, around and between the selected cells or the caret's (`applyTo` cells, the default with `sides`) or the table's"#)),
+            .params(r#"{"kind"?: "all|outside|inside|none|top|bottom|left|right" (the whole table's), "width"?: pt, "color"?: "RRGGBB", "sides"?: Sides, "applyTo"?: "cells|table"} where Sides = {"top"|"left"|"bottom"|"right"|"insideH"|"insideV": {"style"?, "width"?: pt, "color"?: "RRGGBB"} | "keep"}: exactly these lines (a side not named is off, "keep" leaves it as it is, and a name or value it can't read is refused), instead of `kind`, around and between the selected cells or the caret's (`applyTo` cells, the default with `sides`) or the table's"#)),
         t(CommandSpec::new("table.cellAlign", "Alignment", "Table Layout › Alignment", |s, v| {
             let (h, va) = match p::str(v, "value").unwrap_or("topLeft") {
                 "topLeft" => (Align::Left, VAlign::Top),

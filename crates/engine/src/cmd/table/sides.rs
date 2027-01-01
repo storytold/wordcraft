@@ -52,12 +52,42 @@ fn line_at(lines: &Borders, i: usize, on_edge: bool) -> Option<Border> {
     }
 }
 
+/// The sides a `sides` object can name.
+const SIDES: [&str; 6] = ["top", "left", "bottom", "right", "insideH", "insideV"];
+
+/// Refuses a `sides` value with a name or value `table.borders` can't read: a side not named is cleared, so a misspelled
+/// one would take lines away without a word.
+fn check(sides: &Value) -> Result<(), CmdError> {
+    let bad = |why: String| Err(CmdError::Params(why));
+    let Some(sides) = sides.as_object() else { return bad("`sides` is an object".into()) };
+    for (name, line) in sides {
+        if !SIDES.contains(&name.as_str()) {
+            return bad(format!("unknown side `{name}` ({})", SIDES.join("|")));
+        }
+        if line.as_str() == Some("keep") {
+            continue;
+        }
+        let Some(line) = line.as_object() else { return bad(format!("side `{name}` is an object or \"keep\", not {line}")) };
+        for (key, x) in line {
+            let readable = match key.as_str() {
+                // `from_ooxml` reads a style it doesn't know as a single line.
+                "style" => x.as_str().is_some_and(|x| x == "single" || BorderStyle::from_ooxml(x) != BorderStyle::Single),
+                "width" => x.is_number(),
+                "color" => x.is_null() || x.as_str().is_some_and(|x| super::Rgb::parse(x).is_some()),
+                _ => return bad(format!("unknown `{key}` in side `{name}` (style|width|color)")),
+            };
+            if !readable {
+                return bad(format!("side `{name}` can't have the {key} {x}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `table.borders` with `sides`: the lines it names around and between the cells of the block, no line on those it
 /// doesn't name, and those that are `"keep"` as they are.
 pub(super) fn set(s: &mut Session, sides: &Value, whole: bool) -> CmdResult {
-    if !sides.is_object() {
-        return Err(CmdError::Params("`sides` is an object".into()));
-    }
+    check(sides)?;
     // `None` keeps the line.
     let named = |k: &str| (sides.get(k).and_then(Value::as_str) != Some("keep")).then(|| border_side(sides, k, 0.0).unwrap_or(NIL));
     let lines = Borders {

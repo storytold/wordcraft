@@ -308,7 +308,7 @@ pub(super) fn fix_caret(s: &mut Session, tp: &Path, r: usize, c: usize) -> CmdRe
 
 pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
     let whole = applies_to_table(v)?;
-    if let Some(sides) = v.get("sides").filter(|x| !x.is_null()) {
+    if let Some(sides) = v.get("sides") {
         return super::sides::set(s, sides, whole.unwrap_or(false));
     }
     if whole == Some(false) {

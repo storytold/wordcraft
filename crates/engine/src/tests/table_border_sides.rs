@@ -148,9 +148,18 @@ fn table_shading_fills_the_whole_table_when_told_to() {
 #[test]
 fn sides_and_apply_to_it_cannot_read_are_refused() {
     let mut s = doc(None);
+    set(&mut s, "table", &json!({"top": {}, "insideH": {}}));
     let before = s.doc.body.clone();
     for (id, params) in [
         ("table.borders", json!({"sides": 5})),
+        ("table.borders", json!({"sides": null})),
+        ("table.borders", json!({"sides": {"top": "kepe"}})),
+        ("table.borders", json!({"sides": {"top": null}, "applyTo": "table"})),
+        ("table.borders", json!({"sides": {"top": {}, "botom": "keep"}, "applyTo": "table"})),
+        ("table.borders", json!({"sides": {"top": {"widht": 3}}})),
+        ("table.borders", json!({"sides": {"top": {"style": "duoble"}}})),
+        ("table.borders", json!({"sides": {"top": {"width": "3"}}})),
+        ("table.borders", json!({"sides": {"top": {"color": "red"}}})),
         ("table.borders", json!({"sides": {"top": {}}, "applyTo": "row"})),
         ("table.borders", json!({"kind": "all", "applyTo": "row"})),
         ("table.borders", json!({"kind": "all", "applyTo": "cells"})),
@@ -159,4 +168,7 @@ fn sides_and_apply_to_it_cannot_read_are_refused() {
         assert!(matches!(s.run(id, &params), Err(CmdError::Params(_))), "{id} {params}");
     }
     assert_eq!(s.doc.body, before);
+    // Naming no side is how the lines are cleared, so it isn't one of them.
+    set(&mut s, "table", &json!({}));
+    assert_eq!(on(&s, 0, 0), [false; 4]);
 }
