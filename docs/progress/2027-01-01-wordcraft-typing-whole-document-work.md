@@ -1,0 +1,1 @@
+- 2027-01-01 · A letter typed in a long document no longer counts all its words again or rebuilds the Navigation pane's headings. Object snap targets are worked out only when something can be dragged.

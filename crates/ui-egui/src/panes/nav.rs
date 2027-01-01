@@ -1,8 +1,9 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
 use craft::keymap::Mods;
-use craft::ui::contract::{Bind, CollectionEvent, Props, SelectMode, Show, ShowCollection};
+use craft::ui::contract::{Bind, CollectionEvent, MemoProps, MemoView, Outbox, Props, SelectMode, Show, ShowCollection};
 use craft::ui::display::Text;
 use craft::ui::list::{List, ListRow, RowEvent};
 use craft::ui::primitives::Span;
@@ -13,7 +14,7 @@ use egui::Ui;
 use serde_json::json;
 use wordcraft_doc::numbering::{Counters, LevelSuffix};
 use wordcraft_doc::section::NumFormat;
-use wordcraft_doc::{Document, Path, Pos, StoryRef};
+use wordcraft_doc::{Document, Paragraph, Path, Pos, Shown, StoryRef};
 
 use super::WordApp;
 
@@ -194,8 +195,10 @@ fn results(app: &mut WordApp, ui: &mut Ui) {
 
 /// The outline as a tree source: the headings that show (none under a collapsed one), each keyed by its place in
 /// the list of all headings.
+#[derive(MemoProps)]
 struct Outline<'a> {
-    items: &'a [(Path, u8, String)],
+    /// Each heading's level and text.
+    items: Vec<(u8, &'a str)>,
     shown: Vec<usize>,
     has_children: Vec<bool>,
     open: Vec<bool>,
@@ -216,7 +219,7 @@ impl<'a> Outline<'a> {
             hide_below = (!open[i]).then_some(*lv);
             shown.push(i);
         }
-        Outline { items, shown, has_children, open }
+        Outline { items: items.iter().map(|(_, level, text)| (*level, text.as_str())).collect(), shown, has_children, open }
     }
 }
 
@@ -234,7 +237,7 @@ impl DisplayOrder<usize> for Outline<'_> {
     }
 
     fn depth(&self, at: usize) -> usize {
-        self.shown.get(at).and_then(|i| self.items.get(*i)).map_or(0, |item| usize::from(item.1))
+        self.shown.get(at).and_then(|i| self.items.get(*i)).map_or(0, |item| usize::from(item.0))
     }
 
     fn has_children(&self, at: usize) -> bool {
@@ -246,14 +249,43 @@ impl DisplayOrder<usize> for Outline<'_> {
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
-        self.shown.get(at).and_then(|i| self.items.get(*i)).map(|item| Cow::Borrowed(item.2.as_str()))
+        self.shown.get(at).and_then(|i| self.items.get(*i)).map(|item| Cow::Borrowed(item.1))
     }
 }
 
 impl ItemSource<usize> for Outline<'_> {}
 
+/// Everything the heading list shows, and where its events go: while none of it changes, the list is not laid out
+/// again. It shows every heading of the document, and the pane is drawn at each letter typed beside it.
+#[derive(MemoProps)]
+struct HeadingList<'a> {
+    label: &'a str,
+    outline: Outline<'a>,
+    current: Option<usize>,
+    events: Outbox<'a, CollectionEvent<usize, RowEvent>>,
+}
+
+fn heading_list(list: &mut HeadingList<'_>, ui: &mut Ui) {
+    let outline = &list.outline;
+    let out = List::<usize>::new(list.label.to_owned())
+        .natural_height(true)
+        .tree(true)
+        .select(SelectMode::Single)
+        .selection(Bind::given(list.current.map_or_else(Selection::default, Selection::single)))
+        .show_items(ui, outline, &mut |key, _| {
+            let Some((level, text)) = outline.items.get(*key) else { return ListRow::new(String::new()) };
+            let row = ListRow::new((*text).to_owned()).depth(usize::from(*level));
+            if outline.has_children.get(*key).copied().unwrap_or(false) { row.group(outline.open.get(*key).copied().unwrap_or(true)) } else { row }
+        });
+    for event in out.events {
+        list.events.send(event);
+    }
+}
+
 fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
-    let items = nav_headings(&app.session.doc);
+    let found = FoundHeadings::in_doc(app.chrome.nav_headings.take(), &app.session.doc);
+    let items = Arc::clone(&found.items);
+    app.chrome.nav_headings = Some(found);
     if items.is_empty() {
         Text::new(tl!("Create an interactive outline of your document.\n\nIt's a great way to keep track of where you are or quickly move your content around.\n\nTo get started, go to the Home tab and apply Heading styles to the headings in your document.").to_owned()).show(ui);
         return;
@@ -261,19 +293,12 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     let caret = app.session.sel.focus.clone();
     let current = items.iter().rposition(|(path, ..)| *path <= caret.path);
     let outline = Outline::new(app, &items);
-    let out = List::<usize>::new(tl!("Headings").to_owned())
-        .natural_height(true)
-        .tree(true)
-        .select(SelectMode::Single)
-        .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
-        .show_items(ui, &outline, &mut |key, _| {
-            let Some((_, level, text)) = items.get(*key) else { return ListRow::new(String::new()) };
-            let row = ListRow::new(text.clone()).depth(usize::from(*level));
-            if outline.has_children.get(*key).copied().unwrap_or(false) { row.group(outline.open.get(*key).copied().unwrap_or(true)) } else { row }
-        });
     let groups: Vec<usize> = (0..items.len()).filter(|i| outline.has_children.get(*i).copied().unwrap_or(false)).collect();
+    let mut events = Vec::new();
+    let list = HeadingList { label: tl!("Headings"), outline, current, events: Outbox::new(&mut events) };
+    let _ = MemoView::new("nav_headings", list, heading_list).show(ui);
     let mut go = None;
-    for event in &out.events {
+    for event in &events {
         if let CollectionEvent::Open(change) = event {
             let targets = if change.all { groups.clone() } else { vec![change.key] };
             for i in targets {
@@ -298,9 +323,28 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
     }
 }
 
+/// A heading: its path, its level and its text.
+type Heading = (Path, u8, String);
+
+/// The headings of a document and the text they were found in, kept between frames: finding them
+/// resolves the style of every paragraph, and the pane is drawn at every blink of the caret.
+pub(crate) struct FoundHeadings {
+    shown: Shown,
+    items: Arc<Vec<Heading>>,
+}
+
+impl FoundHeadings {
+    /// The headings of `doc`: `last`'s when only text outside the headings was typed since.
+    fn in_doc(last: Option<Self>, doc: &Document) -> Self {
+        let outlined = |p: &Paragraph| doc.styles.resolve_para(&p.props).outline_level.is_some();
+        let kept = last.filter(|l| l.shown.retyped(doc).is_some_and(|edited| !edited.iter().any(|(_, now)| outlined(now))));
+        Self { shown: Shown::of(doc), items: kept.map_or_else(|| Arc::new(nav_headings(doc)), |l| l.items) }
+    }
+}
+
 /// The body's headings (paragraphs with an outline level) in document order, as (path, level,
 /// text). A numbered heading starts with the number it shows (`2.1 Method`), as in Word.
-pub(super) fn nav_headings(doc: &Document) -> Vec<(Path, u8, String)> {
+pub(super) fn nav_headings(doc: &Document) -> Vec<Heading> {
     // Every numbered paragraph advances the list counters, headings or not.
     let mut counters = Counters::default();
     let mut items = Vec::new();
@@ -334,4 +378,32 @@ pub(super) fn nav_headings(doc: &Document) -> Vec<(Path, u8, String)> {
         }
     }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_doc::{Block, CharProps, para_block};
+
+    #[test]
+    fn typing_in_the_text_keeps_the_headings_and_typing_in_a_heading_finds_them_again() {
+        let para = |text: &str, style: &str| para_block(Paragraph::with_text(text, CharProps::default()).styled(style));
+        let mut doc = Document::new();
+        doc.body = vec![para("Intro", "Heading1"), para("text", "Normal"), para("Method", "Heading2")];
+        let edit = |doc: &mut Document, i: usize| {
+            let Block::Para(p) = Arc::make_mut(&mut doc.body[i]) else { panic!("a paragraph") };
+            p.insert_text(0, "x", &CharProps::default()).unwrap();
+        };
+        let first = FoundHeadings::in_doc(None, &doc);
+        let items = Arc::clone(&first.items);
+        edit(&mut doc, 1);
+        let typed = FoundHeadings::in_doc(Some(first), &doc);
+        assert!(Arc::ptr_eq(&items, &typed.items));
+        edit(&mut doc, 2);
+        let heading = FoundHeadings::in_doc(Some(typed), &doc);
+        assert_eq!(*heading.items, nav_headings(&doc));
+        assert_eq!(heading.items[1].2, "xMethod");
+        doc.body.remove(0);
+        assert_eq!(*FoundHeadings::in_doc(Some(heading), &doc).items, nav_headings(&doc));
+    }
 }
