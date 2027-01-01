@@ -514,6 +514,26 @@ fn search_for(h: &mut egui_kittest::Harness<'static, WordApp>, text: &str) {
     h.run_steps(3);
 }
 
+#[test]
+fn new_finds_and_opens_student_writing_templates() {
+    for (query, label, outline) in [("outline", "Essay outline", true), ("statement", "Personal statement", false)] {
+        let mut h = new_page_harness(None);
+        let previous = h.state().session.document_id();
+        search_for(&mut h, query);
+        h.get_by_label(label).focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        let s = &h.state().session;
+        assert_ne!(s.document_id(), previous, "{label}");
+        assert!(s.path.is_none());
+        let paragraphs: Vec<_> = s.doc.body.iter().filter_map(|b| b.as_para()).collect();
+        assert_eq!(paragraphs[0].props.style.as_deref(), Some("Title"));
+        assert!(paragraphs.iter().filter(|p| p.props.style.is_none() && !p.is_empty()).count() > 1, "editable writing prompts");
+        assert_eq!(paragraphs.iter().any(|p| p.props.style.as_deref() == Some("Heading2")), outline, "the essay has nested headings");
+    }
+}
+
 /// File › New lists the user templates folder's templates under Personal (#2852), by
 /// category; the search covers them; a click makes an untitled document attached to the
 /// template.
