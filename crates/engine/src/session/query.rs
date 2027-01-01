@@ -480,6 +480,14 @@ impl Session {
         self.doc.copy_range(&a, &b).clipboard_text()
     }
 
+    /// Word Count joins text across deleted paragraph marks, but not across separate
+    /// pieces of a column selection. Character and paragraph counts keep the breaks.
+    pub fn selected_word_count(&self) -> usize {
+        let whole = [self.sel.ordered()];
+        let pieces = self.column_segments().unwrap_or(&whole);
+        pieces.iter().map(|(a, b)| self.doc.range_word_count(a, b)).sum()
+    }
+
     /// The selected text the counts cover: [`Session::selected_text`]'s pieces without tracked
     /// deletions ([`wordcraft_doc::Fragment::counted_text`]).
     pub fn selected_counted_text(&self) -> String {

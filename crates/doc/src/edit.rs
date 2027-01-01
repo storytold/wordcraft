@@ -46,6 +46,10 @@ pub struct Fragment {
     link_in: BTreeMap<u32, (u32, Vec<u64>)>,
 }
 
+fn has_body_text(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace() && c != OBJ)
+}
+
 impl Fragment {
     /// A fragment from its blocks and the stories and media they reference.
     pub fn new(blocks: Vec<Block>, parts: BTreeMap<u32, Part>, media: BTreeMap<String, Arc<Vec<u8>>>) -> Self {
@@ -141,7 +145,7 @@ impl Fragment {
 
     /// Look in the text boxes only when the body has nothing but whitespace or object markers.
     fn use_text_boxes(&self, text: &str) -> bool {
-        !self.parts.is_empty() && text.chars().all(|c| c.is_whitespace() || c == OBJ)
+        !self.parts.is_empty() && !has_body_text(text)
     }
 
     /// The plain text representation of the fragment's body, falling back to text box part stories
@@ -167,6 +171,12 @@ impl Fragment {
         if !self.use_text_boxes(&text) {
             return text;
         }
+        let boxes: Vec<String> =
+            self.live_text_box_ids().into_iter().map(|id| d.final_text(crate::StoryRef::Part(id))).filter(|s| !s.is_empty()).collect();
+        if boxes.is_empty() { text } else { boxes.join("\n") }
+    }
+
+    fn live_text_box_ids(&self) -> Vec<u32> {
         let mut ids: Vec<u32> = Vec::new();
         for b in &self.blocks {
             each_para(b, 0, &mut |p| {
@@ -179,8 +189,7 @@ impl Fragment {
                 }
             });
         }
-        let boxes: Vec<String> = ids.into_iter().map(|id| d.final_text(crate::StoryRef::Part(id))).filter(|s| !s.is_empty()).collect();
-        if boxes.is_empty() { text } else { boxes.join("\n") }
+        ids
     }
     /// The fragment as the body of a new document (default styles).
     pub fn to_document(&self) -> Document {
@@ -1353,6 +1362,47 @@ impl Document {
             crate::walk_between(bl, &mut Vec::new(), &mut out, 0, (&a.path.0, &b.path.0));
         }
         out
+    }
+
+    /// Selected words exclude generated list labels, including inside selected text boxes.
+    pub fn range_word_count(&self, a: &Pos, b: &Pos) -> usize {
+        let (a, b) = order(a, b);
+        let text = self.text_for_word_count(a.story, Some((&a, &b)));
+        if self.parts.is_empty() || has_body_text(&text) {
+            return crate::count_words(&text);
+        }
+        self.copy_range(&a, &b)
+            .live_text_box_ids()
+            .into_iter()
+            .map(|id| crate::count_words(&self.text_for_word_count(crate::StoryRef::Part(id), None)))
+            .sum()
+    }
+
+    /// A deleted mark joins only to the next sibling paragraph. Check the original paths:
+    /// a partial table copy can put paragraphs from different cells next to one another.
+    fn text_for_word_count(&self, story: crate::StoryRef, range: Option<(&Pos, &Pos)>) -> String {
+        let paths = match range {
+            Some((a, b)) => self.paths_between(a, b),
+            None => self.para_paths(story),
+        };
+        let mut text = String::new();
+        for (i, path) in paths.iter().enumerate() {
+            let Some(p) = self.para(story, path) else { continue };
+            let mut dropped = p.deleted_ranges();
+            if let Some((a, b)) = range {
+                if *path == a.path && a.off > 0 {
+                    dropped.push(0..a.off);
+                }
+                if *path == b.path && b.off < p.len() {
+                    dropped.push(b.off..p.len());
+                }
+            }
+            text.push_str(&p.text_without(&dropped));
+            if p.mark.del.is_none() || paths.get(i + 1) != Some(&path.with_last(path.last() + 1)) {
+                text.push('\n');
+            }
+        }
+        text
     }
 
     /// Delete `a..b`. Returns the position where the deletion collapsed to. On error the document

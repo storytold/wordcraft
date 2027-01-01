@@ -8856,6 +8856,71 @@ fn word_count_takes_the_selected_box_when_a_field_shows_only_an_object_marker() 
     }
 }
 
+#[test]
+fn selected_word_count_joins_across_deleted_marks_without_changing_the_selection() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("a Sun\nflow\ner bed"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    for block in [2, 1] {
+        run(&mut s, "caret.set", json!({"pos": Pos::body(block, 0)}));
+        run(&mut s, "text.backspace", json!({}));
+    }
+    let (a, b) = (Pos::body(0, 2), Pos::body(2, 2));
+    for (anchor, focus) in [(&a, &b), (&b, &a)] {
+        run(&mut s, "select.range", json!({"anchor": anchor, "focus": focus}));
+        let counts = run(&mut s, "review.wordCount", json!({}));
+        assert_eq!(s.selected_text(), "Sun\nflow\ner");
+        assert_eq!(counts["paragraphs"], 3);
+        assert_eq!(counts["charactersWithSpaces"], 9);
+        assert_eq!(counts["words"], 1);
+    }
+    for (action, words) in [("review.acceptAll", 3), ("edit.undo", 3), ("review.rejectAll", 5)] {
+        run(&mut s, action, json!({}));
+        run(&mut s, "select.all", json!({}));
+        assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"], words, "{action}");
+    }
+}
+
+#[test]
+fn selected_word_count_joins_inside_a_cell_but_not_across_cells() {
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Revision, RevisionKind, Table, para_block};
+
+    let mut d = Document::new();
+    d.revisions.push(Revision::new(RevisionKind::Delete, "Writer", ""));
+    let mut table = Table::new(1, 2, 300.0);
+    let marked = |text| {
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.mark.del = Some(0);
+        para_block(p)
+    };
+    table.rows[0].cells[0].blocks = vec![marked("Pine"), marked("apple")];
+    table.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text("tree", Default::default()))];
+    d.body.insert(0, Arc::new(Block::Table(table)));
+    let mut s = Session::new(d);
+    run(&mut s, "select.all", json!({}));
+    assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"], 2);
+    // A partial copy flattens the cells to paragraphs. Their boundary still separates words.
+    let at = |cell, off| Pos::new(StoryRef::Body, Path(vec![0, 0, cell, 0]), off);
+    run(&mut s, "select.range", json!({"anchor": at(0, 1), "focus": at(1, 2)}));
+    assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"], 2);
+}
+
+#[test]
+fn selected_word_count_joins_inside_a_box_but_not_across_boxes() {
+    let mut s = s();
+    run(&mut s, "insert.textBox", json!({"text": "Pine"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    let start = s.sel.focus.clone();
+    run(&mut s, "text.insert", json!({"text": "apple"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": start}));
+    run(&mut s, "text.backspace", json!({}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "insert.textBox", json!({"text": "tree"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 6)}));
+    assert_eq!(s.selected_text(), "Pine\napple\ntree");
+    assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"], 2);
+}
+
 /// Word Count leaves tracked deletions out: the document and a selection already count what they
 /// will once the changes are accepted.
 #[test]

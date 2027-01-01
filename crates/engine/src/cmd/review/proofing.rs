@@ -6,11 +6,10 @@ pub(super) fn word_count(s: &mut Session, v: &Value) -> CmdResult {
     }
     let stories = s.counted_stories();
     // A selected picture, shape or text box isn't a text selection: count the document.
-    let text = if s.sel.is_collapsed() || crate::cmd::objects::object_selection(s).is_some() { s.counted_text() } else { s.selected_counted_text() };
-    let words = if s.sel.is_collapsed() || crate::cmd::objects::object_selection(s).is_some() {
-        stories.iter().map(|st| s.doc.story_word_count(*st)).sum()
+    let (text, words) = if s.sel.is_collapsed() || crate::cmd::objects::object_selection(s).is_some() {
+        (s.counted_text(), stories.iter().map(|st| s.doc.story_word_count(*st)).sum())
     } else {
-        wordcraft_doc::count_words(&text)
+        (s.selected_counted_text(), s.selected_word_count())
     };
     let chars = wordcraft_doc::count_chars(&text);
     let chars_no_spaces = wordcraft_doc::count_chars_no_spaces(&text);
