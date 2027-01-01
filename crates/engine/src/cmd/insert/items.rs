@@ -35,22 +35,35 @@ fn story_has_page_field(doc: &wordcraft_doc::Document, story: StoryRef, except: 
     false
 }
 
-fn page_number_paragraph(style: &str, align: Align, x_of_y: bool) -> Result<Paragraph, CmdError> {
-    let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+#[derive(Clone, Copy)]
+enum PageNumberStyle {
+    Plain,
+    PageOfTotal,
+    Dashes,
+    Brackets,
+    Slash,
+}
+
+fn page_number_paragraph(style: &str, align: Align, number: PageNumberStyle) -> Result<Paragraph, CmdError> {
+    let (prefix, suffix) = match number {
+        PageNumberStyle::Plain => ("", ""),
+        PageNumberStyle::PageOfTotal => ("Page ", " of "),
+        PageNumberStyle::Dashes => ("– ", " –"),
+        PageNumberStyle::Brackets => ("[", "]"),
+        PageNumberStyle::Slash => ("", " / "),
+    };
+    let field =
+        |instr: &str| InlineObject::Field { instr: instr.into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+    let props = CharProps { bold: matches!(number, PageNumberStyle::PageOfTotal).then_some(true), ..Default::default() };
     let mut para = Paragraph::new().styled(style);
     para.props.align = Some(align);
     para.props.tabs = Some(vec![TabStop { pos: 0.0, align: TabAlign::Clear, leader: Default::default() }]);
-    if x_of_y {
-        para.insert_text(0, "Page  of ", &CharProps::default())?;
-        para.insert_object(5, field, &CharProps { bold: Some(true), ..Default::default() })?;
-        let end = para.len();
-        para.insert_object(
-            end,
-            InlineObject::Field { instr: "NUMPAGES".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() },
-            &CharProps { bold: Some(true), ..Default::default() },
-        )?;
-    } else {
-        para.insert_object(0, field, &CharProps::default())?;
+    if !prefix.is_empty() || !suffix.is_empty() {
+        para.insert_text(0, &format!("{prefix}{suffix}"), &CharProps::default())?;
+    }
+    para.insert_object(prefix.len(), field("PAGE"), &props)?;
+    if matches!(number, PageNumberStyle::PageOfTotal | PageNumberStyle::Slash) {
+        para.insert_object(para.len(), field("NUMPAGES"), &props)?;
     }
     Ok(para)
 }
@@ -85,9 +98,19 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
         "right" => Align::Right,
         _ => Align::Center,
     };
-    let x_of_y = p::str(v, "format").is_some_and(|f| f.contains("of"));
-    let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
+    use PageNumberStyle::{Brackets, Dashes, PageOfTotal, Plain, Slash};
+    let number = match p::str(v, "format") {
+        Some("dashes") => Dashes,
+        Some("brackets") => Brackets,
+        Some("slash") => Slash,
+        Some(f) if f.contains("of") => PageOfTotal,
+        _ => Plain,
+    };
     if position == "current" {
+        if matches!(number, Dashes | Brackets | Slash) {
+            return Err(CmdError::Params("this page number style needs a header or footer".into()));
+        }
+        let field = InlineObject::Field { instr: "PAGE".into(), result: "1".into(), locked: false, dirty: false, code: false, form: String::new() };
         insert_inline_field(s, field, s.typing_props())?;
         return sel_result(s);
     }
@@ -95,7 +118,7 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
     let id = shown_or_create_hf_part(s, header);
     let story = StoryRef::Part(id);
     let style = if header { "Header" } else { "Footer" };
-    let mut para = page_number_paragraph(style, align, x_of_y)?;
+    let mut para = page_number_paragraph(style, align, number)?;
     // Replace only a top-level paragraph matching our generated structure. User text,
     // field switches/metadata and paragraph/run formatting must not be mistaken for a gallery number.
     // Cached field results and paragraph-mark formatting survive gallery changes and identical requests.
@@ -104,10 +127,10 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
             blocks.iter().enumerate().find_map(|(i, block)| {
                 let Block::Para(existing) = &**block else { return None };
                 let Some(align @ (Align::Left | Align::Center | Align::Right)) = existing.props.align else { return None };
-                [false, true]
+                [Plain, PageOfTotal, Dashes, Brackets, Slash]
                     .into_iter()
-                    .any(|x_of_y| {
-                        page_number_paragraph(style, align, x_of_y).is_ok_and(|mut p| {
+                    .any(|candidate| {
+                        page_number_paragraph(style, align, candidate).is_ok_and(|mut p| {
                             if p.objects.len() != existing.objects.len() {
                                 return false;
                             }

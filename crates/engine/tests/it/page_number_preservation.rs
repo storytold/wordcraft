@@ -129,6 +129,8 @@ fn fresh_numbering_uses_one_paragraph_and_current_position_stays_inline() {
     let mut s = Session::new(Document::from_text("Before selected after"));
     s.run("select.text", &json!({"text": "selected"})).unwrap();
     let before = s.doc.clone();
+    assert!(s.run("insert.pageNumber", &json!({"position": "current", "format": "dashes"})).is_err());
+    assert_eq!(s.doc, before);
     s.run("insert.pageNumber", &json!({"position": "current"})).unwrap();
     assert!(s.doc.parts.is_empty());
     assert_eq!(fields(&s.doc, StoryRef::Body, "PAGE"), 1);
@@ -342,7 +344,7 @@ fn user_owned_page_number_lookalikes_are_preserved() {
 #[test]
 fn reopened_cached_page_numbers_keep_noops_and_gallery_changes() {
     for (command, position) in [("insert.header", "top"), ("insert.footer", "bottom")] {
-        for format in ["plain", "x of y"] {
+        for (format, text) in [("plain", "7"), ("x of y", "Page 7 of 12"), ("dashes", "– 7 –"), ("brackets", "[7]"), ("slash", "7 / 12")] {
             let mut s = Session::new(Document::from_text("Body"));
             let id = s.run(command, &json!({"text": "Keep this"})).unwrap()["story"].as_u64().unwrap() as u32;
             let story = StoryRef::Part(id);
@@ -363,7 +365,9 @@ fn reopened_cached_page_numbers_keep_noops_and_gallery_changes() {
                 })
             };
             assert_eq!(cached(&s, "PAGE").as_deref(), Some("7"), "the fixture must retain the refreshed PAGE cache after reopen");
-            assert_eq!(cached(&s, "NUMPAGES").as_deref(), (format == "x of y").then_some("12"));
+            let has_total = matches!(format, "x of y" | "slash");
+            assert_eq!(cached(&s, "NUMPAGES").as_deref(), has_total.then_some("12"));
+            assert_eq!(s.doc.para(story, &Path::top(1)).unwrap().plain_text(), text, "{format}");
             let kept = s.doc.story(story).unwrap()[0].clone();
             let mark = s.doc.para(story, &Path::top(1)).unwrap().mark.clone();
             let selection = s.sel.clone();
@@ -384,7 +388,7 @@ fn reopened_cached_page_numbers_keep_noops_and_gallery_changes() {
                 assert_eq!(fields(&s.doc, story, "PAGE"), 1);
                 assert_eq!(fields(&s.doc, story, "NUMPAGES"), usize::from(next_format == "x of y"));
                 assert_eq!(cached(&s, "PAGE").as_deref(), Some("7"));
-                if format == "x of y" && next_format == "x of y" {
+                if has_total && next_format == "x of y" {
                     assert_eq!(cached(&s, "NUMPAGES").as_deref(), Some("12"));
                 }
                 let after = s.doc.clone();
