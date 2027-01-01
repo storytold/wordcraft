@@ -187,6 +187,8 @@ pub fn specs() -> Vec<CommandSpec> {
             apply(s, &|c| c.position = Some(x))
         })
         .params(r#"{"points": number}"#),
+        CommandSpec::new("format.horizontalInVertical", "Horizontal Text in Vertical Writing", "Home › Font › Font", horizontal_in_vertical)
+            .params(r#"{"value": bool, "compress"?: bool (fit to the line height, omit to keep each run's setting)} — Stores the setting in DOCX. WordCraft does not yet draw the text across a vertical line."#),
         // Font › Emphasis mark: a mark over (or under) each character.
         CommandSpec::new("format.emphasisMark", "Emphasis Mark", "Home › Font › Font", |s, v| {
             use wordcraft_doc::props::EmphasisMark;
@@ -972,6 +974,27 @@ fn char_style(s: &mut Session, v: &Value) -> CmdResult {
         _ => return Err(CmdError::Params(format!("`{st}` is not a character style"))),
     };
     apply(s, &|c| c.style = Some(id.clone()))
+}
+
+/// Change only the horizontal-in-vertical attributes. Replacing the whole
+/// East Asian layout would also change the run ID and two-lines-in-one settings.
+fn horizontal_in_vertical(s: &mut Session, v: &Value) -> CmdResult {
+    p::only_keys(v, &["value", "compress"])?;
+    let on = p::bool(v, "value").ok_or_else(|| CmdError::Params("value must be a boolean".into()))?;
+    let compress = v.get("compress").map(|x| x.as_bool().ok_or_else(|| CmdError::Params("compress must be a boolean".into()))).transpose()?;
+    let mut result = apply(s, &|c| {
+        let layout = c.east_asian_layout.get_or_insert_default();
+        layout.vert = Some(on);
+        if let Some(compress) = compress {
+            layout.vert_compress = Some(compress);
+        }
+    })?;
+    if on {
+        const WARNING: &str = "The setting is kept in DOCX. WordCraft does not yet draw horizontal text across a vertical line.";
+        s.status = WARNING.into();
+        result["warning"] = json!(WARNING);
+    }
+    Ok(result)
 }
 
 fn set(s: &mut Session, v: &Value) -> CmdResult {

@@ -19080,6 +19080,34 @@ fn screen_paper_color_is_a_persistent_preference_not_document_formatting() {
     assert!(!future.count_notes);
 }
 
+#[test]
+fn horizontal_in_vertical_keeps_other_run_settings_through_docx_and_undo() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("A12B"));
+    run(&mut s, "select.text", json!({"text":"1"}));
+    run(&mut s, "format.set", json!({"props":{"eastAsianLayout":{"id":7, "combine":false, "vertCompress":true}}}));
+    run(&mut s, "select.text", json!({"text":"12"}));
+    let before = s.undo_depth();
+    assert!(s.run("format.horizontalInVertical", &json!({"value":true,"compress":"no"})).is_err());
+    assert_eq!(s.undo_depth(), before);
+    let result = run(&mut s, "format.horizontalInVertical", json!({"value":true}));
+    assert!(result["warning"].as_str().is_some_and(|w| !w.is_empty()));
+    let reopen = |s: &Session| wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    let props = |d: &wordcraft_doc::Document, off| d.para_at(&Pos::body(0, 0)).unwrap().props_of_char(off).east_asian_layout.clone();
+    let doc = reopen(&s);
+    assert!(props(&doc, 0).is_none() && props(&doc, 3).is_none());
+    let first = props(&doc, 1).unwrap();
+    assert_eq!((first.id, first.combine, first.vert, first.vert_compress), (Some(7), Some(false), Some(true), Some(true)));
+    let second = props(&doc, 2).unwrap();
+    assert_eq!((second.vert, second.vert_compress), (Some(true), None));
+
+    run(&mut s, "format.horizontalInVertical", json!({"value":false, "compress":false}));
+    let off = props(&reopen(&s), 1).unwrap();
+    assert_eq!((off.id, off.vert, off.vert_compress), (first.id, Some(false), Some(false)));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(props(&s.doc, 1), Some(first));
+    assert_eq!(text(&s), "A12B");
+}
+
 /// Font › Emphasis mark puts a mark over (or under) each selected character, and the layout
 /// draws one per character; Format state reports it, and none takes it off.
 #[test]
