@@ -61,4 +61,19 @@ mod tests {
         let back = crate::read(&bytes).expect("read docx");
         assert_eq!(back.fit_state, doc.fit_state);
     }
+
+    /// A file that was read already lists the store in its manifests: saving it again must not
+    /// list it twice.
+    #[test]
+    fn saving_a_read_file_lists_the_store_once() {
+        let mut doc = wordcraft_doc::Document::from_text("Alpha");
+        doc.fit_state = Some(state());
+        let back = crate::read(&crate::write(&doc).expect("write docx")).expect("read docx");
+        let again = crate::model_bridge::to_shared_model(&back).expect("convert");
+        for key in ["wordcraft:embedded.parts", "wordcraft:customXml.roots"] {
+            let lines = |bytes: &[u8]| String::from_utf8_lossy(bytes).lines().filter(|l| l.split('\t').any(|f| f == PART)).count();
+            assert_eq!(back.passthrough.get(key).map(|b| lines(b)), Some(1), "read {key}");
+            assert_eq!(again.passthrough.get(key).map(|b| lines(b)), Some(1), "saved {key}");
+        }
+    }
 }

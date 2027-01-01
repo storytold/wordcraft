@@ -1,0 +1,1 @@
+- 2026-12-10 · Check for Errors now catches misspelled fields used only in IF, SKIPIF and NEXTIF. Readiness estimates unchanged.

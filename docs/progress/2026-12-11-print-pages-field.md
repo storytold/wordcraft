@@ -1,0 +1,1 @@
+- 2026-12-11 · File › Print accepts a page range directly in the Pages field. Clearing the field selects All pages (#8841).

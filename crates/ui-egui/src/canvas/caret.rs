@@ -18,7 +18,7 @@ use wordcraft_layout::DocLayout;
 use super::cursor::{caret_color_at, preedit_cursor_chars};
 use super::story::dims_body;
 use super::{WordApp, preview_sel};
-use crate::caret_glide::{Bar, Look, LookRequest, blink_fading, look};
+use crate::caret_glide::{Bar, Look, LookRequest, animates, blink_fading, look};
 
 /// Where the caret stands on screen in this pass's placement, and what the painters need of it.
 struct Placement {
@@ -146,6 +146,9 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     let ctx = ui.ctx().clone();
     let focused = app.canvas.focused(&ctx);
     crate::dialogs_smart_art::end_typing_run(app, focused);
+    // The page keeps the keyboard focus while another window is active, but the caret shows and blinks only in the
+    // active window: a window in the background asks for no frames to blink it (#7674).
+    let active = focused && ctx.input(|input| input.focused);
     let doc = app.session.layout();
     let Some(pl) = place(app, &doc, body.pages) else { return };
 
@@ -184,7 +187,7 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     };
     let ink = |app: &mut WordApp| caret_color_at(app, &doc, pl.page, pl.probe.0, pl.probe.1, zoom_key, dim_body);
 
-    let shown = pl.collapsed && focused;
+    let shown = pl.collapsed && active;
     let mut bars: Vec<(Bar, Color32)> = Vec::new();
     let mut composition = None;
     if focused && !pl.in_equation && !app.canvas.ime_preedit.is_empty() {
@@ -209,9 +212,9 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
         }
         if look.moving {
             ctx.request_repaint();
-        } else if shown && blink_fading(since_ms / 1000.0, app.canvas.glide.secs()) {
+        } else if shown && animates(app, motion) && blink_fading(since_ms / 1000.0, app.canvas.glide.secs()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        } else if focused {
+        } else if shown {
             ctx.request_repaint_after(std::time::Duration::from_millis(530 - (since_ms as u64 % 530)));
         }
     }

@@ -1,6 +1,7 @@
 use craft::behavior::{Mixed, Selection, keyed};
 use craft::ui::contract::{Bind, Entry, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::DialogId;
+use craft::ui::display::Text;
 use craft::ui::form::Field;
 use craft::ui::list::{List, ListRow};
 use craft::ui::patterns::form_dialogs::FormCx;
@@ -75,14 +76,17 @@ impl CrossRefForm {
     }
 
     /// Takes the document's current types and the targets of this type. The target picked stays
-    /// picked while it is still listed; otherwise the first one is.
+    /// picked while it is still listed. When its text was edited, so the list is as long as before
+    /// and the old text is gone, the target in the same place stays picked; otherwise the first one
+    /// is.
     fn refresh(&mut self, types: Vec<(String, String)>, targets: Vec<String>) {
         if self.types != types {
             self.types = types;
         }
         if self.targets != targets {
             let kept = self.selected.and_then(|i| self.targets.get(i)).cloned();
-            self.selected = kept.and_then(|t| targets.iter().position(|x| *x == t));
+            let same_place = self.selected.filter(|&i| self.targets.len() == targets.len() && i < targets.len());
+            self.selected = kept.and_then(|t| targets.iter().position(|x| *x == t)).or(same_place);
             self.targets = targets;
         }
         if self.selected.is_none() && !self.targets.is_empty() {
@@ -156,6 +160,7 @@ impl WordForm for CrossRefForm {
         let source = keyed(&which, |i: &usize| *i);
         let mut selection = self.selected.map_or_else(|| Selection::new(Vec::new(), None, None), Selection::single);
         let targets = &self.targets;
+        Text::new(Label::from(tl!("For which item:").to_string())).show(ui);
         let _ = List::new(Label::from(tl!("For which item:").to_string()))
             .max_rows(8)
             .select(SelectMode::Single)

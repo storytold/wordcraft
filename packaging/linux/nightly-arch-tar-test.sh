@@ -30,7 +30,7 @@ bin="$work/installed/bin"
 mv "$bin/wordcraft" "$bin/wordcraft-nightly"
 mv "$bin/wordcraft-cli" "$bin/wordcraft-nightly-cli"
 
-test ! -e "$stage/bin/.wordcraft-nightly"
+[[ ! -e "$stage/bin/.wordcraft-nightly" ]]
 cmp "$stage/bin/wordcraft" "$bin/.wordcraft-nightly/wordcraft"
 cmp "$stage/bin/wordcraft-cli" "$bin/wordcraft-nightly-cli"
 export HOME="$work/home with space"

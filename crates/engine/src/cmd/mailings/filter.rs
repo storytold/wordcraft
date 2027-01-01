@@ -119,6 +119,8 @@ pub(super) fn compare_cells(a: &str, b: &str) -> std::cmp::Ordering {
     let number = |s: &str| s.parse::<f64>().ok().filter(|x| x.is_finite());
     let (a, b) = (a.trim(), b.trim());
     match (number(a), number(b)) {
+        // A spreadsheet can export -0.00. It ties with 0 for both filtering and sorting.
+        (Some(x), Some(y)) if x == y => std::cmp::Ordering::Equal,
         (Some(x), Some(y)) => x.total_cmp(&y),
         (Some(_), None) => Less,
         (None, Some(_)) => Greater,

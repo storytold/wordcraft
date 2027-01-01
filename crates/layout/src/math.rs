@@ -14,6 +14,7 @@ use wordcraft_doc::math::{
     Arg, BrkBin, BrkBinSub, ColJc, FracKind, LimLoc, MAX_DEPTH, MClass, MNode, MRun, MScr, MSty, MathProps, ScriptKind, is_integral, math_alnum,
     parse_linear,
 };
+use wordcraft_doc::math_edit::{child, child_count};
 use wordcraft_doc::props::{Rgb, TextColor};
 use wordcraft_doc::resolve::ResolvedChar;
 use wordcraft_fonts::math::{C, Construction, MathTable, glyph_bounds};
@@ -195,7 +196,37 @@ fn split_number(row: &[MNode]) -> Option<(Arg, Arg, usize)> {
     None
 }
 
-/// Lay out an equation set at the size and colour of `rc`. `display`: an equation on a line of
+/// The font size every run of the equation gives itself, `None` where one has none or they differ.
+/// What no run draws (brackets, fraction and root lines, big operators) is as large as the runs
+/// then, not as the text around the equation.
+///
+/// The check visits no more nodes than the layout does ([`state::MAX_NODES`]); an equation too
+/// large for that has no shared size, so it follows the text around it.
+fn shared_size(nodes: &Arg) -> Option<f32> {
+    fn runs_agree(a: &Arg, size: &mut Option<f32>, left: &mut usize, depth: usize) -> bool {
+        if *left == 0 {
+            return false;
+        }
+        *left -= 1;
+        depth > MAX_DEPTH
+            || a.iter().all(|n| {
+                if *left == 0 {
+                    return false;
+                }
+                *left -= 1;
+                match n {
+                    MNode::Run(r) => r.size.is_some_and(|s| s.is_finite() && *size.get_or_insert(s) == s),
+                    // Matrix cells in order, not by `child` (which counts from the first cell each time).
+                    MNode::Matrix { rows, .. } => rows.iter().flatten().all(|c| runs_agree(c, size, left, depth + 1)),
+                    n => (0..child_count(n)).filter_map(|i| child(n, i)).all(|c| runs_agree(c, size, left, depth + 1)),
+                }
+            })
+    }
+    let (mut size, mut left) = (None, state::MAX_NODES);
+    if runs_agree(nodes, &mut size, &mut left, 0) { size } else { None }
+}
+
+/// Lay out an equation set at the size (unless its runs all have another: [`shared_size`]) and colour of `rc`. `display`: an equation on a line of
 /// its own (bigger operators, limits above and below, full-size fractions).
 /// `avail` is the width of the line (numbered display equations fill it, wider display equations
 /// wrap to it as `props` says); `counter` counts the document's automatic equation numbers so far
@@ -223,7 +254,7 @@ pub fn layout_equation(
         TextColor::Rgb(c) => c,
         TextColor::Auto => Rgb::BLACK,
     };
-    let base = rc.draw_size().clamp(1.0, 1638.0);
+    let base = shared_size(nodes).unwrap_or(rc.draw_size()).clamp(1.0, 1638.0);
     let mut cx = Ctx {
         face,
         t: table,

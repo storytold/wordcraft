@@ -66,6 +66,8 @@ pub(crate) struct EquationFrameStyle {
     line: StyleColor,
     accent: StyleColor,
     soft: StyleColor,
+    /// Painted over the equation's text (so must stay translucent): the argument the caret is in.
+    shade: StyleColor,
     handle_fill: StyleColor,
     handle_stroke: StyleColor,
 }
@@ -121,6 +123,7 @@ impl Component for EquationFrameControl<'_> {
             line: cx.color(t.color.overlay.line),
             accent: cx.color(t.color.accent.solid),
             soft: cx.color(t.color.accent.soft),
+            shade: cx.color(t.color.state.text_selection),
             handle_fill: cx.color(t.color.overlay.handle_fill),
             handle_stroke: cx.color(t.color.overlay.handle_stroke),
         }
@@ -160,7 +163,7 @@ impl Component for EquationFrameControl<'_> {
         let EquationFrame { outline, grip, strip } = equation_frame(self.page, self.bx, &style.sizes);
         let corner = CornerRadius::from(style.radius);
         if let Some(arg) = self.argument {
-            draw.fill(&PaintShape::Rect(arg, CornerRadius::ZERO), style.soft);
+            draw.fill(&PaintShape::Rect(arg, CornerRadius::ZERO), style.shade);
         }
         draw.fill(&PaintShape::Rect(strip, CornerRadius::ZERO), style.soft);
         let (c, w) = (strip.center(), style.chevron / 2.0);
