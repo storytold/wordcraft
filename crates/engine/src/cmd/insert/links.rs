@@ -65,7 +65,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         let at = s.sel.focus.clone();
         let end = s.doc.insert_text(&at, &text, &props)?;
         s.sel = Selection::caret(end);
-        s.pending = Some(CharProps::default());
+        s.reset_typing_format();
     } else if let Some(text) = retyped_text(s, v) {
         // Text to display changed: the selection is retyped with it, then linked (as in Word).
         crate::cmd::paste_text(s, &text)?;
@@ -76,7 +76,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
             c.style = style.clone();
         })?;
         s.sel = Selection::caret(end);
-        s.pending = Some(CharProps::default());
+        s.reset_typing_format();
     } else {
         // A Text to display that differs from the selection but can't retype it is not applied:
         // the caller is told so rather than left to think it was (#8541).

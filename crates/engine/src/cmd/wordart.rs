@@ -58,14 +58,39 @@ pub fn box_story(s: &Session) -> Option<u32> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Effect {
+    Fill,
+    Outline,
+    Shadow,
+    Glow,
+    Reflection,
+}
+
+impl Effect {
+    pub(super) fn remove(self, c: &mut CharProps) {
+        let Some(fx) = c.text_effects.as_mut() else { return };
+        match self {
+            Self::Fill => fx.fill = None,
+            Self::Outline => fx.outline = None,
+            Self::Shadow => fx.shadow = None,
+            Self::Glow => fx.glow = None,
+            Self::Reflection => fx.reflection = None,
+        }
+        if fx.is_empty() {
+            c.text_effects = None;
+        }
+    }
+}
+
 /// Apply `f` to the selection's characters (a text box's whole text: see [`box_story`]).
-fn apply(s: &mut Session, f: &dyn Fn(&mut CharProps)) -> CmdResult {
+fn apply(s: &mut Session, f: &dyn Fn(&mut CharProps), clears: impl Iterator<Item = Effect>) -> CmdResult {
     if let Some(id) = box_story(s) {
         let (a, b) = (s.doc.start_of(StoryRef::Part(id)), s.doc.end_of(StoryRef::Part(id)));
         s.doc.format_range(&a, &b, f)?;
         return sel_result(s);
     }
-    super::format::apply(s, f)
+    super::format::apply_with_clears(s, f, clears.map(super::format::Clear::Effect))
 }
 
 fn color(v: &Value, k: &str) -> Option<Rgb> {
@@ -218,7 +243,16 @@ fn text_effects(s: &mut Session, v: &Value) -> CmdResult {
         let fx = fx.sanitized();
         c.text_effects = (!fx.is_empty()).then(|| Box::new(fx));
     };
-    apply(s, &f)
+    // A preset replaces the whole set. A single cleared effect leaves the others alone.
+    let replace = clear || style.is_some();
+    let clears = [
+        (Effect::Fill, matches!(fill, Some(None))),
+        (Effect::Outline, matches!(outline, Some(None))),
+        (Effect::Shadow, matches!(shadow, Some(None))),
+        (Effect::Glow, matches!(glow, Some(None))),
+        (Effect::Reflection, matches!(reflection, Some(None))),
+    ];
+    apply(s, &f, clears.into_iter().filter_map(|(effect, remove)| (replace || remove).then_some(effect)))
 }
 
 /// The shape a Transform applies to: the selected one, or the one whose text box the caret is in.

@@ -35,7 +35,11 @@ from a retained edge. A formatting choice at a visible word boundary applies to
 new text, not the word alongside it. A further sentence deletion keeps choices
 such as Bold or Hidden, not properties that Backspace carried or that the caret
 copied from the previous run. Choosing Hidden off is undoable even if typing was
-already visible. A `null` in `format.set` leaves that property alone.
+already visible. Clearing a direct property is a choice too: `format.shading`
+with `{"color": null}` removes shading, and `format.underlineColor` with
+`{"color": "auto"}` removes the underline's own colour, not the underline.
+Other properties still come from the new caret. A `null` in `format.set`
+leaves that property alone.
 
 Evidence: `delete_previous_sentence_respects_caret_boundaries_and_unicode`,
 `delete_previous_sentence_keeps_paragraph_boundaries_and_deletes_selections`,
@@ -46,11 +50,18 @@ Evidence: `delete_previous_sentence_respects_caret_boundaries_and_unicode`,
 `delete_previous_sentence_removes_only_the_selected_column`,
 `delete_previous_sentence_does_not_pass_on_hidden_table_formatting`,
 `delete_previous_sentence_keeps_new_choices_after_backspace`,
+`delete_previous_sentence_inherits_only_the_properties_not_cleared`,
+`delete_previous_sentence_distinguishes_clearing_an_absent_property_from_undoing_the_clear`,
+`delete_previous_sentence_keeps_a_clear_even_when_nothing_else_is_waiting`,
+`delete_previous_sentence_respects_the_level_cleared_in_style_inspector`,
 `delete_previous_sentence_keeps_only_the_chosen_format_after_a_refusal`,
 `delete_previous_sentence_distinguishes_hidden_off_from_no_choice` and
 `null_only_format_does_not_pick_up_the_retained_letters_bold`.
 In `crates/ui-egui/src/keys/tests.rs`, `sentence_keys_follow_the_visible_sentence_on_the_page`
-checks F8 and Delete Previous Sentence on the page. `user_assignments_become_overrides`
+checks F8 and Delete Previous Sentence on the page.
+`sentence_keys_type_in_bold_without_the_shading_just_cleared` checks that the
+shortcut makes one edit, not a word deletion followed by a sentence deletion,
+and that the next letter keeps the chosen formatting. `user_assignments_become_overrides`
 checks that the deletion shortcut can be reassigned in Customize Keyboard.
 
 ## Finding smart-quoted text (#5388)

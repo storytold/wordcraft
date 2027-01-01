@@ -511,6 +511,46 @@ fn delayed_ignored_paste_followed_by_typing_in_same_frame_drops_only_paste() {
     assert_eq!(body(h.state()), "source a", "paired paste dropped, subsequent typing kept");
 }
 
+#[test]
+fn sentence_keys_type_in_bold_without_the_shading_just_cleared() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut h = alt_frame_app();
+    run(&mut h, "document.setText", json!({"text": "Stage one. Next part."}));
+    run(&mut h, "select.range", json!({"anchor": {"block": 0, "off": 10}, "focus": {"block": 0, "off": 11}}));
+    run(&mut h, "format.shading", json!({"color": "AA2233"}));
+    run(&mut h, "caret.docEnd", json!({}));
+    h.key_press_modifiers(mod_held(), Key::B);
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(h.state().session.typing_props().bold, Some(true));
+    run(&mut h, "format.shading", json!({"color": null}));
+    let depth = h.state().session.undo_depth();
+    let held = Modifiers { shift: true, ..mod_held() };
+    h.key_press_modifiers(held, Key::Backspace);
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(body(h.state()), "Stage one. ");
+    let after_delete = h.state().session.undo_depth();
+    alt_frame(&mut h, vec![egui::Event::Text("X".into())]);
+    crate::test_harness::frame(&mut h);
+    let s = &h.state().session;
+    let p = s.doc.para_at(&s.sel.focus).unwrap();
+    assert_eq!(p.text, "Stage one. X");
+    assert!(p.props_of_char(10).shading.is_some());
+    let x = p.props_of_char(11);
+    assert_eq!((x.bold, x.shading), (Some(true), None));
+    assert_eq!(after_delete, depth + 1, "the shortcut must not delete a word first");
+    assert!(h.state().canvas.focused(&h.ctx));
+    assert!(h.query_all_by_role(Role::Paragraph).any(|para| {
+        let text: String = para.query_all_by_role(Role::TextRun).filter_map(|r| r.accesskit_node().value()).collect();
+        text.trim_end() == p.text
+    }));
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(body(h.state()), "Stage one. ");
+    run(&mut h, "edit.undo", json!({}));
+    assert_eq!(body(h.state()), "Stage one. Next part.");
+}
+
 /// A press or release of `key` with `modifiers`.
 fn key_event(key: Key, pressed: bool, modifiers: Modifiers) -> egui::Event {
     egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }

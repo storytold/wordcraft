@@ -112,6 +112,20 @@ pub fn inspect(s: &Session) -> Value {
     })
 }
 
+pub(super) fn clear_character_formatting(c: &mut CharProps) {
+    *c = CharProps {
+        style: c.style.take(),
+        link: c.link.take(),
+        ins: c.ins,
+        del: c.del,
+        lang: c.lang.take(),
+        no_proof: c.no_proof,
+        rtl: c.rtl,
+        fmt_change: c.fmt_change.take(),
+        ..Default::default()
+    };
+}
+
 fn clear(s: &mut Session, v: &Value) -> CmdResult {
     let level = p::req_str(v, "level")?;
     let (a, b) = s.sel.ordered();
@@ -131,22 +145,8 @@ fn clear(s: &mut Session, v: &Value) -> CmdResult {
                 };
             })?;
         }
-        "characterStyle" => return super::format::apply(s, &|c| c.style = None),
-        "characterFormatting" => {
-            return super::format::apply(s, &|c| {
-                *c = CharProps {
-                    style: c.style.clone(),
-                    link: c.link.clone(),
-                    ins: c.ins,
-                    del: c.del,
-                    lang: c.lang.clone(),
-                    no_proof: c.no_proof,
-                    rtl: c.rtl,
-                    fmt_change: c.fmt_change.take(),
-                    ..Default::default()
-                };
-            });
-        }
+        "characterStyle" => return super::format::Clear::CharacterStyle.apply(s),
+        "characterFormatting" => return super::format::Clear::CharacterFormatting.apply(s),
         other => return Err(CmdError::Params(format!("unknown level `{other}`; expected one of {}", LEVELS.join(", ")))),
     }
     sel_result(s)

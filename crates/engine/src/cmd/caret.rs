@@ -299,10 +299,10 @@ pub(super) fn after_sentence_delete(s: &mut Session) {
     }
     let mut props = s.typing_props();
     if let Some(patch) = choice {
-        props.overlay(patch);
+        patch.reapply(&mut props);
     }
     let at = &s.sel.focus;
-    if choice.is_none_or(|p| p.hidden.is_none())
+    if choice.is_none_or(|p| p.set.hidden.is_none())
         && let Some(p) = s.doc.para_at(at)
         && hidden_runs(s, p, at, HideDeleted::default()).is_some_and(|hides| hides(&props))
     {

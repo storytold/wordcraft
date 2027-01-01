@@ -383,10 +383,16 @@ impl Session {
         if self.waiting().is_none() {
             self.forget_carried();
         }
-        // Moving the caret clears pending; resetting character formatting empties it.
-        if self.typing_choice.is_some() && self.pending.as_ref().is_none_or(CharProps::is_empty) {
+        // An empty pending format can still carry a choice, e.g. No Color.
+        if self.pending.is_none() {
             self.typing_choice = None;
         }
+    }
+
+    /// Start typing with plain formatting, discarding earlier picks and clears.
+    pub(crate) fn reset_typing_format(&mut self) {
+        self.pending = Some(CharProps::default());
+        self.typing_choice = None;
     }
 
     pub(crate) fn drop_stale_pronoun(&mut self) {

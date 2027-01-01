@@ -42,7 +42,7 @@ pub use view::{StylesPaneDock, ViewState};
 
 /// Just the properties picked for typing, without the rest of the caret's formatting.
 /// Shared by undo steps and command snapshots until the next formatting command.
-pub(crate) type TypingChoice = Option<Arc<CharProps>>;
+pub(crate) type TypingChoice = Option<Arc<crate::cmd::format::TypingFormat>>;
 
 /// An editing session: the app-wide state (clipboard, preferences, macros, the command registry…)
 /// and the open documents. The active document's state is in the session's own fields, which

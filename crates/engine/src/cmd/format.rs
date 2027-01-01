@@ -1,6 +1,6 @@
 //! Character formatting (Home › Font).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, PoisonError};
 
 use serde_json::{Value, json};
@@ -112,7 +112,11 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"value"?: bool}"#),
         // Note: off clears the direct property only; a border inherited from a character style stays on.
         CommandSpec::new("format.border", "Character Border", "Home › Font", |s, v| {
-            toggle(s, v, |r| r.border.is_some(), |c, on| c.border = on.then(|| Border::single(0.5)))
+            if p::bool(v, "value").unwrap_or_else(|| turns_on(s, |r| r.border.is_some())) {
+                apply(s, &|c| c.border = Some(Border::single(0.5)))
+            } else {
+                Clear::Border.apply(s)
+            }
         })
         .params(r#"{"value"?: bool}"#),
         CommandSpec::new("format.doubleStrikethrough", "Double Strikethrough", "Home › Font › Font", |s, v| {
@@ -166,8 +170,10 @@ pub fn specs() -> Vec<CommandSpec> {
             // ⌘⌥H hides other apps on macOS.
             .key(super::non_mac("Mod+Alt+H")),
         CommandSpec::new("format.shading", "Character Shading", "Home › Font", |s, v| {
-            let c = p::str(v, "color").and_then(Rgb::parse);
-            apply(s, &|x| x.shading = c)
+            match p::str(v, "color").and_then(Rgb::parse) {
+                Some(rgb) => apply(s, &|x| x.shading = Some(rgb)),
+                None => Clear::Shading.apply(s),
+            }
         })
         .params(r#"{"color": "RRGGBB" | null}"#),
         CommandSpec::new("format.changeCase", "Change Case", "Home › Font", change_case)
@@ -255,9 +261,68 @@ pub(super) fn column_rows(s: &Session) -> Option<Vec<(Pos, Pos)>> {
     (!rows.is_empty()).then_some(rows)
 }
 
+/// A sparse overlay alone cannot distinguish removing a direct property from
+/// leaving it alone. Keep removals even when the current run has nothing to remove.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct TypingFormat {
+    pub(super) set: CharProps,
+    cleared: BTreeSet<Clear>,
+}
+
+impl TypingFormat {
+    pub(super) fn reapply(&self, c: &mut CharProps) {
+        // A clear also removed any earlier choice from `set`. Values still there
+        // were picked afterwards, so they take precedence over the clears.
+        for field in &self.cleared {
+            field.remove(c);
+        }
+        c.overlay(&self.set);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Clear {
+    Shading,
+    UnderlineColor,
+    Border,
+    CharacterStyle,
+    CharacterFormatting,
+    Hyperlink,
+    Effect(super::wordart::Effect),
+}
+
+impl Clear {
+    fn remove(self, c: &mut CharProps) {
+        match self {
+            Self::Shading => c.shading = None,
+            Self::UnderlineColor => c.underline_color = None,
+            Self::Border => c.border = None,
+            Self::CharacterStyle => c.style = None,
+            Self::CharacterFormatting => super::inspector::clear_character_formatting(c),
+            Self::Hyperlink => {
+                c.link = None;
+                if c.style.as_deref() == Some("Hyperlink") {
+                    c.style = None;
+                }
+            }
+            Self::Effect(effect) => effect.remove(c),
+        }
+    }
+
+    pub(super) fn apply(self, s: &mut Session) -> CmdResult {
+        apply_with_clears(s, &|c| self.remove(c), [self])
+    }
+}
+
 /// Apply a change to the selection (or the pending caret formatting).
 pub fn apply(s: &mut Session, f: &dyn Fn(&mut CharProps)) -> CmdResult {
-    apply_to(s, target, f)
+    apply_with_clears(s, f, [])
+}
+
+/// Record which properties `f` removes as well as those it sets. A single
+/// Text Effects command can do both, even when no effects are currently on.
+pub(super) fn apply_with_clears(s: &mut Session, f: &dyn Fn(&mut CharProps), clears: impl IntoIterator<Item = Clear>) -> CmdResult {
+    apply_to(s, target, f, clears)
 }
 
 /// The selection only, not the word at a caret: what highlighting formats (#4086).
@@ -267,7 +332,12 @@ fn selection(s: &Session) -> Option<(Pos, Pos)> {
 }
 
 /// [`apply`], with `target` choosing what a non-column selection formats.
-fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn Fn(&mut CharProps)) -> CmdResult {
+fn apply_to(
+    s: &mut Session,
+    target: fn(&Session) -> Option<(Pos, Pos)>,
+    f: &dyn Fn(&mut CharProps),
+    clears: impl IntoIterator<Item = Clear>,
+) -> CmdResult {
     // A column selection formats each row's piece.
     if let Some(rows) = column_rows(s) {
         for (a, b) in rows {
@@ -307,8 +377,9 @@ fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn
     // Backspace. Only the changes picked here should follow a sentence deletion.
     if s.sel.is_collapsed() && s.waiting().is_some() {
         let choice = Arc::make_mut(s.typing_choice.get_or_insert_default());
-        f(choice);
-        if choice.is_empty() {
+        f(&mut choice.set);
+        choice.cleared.extend(clears);
+        if choice.set.is_empty() && choice.cleared.is_empty() {
             s.typing_choice = None;
         }
     }
@@ -545,11 +616,10 @@ fn color(s: &mut Session, v: &Value) -> CmdResult {
 /// underline follows the text colour again. The underline style is left as it is.
 fn underline_color(s: &mut Session, v: &Value) -> CmdResult {
     let c = p::req_str(v, "color")?;
-    let rgb = match TextColor::parse(c).ok_or_else(|| CmdError::Params("color must be RRGGBB or auto".into()))? {
-        TextColor::Auto => None,
-        TextColor::Rgb(rgb) => Some(rgb),
-    };
-    apply(s, &|x| x.underline_color = rgb)
+    match TextColor::parse(c).ok_or_else(|| CmdError::Params("color must be RRGGBB or auto".into()))? {
+        TextColor::Auto => Clear::UnderlineColor.apply(s),
+        TextColor::Rgb(rgb) => apply(s, &|x| x.underline_color = Some(rgb)),
+    }
 }
 
 /// Test the entire highlight target without the formatting-state query's run cap.
@@ -637,7 +707,7 @@ fn highlight(s: &mut Session, v: &Value) -> CmdResult {
     let remove = color.is_none() && target_has_highlight(s, h);
     let value = if remove { Highlight::None } else { h };
     // A caret highlights what is typed next, not the word it's in, as in Word (#4086).
-    let result = apply_to(s, selection, &|x| x.highlight = Some(value))?;
+    let result = apply_to(s, selection, &|x| x.highlight = Some(value), [])?;
     s.last_highlight = h;
     Ok(result)
 }
@@ -946,7 +1016,7 @@ pub(super) fn clear(s: &mut Session, reset_paragraphs: bool) -> CmdResult {
             }
         }
         None => {
-            s.pending = Some(CharProps::default());
+            s.reset_typing_format();
             let f = s.sel.focus.clone();
             s.doc.format_paragraphs(&f, &f, &|p| *p = Default::default())?;
         }
@@ -958,7 +1028,7 @@ pub(super) fn clear(s: &mut Session, reset_paragraphs: bool) -> CmdResult {
 fn reset_char(s: &mut Session, _: &Value) -> CmdResult {
     match selected_text_box(s).or_else(|| target(s)) {
         Some((a, b)) => s.doc.format_range(&a, &b, &|c| *c = CharProps { style: c.style.clone(), ..c.cleared() })?,
-        None => s.pending = Some(CharProps::default()),
+        None => s.reset_typing_format(),
     }
     sel_result(s)
 }

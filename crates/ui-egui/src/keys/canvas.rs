@@ -586,6 +586,9 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
                 crate::system_clipboard::put_result(app, ctx, &r);
             }
         }
+        // Mod+Shift+Backspace also fires its bound command. Don't delete a word
+        // first: that would discard the typing choices before Delete Previous Sentence.
+        EditorInput::Delete { forward: false, by, shift: true, .. } if mod_shift_backspace_bound(ctx, *by) => {}
         EditorInput::Delete { forward, by, .. } => {
             let key = if *forward { Key::Delete } else { Key::Backspace };
             if crate::objects::key(app, key, Modifiers::NONE) {
@@ -619,6 +622,16 @@ fn handle_input(app: &mut WordApp, ctx: &egui::Context, pass: &ToolPass, e: &Edi
         EditorInput::Edit(cmd) => edit_command(app, ctx, *cmd, pass.pasted.as_deref()),
         _ => {}
     }
+}
+
+/// The editor reports Mod+Backspace as a line on macOS (Option deletes a
+/// word) and a word elsewhere. Leave Shift+Backspace alone on every platform.
+fn mod_shift_backspace_bound(ctx: &egui::Context, by: Granularity) -> bool {
+    use craft::keymap::{Chord, Key, Mods};
+    let mac = craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac;
+    let unit = if mac { Granularity::Line } else { Granularity::Word };
+    let chord = Chord::new(Mods { shift: true, ..Mods::CMD }, Key::Backspace);
+    by == unit && craft::ui::runtime::commands::holder(ctx, &chord).is_some()
 }
 
 fn move_input(app: &mut WordApp, mv: NavMove, m: MoveMods) {

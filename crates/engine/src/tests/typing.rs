@@ -5887,6 +5887,112 @@ fn delete_previous_sentence_keeps_new_choices_after_backspace() {
     }
 }
 
+/// The space before B supplies the typing format once B's sentence is gone.
+fn formatted_sentence_space(text: &str) -> Session {
+    let mut s = Session::new(wordcraft_doc::Document::from_text(text));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 5), "focus": Pos::body(0, 6)}));
+    run(&mut s, "format.shading", json!({"color": "AA2233"}));
+    run(&mut s, "format.underline", json!({"value": true}));
+    run(&mut s, "format.underlineColor", json!({"color": "AA2233"}));
+    run(&mut s, "format.border", json!({"value": true}));
+    run(&mut s, "caret.docEnd", json!({}));
+    s
+}
+
+#[test]
+fn delete_previous_sentence_inherits_only_the_properties_not_cleared() {
+    for clear in [false, true] {
+        let mut s = formatted_sentence_space("P. A. B.");
+        if clear {
+            run(&mut s, "format.shading", json!({"color": null}));
+            run(&mut s, "format.border", json!({"value": false}));
+        }
+        run(&mut s, "format.bold", json!({"value": true}));
+        if clear {
+            run(&mut s, "format.underlineColor", json!({"color": "auto"}));
+        }
+        run(&mut s, "format.set", json!({"props": {"shading": null, "underlineColor": null, "border": null}}));
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        typ(&mut s, "X");
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.text, "P. A. X");
+        let space = p.props_of_char(5);
+        let x = p.props_of_char(6);
+        assert!(space.shading.is_some() && space.underline_color.is_some() && space.border.is_some());
+        assert_eq!((space.bold, x.bold), (None, Some(true)));
+        assert!(x.underline.is_some() && x.underline == space.underline);
+        assert_eq!((x.shading.is_none(), x.underline_color.is_none(), x.border.is_none()), (clear, clear, clear));
+    }
+}
+
+#[test]
+fn delete_previous_sentence_distinguishes_clearing_an_absent_property_from_undoing_the_clear() {
+    for redo in [false, true] {
+        let mut s = formatted_sentence_space("P. A. B.");
+        run(&mut s, "format.bold", json!({"value": true}));
+        let depth = s.undo_depth();
+        run(&mut s, "format.shading", json!({"color": null}));
+        run(&mut s, "format.shading", json!({"color": null}));
+        assert_eq!(s.undo_depth(), depth + 1, "only the first clear changes the choice");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, "P. A. B.");
+        assert_eq!(s.waiting().unwrap().bold, Some(true), "Undo must not take back Bold");
+        if redo {
+            run(&mut s, "edit.redo", json!({}));
+        }
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        typ(&mut s, "X");
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.text, "P. A. X");
+        assert_eq!(p.props_of_char(6).shading.is_none(), redo);
+    }
+}
+
+#[test]
+fn delete_previous_sentence_keeps_a_clear_even_when_nothing_else_is_waiting() {
+    for reset in ["format.resetChar", "format.clear"] {
+        let mut s = formatted_sentence_space("P. A. B.Z");
+        typ(&mut s, "\u{8}"); // Backspace carries a plain Z.
+        run(&mut s, "format.border", json!({"value": false}));
+        let depth = s.undo_depth();
+        run(&mut s, reset, json!({}));
+        assert_eq!(s.undo_depth(), depth + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, "P. A. B.");
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        typ(&mut s, "X");
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.text, "P. A. X");
+        let x = p.props_of_char(6);
+        assert!(x.border.is_none() && x.shading.is_some());
+    }
+}
+
+#[test]
+fn delete_previous_sentence_respects_the_level_cleared_in_style_inspector() {
+    for direct in [false, true] {
+        let mut s = formatted_sentence_space("P. A. B.");
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 5), "focus": Pos::body(0, 6)}));
+        run(&mut s, "format.charStyle", json!({"style": "Emphasis"}));
+        run(&mut s, "format.textEffects", json!({"shadow": true, "glow": 4}));
+        run(&mut s, "caret.docEnd", json!({}));
+        let level = if direct { "characterFormatting" } else { "characterStyle" };
+        run(&mut s, "styles.inspectorClear", json!({"level": level}));
+        run(&mut s, "format.textEffects", json!({"shadow": null}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        run(&mut s, "text.deleteSentenceBack", json!({}));
+        typ(&mut s, "X");
+        let p = s.doc.para_at(&s.sel.focus).unwrap();
+        assert_eq!(p.text, "P. A. X");
+        let x = p.props_of_char(6);
+        assert_eq!(x.bold, Some(true));
+        assert_eq!(x.style.as_deref(), direct.then_some("Emphasis"));
+        assert_eq!(x.shading.is_none(), direct);
+        assert!(x.text_effects.as_ref().is_none_or(|fx| fx.shadow.is_none()));
+        assert_eq!(x.text_effects.as_ref().is_some_and(|fx| fx.glow.is_some()), !direct);
+    }
+}
+
 #[test]
 fn delete_previous_sentence_keeps_only_the_chosen_format_after_a_refusal() {
     let mut s = with_bold("P. A.C", 5, 6, 6);
