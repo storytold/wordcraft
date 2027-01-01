@@ -325,7 +325,8 @@ pub(super) fn move_with_text(s: &mut Session, with_text: bool) -> CmdResult {
         return Ok(json!({"object": serde_json::to_value(&obj).unwrap_or(Value::Null)}));
     }
     let hit = s.layout().object(&pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
-    if with_text && moved_up_from_paragraph(s, &hit) {
+    // Only in the body are objects moved up.
+    if with_text && pos.story == StoryRef::Body && moved_up_from_paragraph(s, &hit) {
         return Err(CmdError::Disabled("an object past the foot of the page can't move with the text: move it up first".into()));
     }
     // Paragraph offsets start at the paragraph's top (the hit's origin), page offsets at the page's.

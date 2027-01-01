@@ -1087,6 +1087,22 @@ fn move_with_text_leaves_an_object_past_the_foot_of_the_page() {
     assert!((s.layout().object(&pos, 0).unwrap().rect.y - 700.0).abs() < 0.01);
 }
 
+/// Layout moves no object up in a header, so one there goes by its paragraph wherever it is.
+#[test]
+fn move_with_text_takes_an_object_of_a_header_past_the_foot_of_the_page() {
+    use wordcraft_doc::para::Anchor;
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.editHeader", &json!({})).unwrap();
+    let data = super::super::insert::base64_encode(&png(20, 20));
+    s.run("insert.picture", &json!({"data": data, "width": 200})).unwrap();
+    s.run("arrange.wrap", &json!({"wrap": "square"})).unwrap();
+    s.run("arrange.bounds", &json!({"page": 0, "x": 80, "y": 700})).unwrap();
+    s.run("arrange.moveWithText", &json!({"value": true})).unwrap();
+    let (pos, obj) = selected(&s).unwrap();
+    assert_eq!(obj.frame().unwrap().2.v_rel, Anchor::Paragraph);
+    assert!((s.layout().object(&pos, 0).unwrap().rect.y - 700.0).abs() < 0.01);
+}
+
 /// What counts is the object as drawn: with a share of the page for its height, and turned.
 #[test]
 fn an_object_dropped_with_its_drawn_foot_past_the_page_keeps_its_height_on_the_page() {
