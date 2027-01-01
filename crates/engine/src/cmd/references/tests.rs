@@ -1474,6 +1474,26 @@ fn filename_scratch_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// Saving over the document's own file changes nothing a page shows, so the pages laid out stay:
+/// AutoSave would otherwise lay a long document out again at every pause in typing. Saving under
+/// another name lays it out again (a FILENAME field may show the name).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn saving_in_place_keeps_the_layout() {
+    let dir = filename_scratch_dir("save-in-place");
+    let path = |name: &str| serde_json::json!({"path": dir.join(name).to_string_lossy()});
+    let mut s = Session::new(wordcraft_doc::Document::from_text("body"));
+    s.run("file.save", &path("one.docx")).unwrap();
+    s.run("text.insert", &serde_json::json!({"text": "a"})).unwrap();
+    let before = s.layout();
+    s.run("file.save", &serde_json::json!({"ifUnchanged": true})).unwrap();
+    assert!(!s.dirty);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.layout()));
+    s.run("file.save", &path("two.docx")).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&before, &s.layout()));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// #3796: after Save As to a new name, Update Field with the caret in a header shows the new
 /// name for FILENAME and the new full path for FILENAME \p.
 #[cfg(not(target_arch = "wasm32"))]

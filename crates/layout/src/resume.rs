@@ -548,7 +548,9 @@ fn rest_same(a: &Document, b: &Document) -> bool {
         && (Arc::ptr_eq(&a.numbering, &b.numbering) || a.numbering == b.numbering)
         && a.last_section == b.last_section
         && a.settings == b.settings
-        && a.core == b.core
+        // All the layout reads of them ([`FieldCtx`]): a save changes the others every time.
+        && a.core.title == b.core.title
+        && a.core.creator == b.core.creator
         && a.custom_props == b.custom_props
         && a.sources == b.sources
         && a.comments == b.comments
@@ -757,5 +759,31 @@ mod tests {
         let l = layout(&doc, &mut cache, &opts);
         assert_eq!(cache.resume.as_ref().map(|r| r.in_a_row), Some(1));
         assert_eq!(format!("{:?}", l.pages), page_debug(&doc, &opts));
+    }
+
+    /// A save stamps the modified time and revision, which no page shows: the next layout still
+    /// resumes. A new title or author may be shown by a field on any page, so that one is full.
+    #[test]
+    fn saving_the_document_does_not_lay_it_all_out_again() {
+        let mut r = Rng(7);
+        let mut doc = Document::default();
+        doc.body = (0..50).map(|_| Arc::new(Block::Para(para(&mut r)))).collect();
+        let opts = LayoutOptions { incremental: true, ..Default::default() };
+        let mut cache = LayoutCache::new();
+        layout(&doc, &mut cache, &opts);
+        doc.core.created = "2027-01-01T12:00:00Z".into();
+        doc.core.modified = "2027-01-01T12:00:00Z".into();
+        doc.core.last_modified_by = "A. Writer".into();
+        doc.core.revision += 1;
+        doc.body[30] = Arc::new(Block::Para(para(&mut r)));
+        let l = layout(&doc, &mut cache, &opts);
+        assert_eq!(cache.resume.as_ref().map(|r| r.in_a_row), Some(1));
+        assert_eq!(format!("{:?}", l.pages), page_debug(&doc, &opts));
+        for shown in [|d: &mut Document| d.core.title = "New title".into(), |d: &mut Document| d.core.creator = "New author".into()] {
+            shown(&mut doc);
+            doc.body[30] = Arc::new(Block::Para(para(&mut r)));
+            layout(&doc, &mut cache, &opts);
+            assert_eq!(cache.resume.as_ref().map(|r| r.in_a_row), Some(0));
+        }
     }
 }
