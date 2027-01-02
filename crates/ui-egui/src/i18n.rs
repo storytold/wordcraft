@@ -164,7 +164,7 @@ pub static LANGUAGES: [LangInfo; 36] = [
 
 /// Interface languages written right to left. Their catalogs are written in typing order and
 /// egui's text layout orders each line itself, so the lookups return them as they are; the window
-/// is mirrored ([`crate::rtl`]).
+/// is mirrored by the direction the runtime gets ([`crate::WordApp::root_env`]).
 const RTL_LANGUAGES: [&str; 1] = ["ar"];
 
 /// A language the UI can be shown in: English, or an offered language whose catalogs are embedded.
