@@ -640,7 +640,7 @@ impl PreferencesModel for OptionsModel<'_> {
             GroupSpec::new(
                 Some(tl!("Animation")),
                 vec![b("advanced.caretAnimation", tl!("Animate the caret (it glides and fades)"), app.ui.caret_animation).help(tl!(
-                    "On: the caret glides to its new place when you type or use the arrow keys, and its blink fades. Off: it jumps and blinks on and off."
+                    "On: the caret glides to its new place when you use the arrow keys, is in place at once when you type, and its blink fades. Off: it jumps and blinks on and off."
                 ))],
             ),
         ];

@@ -5,9 +5,11 @@
 //! user sees it: a synthetic document, Word's window captured frame by frame while keys, typing
 //! and clicks moved the caret. Nothing was read from the program. Word for Mac was not measured.
 //!
-//! - **A key or typing moves the caret:** it glides from where it was to its new place in
+//! - **A navigation key moves the caret:** it glides from where it was to its new place in
 //!   [`GLIDE_SECS`], fast at first and settling ([`ease`]). The time is the same for one
 //!   character and for a whole line.
+//! - **Typing (or any other edit) moves the caret:** it is in its new place at once, in the
+//!   frame that paints the new text, so it never trails behind the character just typed.
 //! - **Another move before it arrives:** it snaps to where it was heading and glides from there.
 //! - **A click moves the caret:** it glides the same way, so the eye follows it to the new place
 //!   (our choice; Word draws it at once).
@@ -65,7 +67,8 @@ pub struct LookRequest {
     pub frame_nr: u64,
     /// The part of the screen the canvas covers.
     pub viewport: Rect,
-    /// The pass took editor input.
+    /// The pass took a navigation key (an arrow, Home, …); typed text and other edits are not
+    /// navigation, and never glide.
     pub keys: bool,
     /// A pointer press is in progress or ended this pass.
     pub pointer: bool,
@@ -93,7 +96,7 @@ pub struct Frame {
     pub now: f64,
     /// egui's frame counter: a caret that skipped a frame doesn't glide from its stale place.
     pub frame_nr: u64,
-    /// A key was pressed or text arrived this frame.
+    /// A navigation key was pressed this frame (typed text and other edits do not count).
     pub keys: bool,
     /// A mouse button is down, or was pressed or released this frame.
     pub pointer: bool,
@@ -137,8 +140,8 @@ pub struct CaretGlide {
     opacity: f32,
     glide: Option<Glide>,
     fade: Option<FadeIn>,
-    /// A key or a mouse button was pressed last frame: the canvas handles its keys and its mouse
-    /// at the end of a frame, so the move they make is seen one frame later.
+    /// A navigation key or a mouse button was pressed last frame: the canvas handles its keys and
+    /// its mouse at the end of a frame, so the move they make is seen one frame later.
     keys: bool,
     pointer: bool,
     cause: u64,
