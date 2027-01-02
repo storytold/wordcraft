@@ -48,6 +48,44 @@ fn format_set_keeps_the_complex_script_family_each_run_shows_only_when_asked() {
 }
 
 #[test]
+fn keeping_the_complex_script_family_leaves_the_paragraph_mark_as_it_is() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("abc"));
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.set", &json!({"props":{"font":"Georgia"}})).unwrap();
+    s.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().mark.font_cs = Some("Tahoma".into());
+    s.run("format.set", &json!({"props":{"font":"Verdana"},"keepComplexFont":true})).unwrap();
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.props_of_char(0).font_cs.as_deref(), Some("Georgia"), "the run keeps the family it showed");
+    assert_eq!(p.mark.font.as_deref(), Some("Verdana"));
+    assert_eq!(p.mark.font_cs.as_deref(), Some("Tahoma"), "the mark's own family is not the run's");
+}
+
+#[test]
+fn keeping_the_complex_script_family_counts_the_table_style_of_the_cell() {
+    use wordcraft_doc::props::CharProps;
+    use wordcraft_doc::styles::{Style, StyleKind};
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let chr = CharProps { font_cs: Some("Tahoma".into()), ..Default::default() };
+    std::sync::Arc::make_mut(&mut s.doc.styles).styles.push(Style {
+        id: "Tbl".into(),
+        name: "Tbl".into(),
+        kind: StyleKind::Table,
+        chr,
+        ..Default::default()
+    });
+    s.run("insert.table", &json!({"rows":1,"cols":1})).unwrap();
+    s.run("text.insert", &json!({"text":"abc"})).unwrap();
+    let (table, _, _) = s.sel.focus.path.cell().expect("the caret is in the cell");
+    s.doc.table_mut(wordcraft_doc::StoryRef::Body, &table).unwrap().props.style = Some("Tbl".into());
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.set", &json!({"props":{"font":"Georgia"}})).unwrap();
+    s.run("format.set", &json!({"props":{"font":"Verdana"},"keepComplexFont":true})).unwrap();
+    let p = s.doc.para(wordcraft_doc::StoryRef::Body, &s.sel.focus.path).unwrap();
+    assert_eq!(p.props_of_char(0).font.as_deref(), Some("Verdana"));
+    assert_eq!(p.props_of_char(0).font_cs, None, "the table style's family already applies; nothing to pin");
+}
+
+#[test]
 fn format_state_reports_the_east_asian_theme_face_and_per_run_fallbacks() {
     use std::sync::Arc;
     use wordcraft_doc::props::ThemeFont;
