@@ -234,8 +234,8 @@ impl<'a, 'o> Walk<'a, 'o> {
             // (byte offset, run number, character index) of each cluster.
             let mut map: Vec<(usize, usize, usize)> = Vec::new();
             // Emit the run being gathered.
-            let flush = |cur: &mut Seg, pieces: &mut Vec<Piece>, runs: &mut usize, force: bool| {
-                if cur.chars.is_empty() && !force {
+            let flush = |cur: &mut Seg, pieces: &mut Vec<Piece>, runs: &mut usize| {
+                if cur.chars.is_empty() {
                     return;
                 }
                 pieces.push(Piece::Run(std::mem::take(cur)));
@@ -251,7 +251,7 @@ impl<'a, 'o> Walk<'a, 'o> {
                     (ClKind::LineBreak, None) => "\n",
                     (ClKind::Object(_), None) => {
                         if let Some(InlineObject::Image { alt, .. } | InlineObject::Graphic { alt, .. }) = dp.object_at(cl.start) {
-                            flush(&mut cur, &mut pieces, &mut runs, false);
+                            flush(&mut cur, &mut pieces, &mut runs);
                             let rect = pictures.get(&(path.0.clone(), cl.start)).copied().or_else(|| {
                                 let (x0, x1) = (line.cl_left(k)?, line.cl_right(k)?);
                                 Some(at.rect(wordcraft_geom::Rect::new(x0.min(x1), top, (x1 - x0).abs(), line.height)))
@@ -272,7 +272,7 @@ impl<'a, 'o> Walk<'a, 'o> {
                 let count = text.chars().count();
                 let link = links.iter().find(|(r, _)| r.contains(&cl.start)).map(|(_, u)| u.clone());
                 if (link != cur.link || cur.chars.len() + count > MAX_RUN) && !cur.chars.is_empty() {
-                    flush(&mut cur, &mut pieces, &mut runs, false);
+                    flush(&mut cur, &mut pieces, &mut runs);
                 }
                 cur.link = link;
                 map.push((cl.start, runs, cur.chars.len()));
@@ -290,16 +290,21 @@ impl<'a, 'o> Walk<'a, 'o> {
                 // room a selection shows it with: magnifiers keep the caret in view by the box of the
                 // character after it, which on an empty line is this mark (#1119).
                 if (cur.link.is_some() || cur.chars.len() >= MAX_RUN) && !cur.chars.is_empty() {
-                    flush(&mut cur, &mut pieces, &mut runs, false);
+                    flush(&mut cur, &mut pieces, &mut runs);
                 }
                 cur.link = None;
                 map.push((para.text_len, runs, cur.chars.len()));
                 let (x, w) = line.mark_box();
                 push_chars(&mut cur, "\n", x, w);
             }
-            // An empty line still has one (empty) run for the caret to sit in.
-            let first_run = runs == 0;
-            flush(&mut cur, &mut pieces, &mut runs, first_run);
+            // A line with nothing to read (only a page or column break, or only a picture) still ends in a
+            // character, as a line break does. AccessKit's line search never returns on an empty run alone
+            // on its line, which froze the app on macOS (#6893, AccessKit/accesskit#864).
+            if runs == 0 && cur.chars.is_empty() {
+                let (x, w) = line.mark_box();
+                push_chars(&mut cur, "\n", x, w);
+            }
+            flush(&mut cur, &mut pieces, &mut runs);
 
             let horizontal = at.turn == TextDirection::Horizontal && !(line.rtl || !line.vis.is_empty());
             let line_rect = at.rect(wordcraft_geom::Rect::new(line.left, top, 0.0, line.height));
@@ -591,6 +596,30 @@ mod tests {
             b.width() > 0.0 && (b.min.x - caret.x).abs() < 0.5 && b.min.y <= caret.y + 0.5 && caret.y + height <= b.max.y + 0.5
         });
         assert!(found, "{step}: an end mark with room starts at the caret {caret:?}");
+    }
+
+    /// #6893: a line holding only a page or column break gave an empty text run. AccessKit's
+    /// `to_line_index` never returns on one that is alone on its line (AccessKit/accesskit#864), so the
+    /// app froze on macOS under an accessibility client.
+    #[test]
+    fn a_line_holding_only_a_break_has_no_empty_text_run() {
+        use wordcraft_doc::para::{COLUMN_BREAK, PAGE_BREAK};
+        let doc = format!("First paragraph.\n{COLUMN_BREAK}After a column break\n{PAGE_BREAK}\nAfter the page break");
+        let app =
+            Rc::new(RefCell::new(crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(&doc)), Default::default())));
+        let f = shown(&app, None);
+        let tree = f.tree();
+        // Only the runs below the document: an empty text box of the ribbon may have an empty run.
+        let mut below = tree.with_role(role(accesskit::Role::Document));
+        let mut runs: Vec<&str> = Vec::new();
+        while let Some(key) = below.pop() {
+            if tree.role_of(key) == Some(role(accesskit::Role::TextRun)) {
+                runs.push(tree.value_of(key).unwrap_or(""));
+            }
+            below.extend(tree.children_of(key));
+        }
+        assert!(runs.contains(&"First paragraph.\n") && runs.contains(&"After a column break\n"), "{runs:?}");
+        assert!(runs.iter().all(|r| !r.is_empty()), "{runs:?}");
     }
 
     /// Hostile layouts and junk geometry don't panic and the description stays bounded.
