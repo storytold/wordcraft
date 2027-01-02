@@ -830,6 +830,7 @@ fn overshoot(target: (f32, f32), view: (f32, f32)) -> f64 {
 
 /// Runs the one page tool of this pass: the ink or table pen while one is on, else the text tool.
 fn run_page_tool(app: &mut WordApp, ui: &Ui, layout: &Arc<DocLayout>, body: &PageBody<'_>, pass: &ToolPass) -> ToolHostResponse {
+    cursor::bring_caret_for_page_key(app, body, pass);
     // Page keys reach the page in every tool mode, once per pass, before the host runs.
     // PLAN: assumed `keys::page_input(app: &mut WordApp, input: &[EditorInput], pass: &ToolPass, ctx: &egui::Context)` (canvas-w10).
     crate::keys::page_input(app, &pass.editor_input, pass, ui.ctx());
