@@ -380,13 +380,21 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
 /// The run's extent along the line and its baseline, in page coordinates of the unturned frame.
 fn placement(ctx: &LineContext<'_, '_, '_>, run_start: usize, run_end: usize) -> Placement {
     let (line, x, base) = (ctx.line, ctx.x, ctx.base);
+    if !line.vis.is_empty() {
+        // On a bidirectional line `vis` is indexed in logical cluster order while storing visual
+        // boxes, so a neighbouring cluster's left edge can sit across opposite-direction text or
+        // to the left of the run, and `last.trailing()` is the left edge for an RTL run.
+        let (a, b) = (run_start.saturating_sub(line.c0), run_end.saturating_sub(line.c0));
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for v in line.vis.get(a..b).unwrap_or(&[]) {
+            lo = lo.min(v.x);
+            hi = hi.max(v.x + v.w);
+        }
+        let (start, end) = if lo.is_finite() && hi.is_finite() { (x + lo, x + hi) } else { (x, x) };
+        return Placement { start, end, base };
+    }
     let start = x + line.cl_left(run_start).unwrap_or(0.0);
-    // A bidirectional line's visible boxes stop at its last cluster: a run that
-    // ends the line ends at that cluster's trailing edge, not at zero.
-    let end = x + match line.vis.last() {
-        Some(last) if run_end == line.c1 => last.trailing(),
-        _ => line.cl_left(run_end).unwrap_or(0.0),
-    };
+    let end = x + line.cl_left(run_end).or_else(|| line.xs.last().copied()).unwrap_or(0.0);
     Placement { start, end, base }
 }
 
