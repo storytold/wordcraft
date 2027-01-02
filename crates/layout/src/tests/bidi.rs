@@ -1,7 +1,7 @@
 //! Right-to-left and bidirectional layout: Persian paragraphs, mixed Persian/Latin lines,
 //! numbers and punctuation, caret and selection geometry.
 
-use crate::para::{bidi_levels, visual_order};
+use crate::para::{ClKind, DirectionHints, Line, bidi_levels, bidi_levels_in, visual_order};
 #[allow(unused_imports)]
 use crate::*;
 use wordcraft_doc::props::{Align, ParaProps};
@@ -351,6 +351,572 @@ fn caret_and_hit_agree_in_bidi_text() {
     }
 }
 
+/// A right-to-left paragraph of `runs`, each run marked right to left (`w:rtl`) when its flag is set.
+fn rtl_runs_doc(runs: &[(&str, bool)]) -> (String, Document) {
+    let s: String = runs.iter().map(|r| r.0).collect();
+    let mut d = doc_of(&[(&s, true)]);
+    let mut off = 0;
+    for (t, rtl) in runs {
+        if *rtl {
+            d.format_range(&Pos::body(0, off), &Pos::body(0, off + t.len()), &|c| c.rtl = Some(true)).unwrap();
+        }
+        off += t.len();
+    }
+    (s, d)
+}
+
+/// Word lays out a space, comma or full stop in a `w:rtl` run right to left (ECMA-376 Part 1
+/// §17.3.2.30), so between two Latin runs it splits them and they read in right-to-left order;
+/// digits still read left to right. In a run without `w:rtl` the same text stays one Latin run.
+#[test]
+fn neutrals_in_rtl_runs_split_the_latin_text_as_word_does() {
+    crate::test_fonts();
+    // (runs (text, w:rtl), the Latin piece Word shows on the left, the one on its right)
+    let rows: [(&[(&str, bool)], &str, &str); 6] = [
+        (&[("שורה עם מספר ", true), ("River", false), (" 123.", true)], "123", "River"),
+        (&[("שורה עם מספר ", true), ("River 123", false), (".", true)], "River", "123"),
+        (&[("שורה עם שתי מילים ", true), ("River", false), (" ", true), ("Stone", false), (".", true)], "Stone", "River"),
+        (&[("שורה עם שתי מילים ", true), ("River ", false), ("Stone", false), (".", true)], "River", "Stone"),
+        (&[("שורה עם שתי מילים ", true), ("River", false), (",", true), ("Stone", false), (".", true)], "Stone", "River"),
+        (&[("שורה עם שתי מילים ", true), ("River,Stone", false), (".", true)], "River", "Stone"),
+    ];
+    for (runs, left, right) in rows {
+        let (s, d) = rtl_runs_doc(runs);
+        let l = lay(&d);
+        let x = |o| cluster_x(&l, 0, o);
+        let (a, b, dot) = (s.find(left).unwrap(), s.find(right).unwrap(), s.rfind('.').unwrap());
+        assert!(x(a) < x(b), "{s:?}: {left} is left of {right}");
+        assert!(x(a) < x(a + 1) && x(b) < x(b + 1), "{s:?}: each Latin piece reads left to right");
+        assert!(x(dot) < x(a), "{s:?}: the full stop is at the far left");
+        assert!(x(b) < x(0), "{s:?}: the Hebrew is on the right");
+        // Clicks and the caret agree on the new order.
+        let (pl, _) = first_line(&l, 0);
+        for off in pl.line_offsets(0) {
+            let c = l.caret(&Pos::body(0, off)).unwrap();
+            let back = l.hit(c.page, c.x, c.top + c.height / 2.0, StoryRef::Body).unwrap();
+            let bx = l.caret(&back).unwrap().x;
+            assert!((bx - c.x).abs() < 0.01, "{s:?}: offset {off} at {} came back as {} at {bx}", c.x, back.off);
+        }
+    }
+}
+
+/// Numbers in a `w:rtl` run keep their separators and terminators (UAX #9 rules W4 and W5), and
+/// a run marked right to left changes nothing where UAX #9 already reads its neutrals that way.
+#[test]
+fn numbers_in_rtl_runs_keep_their_separators() {
+    for s in ["מחיר 1,000 ש\"ח", "גרסה 3.14 חדשה", "טווח 5-10 ימים", "הנחה 50% היום", "(שלום) עולם."] {
+        assert_eq!(bidi_levels_in(s, true, &one_rtl_run(s)), unicode_levels(s, true), "{s:?}");
+    }
+    // Also when the number is split over runs (a part in another format): a separator or
+    // terminator at a run's edge still joins the digits around it.
+    for runs in [&[("מחיר ", true), ("1", true), (",000", true), (" ש\"ח", true)][..], &[("הנחה ", true), ("50", true), ("%", true), (" היום", true)]]
+    {
+        let (s, hints) = run_hints(runs);
+        assert_eq!(bidi_levels_in(&s, true, &hints), unicode_levels(&s, true), "{s:?}");
+    }
+    // A digit with a combining mark still joins the separator after it (rule W1), and a hidden
+    // letter between two terminators leaves them one run joining the number.
+    let (s, hints) = run_hints(&[("מחיר 1\u{0301}", true), (",000", true), (" ש\"ח", true)]);
+    assert_eq!(bidi_levels_in(&s, true, &hints), unicode_levels(&s, true), "{s:?}");
+    let s = "הנחה 5%ב%";
+    let mut hints = one_rtl_run(s);
+    let hidden = s.find('ב').unwrap();
+    hints.unshown.push(hidden..hidden + 'ב'.len_utf8());
+    let lv = bidi_levels_in(s, true, &hints);
+    let (digit, last) = (s.find('5').unwrap(), s.rfind('%').unwrap());
+    assert_eq!(lv[last], lv[digit], "{s:?}: both terminators join the number: {lv:?}");
+    // A left-to-right paragraph without right-to-left letters isn't reordered.
+    let runs = vec![(0..5, false), (5..6, true), (6..11, false)];
+    assert!(bidi_levels_in("River Stone", false, &DirectionHints { runs, ..Default::default() }).is_empty());
+}
+
+/// Inside a `w:rtl` run, between its letters and digits, UAX #9 decides as usual: a Latin address in
+/// a Hebrew run reads as typed ("www.example.org", not "org.example.www"), and a paragraph that is one
+/// `w:rtl` run lays out as if no run said its direction.
+#[test]
+fn latin_inside_one_rtl_run_keeps_its_punctuation() {
+    crate::test_fonts();
+    let s = "הכניסה דרך (www.example.org או mail.example.org), בדיקה ואישור;";
+    for text in [s, "גרסה v2.0-beta, (River Stone) סוף.", "מחיר 1,000 ש\"ח: 50% הנחה!"] {
+        assert_eq!(bidi_levels_in(text, true, &one_rtl_run(text)), bidi_levels(text, true), "{text:?}");
+    }
+    let (s, d) = rtl_runs_doc(&[(s, true)]);
+    let l = lay(&d);
+    let at = s.find("www").unwrap();
+    let xs: Vec<f32> = (at..at + "www.example.org".len()).map(|o| cluster_x(&l, 0, o)).collect();
+    assert!(xs.windows(2).all(|p| p[0] < p[1]), "www.example.org reads left to right: {xs:?}");
+}
+
+/// A zero-width object (here the `_GoBack` bookmark Word leaves where it last edited) takes no
+/// part in the ordering: inside a number in a right-to-left paragraph it doesn't split it into
+/// "50,0007,3".
+#[test]
+fn a_bookmark_inside_a_number_does_not_split_it() {
+    crate::test_fonts();
+    let s = "המחיר הוא 7,350,000 ₪ לשנה";
+    let (_, mut d) = rtl_runs_doc(&[(s, true)]);
+    let cut = s.find("7,3").unwrap() + "7,3".len();
+    let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    p.insert_object(cut, wordcraft_doc::para::InlineObject::BookmarkEnd { name: "_GoBack".into() }, &Default::default()).unwrap();
+    p.insert_object(cut, wordcraft_doc::para::InlineObject::BookmarkStart { name: "_GoBack".into() }, &Default::default()).unwrap();
+    let text = p.text.clone();
+    let l = lay(&d);
+    let start = text.find('7').unwrap();
+    let end = text.find(" ₪").unwrap();
+    let xs: Vec<f32> =
+        text[start..end].char_indices().filter(|(_, c)| *c != wordcraft_doc::para::OBJ).map(|(i, _)| cluster_x(&l, 0, start + i)).collect();
+    assert!(xs.windows(2).all(|p| p[0] < p[1]), "7,350,000 reads left to right: {xs:?}");
+}
+
+/// Word orders by runs of one direction: a change of formatting (every other word bold) doesn't
+/// end a `w:rtl` run, and neither does text that isn't shown (a floating picture's anchor without
+/// `w:rtl`), so `Lua / Perl / Ruby` typed with a Hebrew keyboard keeps its slashes between the
+/// words instead of reading in reverse.
+#[test]
+fn a_change_of_formatting_or_hidden_text_does_not_end_a_run() {
+    let words = ["כלים ", "Lua / ", "Perl / ", "Ruby / ", "Go"];
+    let (s, hints) = run_hints(&words.map(|w| (w, true)));
+    assert_eq!(bidi_levels_in(&s, true, &hints), bidi_levels_in(&s, true, &one_rtl_run(&s)), "{s:?}: formatted word by word");
+    let obj = wordcraft_doc::para::OBJ.to_string();
+    let runs: Vec<(&str, bool)> = words.iter().flat_map(|w| [(*w, true), (obj.as_str(), false)]).collect();
+    let (with_anchors, mut hints) = run_hints(&runs);
+    hints.unshown = with_anchors.match_indices(wordcraft_doc::para::OBJ).map(|(at, o)| at..at + o.len()).collect();
+    let lv = bidi_levels_in(&with_anchors, true, &hints);
+    let shown: Vec<u8> =
+        with_anchors.char_indices().filter(|(_, c)| *c != wordcraft_doc::para::OBJ).flat_map(|(i, c)| lv[i..i + c.len_utf8()].to_vec()).collect();
+    assert_eq!(shown, bidi_levels_in(&s, true, &one_rtl_run(&s)), "{with_anchors:?}: anchors between the runs");
+}
+
+/// `text` as one run marked right to left.
+fn one_rtl_run(text: &str) -> DirectionHints {
+    DirectionHints { runs: vec![(0..text.len(), true)], ..Default::default() }
+}
+
+/// Runs of `(text, w:rtl)` as direction hints, with the text they make.
+fn run_hints(runs: &[(&str, bool)]) -> (String, DirectionHints) {
+    let mut s = String::new();
+    let mut hints = DirectionHints::default();
+    for (t, rtl) in runs {
+        hints.runs.push((s.len()..s.len() + t.len(), *rtl));
+        s.push_str(t);
+    }
+    (s, hints)
+}
+
+/// A picture: floating (wrapped square, so only its anchor is in the line) or inline and hidden.
+fn picture(float: wordcraft_doc::para::Float) -> wordcraft_doc::InlineObject {
+    wordcraft_doc::InlineObject::Image {
+        media: "m".into(),
+        w: 30.0,
+        h: 20.0,
+        alt: String::new(),
+        float,
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    }
+}
+
+fn floating_picture() -> wordcraft_doc::InlineObject {
+    picture(wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, x: 20.0, y: 300.0, ..Default::default() })
+}
+
+/// Direction marks, invisible characters and inline pictures take their run's direction, as in
+/// Word: a zero-width space that is a `w:rtl` run of its own splits two Latin words like a space, an RLM
+/// inside a Latin run doesn't, an LRM in a `w:rtl` run does, and a picture in a Latin run stays
+/// with the number or the words around it.
+#[test]
+fn marks_invisible_characters_and_pictures_take_their_runs_direction() {
+    crate::test_fonts();
+    // (runs, the Latin piece Word shows on the left, the one on its right)
+    let rows: [(&[(&str, bool)], &str, &str); 3] = [
+        (&[("מילים עם רווח סמוי ", true), ("River", false), ("\u{200B}", true), ("Stone", false), (".", true)], "Stone", "River"),
+        (&[("מילים עם סימן ימין ", true), ("River\u{200F} Stone", false), (".", true)], "River", "Stone"),
+        (&[("מילים עם סימן שמאל ", true), ("River", false), ("\u{200E} ", true), ("Stone", false), (".", true)], "Stone", "River"),
+    ];
+    for (runs, left, right) in rows {
+        let (s, d) = rtl_runs_doc(runs);
+        let l = lay(&d);
+        let x = |o| cluster_x(&l, 0, o);
+        assert!(x(s.find(left).unwrap()) < x(s.find(right).unwrap()), "{s:?}: {left} is left of {right}");
+    }
+    // A picture (U+FFFC) in a Latin run inside a number, and after Latin words before the stop.
+    let obj = wordcraft_doc::para::OBJ.to_string();
+    for runs in [
+        [("מספר עם איור ", true), ("7,3", false), (obj.as_str(), false), ("50,000", false), (" ₪.", true)],
+        [("איור אחרי מילים ", true), ("River Stone", false), (obj.as_str(), false), (".", false), (".", true)],
+    ] {
+        let (s, mut hints) = run_hints(&runs);
+        let pic = s.find(wordcraft_doc::para::OBJ).unwrap();
+        hints.objects.push(pic..pic + obj.len());
+        let lv = bidi_levels_in(&s, true, &hints);
+        let latin = s.find(|c: char| c.is_ascii_alphanumeric()).unwrap();
+        assert!(lv[latin..pic + obj.len()].iter().all(|&l| l == lv[latin] && l % 2 == 0), "{s:?}: one left-to-right run with the picture: {lv:?}");
+    }
+    // A note reference takes its run's direction too: typed with a Latin keyboard after "Smith"
+    // it reads with it ("Smith¹"), in a `w:rtl` run it reads right to left, as in Word.
+    for rtl in [false, true] {
+        let (s, mut hints) = run_hints(&[("ראו את המאמר של ", true), ("Smith", false), (obj.as_str(), rtl), (" בעמוד 12.", true)]);
+        let note = s.find(wordcraft_doc::para::OBJ).unwrap();
+        hints.objects.push(note..note + obj.len());
+        let lv = bidi_levels_in(&s, true, &hints);
+        let smith = lv[s.find("Smith").unwrap()];
+        assert_eq!(lv[note] == smith, !rtl, "{s:?}: the note reference reads with Smith only without w:rtl: {lv:?}");
+    }
+    // In a run with Hebrew letters but no `w:rtl` (typed in WordCraft) it keeps its UAX #9 order,
+    // next to the Hebrew word before it.
+    let (s, mut hints) = run_hints(&[("מילה", true), (obj.as_str(), false), (" 5 תפוחים.", false)]);
+    let note = s.find(wordcraft_doc::para::OBJ).unwrap();
+    hints.objects.push(note..note + obj.len());
+    assert_eq!(bidi_levels_in(&s, true, &hints), unicode_levels(&s, true), "{s:?}: typed text keeps its order");
+    // A floating picture's anchor takes no part in the order: the line is the same without it.
+    let (s, mut hints) = run_hints(&[("מילה", true), (obj.as_str(), false), (" 5 ב", false)]);
+    let at = s.find(wordcraft_doc::para::OBJ).unwrap();
+    hints.unshown.push(at..at + obj.len());
+    let lv = bidi_levels_in(&s, true, &hints);
+    let (without, hints) = run_hints(&[("מילה", true), (" 5 ב", false)]);
+    let shown: Vec<u8> = lv[..at].iter().chain(&lv[at + obj.len()..]).copied().collect();
+    assert_eq!(shown, bidi_levels_in(&without, true, &hints), "{s:?}: a floating picture's anchor takes no part in the order");
+    let word = "מילה";
+    let xs = |anchored: bool| {
+        let mut d = marked_rtl(doc_of(&[(&format!("{word} 5 ב"), true)]), 0, word.len());
+        if anchored {
+            d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+                .unwrap()
+                .insert_object(word.len(), floating_picture(), &Default::default())
+                .unwrap();
+        }
+        let shift = if anchored { obj.len() } else { 0 };
+        let l = lay(&d);
+        [0, word.len(), word.len() + 1, word.len() + 3].map(|o| cluster_x(&l, 0, if o < word.len() { o } else { o + shift }))
+    };
+    assert_eq!(xs(true), xs(false), "a floating picture's anchor leaves the line as it is");
+    // A hidden inline picture is ordered as a shown one (Word still shows it): in a `w:rtl` run
+    // between two Latin words it splits them, and Ruby comes first.
+    let s = "מילה Lua Ruby.";
+    let ruby = s.find("Ruby").unwrap();
+    let mut d = marked_rtl(doc_of(&[(s, true)]), 0, "מילה ".len());
+    let hidden = picture(wordcraft_doc::para::Float { hidden: true, ..Default::default() });
+    let props = wordcraft_doc::props::CharProps { rtl: Some(true), ..Default::default() };
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(ruby, hidden, &props).unwrap();
+    let l = lay(&d);
+    assert!(cluster_x(&l, 0, ruby + obj.len()) < cluster_x(&l, 0, s.find("Lua").unwrap()), "{s:?}: Ruby is left of Lua, as in Word");
+}
+
+/// Text that isn't shown (bookmarks, hidden text, deletions that are hidden) takes no part in the
+/// ordering, as in Word: a hidden Hebrew word between two Latin words leaves them one run, and a
+/// hidden letter or space inside a number or between two Latin words doesn't split them.
+#[test]
+fn text_that_is_not_shown_takes_no_part_in_the_order() {
+    crate::test_fonts();
+    for (runs, hidden) in [
+        (&[("שורה עם מילה נסתרת ", true), ("River ", false), ("ירח ", true), ("Stone", false), (".", true)][..], 2),
+        (&[("שורה עם רווח נסתר ", true), ("River", false), (" ", true), ("Stone", false), (".", true)][..], 2),
+        (&[("מספר עם אות נסתרת ", true), ("7,3", false), ("ב", true), ("50,000", false), (" ₪.", true)][..], 2),
+    ] {
+        let (s, mut hints) = run_hints(runs);
+        hints.unshown.push(hints.runs[hidden].0.clone());
+        let lv = bidi_levels_in(&s, true, &hints);
+        let (a, b) = (hints.runs[1].0.start, hints.runs[3].0.end);
+        let shown: Vec<u8> = (a..b).filter(|i| !hints.unshown[0].contains(i)).map(|i| lv[i]).collect();
+        assert!(shown.iter().all(|&l| l == shown[0] && l % 2 == 0), "{s:?}: the shown text is one left-to-right run: {lv:?}");
+    }
+    // Laid out: the Latin words around a hidden Hebrew word read in typed order.
+    let (s, mut d) = rtl_runs_doc(&[("שורה עם מילה נסתרת ", true), ("River ", false), ("ירח ", true), ("Stone", false), (".", true)]);
+    let word = s.find("ירח").unwrap();
+    d.format_range(&Pos::body(0, word), &Pos::body(0, word + "ירח ".len()), &|c| c.hidden = Some(true)).unwrap();
+    let l = lay(&d);
+    assert!(cluster_x(&l, 0, s.find("River").unwrap()) < cluster_x(&l, 0, s.find("Stone").unwrap()), "{s:?}: River is left of Stone");
+}
+
+/// A paragraph of `before`, a line break and `after`, right to left when `rtl` is set, with the
+/// text it holds.
+fn broken_line_doc(before: &str, after: &str, rtl: bool) -> (String, Document) {
+    let mut d = doc_of(&[(&format!("{before}{after}"), rtl)]);
+    let p = d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    p.insert_text(before.len(), &wordcraft_doc::para::LINE_BREAK.to_string(), &Default::default()).unwrap();
+    (p.text.clone(), d)
+}
+
+/// A paragraph of `start` and `unit` over and over, long enough to wrap over several lines, right
+/// to left when `rtl` is set, with its text.
+fn wrapped_doc(start: &str, unit: &str, rtl: bool) -> (String, Document) {
+    let s = format!("{start}{}", unit.repeat(40));
+    let d = doc_of(&[(&s, rtl)]);
+    (s, d)
+}
+
+/// The text cluster drawn at the left end of `line`.
+fn leftmost_text(pl: &ParaLayout, line: &Line) -> usize {
+    (line.c0..line.c1)
+        .filter(|&k| pl.clusters[k].kind == ClKind::Text)
+        .min_by(|a, b| line.cl_left(*a).unwrap().total_cmp(&line.cl_left(*b).unwrap()))
+        .unwrap()
+}
+
+/// `d` in the layout of Word 2007 (no `compatibilityMode`), which a document from an older Word
+/// or without settings gets.
+fn legacy(mut d: Document) -> Document {
+    d.settings.compat_mode = None;
+    d
+}
+
+/// `d` with its first paragraph's text from byte `from` to `to` marked right to left (`w:rtl`).
+fn marked_rtl(mut d: Document, from: usize, to: usize) -> Document {
+    d.format_range(&Pos::body(0, from), &Pos::body(0, to), &|c| c.rtl = Some(true)).unwrap();
+    d
+}
+
+/// A line that wraps or ends in a manual line break keeps the order of the whole paragraph in
+/// text typed without `w:rtl` and, for `w:rtl` runs, in the layout of Word 2007 (no
+/// `compatibilityMode`), as in Word: the text after the wrap or break still counts, so
+/// "apple / banana /", a break and "cherry" keeps the slash after "banana", in Hebrew, Arabic and
+/// left-to-right paragraphs. A slash at the end of a `w:rtl` run before the break goes to the
+/// line's left end, as any character at a `w:rtl` run's edge does.
+#[test]
+fn lines_that_wrap_or_break_keep_the_paragraphs_order() {
+    crate::test_fonts();
+    let mut docs: Vec<(String, Document)> = [
+        ("בסל יש apple / banana /", "cherry ועוד פירות.", true),
+        ("في السلة apple / banana /", "cherry وفواكه أخرى.", true),
+        ("בסל יש apple / banana /", "ועוד פירות.", true),
+        ("River ירח /", "שמש", false),
+    ]
+    .into_iter()
+    .map(|(before, after, rtl)| broken_line_doc(before, after, rtl))
+    .collect();
+    for (start, unit, rtl) in
+        [("כלים ", "Lua / Ruby / Go / Perl / ", true), ("أدوات ", "Lua / Ruby / Go / Perl / ", true), ("River ", "ירח / שמש / ים / ", false)]
+    {
+        let (s, d) = wrapped_doc(start, unit, rtl);
+        // Typed text, and the same text all in `w:rtl` runs in Word 2007 layout.
+        docs.push((s.clone(), legacy(marked_rtl(d.clone(), 0, s.len()))));
+        docs.push((s, d));
+    }
+    for (s, d) in &docs {
+        let l = lay(d);
+        let (pl, _) = first_line(&l, 0);
+        assert!(pl.lines.len() > 1, "{s:?} has more than one line");
+        for line in &pl.lines {
+            for k in line.c0..line.c1 {
+                let c = &pl.clusters[k];
+                if c.kind == ClKind::Text {
+                    assert_eq!(line.vis[k - line.c0].level, pl.bidi_levels[c.start], "{s:?}: the cluster at {} keeps its level", c.start);
+                }
+            }
+        }
+    }
+    // The same text typed with a Hebrew keyboard: a slash ending the `w:rtl` run before the break
+    // reads right to left, at the line's left end.
+    let (s, d) = broken_line_doc("בסל יש apple / banana /", "cherry ועוד פירות.", true);
+    let brk = s.find(wordcraft_doc::para::LINE_BREAK).unwrap();
+    let d = marked_rtl(marked_rtl(d, 0, brk), brk + 1, s.len());
+    let l = lay(&d);
+    let (pl, _) = first_line(&l, 0);
+    assert_eq!(pl.clusters[leftmost_text(pl, &pl.lines[0])].start, brk - 1, "{s:?}: the slash ending the w:rtl run is at the line's left end");
+}
+
+/// In Word 2013 layout (`compatibilityMode` 15) a line that wraps ends as a run does: the spaces
+/// and punctuation ending it take their run's direction. In a `w:rtl` run a slash ending the line
+/// goes to its left end, where the line's right-to-left order puts it ("/ Lua / Ruby"), in Hebrew
+/// and Arabic; in a Latin run it stays after the word before it. Word 2007 layout keeps the
+/// paragraph's order ([`lines_that_wrap_or_break_keep_the_paragraphs_order`]).
+#[test]
+fn in_word_2013_layout_a_wrapped_line_ends_as_its_run_does() {
+    crate::test_fonts();
+    // No-break spaces before the slashes, so every line ends in "/ ".
+    let unit = "Lua\u{a0}/ Ruby\u{a0}/ Go\u{a0}/ Perl\u{a0}/ ";
+    // (start, the Latin text is in a `w:rtl` run, so the slash ending each line is at its left end)
+    // The last start has a hidden embedding mark, which takes no part in the order.
+    for (start, at_left) in [("כלים ", true), ("أدوات ", true), ("כלים ", false), ("أدوات ", false), ("כלים \u{202A}", true)] {
+        let (s, d) = wrapped_doc(start, unit, true);
+        let mut d = marked_rtl(d, 0, if at_left { s.len() } else { start.len() });
+        if let Some(mark) = s.find('\u{202A}') {
+            d.format_range(&Pos::body(0, mark), &Pos::body(0, mark + 3), &|c| c.hidden = Some(true)).unwrap();
+        }
+        let l = lay(&d);
+        let (pl, _) = first_line(&l, 0);
+        assert!(pl.lines.len() > 2, "{s:?} wraps");
+        for line in &pl.lines[..pl.lines.len() - 1] {
+            let text: Vec<usize> = (line.c0..line.c1).filter(|&k| pl.clusters[k].kind == ClKind::Text).collect();
+            let slash = *text.last().unwrap();
+            assert_eq!(&s[pl.clusters[slash].start..pl.clusters[slash].end], "/", "{s:?}: the line ends in a slash");
+            let word = *text.iter().rev().find(|&&k| s[pl.clusters[k].start..].starts_with(|c: char| c.is_ascii_alphabetic())).unwrap();
+            let (sx, wx) = (line.cl_left(slash).unwrap(), line.cl_left(word).unwrap());
+            if at_left {
+                assert_eq!(leftmost_text(pl, line), slash, "{s:?}: the slash ending a line is at its left end");
+            } else {
+                assert!(sx > wx, "{s:?}: the slash ending a line stays right after its word");
+            }
+        }
+    }
+    // A floating picture anchored after the slash ending the first line isn't shown, so the slash
+    // still ends the line.
+    let (s, d) = wrapped_doc("כלים ", unit, true);
+    let mut d = marked_rtl(d, 0, s.len());
+    let l = lay(&d);
+    let (pl, _) = first_line(&l, 0);
+    let line = &pl.lines[0];
+    let slash = (line.c0..line.c1).rev().find(|&k| pl.clusters[k].kind == ClKind::Text).unwrap();
+    let at = pl.clusters[slash].end;
+    let props = wordcraft_doc::props::CharProps { rtl: Some(true), ..Default::default() };
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(at, floating_picture(), &props).unwrap();
+    let l = lay(&d);
+    let (pl, _) = first_line(&l, 0);
+    let line = &pl.lines[0];
+    assert_eq!(pl.clusters[leftmost_text(pl, line)].start, at - 1, "{s:?}: with a floating picture after it, the slash is at the line's left end");
+    // Spaces typed with a Latin keyboard after "Lua" before a manual line break stay between it
+    // and the Hebrew word before it, as in Word, and a floating picture anchored after them
+    // changes nothing. In text typed in WordCraft (no `w:rtl`) they take the paragraph's level at
+    // the line's end (rule L1), the anchor or not.
+    let (word, before) = ("מילה ", "מילה Lua        ");
+    let xs = |anchored: bool, marked: bool| {
+        let (s, d) = broken_line_doc(before, "Next שורה", true);
+        let mut d = if marked { marked_rtl(marked_rtl(d, 0, word.len()), before.len(), s.len()) } else { d };
+        if anchored {
+            d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+                .unwrap()
+                .insert_object(before.len(), floating_picture(), &Default::default())
+                .unwrap();
+        }
+        let l = lay(&d);
+        [0, word.len() - 1, word.len(), before.len() - 1].map(|o| cluster_x(&l, 0, o))
+    };
+    for marked in [true, false] {
+        let x = xs(false, marked);
+        assert_eq!(xs(true, marked), x, "{before:?}: a floating picture's anchor before the break leaves the line as it is");
+        assert_eq!(x[2] < x[3] && x[3] < x[0], marked, "{before:?}: the spaces are between Lua and the Hebrew word only in w:rtl text: {x:?}");
+    }
+}
+
+/// A bracket ending a wrapped line keeps the level its pair gives it (UAX #9 rule N0), as in
+/// Word: in "Go (Lua) " over and over in one `w:rtl` run, with no-break spaces so each line ends
+/// after a ")", every line starts at its left end with "Go" and ends with "(Lua)", where the
+/// line-end rule alone would send the ")" to the left end.
+#[test]
+fn a_bracket_ending_a_line_stays_with_its_pair() {
+    crate::test_fonts();
+    let (s, d) = wrapped_doc("מילה ", "Go\u{a0}(Lua) ", true);
+    let d = marked_rtl(d, 0, s.len());
+    let l = lay(&d);
+    let (pl, _) = first_line(&l, 0);
+    assert!(pl.lines.len() > 2);
+    for line in &pl.lines[..pl.lines.len() - 1] {
+        let c = &pl.clusters[leftmost_text(pl, line)];
+        assert!(s[c.start..].starts_with("Go"), "{s:?}: a line starts at its left end with Go, not {:?}", &s[c.start..c.end]);
+    }
+}
+
+/// The spaces and punctuation at the edges of a Latin run without `w:rtl` (typed with a Latin
+/// keyboard) are laid out left to right, as in Word: "apple /" before Hebrew keeps its slash after
+/// "apple", where UAX #9 by itself sends it to the Hebrew side; " /" in a `w:rtl` run after "apple"
+/// reads right to left. A run without `w:rtl` that has Hebrew letters or no Latin letter (text
+/// typed in WordCraft, which has no `w:rtl` either) keeps the order UAX #9 gives it.
+#[test]
+fn neutrals_at_the_edges_of_a_latin_run_read_left_to_right() {
+    crate::test_fonts();
+    // (runs, the slash is right of "apple")
+    let rows: [(&[(&str, bool)], bool); 4] = [
+        (&[("בסל יש ", true), ("apple /", false), (" ועוד פירות.", true)], true),
+        (&[("בסל יש ", true), ("apple / ", false), ("ועוד פירות.", true)], true),
+        (&[("في السلة ", true), ("apple /", false), (" وفواكه أخرى.", true)], true),
+        (&[("בסל יש ", true), ("apple", false), (" / ועוד פירות.", true)], false),
+    ];
+    for (runs, right) in rows {
+        let (s, d) = rtl_runs_doc(runs);
+        let l = lay(&d);
+        let (apple, slash) = (cluster_x(&l, 0, s.find("apple").unwrap()), cluster_x(&l, 0, s.find('/').unwrap()));
+        assert_eq!(slash > apple, right, "{s:?}: the slash is {} apple", if right { "right of" } else { "left of" });
+    }
+    for runs in [
+        &[("בסל יש ", true), ("ועוד פירות.", false)][..],
+        &[("בסל יש ", true), (".", false)],
+        &[("في السلة ", true), (" 50%", false)],
+        &[("בסל יש ", true), ("apple ועוד /", false)],
+    ] {
+        let (s, hints) = run_hints(runs);
+        assert_eq!(bidi_levels_in(&s, true, &hints), unicode_levels(&s, true), "{s:?}: typed text keeps its order");
+    }
+}
+
+/// " 50%" in a `w:rtl` run reads as UAX #9 reads it after the explicit controls before it: the
+/// Arabic letter before an isolate its PDI has closed still makes the digits Arabic, whatever the
+/// isolate holds (an embedding left open, a stray PDF), a PDF or PDI with nothing to close changes
+/// nothing, and an embedding that has ended hides what came before it (rule W2), unless nothing
+/// in it is left once rule X9 removes the controls.
+#[test]
+fn explicit_controls_keep_the_arabic_context_as_uax9_does() {
+    let tails = |before: &str| {
+        let (s, hints) = run_hints(&[(before, false), (" 50%", true)]);
+        // The number, after the space the run's edge lays out right to left.
+        let n = before.len() + 1;
+        (bidi_levels_in(&s, true, &hints)[n..].to_vec(), unicode_levels(&s, true)[n..].to_vec())
+    };
+    assert_ne!(tails("ب").0, tails("א").0, "the Arabic letter changes the number's order");
+    for before in [
+        "ب",
+        "ب\u{2067}\u{2069}",
+        "ب\u{2067}א\u{202A}a\u{2069}",
+        "ب\u{2067}א\u{202C}\u{2069}",
+        "ب\u{202C}",
+        "ب\u{2069}",
+        "ب\u{202A}a\u{202C}",
+        "ب\u{202A}\u{202C}",
+        "ب\u{202A}\u{202B}\u{202C}\u{202C}",
+        "ب\u{202A}\u{202B}a\u{202C}\u{202C}",
+        "ب\u{202A}\u{202B}\u{202C}a\u{202C}",
+        "ب\u{202A}\u{2067}\u{2069}\u{202C}",
+        "ب\u{202A}\u{200D}\u{202C}",
+    ] {
+        let (ours, uax) = tails(before);
+        assert_eq!(ours, uax, "{before:?}: the number reads as UAX #9 reads it");
+    }
+}
+
+/// Arabic text in `w:rtl` runs is ordered as Hebrew is: a space, comma (also the Arabic comma)
+/// or full stop in a `w:rtl` run between two Latin runs splits them. Its numbers keep what UAX #9 gives them: after an Arabic
+/// letter a European number counts as an Arabic one (rule W2), so a `%` after it reads on its left
+/// ("%50"), also when the number is a run of its own (in another format) after a `w:rtl` run that
+/// ends in a space, and after an Arabic letter mark (ALM).
+#[test]
+fn arabic_in_rtl_runs_orders_like_hebrew_and_keeps_its_numbers() {
+    crate::test_fonts();
+    // (runs, the Latin piece on the left, the one on its right)
+    let rows: [(&[(&str, bool)], &str, &str); 5] = [
+        (&[("سطر فيه رقم ", true), ("River", false), (" 123.", true)], "123", "River"),
+        (&[("سطر فيه كلمتان ", true), ("River", false), (" ", true), ("Stone", false), (".", true)], "Stone", "River"),
+        (&[("سطر فيه كلمتان ", true), ("River", false), (",", true), ("Stone", false), (".", true)], "Stone", "River"),
+        (&[("سطر فيه كلمتان ", true), ("River", false), ("\u{060C}", true), ("Stone", false), (".", true)], "Stone", "River"),
+        (&[("سطر فيه كلمتان ", true), ("River Stone", false), (".", true)], "River", "Stone"),
+    ];
+    for (runs, left, right) in rows {
+        let (s, d) = rtl_runs_doc(runs);
+        let l = lay(&d);
+        let x = |o| cluster_x(&l, 0, o);
+        let (a, b) = (s.find(left).unwrap(), s.find(right).unwrap());
+        assert!(x(a) < x(b), "{s:?}: {left} is left of {right}");
+        assert!(x(a) < x(a + 1) && x(b) < x(b + 1), "{s:?}: each Latin piece reads left to right");
+        assert!(x(b) < x(0), "{s:?}: the Arabic is on the right");
+    }
+    for runs in [
+        &[("نسبة ", true), ("50%", false)][..],
+        &[("نسبة ", true), ("50%", true)],
+        &[("نسبة\u{061C}", true), ("50%", false)],
+        &[("المبلغ ", true), ("1,250", true), (" دينار", true)],
+        &[("العدد ", true), ("\u{0661}\u{066C}\u{0662}\u{0663}\u{0664}", true), ("\u{066A}", true)],
+    ] {
+        let (s, hints) = run_hints(runs);
+        assert_eq!(bidi_levels_in(&s, true, &hints), unicode_levels(&s, true), "{s:?}: the numbers read as UAX #9 reads them");
+    }
+    // Laid out: the `%` of a number in a run of its own reads on its left.
+    let (s, d) = rtl_runs_doc(&[("نسبة ", true), ("50%", true), (" فقط", true)]);
+    let mut d = d;
+    let at = s.find('5').unwrap();
+    d.format_range(&Pos::body(0, at), &Pos::body(0, at + "50%".len()), &|c| c.bold = Some(true)).unwrap();
+    let l = lay(&d);
+    assert!(cluster_x(&l, 0, s.find('%').unwrap()) < cluster_x(&l, 0, at), "{s:?}: the % is on the number's left");
+}
+
 #[test]
 fn visual_steps_cover_the_line_in_order() {
     crate::test_fonts();
@@ -503,6 +1069,56 @@ fn hostile_bidi_text_never_panics() {
                 }
             }
             let _ = l.selection_rects(&d, &Pos::body(0, 0), &Pos::body(0, s.len()), 0);
+        }
+    }
+}
+
+/// What runs and hidden text say about direction can't break the ordering: hints anywhere in
+/// hostile text, ranges outside it, inside out, overlapping or off a character boundary, and long
+/// runs of terminators (which must stay one pass, not one per character).
+#[test]
+fn hostile_direction_hints_never_panic() {
+    crate::test_fonts();
+    let percents = format!("א{}1", "%".repeat(50_000));
+    let junk = ["\u{FFFC}\u{200F}\u{FFFC},", "א\u{202E}b\u{2069}(1,)/", "1,\u{200E}2%\u{2066}$", "ש\u{0301}\u{0301} \u{2060}", &percents];
+    for s in junk {
+        let n = s.len();
+        let inside_out = std::ops::Range { start: n, end: 1 };
+        let hints = DirectionHints {
+            runs: vec![(0..n, true), (1..n + 5, false), (inside_out.clone(), true), (usize::MAX - 1..usize::MAX, true), (0..0, true)],
+            unshown: vec![1..2, inside_out.clone(), 0..usize::MAX, n..n + 9],
+            objects: vec![0..3, inside_out, n..usize::MAX],
+        };
+        for rtl in [false, true] {
+            let lv = bidi_levels_in(s, rtl, &hints);
+            assert!(lv.is_empty() || lv.len() == n, "{s:?}: a level per byte");
+        }
+    }
+    // Explicit controls, nested deep, closed by the wrong kind or not at all (one pass, not one
+    // per stray PDI), in a right-to-left run whose first space takes its direction.
+    let deep = format!(" ب{}{} 5%", "\u{202A}".repeat(25_000), "\u{2069}".repeat(25_000));
+    let nested = format!(" {}ب{}", "\u{2067}\u{202B}".repeat(10_000), "\u{202C}\u{2069}\u{2069}".repeat(10_000));
+    for s in [deep.as_str(), &nested] {
+        let hints = DirectionHints { runs: vec![(0..s.len(), true)], ..Default::default() };
+        for rtl in [false, true] {
+            assert_eq!(bidi_levels_in(s, rtl, &hints).len(), s.len(), "a level per byte");
+        }
+    }
+    // In documents: every run right to left, hidden runs, and lines ending in neutrals.
+    for (before, after) in [("א /", "%%%"), ("\u{202B}(", ")\u{202C} ב"), ("1,", ",2 ג"), ("ד\u{FFFC}", "\u{200F},")] {
+        for rtl in [false, true] {
+            let (s, mut d) = broken_line_doc(before, after, rtl);
+            let end = Pos::body(0, s.len());
+            d.format_range(&Pos::body(0, 0), &end, &|c| c.rtl = Some(true)).unwrap();
+            let split = s.char_indices().nth(1).map_or(0, |(i, _)| i);
+            d.format_range(&Pos::body(0, split), &Pos::body(0, before.len()), &|c| c.hidden = Some(true)).unwrap();
+            let l = lay(&d);
+            for off in (0..=s.len()).filter(|&o| s.is_char_boundary(o)) {
+                let _ = l.caret(&Pos::body(0, off));
+                let _ = l.visual_step(&Pos::body(0, off), true, 0);
+                let _ = l.visual_step(&Pos::body(0, off), false, 0);
+            }
+            let _ = l.selection_rects(&d, &Pos::body(0, 0), &end, 0);
         }
     }
 }

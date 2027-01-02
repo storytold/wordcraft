@@ -27,7 +27,7 @@ mod paragraph;
 mod proof;
 mod tabs;
 
-pub use bidi::{bidi_levels, visual_order};
+pub use bidi::{DirectionHints, bidi_levels, bidi_levels_in, visual_order};
 #[cfg(test)]
 pub(crate) use builder::is_times_twin;
 pub(crate) use builder::{cluster_face, draws_all, left_out};
@@ -92,6 +92,9 @@ pub struct ParaLayout {
     /// Bidi embedding level of each byte of the paragraph text (UAX #9, before the per-line
     /// rule L1). Empty when the paragraph is plain left-to-right text.
     pub bidi_levels: Vec<u8>,
+    /// The level each cluster takes when it ends a line that wraps or breaks (Word 2013 layout
+    /// only, see `bidi::line_end_levels`). Empty when none changes.
+    pub(crate) line_end_levels: Vec<bidi::AtLineEnd>,
     /// Width of the drop cap letter itself (without the gap to the text).
     pub drop_cap_w: f32,
     /// Laid-out equations by object index.
