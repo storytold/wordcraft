@@ -80,6 +80,7 @@ struct Shaped<'a> {
     maths: Vec<(usize, Arc<crate::math::MathLayout>)>,
     check_boxes: Vec<usize>,
     text_objects: Vec<usize>,
+    pictures: Vec<usize>,
     enclosures: Vec<(usize, Enclosed)>,
     rubies: Vec<RubyLayout>,
     displays: Vec<(usize, wordcraft_doc::math::MathJc)>,
@@ -207,6 +208,7 @@ impl<'a> Shaped<'a> {
             maths: Vec::new(),
             check_boxes: Vec::new(),
             text_objects: Vec::new(),
+            pictures: Vec::new(),
             enclosures: Vec::new(),
             rubies: Vec::new(),
             displays: Vec::new(),
@@ -400,7 +402,7 @@ impl<'a> Shaped<'a> {
             && !float.hidden
         {
             // In Print Layout a picture wider than the line keeps its size. Reading columns
-            // and text boxes scale oversized drawings to fit (`ParaEnv::fit_objects`).
+            // and some lines of text boxes scale oversized drawings to fit (`ParaEnv::fit_objects`).
             let maxw = (env.width - cx.rp.indent_left.max(0.0) - cx.rp.indent_right.max(0.0)).max(18.0);
             let h = env.fitted.iter().find(|(i, _)| *i == k).map_or(saved_h, |(_, h)| *h);
             // A horizontal rule takes its whole line; display draws it at its share. Measured for
@@ -419,6 +421,9 @@ impl<'a> Shaped<'a> {
             // so a rounding error in the stored points cannot cost a whole twip.
             let h = if env.doc.settings.odf.is_some() { h } else { (((h as f64 * 12_700.0).round() / 635.0).floor() / 20.0) as f32 };
             let (w, h) = (w.clamp(1.0, 4000.0), h.clamp(1.0, 4000.0));
+            if !env.fit_objects {
+                self.pictures.push(k);
+            }
             let s = if env.fit_objects && w > maxw { maxw / w } else { 1.0 };
             // The line makes room for effects (shadows) around the picture too, and
             // for a rotated one's bounds, as Word does.
@@ -800,6 +805,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         maths,
         check_boxes,
         text_objects,
+        pictures,
         enclosures,
         rubies,
         displays,
@@ -831,6 +837,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         maths,
         check_boxes,
         text_objects,
+        pictures,
         rubies,
         displays,
         ptabs,

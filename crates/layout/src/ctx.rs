@@ -130,6 +130,7 @@ struct ParaEnvInput<'a> {
     space_before: f32,
     eq_number: u32,
     typing_word: Option<(usize, usize)>,
+    fit_objects: bool,
     fitted: &'a [(usize, f32)],
     joined: bool,
 }
@@ -368,6 +369,7 @@ impl Ctx<'_> {
                 space_before,
                 eq_number,
                 typing_word: typing,
+                fit_objects: key.fit,
                 fitted: &fitted,
                 joined: self.shares_line(p),
             }),
@@ -411,6 +413,7 @@ impl Ctx<'_> {
                 space_before: 0.0,
                 eq_number,
                 typing_word: None,
+                fit_objects: key.fit,
                 fitted: &[],
                 joined: self.shares_line(p),
             }),
@@ -449,6 +452,7 @@ impl Ctx<'_> {
                 space_before: 0.0,
                 eq_number,
                 typing_word: typing,
+                fit_objects: key.fit,
                 fitted: &fitted,
                 joined: self.shares_line(p),
             }),
@@ -537,7 +541,7 @@ impl Ctx<'_> {
             eq: if eq_here > 0 { eq_number } else { 0 },
             read_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing.map(f32::to_bits) } else { None },
             grid: self.grid.key(),
-            fit: self.fit_inline_objects(),
+            fit: self.fits_objects(p, table.is_some()),
             fitted: if fitted.is_empty() { 0 } else { hash_of(&format!("{fitted:?}")) },
             hide_deleted: self.hide_deleted,
             section_end: p.section.is_some(),
@@ -564,7 +568,7 @@ impl Ctx<'_> {
     }
 
     fn para_env<'b>(&'b self, input: ParaEnvInput<'b>) -> para::ParaEnv<'b> {
-        let ParaEnvInput { width, label, table, exclusions, space_before, eq_number, typing_word, fitted, joined } = input;
+        let ParaEnvInput { width, label, table, exclusions, space_before, eq_number, typing_word, fit_objects, fitted, joined } = input;
         para::ParaEnv {
             doc: self.doc,
             width,
@@ -582,16 +586,18 @@ impl Ctx<'_> {
             eq_number,
             read_line_spacing: if self.opts.view == ViewMode::Read { self.opts.read_line_spacing } else { None },
             grid: self.grid,
-            fit_objects: self.fit_inline_objects(),
+            fit_objects,
             fitted,
             joined,
         }
     }
 
-    /// Text boxes and reading columns fit oversized inline drawings to their available width.
-    /// Keep the same choice in the paragraph cache key and layout environment.
-    fn fit_inline_objects(&self) -> bool {
-        self.boxes.inside() || self.opts.view == ViewMode::Read
+    /// Whether `p`'s oversized inline drawings are fitted to its width: in reading columns, and in
+    /// a text box in table cells and beside a box with text, whose text is laid out in its own
+    /// frame and can't be cut off with it. Other pictures in a text box keep their size and are cut
+    /// off at its margins when drawn, as in Word.
+    fn fits_objects(&self, p: &Paragraph, in_cell: bool) -> bool {
+        self.opts.view == ViewMode::Read || (self.boxes.inside() && (in_cell || p.objects.iter().any(|o| !o.text_boxes().is_empty())))
     }
 }
 

@@ -129,7 +129,7 @@ pub(crate) fn box_items(ctx: &mut Ctx, id: u32, rect: Rect, depth: usize) -> Vec
             ctx.boxes.leave();
             // Text that doesn't fit inside the margins is hidden, as in Word; a box that resizes
             // to fit its text shows it all (#743).
-            if body.auto_fit { inner } else { fit_box(inner, across) }
+            if body.auto_fit { inner } else { fit_box(inner, across, true) }
         }
     };
     place(items, &body, rect, across)
@@ -614,5 +614,6 @@ fn fit_flow(items: Vec<Placed>, across: f32) -> (Vec<Placed>, Option<Cut>) {
             kept_line = true;
         }
     }
-    (fit_box(items, across), cut.map(|(_, c)| c))
+    // A line that doesn't fit goes on in the next box, with its pictures.
+    (fit_box(items, across, false), cut.map(|(_, c)| c))
 }

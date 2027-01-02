@@ -361,6 +361,19 @@ fn ensure_nonempty_repairs() {
     assert!(matches!(d.body.last().map(|b| &**b), Some(Block::Para(_))));
 }
 
+/// Word sets a text box's text that ends with a table as if an empty paragraph came after it: at
+/// the middle or the bottom of the box it stands half a line or a line higher. A header's text
+/// gets no such line.
+#[test]
+fn a_text_box_that_ends_with_a_table_gets_a_paragraph_after_it() {
+    let mut d = Document::from_text("Body");
+    let table = || vec![Arc::new(Block::Table(Table::new(1, 1, 100.0)))];
+    let (in_box, header) = (d.add_part(PartKind::TextBox, table()), d.add_part(PartKind::Header, table()));
+    d.ensure_nonempty();
+    assert!(matches!(d.parts[&in_box].blocks.last().map(|b| &**b), Some(Block::Para(p)) if p.is_empty()));
+    assert_eq!(d.parts[&header].blocks.len(), 1);
+}
+
 #[test]
 fn text_box_anchor_finds_the_owning_shape() {
     let mut d = Document::from_text("Before after");

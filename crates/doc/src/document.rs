@@ -122,11 +122,14 @@ impl Document {
         }
     }
 
-    /// Every story must hold at least one paragraph, and every cell too.
+    /// Every story must hold at least one paragraph, and every cell too. A text box's text also
+    /// ends with one, as the body does: Word gives a box whose text ends with a table an empty
+    /// paragraph after it, which counts when the text is centred or set at the box's bottom.
     pub fn ensure_nonempty(&mut self) {
         Self::fix_story_blocks(&mut self.body);
         for p in self.parts.values_mut() {
-            if p.blocks.is_empty() {
+            let table_last = matches!(p.blocks.last().map(|b| &**b), Some(Block::Table(_)));
+            if p.blocks.is_empty() || (table_last && p.kind == PartKind::TextBox) {
                 p.blocks.push(para_block(Paragraph::new()));
             }
         }
