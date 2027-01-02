@@ -56,9 +56,16 @@ pub fn stored_code(code: &str) -> String {
     format!("{PREFIX}{}", code.trim())
 }
 
+/// Whether the object at `p` is a tracked deletion: gone for Zotero, unless it is rejected.
+fn is_deleted(doc: &Document, p: &Pos) -> bool {
+    doc.para(p.story, &p.path).is_some_and(|para| para.props_of_char(p.off).del.is_some())
+}
+
+/// A story's Zotero fields, without those Track Changes holds as deleted.
 fn story_fields(doc: &Document, story: StoryRef, note_index: u32) -> Vec<ZField> {
     doc.field_ranges(story)
         .into_iter()
+        .filter(|r| !is_deleted(doc, &r.start))
         .filter_map(|r| zotero_code(&r.instr).map(|c| ZField { start: r.start, end: r.end, code: c.to_string(), note_index }))
         .collect()
 }
@@ -91,8 +98,9 @@ pub fn list(doc: &Document) -> Vec<ZField> {
                 if custom.is_empty() {
                     *n = n.saturating_add(1);
                 }
-                if seen.insert(*id) {
-                    evs.push((Pos::new(StoryRef::Body, path.clone(), off), Ev::Note(*id, (*n).max(1))));
+                let at = Pos::new(StoryRef::Body, path.clone(), off);
+                if !is_deleted(doc, &at) && seen.insert(*id) {
+                    evs.push((at, Ev::Note(*id, (*n).max(1))));
                 }
             }
         }
@@ -121,12 +129,32 @@ pub fn list(doc: &Document) -> Vec<ZField> {
     out
 }
 
-/// Whether a citation can go at `p`: the body, a footnote or an endnote.
+/// Whether a citation can go at `p`: the body, a footnote or an endnote. Not a note Track Changes
+/// holds as deleted: [`list`] leaves its citations out, so Zotero could not find the new one.
 pub fn can_insert_at(doc: &Document, p: &Pos) -> bool {
     match p.story {
         StoryRef::Body => true,
-        StoryRef::Part(id) => doc.parts.get(&id).is_some_and(|part| matches!(part.kind, PartKind::Footnote | PartKind::Endnote)),
+        StoryRef::Part(id) => {
+            doc.parts.get(&id).is_some_and(|part| matches!(part.kind, PartKind::Footnote | PartKind::Endnote)) && !note_is_deleted(doc, id)
+        }
     }
+}
+
+/// Whether note `id` has reference marks and all of them are tracked deletions.
+fn note_is_deleted(doc: &Document, id: u32) -> bool {
+    let mut deleted = false;
+    for path in doc.para_paths(StoryRef::Body) {
+        let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
+        for (off, obj) in p.object_offsets().into_iter().zip(&p.objects) {
+            if matches!(obj, InlineObject::NoteRef { id: note, .. } if *note == id) {
+                if p.props_of_char(off).del.is_none() {
+                    return false;
+                }
+                deleted = true;
+            }
+        }
+    }
+    deleted
 }
 
 fn pref_index(name: &str) -> Option<usize> {

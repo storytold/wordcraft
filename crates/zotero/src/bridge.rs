@@ -255,7 +255,7 @@ impl Bridge {
                 let html = arg_str(c, 1)?;
                 self.begin_edit(s);
                 let at = delete_selection(s)?;
-                let base = s.doc.para_at(&at).map(|p| p.props_at(at.off).clone()).unwrap_or_default();
+                let base = new_text_props(s, &at);
                 let frag = rich::fragment(&html, true, &base);
                 let end = s.doc.insert_fragment(&at, &frag).map_err(|e| e.to_string())?;
                 s.sel = Selection::caret(end);
@@ -382,7 +382,7 @@ impl Bridge {
             s.run(id, &json!({})).map_err(|e| e.to_string())?;
         }
         let at = delete_selection(s)?;
-        let base = s.doc.para_at(&at).map(|p| p.props_at(at.off).clone()).unwrap_or_default();
+        let base = new_text_props(s, &at);
         let base = CharProps { style: base.style.filter(|st| !st.ends_with("Reference")), ..base };
         let start = at.clone();
         let mut cur = s
@@ -571,6 +571,13 @@ fn moves(s: &Session, f: &ZField, note: i64) -> bool {
         },
     };
     current != if matches!(note, 1 | 2) { note } else { 0 }
+}
+
+/// The formatting new text at `at` takes: its surroundings', but never a neighbour's tracked
+/// deletion, which would delete the new text with it.
+fn new_text_props(s: &Session, at: &Pos) -> CharProps {
+    let base = s.doc.para_at(at).map(|p| p.props_at(at.off).clone()).unwrap_or_default();
+    CharProps { del: None, ..base }
 }
 
 /// Delete the selection; returns where it collapsed.
