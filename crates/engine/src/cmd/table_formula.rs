@@ -28,6 +28,17 @@ const MAX_DEPTH: usize = 32;
 /// hostile document full of huge ranges can't make Update Field hang.
 pub const MAX_CELL_VISITS: usize = 100_000;
 
+/// The A1 reference formulas use for the focused cell, including the columns a merge spans.
+pub fn cell_address(s: &crate::Session) -> Option<String> {
+    let pos = &s.sel.focus;
+    let (path, row, cell) = pos.path.cell()?;
+    let table = s.doc.table(pos.story, &path)?;
+    table.rows.get(row)?.cells.get(cell)?;
+    let col = table.grid_col(row, cell);
+    // Do not suggest a reference the evaluator would reject.
+    (row < MAX_ROWS && col < MAX_COLS).then(|| craft_sheet::CellRef::new(row as u32, col as u32).a1())
+}
+
 /// Evaluate `formula` (with or without its leading `=`) for the cell in row `r`, cell index `c`.
 pub fn evaluate(t: &Table, r: usize, c: usize, formula: &str) -> Result<f64, CmdError> {
     evaluate_with(t, None, None, r, c, formula)
@@ -1188,6 +1199,26 @@ mod tests {
         assert_eq!(ev(&t, 0, 1, "=SIGN(A1)"), Ok(0.0), "a cell holding 0");
         assert_eq!(ev(&t, 0, 0, "=SIGN(5)"), Ok(1.0));
         assert_eq!(ev(&t, 0, 0, "=SIGN(-5)"), Ok(-1.0));
+    }
+
+    #[test]
+    fn cell_address_references_the_value_after_a_merge_past_column_z() {
+        use serde_json::json;
+        let mut row = [""; 28];
+        row[27] = "17";
+        let mut grid = table(&[&row]);
+        grid.rows[0].cells[0].props.span = 2;
+        grid.rows[0].cells.remove(1);
+        let mut doc = Document::new();
+        doc.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(grid)));
+        let mut s = crate::Session::new(doc);
+        s.sel = crate::Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 26, 0]), 0));
+        let before = (s.sel.clone(), s.rev(), s.undo_depth());
+        let address = s.run("table.cellAddress", &json!({})).unwrap()["address"].as_str().unwrap().to_string();
+        assert_eq!((s.sel.clone(), s.rev(), s.undo_depth()), before);
+        s.sel = crate::Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0));
+        let result = s.run("table.formula", &json!({"formula": format!("={address}*2")})).unwrap();
+        assert_eq!(result["result"], "34");
     }
 
     #[test]

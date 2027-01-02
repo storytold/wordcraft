@@ -198,6 +198,12 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"column"?: non-negative JSON integer (0-based, default 0; must name a column in the table), "descending"?: bool, "header"?: bool} (tables with vertically merged cells cannot be sorted)"#)),
         t(CommandSpec::new("table.toText", "Convert to Text", "Table Layout › Data", to_text)
             .params(r#"{"separator"?: "tab|comma|paragraph|other", "char"?: string (with other)} (the selected rows, or the whole table)"#)),
+        t(CommandSpec::new("table.cellAddress", "Cell Address", "Table Layout › Data", |s, _| {
+            let address = super::table_formula::cell_address(s).ok_or_else(|| CmdError::Disabled("the cell has no formula address".into()))?;
+            Ok(json!({"address":address}))
+        })
+        .params("{} (returns the focused cell’s formula address, such as B2)")
+        .pure()),
         t(CommandSpec::new("table.formula", "Formula", "Table Layout › Data", formula).params(r#"{"formula"?: "=SUM(ABOVE)"}"#)),
         t(CommandSpec::new("table.selectTable", "Select Table", "Table Layout › Table › Select", |s, _| {
             let (tp, _, _) = cell(s)?;
