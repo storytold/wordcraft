@@ -9,12 +9,15 @@ description = "WordCraft engine: session, selection, undo, the command registry 
 workspace = true
 
 [features]
+default = []
+wingman = ["wordcraft-doc/wingman", "wordcraft-docbin/wingman", "wordcraft-docx/wingman", "wordcraft-formats/wingman", "wordcraft-layout/wingman", "wordcraft-pdf/wingman", "wordcraft-render/wingman"]
 # Front-end producer tests need to simulate a globally exhausted IME revision allocator. It only
 # ever makes receipt classification fail closed. Never enable this for a production build; the
 # UI's dev-dependencies enable it for its tests.
 test-support = []
 
 [dependencies]
+craft-ai-agents.workspace = true
 craft-mime.workspace = true
 craft-keymap.workspace = true
 craft-codepage.workspace = true

@@ -9,6 +9,7 @@ description = "WordCraft import/export: plain text, Markdown, HTML, RTF, OpenDoc
 workspace = true
 
 [features]
+wingman = ["wordcraft-doc/wingman", "wordcraft-docx/wingman"]
 # Test helpers shared with other crates: `sheet::xls_fixture` (binary workbook builder via
 # `craft-xls/test-support`) and `with_shared_conversion_error` / `with_shared_conversion_error_after`,
 # which wire thread-local forced-failure hooks into `to_shared` and `from_shared`. Never enable
