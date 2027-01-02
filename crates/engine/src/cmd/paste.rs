@@ -187,19 +187,21 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
         };
     let mut frag = match fmt {
         "text" => {
+            super::column::delete_cell_segments(s)?;
             super::paste_text_spaced(s, &src.replace("\r\n", "\r").replace('\n', "\r"))?;
             let mut r = sel_result(s)?;
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
         "picture" => {
+            super::column::delete_cell_segments(s)?;
             let mut r = super::insert::picture(s, &json!({"data": src}))?;
             r["pastedAs"] = json!(fmt);
             return Ok(r);
         }
         "formatted" => {
             let frag = copied_fragment(s, s.clipboard.as_ref().ok_or_else(|| CmdError::Failed("the clipboard is empty".into()))?)?;
-            insert_with(s, frag, true, false)?;
+            insert_over_cells(s, frag, false)?;
             let mut r = sel_result(s)?;
             r["pastedAs"] = json!(fmt);
             return Ok(r);
@@ -215,7 +217,7 @@ fn paste_special(s: &mut Session, v: &Value) -> CmdResult {
     if own && frag.parts.is_empty() {
         frag.source = s.clipboard.as_ref().and_then(|copy| copy.source);
     }
-    insert_with(s, frag, true, true)?;
+    insert_over_cells(s, frag, true)?;
     let mut r = sel_result(s)?;
     r["pastedAs"] = json!(fmt);
     Ok(r)
@@ -753,6 +755,14 @@ pub fn insert(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
 /// is missing (see [`wants_space`]).
 pub fn insert_spaced(s: &mut Session, frag: Fragment) -> Result<(), CmdError> {
     insert_with(s, frag, true, false)
+}
+
+pub(super) fn insert_over_cells(s: &mut Session, frag: Fragment, external: bool) -> Result<(), CmdError> {
+    if super::paste_cells::paste_over_selection(s, &frag, external)? {
+        return Ok(());
+    }
+    super::column::delete_cell_segments(s)?;
+    insert_with(s, frag, true, external)
 }
 
 pub(super) fn insert_with(s: &mut Session, frag: Fragment, spaced: bool, normalize_contrast: bool) -> Result<(), CmdError> {
