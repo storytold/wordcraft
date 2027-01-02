@@ -350,7 +350,10 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    #[expect(clippy::disallowed_methods, reason = "the pre-port interface palette, which no interface code reads any more; it goes with #12920; `page` and `page_line` are the picture of a document page")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the pre-port interface palette, which no interface code reads any more; it goes with #12920; `page` and `page_line` are the picture of a document page"
+    )]
     pub fn light() -> Self {
         Tokens {
             dark: false,
@@ -418,7 +421,10 @@ impl Tokens {
             page_line: Color32::from_rgb(0x76, 0x76, 0x76),
         }
     }
-    #[expect(clippy::disallowed_methods, reason = "the pre-port interface palette, which no interface code reads any more; it goes with #12920; `page` and `page_line` are the picture of a document page")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the pre-port interface palette, which no interface code reads any more; it goes with #12920; `page` and `page_line` are the picture of a document page"
+    )]
     pub fn dark() -> Self {
         Tokens {
             dark: true,
@@ -790,7 +796,11 @@ mod tests {
     /// Ink of a line of interface text at 1.45x (a 145 % desktop) in `appearance`, drawn in the
     /// palette's text colour extremes (black on white, white on black) so the two compare.
     #[cfg(all(unix, not(target_os = "macos")))]
-    #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "the test lays plain text out with egui itself, to measure the ink of egui's own text curve")]
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the test lays plain text out with egui itself, to measure the ink of egui's own text curve"
+    )]
     fn interface_text_ink(appearance: super::Appearance) -> u64 {
         let dark = matches!(appearance, super::Appearance::Dark);
         let (fg, bg) = if dark { (egui::Color32::WHITE, egui::Color32::BLACK) } else { (egui::Color32::BLACK, egui::Color32::WHITE) };
