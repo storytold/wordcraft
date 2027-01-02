@@ -55,7 +55,8 @@ pub(super) fn built_in_templates(ui: &mut Ui, cards: &[Template], source: &thumb
     let out = grid.show_items(ui, &items, &mut |id, _| {
         let Some(card) = cards.iter().find(|c| &c.id == id) else { return Tile::new(Label::Empty) };
         let thumb = ThumbKey::Template(card.id.clone());
-        Tile::new(Label::from(card.name.clone())).thumb(ThumbAspect::new(wide, high), move |cx, rect| thumbs::paint(cx, rect, store, source, &thumb))
+        let aspect = if card.id == "brochure" { ThumbAspect::new(high, wide) } else { ThumbAspect::new(wide, high) };
+        Tile::new(Label::from(card.name.clone())).thumb(aspect, move |cx, rect| thumbs::paint(cx, rect, store, source, &thumb))
     });
     activated(out.response.events)
 }

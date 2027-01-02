@@ -188,6 +188,61 @@ pub fn resume() -> Document {
     d
 }
 
+/// A tri-fold on the local paper size. The outside reads flap, back, cover from left
+/// to right. Inside, the three stops follow the walk. These are flowing body columns,
+/// so removing a break lets longer copy run into the next panel.
+pub(crate) fn brochure(mut d: Document) -> Document {
+    use wordcraft_doc::para::{COLUMN_BREAK, PAGE_BREAK};
+    let section = &mut d.last_section;
+    section.set_landscape(true);
+    section.margin_top = 36.0;
+    section.margin_bottom = 36.0;
+    section.margin_left = 24.0;
+    section.margin_right = 24.0;
+    // Half a gap on each outside edge puts the rules at the two folds.
+    section.columns = wordcraft_doc::section::Columns { count: 3, space: 48.0, separator: true, ..Default::default() };
+    d.body.clear();
+    let panels = [
+        (
+            "Before you go",
+            "A short walk on the waterfront",
+            "Allow an hour for the loop. Bring a pencil and this guide to sketch what you see along the way.",
+        ),
+        (
+            "Find the start",
+            "Meet at the old ferry steps",
+            "From the market square, follow the blue signs to the river. The walk ends at the same steps.",
+        ),
+        ("Harbour walk", "Three stops along the river", "Follow a cargo of grain from the water’s edge to the mill and back through the old port."),
+        (
+            "1  The quay",
+            "Look down at the paving stones",
+            "Two narrow tracks run between the mooring rings. The carts that carried sacks from the boats wore these grooves.",
+        ),
+        (
+            "2  The mill",
+            "Look up at the narrow doors",
+            "A pulley once hung from the beam above the top door. Trace the path a sack took from a cart to the loft.",
+        ),
+        (
+            "3  The bridge",
+            "Turn towards the ferry steps",
+            "From the middle of the bridge you can see both the mill and the quay. Draw the skyline before you head back.",
+        ),
+    ];
+    for (index, (heading, subtitle, text)) in panels.into_iter().enumerate() {
+        let style = if index == 2 { "Title" } else { "Heading1" };
+        d.body.push(para_block(styled(heading, style)));
+        d.body.push(para_block(styled(subtitle, "Subtitle")));
+        let mut copy = text.to_owned();
+        if index + 1 < panels.len() {
+            copy.push(if index == 2 { PAGE_BREAK } else { COLUMN_BREAK });
+        }
+        d.body.push(para_block(para(&copy)));
+    }
+    d
+}
+
 /// A report with a cover heading and sections.
 pub fn report() -> Document {
     let mut d = Document::new();
@@ -211,6 +266,29 @@ pub fn report() -> Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brochure_has_three_panels_per_side_on_local_paper() {
+        for tag in ["en-US", "en-GB"] {
+            let mut s = crate::Session::new(Document::new());
+            s.system_region = wordcraft_geom::Region::from_tag(tag);
+            s.run("file.new", &serde_json::json!({"template": "brochure"})).unwrap();
+            let layout = s.export_layout();
+            assert_eq!(layout.pages.len(), 2, "{tag}");
+            assert!(s.doc.last_section.columns.separator);
+            for (side, page) in layout.pages.iter().enumerate() {
+                assert!(page.w > page.h);
+                let mut left = 0.0;
+                for panel in 0..3 {
+                    let heading = (side * 3 + panel) * 3;
+                    let caret = layout.caret(&wordcraft_doc::Pos::body(heading, 0)).unwrap();
+                    assert_eq!(caret.page, side);
+                    assert!(left < caret.x && caret.x < page.w);
+                    left = caret.x;
+                }
+            }
+        }
+    }
 
     #[test]
     fn samples_are_valid() {

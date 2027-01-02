@@ -1304,6 +1304,20 @@ fn a_file_pages_title_is_productions_size() {
 /// The template cards on File › Home and File › New use the portrait aspect of the active region,
 /// and Home cards use card_zoom(1.0) so they do not stretch across the row (#7372, #7149 items 2-3).
 #[test]
+fn start_screen_opens_the_brochure_by_keyboard() {
+    let mut app = new_app();
+    assert!(app.start_screen());
+    let mut h = harness(app, egui::vec2(1440.0, 900.0));
+    assert!(h.query_by_label("Brochure").is_some());
+    h.key_press(egui::Key::End);
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert!(!h.state().ui.backstage);
+    assert!(h.state().session.doc.last_section.landscape);
+}
+
+#[test]
 fn backstage_template_cards_aspect_and_zoom() {
     let mut letter_app = new_app();
     letter_app.session.system_region = wordcraft_geom::Region::from_tag("en-US");

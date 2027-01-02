@@ -707,7 +707,7 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     if let Some(t) = script.as_ref().and_then(|loaded| loaded.template.as_deref())
         && !args::TEMPLATES.contains(&t)
     {
-        return Err(CliError::Usage(format!("--script: unknown template `{t}` (blank, sample, letter, resume or report)")));
+        return Err(CliError::Usage(format!("--script: unknown template `{t}` (blank, sample, letter, resume, report or brochure)")));
     }
     // A source named on the command line wins over both of the script's.
     let (mut from_file, mut from_template) = (a.file.clone(), a.template.clone());
