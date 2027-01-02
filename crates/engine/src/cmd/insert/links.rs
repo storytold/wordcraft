@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::{CharProps, CmdError, CmdResult, InlineObject, Pos, Selection, Session, StoryRef, Value, json, p, sel_result};
 
 /// What a link can point to inside the document (Insert › Link › Place in This Document): the top
@@ -54,6 +56,13 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("`url` must be non-empty and at most 4096 UTF-8 bytes".into()));
     }
     let style = Some("Hyperlink".to_string());
+    let apply_link = |c: &mut CharProps| {
+        if c.link.as_deref() != Some(url.as_str()) {
+            c.link_tooltip = None;
+        }
+        c.link = Some(url.clone());
+        c.style = style.clone();
+    };
     if s.sel.is_collapsed() {
         let text = p::str(v, "text").unwrap_or(&label).to_string();
         let mut props = s.typing_props();
@@ -61,19 +70,21 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
             crate::cmd::mark_inline_insertion(s, &mut props);
         }
         props.link = Some(url.clone());
+        props.link_tooltip = None;
         props.style = style;
         let at = s.sel.focus.clone();
         let end = s.doc.insert_text(&at, &text, &props)?;
         s.sel = Selection::caret(end);
         s.pending = Some(CharProps::default());
     } else if let Some(text) = retyped_text(s, v) {
+        let tooltip = retyped_link_tooltip(s, &url);
         // Text to display changed: the selection is retyped with it, then linked (as in Word).
         crate::cmd::paste_text(s, &text)?;
         let end = s.sel.focus.clone();
         let start = Pos { off: end.off.saturating_sub(text.len()), ..end.clone() };
-        s.doc.format_range(&start, &end, &|c| {
-            c.link = Some(url.clone());
-            c.style = style.clone();
+        s.doc.format_range(&start, &end, &|props| {
+            apply_link(props);
+            props.link_tooltip = tooltip.clone();
         })?;
         s.sel = Selection::caret(end);
         s.pending = Some(CharProps::default());
@@ -82,10 +93,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         // the caller is told so rather than left to think it was (#8541).
         let kept = p::str(v, "text").is_some_and(|t| !t.is_empty() && one_line_selection(s) != Some(t) && s.selected_text() != t);
         let (a, b) = s.sel.ordered();
-        s.doc.format_range(&a, &b, &|c| {
-            c.link = Some(url.clone());
-            c.style = style.clone();
-        })?;
+        s.doc.format_range(&a, &b, &apply_link)?;
         if kept {
             const KEPT: &str = "Text to display was not applied: the selection is linked with its own text.";
             s.status = KEPT.into();
@@ -95,6 +103,17 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         }
     }
     sel_result(s)
+}
+
+/// Replacement text gets a ScreenTip only when the whole selection has the same target and tip.
+fn retyped_link_tooltip(s: &Session, url: &str) -> Option<Arc<str>> {
+    let (start, end) = s.sel.ordered();
+    let para = s.doc.para(start.story, &start.path)?;
+    let mut runs = para.run_ranges().filter(|(range, _)| range.start < end.off && start.off < range.end).map(|(_, props)| props);
+    let first = runs.next()?;
+    let tooltip = first.link_tooltip.as_ref()?;
+    let same_link = |props: &CharProps| props.link.as_deref() == Some(url) && props.link_tooltip.as_ref() == Some(tooltip);
+    (same_link(first) && runs.all(same_link)).then(|| tooltip.clone())
 }
 
 /// What can't stand in one line of text: breaks, and pictures or fields.

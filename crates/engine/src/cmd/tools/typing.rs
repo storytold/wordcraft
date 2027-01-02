@@ -128,6 +128,9 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
         let href = if lower.starts_with("www.") { format!("http://{url}") } else { url.to_string() };
         let url_end = start + url.len();
         s.doc.format_range(&at(start), &at(url_end), &|c| {
+            if c.link.as_deref() != Some(href.as_str()) {
+                c.link_tooltip = None;
+            }
             c.link = Some(href.clone());
             c.style = Some("Hyperlink".into());
         })?;
@@ -135,6 +138,7 @@ pub fn autocorrect_word(s: &mut Session, on_enter: bool) -> Result<(), CmdError>
         // the formatting outside a `*bold*` or `_italic_` span).
         let mut after = outside.unwrap_or_else(|| s.doc.para_at(&f).map(|p| p.props_of_char(start).clone()).unwrap_or_default());
         after.link = None;
+        after.link_tooltip = None;
         after.style = None;
         s.pending = Some(after);
         return Ok(());

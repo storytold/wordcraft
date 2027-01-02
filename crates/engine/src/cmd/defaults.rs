@@ -222,6 +222,7 @@ fn char_patch(v: &Value) -> Result<CharProps, CmdError> {
     let mut c: CharProps = serde_json::from_value(v.get("props").cloned().unwrap_or(Value::Null)).map_err(|e| CmdError::Params(e.to_string()))?;
     c.style = None;
     c.link = None;
+    c.link_tooltip = None;
     c.ins = None;
     c.del = None;
     c.fmt_change = None;

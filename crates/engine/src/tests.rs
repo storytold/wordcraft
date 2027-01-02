@@ -23,6 +23,7 @@ mod font_sizes;
 mod fonts;
 mod format_painter;
 mod home_borders_cells;
+mod hyperlink_screentips;
 mod ime_noop;
 mod language_on_blocks;
 mod line_breaks_in_fields;

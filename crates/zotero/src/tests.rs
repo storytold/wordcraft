@@ -271,6 +271,11 @@ fn placeholders_become_fields() {
         json!([1, r#"<p>As shown <a href="https://www.zotero.org/?p1">(Doe)</a> and <a href="https://www.zotero.org/?p2">(Roe)</a>.</p>"#]),
     );
     assert_eq!(z.text(), "Note: As shown (Doe) and (Roe).");
+    // A placeholder in a saved document can also have an authored ScreenTip.
+    let p = z.s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    let start = p.text.find("(Doe)").unwrap();
+    p.format(start, start + "(Doe)".len(), &|c| c.link_tooltip = Some("Placeholder hint".into())).unwrap();
+    assert!(p.props_of_char(start).link.is_some());
     let r = z.ok("Document_convertPlaceholdersToFields", json!([1, ["p1", "p2"], 0, "ReferenceMark", 2]));
     let ids = r[0].as_array().unwrap().clone();
     assert_eq!(ids.len(), 2);
@@ -281,6 +286,7 @@ fn placeholders_become_fields() {
     assert_eq!(z.text(), "Note: As shown (Doe) and (Roe).");
     let p = z.s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
     assert!(p.runs.iter().all(|r| r.props.link.is_none()));
+    assert!(p.runs.iter().all(|r| r.props.link_tooltip.is_none()));
     assert!(z.call("Document_convertPlaceholdersToFields", json!([1, ["nope"], 0, "ReferenceMark", 1])).is_err());
 }
 
