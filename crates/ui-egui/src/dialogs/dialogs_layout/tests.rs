@@ -1107,3 +1107,183 @@ fn page_numbers_dialog_edits_start_at_and_updates_footer() {
     assert_eq!(h.state().session.doc.last_section.page_num_start, None, "clicking Continue overrides focused Start at blur commit");
     assert_eq!(footer_shown(h.state_mut(), 1), "2");
 }
+
+fn table_rows(a: &WordApp) -> Vec<Vec<String>> {
+    a.session
+        .doc
+        .body
+        .iter()
+        .find_map(|b| b.as_table())
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.cells.iter().map(|c| c.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect::<Vec<_>>().join(" ")).collect())
+        .collect()
+}
+
+fn sort_harness(a: WordApp) -> egui_kittest::Harness<'static, WordApp> {
+    crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    )
+}
+
+fn pick_sort_column_and_ok(h: &mut egui_kittest::Harness<'_, WordApp>, label: &str) {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    h.get_by_role_and_label(Role::ComboBox, "Sort by").click();
+    crate::test_harness::frames(h, 3);
+    h.get_by_label(label).click();
+    crate::test_harness::frames(h, 2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    crate::test_harness::frames(h, 3);
+    assert!(h.state().dialog_host.open_dialogs().is_empty(), "OK closes the Sort dialog");
+}
+
+fn first_table_mut(a: &mut WordApp) -> &mut wordcraft_doc::Table {
+    a.session.doc.table_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap()
+}
+
+/// #12938: with a merged header cell spanning two columns, Sort offers all three grid columns
+/// with distinct labels, starts on the first offered column, and sorts by the chosen grid column.
+#[test]
+fn sort_dialog_merged_header_uses_grid_columns() {
+    let cell = |r: u32, c: u32| json!({"story": "body", "path": [0, r, c, 0], "off": 0});
+    let mut a = table_app(3, &["Group", "", "Score", "A", "2", "30", "B", "3", "10", "C", "1", "20"]);
+    a.run("select.range", json!({"anchor": cell(0, 0), "focus": cell(0, 1)})).unwrap();
+    a.run("table.merge", json!({})).unwrap();
+    first_table_mut(&mut a).rows[0].props.header = true;
+
+    // Opening from another cell still starts on the first offered column; merged header entries
+    // are distinguishable via the existing "Column N" pattern.
+    a.run("caret.set", json!({"pos": cell(0, 1)})).unwrap();
+    a.run("table.sort", json!({})).unwrap();
+    let mut f: SortForm = form(&mut a);
+    assert_eq!(f.column, 0, "Sort starts on the first offered grid column");
+    assert_eq!(f.headers.len(), 3, "Sort offers all 3 grid columns");
+    assert_eq!(f.column_label(0), "Group (Column 1)");
+    assert_eq!(f.column_label(1), "Group (Column 2)");
+    assert_eq!(f.column_label(2), "Score");
+    f.header = false;
+    assert_eq!((f.column_label(0), f.column_label(1), f.column_label(2)), ("Column 1".into(), "Column 2".into(), "Column 3".into()));
+
+    // Open the dialog from row 1 col 0, choose the 3rd column ("Score"), confirm OK.
+    let mut a = table_app(3, &["Group", "", "Score", "A", "2", "30", "B", "3", "10", "C", "1", "20"]);
+    a.run("select.range", json!({"anchor": cell(0, 0), "focus": cell(0, 1)})).unwrap();
+    a.run("table.merge", json!({})).unwrap();
+    first_table_mut(&mut a).rows[0].props.header = true;
+    a.run("caret.set", json!({"pos": cell(1, 0)})).unwrap();
+    let mut h = sort_harness(a);
+    h.state_mut().run("table.sort", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    pick_sort_column_and_ok(&mut h, "Score");
+    assert_eq!(
+        table_rows(h.state()),
+        vec![vec!["Group", "Score"], vec!["B", "3", "10"], vec!["C", "1", "20"], vec!["A", "2", "30"]],
+        "picking Score sorts by grid column 2"
+    );
+
+    // Picking the second sub-column under the merged header sorts by grid column 1.
+    h.state_mut().run("table.sort", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    pick_sort_column_and_ok(&mut h, "Group (Column 2)");
+    assert_eq!(
+        table_rows(h.state()),
+        vec![vec!["Group", "Score"], vec!["C", "1", "20"], vec!["A", "2", "30"], vec!["B", "3", "10"]],
+        "picking Group (Column 2) sorts by grid column 1"
+    );
+}
+
+/// #12938: rows shifted by `grid_before` map headers and offered columns through the table grid.
+#[test]
+fn sort_dialog_grid_before_uses_grid_columns() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let cell = |r: u32, c: u32| json!({"story": "body", "path": [0, r, c, 0], "off": 0});
+    let mut a = table_app(3, &["", "Mid", "Score", "x", "20", "30", "y", "10", "10", "z", "30", "20"]);
+    {
+        let t = first_table_mut(&mut a);
+        t.rows[0].cells.remove(0);
+        t.rows[0].props.grid_before = 1;
+        t.rows[0].props.header = true;
+    }
+
+    // Grid column 0 has body cells so it is the first offered column (with no header cell).
+    a.run("caret.set", json!({"pos": cell(0, 0)})).unwrap();
+    a.run("table.sort", json!({})).unwrap();
+    let f: SortForm = form(&mut a);
+    assert_eq!(f.column, 0, "first offered grid column is 0 when body rows occupy it");
+    assert_eq!(f.column_label(0), "Column 1");
+    assert_eq!(f.column_label(1), "Mid");
+    assert_eq!(f.column_label(2), "Score");
+
+    // Pick "Score" (grid column 2) and confirm.
+    let mut a = table_app(3, &["", "Mid", "Score", "x", "20", "30", "y", "10", "10", "z", "30", "20"]);
+    {
+        let t = first_table_mut(&mut a);
+        t.rows[0].cells.remove(0);
+        t.rows[0].props.grid_before = 1;
+        t.rows[0].props.header = true;
+    }
+    a.run("caret.set", json!({"pos": cell(0, 0)})).unwrap();
+    let mut h = sort_harness(a);
+    h.state_mut().run("table.sort", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    pick_sort_column_and_ok(&mut h, "Score");
+    assert_eq!(
+        table_rows(h.state()),
+        vec![vec!["Mid", "Score"], vec!["y", "10", "10"], vec!["z", "30", "20"], vec!["x", "20", "30"]],
+        "picking Score sorts by grid column 2 with grid_before on row 0"
+    );
+
+    // When every row has grid_before=1, unoccupied grid column 0 is not offered, the first
+    // offered column is grid column 1, and OK succeeds.
+    let mut a = table_app(2, &["Mid", "Score", "20", "30", "10", "10", "30", "20"]);
+    {
+        let t = first_table_mut(&mut a);
+        t.rows[0].props.header = true;
+        for row in &mut t.rows {
+            row.props.grid_before = 1;
+        }
+    }
+    a.run("caret.set", json!({"pos": cell(1, 1)})).unwrap();
+    let mut h = sort_harness(a);
+    h.state_mut().run("table.sort", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    assert_eq!(form::<SortForm>(h.state_mut()).column, 1, "first offered grid column with grid_before=1 on all rows is 1");
+    h.get_by_role_and_label(Role::ComboBox, "Sort by").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.query_by_label("Column 1").is_none(), "unoccupied grid column 0 is not offered");
+    h.get_by_label("Score").click();
+    crate::test_harness::frames(&mut h, 2);
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().dialog_host.open_dialogs().is_empty());
+    assert_eq!(table_rows(h.state()), vec![vec!["Mid", "Score"], vec!["10", "10"], vec!["30", "20"], vec!["20", "30"]]);
+}
+
+/// Control case: a regular unmerged table keeps plain header labels, starts on the first column,
+/// and sorts by the chosen column.
+#[test]
+fn sort_dialog_plain_table_keeps_labels_and_first_column() {
+    let cell = |r: u32, c: u32| json!({"story": "body", "path": [0, r, c, 0], "off": 0});
+    let mut a = table_app(3, &["Name", "City", "Score", "A", "Rome", "30", "B", "Berlin", "10", "C", "Paris", "20"]);
+    first_table_mut(&mut a).rows[0].props.header = true;
+    a.run("caret.set", json!({"pos": cell(1, 1)})).unwrap();
+    let mut h = sort_harness(a);
+    h.state_mut().run("table.sort", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 4);
+    let f: SortForm = form(h.state_mut());
+    assert_eq!(f.column, 0, "Sort starts on column 0 even when the caret is in column 1");
+    assert_eq!((f.column_label(0), f.column_label(1), f.column_label(2)), ("Name".into(), "City".into(), "Score".into()));
+    pick_sort_column_and_ok(&mut h, "Score");
+    assert_eq!(
+        table_rows(h.state()),
+        vec![vec!["Name", "City", "Score"], vec!["B", "Berlin", "10"], vec!["C", "Paris", "20"], vec!["A", "Rome", "30"]]
+    );
+}
