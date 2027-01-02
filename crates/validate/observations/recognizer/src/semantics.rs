@@ -391,7 +391,8 @@ impl<'ast> Visit<'ast> for Flow {
     }
     fn visit_local(&mut self, local: &'ast Local) {
         if let Some(init) = &local.init {
-            if matches!(&local.pat, Pat::Ident(p) if matches!(ident(&p.ident).as_str(), "entries_truncated" | "unknown_unreadable")) {
+            if matches!(&local.pat, Pat::Ident(p) if matches!(ident(&p.ident).as_str(), "entries_truncated" | "unknown_unreadable" | "directory_truncated"))
+            {
                 self.state_predicates.push(format!("producer {} = {}", tokens(&local.pat), tokens(&init.expr)));
             }
             let callable = self.origin(&init.expr).callable.is_some();
@@ -418,7 +419,7 @@ impl<'ast> Visit<'ast> for Flow {
             && matches!(expr, Expr::Binary(_) | Expr::Unary(_) | Expr::Field(_) | Expr::Path(_) | Expr::Assign(_))
             && tokens(expr)
                 .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .any(|w| matches!(w, "entries_truncated" | "identity_incomplete" | "unknown_unreadable"));
+                .any(|w| matches!(w, "entries_truncated" | "identity_incomplete" | "unknown_unreadable" | "directory_truncated"));
         if state_root {
             self.state_predicates.push(tokens(expr));
             self.state_depth += 1;
