@@ -491,6 +491,28 @@ fn open_bullets_menu(h: &mut Harness) {
     crate::test_harness::frames(h, 3);
 }
 
+/// #12523: the same marker-only dialog is reachable from both list menus.
+#[test]
+fn list_marker_formatting_from_home_leaves_the_item_text_alone() {
+    use egui::accesskit::Role;
+    for (command, menu) in [("para.bullets", "Bullets options"), ("para.numbering", "Numbering options")] {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Item")), crate::Services::default());
+        app.run(command, json!({})).unwrap();
+        let text = app.run("format.state", json!({})).unwrap();
+        let mut h = tab_harness(app, "Home");
+        h.get(By::new().role(Role::Button).label(menu)).click();
+        crate::test_harness::frames(&mut h, 3);
+        click_row(&mut h, "Format List Markers");
+        h.get(By::new().role(Role::CheckBox).label("Italic")).click();
+        crate::test_harness::frames(&mut h, 2);
+        h.get(By::new().role(Role::Button).label("OK")).click();
+        crate::test_harness::frames(&mut h, 4);
+        let definition = h.state_mut().run("list.get", json!({})).unwrap();
+        assert_eq!(definition["levels"][0]["italic"], true, "{menu}");
+        assert_eq!(h.state_mut().run("format.state", json!({})).unwrap(), text);
+    }
+}
+
 /// The Home tab with Change List Level › open on `app`'s list.
 fn open_level_menu(app: WordApp) -> Harness {
     let mut h = tab_harness(app, "Home");

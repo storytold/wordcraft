@@ -24,6 +24,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("list.get", "List Definition", "Home › Paragraph › Multilevel List", get)
             .params(r#"{"num"?: non-negative 32-bit JSON integer list id (default: the caret's list)} → {"num", "levels": [as list.define]}"#)
             .pure(),
+        CommandSpec::new("format.listMarker", "Format List Markers…", "Home › Paragraph", format_marker)
+            .params(r#"{"props": {"font"?: family, "size"?: pt, "bold"?: bool, "italic"?: bool, "color"?: "RRGGBB|auto"}, "target"?: {"num": id, "level": 0-8} (require this list and level at the caret)} changes markers at this level of the current list only"#)
+            .when(can_format_marker),
         CommandSpec::new("list.multilevelPreset", "Multilevel List Library", "Home › Paragraph › Multilevel List", preset).params(
             r#"{"preset": "headings" (1 / 1.1 / 1.1.1) | "paddedHeadings" (1 / 1.01 / 1.01.01) | "statute" (1 / 1(a) / 1(a)(1) / 1(a)(1)A / 1(a)(1)A(i)) | "article" (Article I. / Section 1.01 / (a)) | "outlineHeadings" (I. / A. / 1.) | "chapter" (Chapter 1, lower levels unnumbered)} — a new list whose nine levels are linked to Heading 1–9: every paragraph in those styles is numbered, selected paragraphs already in a Heading style keep it, and any other selected paragraph becomes Heading 1 (the first level)"#,
         ),
@@ -144,6 +147,60 @@ pub fn level_from(mut l: Level, i: usize, v: &Value) -> Level {
 pub fn caret_list(s: &Session) -> Option<u32> {
     let para = s.doc.para_at(&s.sel.focus)?;
     para.props.numbering.or_else(|| s.doc.styles.resolve_para(&para.props).numbering).filter(|n| n.num != 0).map(|n| n.num)
+}
+
+/// The list instance and level supplying the marker beside the caret, including style numbering.
+pub fn caret_marker(s: &Session) -> Option<(NumRef, &Level)> {
+    let para = s.doc.para_at(&s.sel.focus)?;
+    let n = para.props.numbering.or_else(|| s.doc.styles.resolve_para(&para.props).numbering)?;
+    if n.num == 0 || usize::from(n.level) >= LEVELS || !s.doc.numbering.shows_label(n.num, n.level) {
+        return None;
+    }
+    let level = s.doc.numbering.level(n.num, n.level)?;
+    (level.format != NumFormat::None && !level.text.is_empty()).then_some((n, level))
+}
+
+fn can_format_marker(s: &Session) -> Option<&'static str> {
+    if s.doc.settings.track_changes || s.doc.settings.protection.as_deref() == Some("trackedChanges") {
+        return Some("Formatting list markers is unavailable while Track Changes is on");
+    }
+    caret_marker(s).is_none().then_some("Place the caret in a bulleted or numbered list")
+}
+
+/// Store a level override on this instance. Editing the abstract definition would
+/// also reformat other lists, including ones restarted from this one.
+fn format_marker(s: &mut Session, v: &Value) -> CmdResult {
+    let (n, current) = caret_marker(s).ok_or_else(|| CmdError::Disabled("No list marker at the caret".into()))?;
+    if p::props::<NumRef>(v, "target")?.is_some_and(|target| target != n) {
+        return Err(CmdError::Disabled("The caret is no longer in that list level".into()));
+    }
+    let fields = v.get("props").and_then(Value::as_object).ok_or_else(|| CmdError::Params("`props` is required".into()))?;
+    if fields.is_empty() || fields.iter().any(|(k, value)| value.is_null() || !matches!(k.as_str(), "font" | "size" | "bold" | "italic" | "color")) {
+        return Err(CmdError::Params("Specify a marker font, size, bold, italic or color".into()));
+    }
+    let mut props: wordcraft_doc::props::CharProps = p::props(v, "props")?.ok_or_else(|| CmdError::Params("`props` is required".into()))?;
+    if props.size.is_some_and(|size| !(1.0..=1638.0).contains(&size)) {
+        return Err(CmdError::Params("size must be 1 to 1638 points".into()));
+    }
+    if props.font.as_ref().is_some_and(|font| font.trim().is_empty() || font.len() > 128) {
+        return Err(CmdError::Params("font must be a family name of at most 128 bytes".into()));
+    }
+    props.font_cs.clone_from(&props.font);
+    props.bold_cs = props.bold;
+    props.italic_cs = props.italic;
+    props.size_cs = props.size;
+    let mut updated = current.clone();
+    updated.chr.overlay(&props);
+    let list =
+        Arc::make_mut(&mut s.doc.numbering).nums.iter_mut().find(|list| list.id == n.num).ok_or_else(|| CmdError::Failed("No such list".into()))?;
+    if let Some((_, level)) = list.level_overrides.iter_mut().find(|(i, _)| *i == n.level) {
+        *level = updated;
+    } else {
+        list.level_overrides.push((n.level, updated));
+    }
+    let styles = s.doc.styles.clone();
+    touch_where(s, &|p| p.props.numbering.or_else(|| styles.resolve_para(&p.props).numbering) == Some(n))?;
+    sel_result(s)
 }
 
 /// The nine levels list `num` shows (its own level definitions over its abstract list's).
@@ -573,6 +630,50 @@ mod tests {
             .flat_map(|p| &p.items)
             .filter_map(|i| if let Placed::Lines { para, l0: 0, .. } = i { para.label.as_ref().map(|lb| lb.text.clone()) } else { None })
             .collect()
+    }
+
+    /// #12523: a restarted list shares its definition, but its markers are its own.
+    #[test]
+    fn list_marker_formatting_is_scoped_to_the_current_list_level() {
+        let mut s = Session::new(Document::from_text("Item"));
+        let levels = json!([{"text": "(%1)", "start": 3, "italic": true}, {"text": "%1.%2"}]);
+        let num = s.run("list.define", &json!({"levels": levels})).unwrap()["num"].as_u64().unwrap() as u32;
+        let nested = s.doc.numbering.level(num, 1).unwrap().clone();
+        let other = std::sync::Arc::make_mut(&mut s.doc.numbering).restart(num).unwrap();
+        let original = s.doc.numbering.level(other, 0).unwrap().clone();
+        let before = labels(&mut s);
+        let width = |s: &mut Session| {
+            s.layout()
+                .pages
+                .iter()
+                .flat_map(|p| &p.items)
+                .find_map(|i| match i {
+                    Placed::Lines { para, .. } => para.label.as_ref().map(|l| l.width),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let old_width = width(&mut s);
+        let text = s.run("format.state", &json!({})).unwrap();
+        let target = json!({"num": other, "level": 0});
+        assert!(s.run("format.listMarker", &json!({"target": target, "props": {"size": 42}})).is_err());
+        s.run("format.listMarker", &json!({"props": {"size": 42, "bold": true, "color": "116633"}})).unwrap();
+        assert!(width(&mut s) > old_width, "a cached layout must also draw the new marker");
+        assert_eq!(labels(&mut s), before);
+        assert_eq!(s.run("format.state", &json!({})).unwrap(), text);
+        assert_eq!(s.doc.numbering.level(other, 0), Some(&original));
+        assert_eq!(s.doc.numbering.level(num, 1), Some(&nested));
+        let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        let marker = &back.numbering.level(num, 0).unwrap().chr;
+        assert_eq!(marker.size, Some(42.0));
+        assert_eq!(marker.bold, Some(true));
+        assert_eq!(marker.italic, original.chr.italic);
+        assert_eq!(marker.color, wordcraft_doc::props::TextColor::parse("116633"));
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.numbering.level(num, 0), Some(&original));
+        assert_eq!(width(&mut s), old_width);
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        assert!(s.run("format.listMarker", &json!({"props": {"size": 42}})).is_err(), "no untracked list edits");
     }
 
     /// #328: a custom three-level list numbers paragraphs 1. / 1.1. / a) and survives a save to
