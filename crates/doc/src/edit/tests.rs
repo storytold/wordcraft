@@ -125,6 +125,29 @@ fn adopt_blocks_relinks_pictures_in_deeply_nested_groups() {
     assert_eq!(dst.media.get(media).map(|v| v.as_slice()), Some(&[2; 3][..]));
 }
 
+/// Permission ids shifted inside deeply nested groups are reserved too, so a later adoption's ids
+/// start past them.
+#[test]
+fn adopt_blocks_reserves_permission_ids_in_deeply_nested_groups() {
+    let mut obj = InlineObject::PermEnd { id: 0 };
+    for _ in 0..MAX_BOX_DEPTH + 4 {
+        let children = vec![crate::para::GroupChild { x: 0.0, y: 0.0, obj }];
+        obj = InlineObject::Group { w: 10.0, h: 10.0, ch_w: 10.0, ch_h: 10.0, float: Default::default(), children, canvas: None };
+    }
+    let mut src = doc(&[""]);
+    src.para_mut(StoryRef::Body, &Path::top(0)).unwrap().insert_object(0, obj, &CharProps::default()).unwrap();
+    let mut dst = doc(&[""]);
+    let mut perms = 1;
+    let blocks = dst.adopt_blocks(src, false, &mut perms);
+    let mut o = &blocks[0].as_para().unwrap().objects[0];
+    while let InlineObject::Group { children, .. } = o {
+        o = &children[0].obj;
+    }
+    let InlineObject::PermEnd { id } = o else { panic!("permission marker inside nested group") };
+    assert_eq!(*id, 1);
+    assert_eq!(perms, 2, "the reservation moves past the nested id");
+}
+
 #[test]
 fn delete_range_with_bad_end_leaves_document_unchanged() {
     let mut d = doc(&["one", "two", "three"]);

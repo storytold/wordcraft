@@ -1000,12 +1000,13 @@ impl Relink<'_> {
         let map = |m: &BTreeMap<u32, u32>, id: &mut u32| *id = m.get(id).copied().unwrap_or(u32::MAX);
         let mut todo = vec![o];
         while let Some(o) = todo.pop() {
-            for story in o.text_box_slots() {
-                if story.is_some_and(|id| !self.boxes.contains_key(&id)) {
-                    *story = None;
-                }
-            }
             match o {
+                InlineObject::Shape { story, .. } => {
+                    // Nested shapes are reached through the worklist, each once.
+                    if story.is_some_and(|id| !self.boxes.contains_key(&id)) {
+                        *story = None;
+                    }
+                }
                 InlineObject::Image { media, .. } => {
                     if let Some(k) = self.media.get(media.as_str()) {
                         *media = k.clone();
@@ -1038,9 +1039,13 @@ fn perm_end<'a>(blocks: impl Iterator<Item = &'a Arc<Block>>) -> u32 {
     let mut end = 0u32;
     for b in blocks {
         each_para(b, 0, &mut |p| {
-            for o in &p.objects {
-                if let InlineObject::PermStart { id, .. } | InlineObject::PermEnd { id } = o {
-                    end = end.max(id.saturating_add(1));
+            // Range markers inside groups, however deep, are shifted on adoption, so count them too.
+            let mut todo: Vec<&InlineObject> = p.objects.iter().collect();
+            while let Some(o) = todo.pop() {
+                match o {
+                    InlineObject::PermStart { id, .. } | InlineObject::PermEnd { id } => end = end.max(id.saturating_add(1)),
+                    InlineObject::Group { children, .. } => todo.extend(children.iter().map(|c| &c.obj)),
+                    _ => {}
                 }
             }
         });
