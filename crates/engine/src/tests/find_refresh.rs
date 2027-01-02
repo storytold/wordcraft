@@ -399,3 +399,47 @@ fn edit_snapshot_restore_preserves_retained_undo_metadata_after_joined_edit() {
     assert_eq!(s.find.results_selection, Some((Pos::body(0, 0), Pos::body(0, 3))));
     assert_eq!(offsets(&mut s), [(0, 3)]);
 }
+
+#[test]
+fn find_and_select_map_phonetic_base_text_to_whole_guides() {
+    let mut s = crate::Session::new(Document::from_text("前初出場後 初出場"));
+    run(&mut s, "select.text", json!({"text": "初出場"}));
+    run(&mut s, "format.phonetic", json!({"ruby": "はつしゅつじょう"}));
+    let guide = s.sel.clone();
+    run(&mut s, "caret.docStart", json!({}));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "初出場"}))["count"], 2);
+    assert_eq!(s.sel, guide);
+    run(&mut s, "select.text", json!({"text": "出"}));
+    assert_eq!(s.sel, guide, "a partial hit selects the whole guide");
+    run(&mut s, "select.text", json!({"text": "初出場", "occurrence": 2}));
+    assert_eq!(s.selected_text(), "初出場");
+    assert!(s.sel.anchor > guide.focus);
+    run(&mut s, "edit.find", json!({"text": "前初出場後"}));
+    assert_eq!(s.selected_text(), "前初出場後");
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "はつしゅつじょう"}))["count"], 0);
+    run(&mut s, "edit.find", json!({"text": "^g", "special": true}));
+    assert_eq!(s.sel, guide, "an explicit object search still sees the marker");
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "初出場"}))["count"], 1, "a tracked deletion hides the guide");
+}
+
+#[test]
+fn a_phonetic_guide_blocks_replacement_before_any_edit() {
+    let mut s = crate::Session::new(Document::from_text("echo echoecho after"));
+    run(&mut s, "select.text", json!({"text": "echoecho"}));
+    run(&mut s, "format.phonetic", json!({"ruby": "reading"}));
+    let before = (s.doc.clone(), s.undo_depth());
+    for id in ["edit.replace", "edit.replaceAll"] {
+        let err = s.run(id, &json!({"text": "echo", "with": "changed"})).unwrap_err();
+        assert!(err.to_string().contains("phonetic guide"), "{err}");
+        assert_eq!((s.doc.clone(), s.undo_depth()), before);
+    }
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "echo"}))["count"], 2, "one hit per selectable range");
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "edit.find", json!({"text": "echo"}));
+    assert_eq!(run(&mut s, "edit.replace", json!({"with": "first"}))["replaced"], 1);
+    let r = run(&mut s, "edit.replaceAll", json!({"text": "a(ft)er", "with": "le$1", "regex": true}));
+    assert_eq!(r["replaced"], 1);
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "first echoecho left");
+}
