@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("file.new", "New", "File", new).key("Mod+N").params(r#"{"template"?: "blank|sample|letter|resume|report"}"#).pure(),
         CommandSpec::new("file.open", "Open", "File", open)
             .key("Mod+O / Mod+F12 / Mod+Alt+F2")
-            .params(r#"{"path": string, "data"?: base64 (the file's bytes; `path` then only names it), "password"?: string (for a password-protected Word or OpenDocument text file)}"#)
+            .params(r#"{"path": string, "copy"?: bool (open the saved contents as a new unsaved document without a path), "data"?: base64 (the file's bytes; `path` then only names it), "password"?: string (for a password-protected Word or OpenDocument text file)}"#)
             .pure(),
         CommandSpec::new("file.save", "Save", "File", save)
             .key("Mod+S / Shift+F12 / Alt+Shift+F2")
@@ -239,13 +239,20 @@ fn new(s: &mut Session, v: &Value) -> CmdResult {
 /// replaces an untouched blank document; otherwise it opens beside the open documents.
 /// Applies the opening-zoom preference only to the newly opened document.
 fn open(s: &mut Session, v: &Value) -> CmdResult {
+    let copy = match v.get("copy") {
+        None => false,
+        Some(Value::Bool(copy)) => *copy,
+        Some(_) => return Err(CmdError::Params("`copy` must be a boolean".into())),
+    };
     let Some(path) = p::str(v, "path") else {
+        if copy {
+            return Err(CmdError::Params("opening a copy requires a path".into()));
+        }
         s.push_ui_request(json!({"open": "openFile"}));
         return sel_result(s);
     };
-    if p::str(v, "data").is_none()
-        && let Some(id) = s.find_open(std::path::Path::new(path))
-    {
+    let adopt_disk_file = !copy && p::str(v, "data").is_none();
+    if adopt_disk_file && let Some(id) = s.find_open(std::path::Path::new(path)) {
         s.activate(id)?;
         return Ok(
             json!({"path": s.path, "paragraphs": s.doc.paragraph_count(), "words": s.word_count(), "encrypted": s.password.is_some(), "alreadyOpen": true, "id": id}),
@@ -254,23 +261,28 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     let password = p::str(v, "password");
     // How the file looks before it is read (none for bytes passed in): one another program
     // replaces while it is being read then no longer matches, and AutoSave leaves it (#7069).
-    let disk_stamp = if p::str(v, "data").is_none() { crate::io::file_stamp(std::path::Path::new(path)) } else { None };
+    let disk_stamp = if adopt_disk_file { crate::io::file_stamp(std::path::Path::new(path)) } else { None };
     // An empty file opens as a new blank document that saves back to it (#1384).
     let (doc, encrypted) = read_document(s, path, v)?;
-    match s.used_because() {
-        None => s.set_document(doc),
-        Some(why) => {
-            log::info!("file.open: opened beside document {}, not in its place: {why}", s.document_id());
-            s.add_opened_document(doc);
-        }
+    if copy {
+        // Like File › New, the copy needs an untitled name and its own save destination.
+        s.add_document(doc);
+        s.dirty = true;
+    } else if let Some(why) = s.used_because() {
+        log::info!("file.open: opened beside document {}, not in its place: {why}", s.document_id());
+        s.add_opened_document(doc);
+    } else {
+        s.set_document(doc);
     }
     if !s.apply_document_zoom() && s.view.fit.is_empty() {
         // Plain text and DOCX saved at 100% have no zoom entry. Unless a fit mode is
         // active, open them at 100% regardless of the previous page layout.
         super::view::restore_zoom(s, wordcraft_doc::Zoom { percent: 100, fit: None });
     }
-    s.path = Some(path.into());
-    s.disk_stamp = disk_stamp;
+    if !copy {
+        s.path = Some(path.into());
+        s.disk_stamp = disk_stamp;
+    }
     // A Markdown file's own text, for the view to show and Save to write back as it is.
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
         s.md_file = markdown_file_text(path, v);
@@ -280,7 +292,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         s.password = password.map(crate::io::Password::new);
     }
     Ok(
-        json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
+        json!({"path": s.path, "paragraphs": s.doc.paragraph_count(), "words": s.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
     )
 }
 
