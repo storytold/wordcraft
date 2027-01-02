@@ -174,6 +174,7 @@ impl WordApp {
                 font_catalog: _,
             updates_rt: _,
             font_notice_seen: _,
+            markdown_dismissed: _,
             font_notices: _,
             packs_rt: _,
             // The control channel's screenshots and input go to the active window, whichever it is.
@@ -306,6 +307,7 @@ impl WordApp {
             update_fields_before_print: _,
             dictionary: _,
             font_download_notice: _,
+            markdown_notice: _,
             // Where each task pane sits, and their order.
             styles_pane_dock: _,
             styles_pane_float: _,

@@ -247,9 +247,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         && let Some(id) = s.find_open(std::path::Path::new(path))
     {
         s.activate(id)?;
-        return Ok(
-            json!({"path": s.path, "paragraphs": s.doc.paragraph_count(), "words": s.word_count(), "encrypted": s.password.is_some(), "alreadyOpen": true, "id": id}),
-        );
+        return Ok(open_result(s, true, s.password.is_some()));
     }
     let password = p::str(v, "password");
     // How the file looks before it is read (none for bytes passed in): one another program
@@ -279,9 +277,18 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     if encrypted {
         s.password = password.map(crate::io::Password::new);
     }
-    Ok(
-        json!({"path": path, "paragraphs": s.doc.paragraph_count(), "words": s.word_count(), "encrypted": encrypted, "alreadyOpen": false, "id": s.document_id()}),
-    )
+    Ok(open_result(s, false, encrypted))
+}
+
+fn open_result(s: &Session, already_open: bool, encrypted: bool) -> Value {
+    let mut result = json!({
+        "path": s.path, "paragraphs": s.doc.paragraph_count(), "words": s.word_count(),
+        "encrypted": encrypted, "alreadyOpen": already_open, "id": s.document_id(),
+    });
+    if s.path.as_deref().is_some_and(super::md_source::is_markdown_file) {
+        result["formattingNotice"] = json!(super::md_source::FORMATTING_NOTICE);
+    }
+    result
 }
 
 /// A Markdown file's own text as `file.open` finds it: the bytes the caller hands over (base64 in

@@ -492,6 +492,8 @@ pub struct WordApp {
     /// The documents (by id) the missing-fonts download box has been considered for
     /// ([`font_download::tick`]), in every window.
     pub(crate) font_notice_seen: Vec<u64>,
+    /// Open documents whose Markdown notice was dismissed in this session.
+    pub(crate) markdown_dismissed: std::collections::HashSet<u64>,
     /// Whether that box comes up by itself ([`WordApp::tell_about_font_downloads`]).
     pub(crate) font_notices: bool,
     /// Language pack installs, the missing-pack bar ([`language_packs`]).

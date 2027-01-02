@@ -169,6 +169,8 @@ pub struct Prefs {
     /// File › Options › General: tell about a document's missing fonts that can be downloaded
     /// ([`crate::font_download`]); the box's "Don't show this again" turns it off.
     pub font_download_notice: bool,
+    /// File › Options › General: explain what saving as Markdown can keep.
+    pub markdown_notice: bool,
     /// How far a mouse-wheel notch scrolls (#6146).
     #[serde(default, alias = "scrollSpeed")]
     pub scroll_speed: ScrollSpeed,
@@ -257,6 +259,7 @@ impl Default for Prefs {
             display_server: DisplayServer::Auto,
             status_count: StatusCount::default(),
             font_download_notice: true,
+            markdown_notice: true,
             scroll_speed: ScrollSpeed::default(),
             touchpad_scroll_speed: ScrollSpeed::default(),
             integrations: Integrations::default(),
