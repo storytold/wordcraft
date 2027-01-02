@@ -4162,6 +4162,28 @@ fn spike_outside_the_editable_regions_changes_nothing() {
 }
 
 #[test]
+fn clipboard_previews_follow_the_item_through_eviction_and_deletion() {
+    use wordcraft_doc::edit::Fragment;
+    let mut s = s();
+    let first = format!("  Alpha\t{}   βeta", wordcraft_doc::para::OBJ);
+    s.clip_history.push(&Fragment::from_text(&first), &first);
+    let long = "界".repeat(500);
+    s.clip_history.push(&Fragment::from_text(&long), &long);
+    let short = s.clip_history.previews().next().unwrap();
+    assert!(short.starts_with('界') && short.ends_with('…') && short.len() < long.len());
+    let descriptions = run(&mut s, "edit.clipboardItems", json!({}));
+    assert_eq!(descriptions[0]["preview"], s.clip_history.previews().next().unwrap());
+    assert_eq!(descriptions[1]["preview"], "Alpha βeta");
+    run(&mut s, "edit.deleteClipboardItem", json!({"index": 0}));
+    assert_eq!(s.clip_history.previews().next().unwrap(), "Alpha βeta");
+    for i in 0..crate::cmd::edit::CLIP_MAX_ITEMS {
+        let label = format!("clip {i}");
+        s.clip_history.push(&Fragment::from_text(&label), &label);
+    }
+    assert_eq!(s.clip_history.previews().last().unwrap(), "clip 0");
+}
+
+#[test]
 fn clipboard_pane_is_capped_and_rejects_bad_indexes() {
     let mut s = s();
     let words: Vec<String> = (0..30).map(|i| format!("w{i}")).collect();

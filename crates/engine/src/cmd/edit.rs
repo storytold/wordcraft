@@ -397,6 +397,8 @@ pub struct ClipItem {
     pub fragment: Fragment,
     /// Its plain text.
     pub text: String,
+    /// Only read while held in the history, where the text cannot change.
+    history_preview: std::sync::OnceLock<String>,
     /// Rough memory use.
     bytes: usize,
 }
@@ -436,6 +438,12 @@ impl ClipHistory {
     pub fn items(&self) -> &[ClipItem] {
         &self.items
     }
+    /// One line per item, in the same order as `items`. A long unbroken word can
+    /// take a full scan to split. Do it once, only if the preview is requested.
+    pub fn previews(&self) -> impl Iterator<Item = &str> {
+        self.items.iter().map(|item| item.history_preview.get_or_init(|| item.preview()).as_str())
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -455,7 +463,7 @@ impl ClipHistory {
         if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f) {
             return;
         }
-        self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), bytes });
+        self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), history_preview: Default::default(), bytes });
         self.items.truncate(CLIP_MAX_ITEMS);
         while self.items.len() > 1 && self.items.iter().map(|i| i.bytes).sum::<usize>() > CLIP_TOTAL_BYTES {
             self.items.pop();
@@ -467,11 +475,12 @@ impl ClipHistory {
         Value::Array(
             self.items
                 .iter()
+                .zip(self.previews())
                 .enumerate()
-                .map(|(i, it)| {
+                .map(|(i, (it, preview))| {
                     json!({
                         "index": i,
-                        "preview": it.preview(),
+                        "preview": preview,
                         "chars": it.text.chars().count(),
                         "objects": it.text.matches(wordcraft_doc::para::OBJ).count(),
                     })
