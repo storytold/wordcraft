@@ -90,6 +90,12 @@ fn metric_notice(db: &wordcraft_fonts::FontDb, font: &str, lookup: &str, resolve
     (!word::metric_compatible(core, &resolved.face.family)).then_some((core, resolved.face))
 }
 
+/// The same digit choice must reach both font selection and shaping.
+struct DigitContext {
+    rtl: Vec<bool>,
+    persian: bool,
+}
+
 struct SegmentInput<'a> {
     text: &'a str,
     rc: &'a ResolvedChar,
@@ -103,7 +109,7 @@ struct SegmentInput<'a> {
     levels: &'a [u8],
     lbase: usize,
     use_levels: bool,
-    context: &'a [bool],
+    context: &'a DigitContext,
 }
 
 /// Whether `face` draws `cluster`, a character and its combining marks, with no missing glyph.
@@ -149,8 +155,11 @@ impl<'a> Builder<'a> {
     /// char out. `rtl` is the shaping direction; in Context mode `context` (from
     /// [`context_digit_dirs`], empty otherwise) gives each digit's surroundings, since European
     /// numbers take an even bidi level.
-    fn numeral_char(&self, context: &[bool], at: usize, c: char, rtl: bool) -> char {
-        let dir = if !context.is_empty() && is_numeral_digit(c) { context.get(at).copied().unwrap_or(false) } else { rtl };
+    fn numeral_char(&self, context: &DigitContext, at: usize, c: char, rtl: bool) -> char {
+        let dir = if !context.rtl.is_empty() && is_numeral_digit(c) { context.rtl.get(at).copied().unwrap_or(false) } else { rtl };
+        if dir && context.persian && c.is_ascii_digit() {
+            return char::from_u32('۰' as u32 + (c as u32 - '0' as u32)).unwrap_or(c);
+        }
         self.env.numeral.map(c, dir)
     }
 
@@ -501,7 +510,12 @@ impl<'a> Builder<'a> {
             Dir::Guess => (&[], 0),
         };
         let use_levels = !levels.is_empty();
-        let context = if self.env.numeral == NumeralMode::Context && use_levels { context_digit_dirs(text, levels, lbase) } else { Vec::new() };
+        let contextual = self.env.numeral == NumeralMode::Context;
+        let context = DigitContext {
+            rtl: if contextual && use_levels { context_digit_dirs(text, levels, lbase) } else { Vec::new() },
+            persian: contextual
+                && rc.lang.as_deref().and_then(|tag| tag.split(['-', '_']).next()).is_some_and(|lang| lang.eq_ignore_ascii_case("fa")),
+        };
         // A missing Thai font: one face for the run's Thai and Latin text (#1549). A run with its
         // own complex-script font keeps that font for the Thai letters.
         let run_face: Option<FaceRef> = if primary_cs.is_none_or(|f| f.id() == primary.id()) {

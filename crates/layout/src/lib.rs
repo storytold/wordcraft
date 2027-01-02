@@ -131,8 +131,8 @@ pub enum NumeralMode {
     Arabic,
     /// Eastern Arabic-Indic digits everywhere (`٠١٢٣٤٥٦٧٨٩`).
     Hindi,
-    /// Hindi digits in and around right-to-left text, Western digits elsewhere (numbers take
-    /// an even bidi level, so the surrounding text decides).
+    /// In right-to-left surroundings, show Persian digits for Persian text and Hindi digits
+    /// otherwise. Western digits elsewhere (numbers take an even bidi level).
     Context,
     /// Hindi digits when the system locale is an Arabic-script language, else Western digits.
     /// Call [`NumeralMode::resolve`] before laying out.

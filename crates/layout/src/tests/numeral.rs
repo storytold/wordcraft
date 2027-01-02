@@ -220,3 +220,48 @@ fn arabic_mode_keeps_arabic_indic_digits_as_typed() {
         assert_eq!(t, h, "U+{:04X} shapes the same as in Hindi mode", 0x660 + n);
     }
 }
+
+#[test]
+fn persian_context_digits_follow_the_text_language_and_direction() {
+    crate::test_fonts();
+    // The fixed fonts lack both digit sets. Give each a distinct glyph range in a
+    // private copy of bundled Source Sans 3, using the two cmap groups before the gap.
+    let mut font = include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf").to_vec();
+    for (old, zero) in [(0x4f6u32, 0x660u32), (0x4f7, 0x6f0)] {
+        let group = [old.to_be_bytes(); 2].concat();
+        let at = font.windows(group.len()).position(|w| w == group).unwrap();
+        font[at..at + 4].copy_from_slice(&zero.to_be_bytes());
+        font[at + 4..at + 8].copy_from_slice(&(zero + 9).to_be_bytes());
+    }
+    let db = wordcraft_fonts::FontDb::test_fonts();
+    assert_eq!(db.add_document_fonts(vec![(font, "Test digits".into())]), 1);
+    let drawn = |text: &str, lang: &str, numeral| {
+        let mut d = Document::from_text(text);
+        let defaults = &mut Arc::make_mut(&mut d.styles).default_chr;
+        defaults.lang = Some(lang.into());
+        defaults.font = Some("Test digits".into());
+        defaults.font_cs = defaults.font.clone();
+        let fields = crate::fields::FieldCtx::default();
+        let mut env = super::times_twin_fallback::test_env(&d, &fields);
+        env.numeral = numeral;
+        let para = crate::para::layout_para_in(d.body[0].as_para().unwrap(), &env, &db);
+        assert_eq!(d.plain_text(StoryRef::Body), text);
+        assert!(para.clusters.iter().all(|c| text.get(c.start..c.end).is_some()));
+        para.clusters
+            .iter()
+            .map(|c| {
+                let face = para.styles[c.style as usize].face.id();
+                let gids: Vec<_> = para.glyphs[c.g0 as usize..c.g1 as usize].iter().map(|g| g.gid).collect();
+                (face, gids)
+            })
+            .collect::<Vec<_>>()
+    };
+    // ASCII digits next to Persian change, while Latin text and explicit digits stay as typed.
+    let text = "Ref 12 code شماره قرارداد 456 ٧ ۸";
+    let persian = drawn("Ref 12 code شماره قرارداد ۴۵۶ ٧ ۸", "fa-IR", NumeralMode::Arabic);
+    let arabic = drawn("Ref 12 code شماره قرارداد ٤٥٦ ٧ ۸", "ar", NumeralMode::Arabic);
+    assert_ne!(persian, arabic);
+    assert_eq!(drawn(text, "fa-IR", NumeralMode::Context), persian);
+    assert_eq!(drawn(text, "ar", NumeralMode::Context), arabic);
+    assert_eq!(drawn(text, "fa", NumeralMode::Hindi), drawn(text, "ar", NumeralMode::Hindi));
+}
