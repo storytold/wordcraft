@@ -4854,6 +4854,7 @@ fn draw_tools_show_a_painted_pointer_over_the_page_on_windows() {
     h.app_frame();
     let on_page = h.state().canvas.shown.pages[0].rect.center();
 
+    let mut pointers = Vec::new();
     for tool in ["draw.pen", "draw.pencil", "draw.highlighter", "draw.eraser", "draw.lasso"] {
         h.state_mut().run(tool, json!({})).unwrap();
         h.app_frame();
@@ -4861,7 +4862,52 @@ fn draw_tools_show_a_painted_pointer_over_the_page_on_windows() {
         h.app_frame();
         let cursor = craft::ui::runtime::cursor::current(&h.ctx);
         assert!(matches!(cursor, Some(Cursor::Painted(_))), "{tool} over the page shows {cursor:?}, not a painted pointer");
+        assert!(!pointers.contains(&cursor), "{tool} should be distinguishable from the other Draw tools (#6672)");
+        pointers.push(cursor);
     }
+}
+
+/// #6672: the nib over the page previews the chosen width and ink. A press
+/// hands it off to the live stroke so translucent ink is never doubled.
+#[test]
+fn draw_tools_preview_the_highlighter_before_a_stroke() {
+    let app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(move |_| app);
+    h.run_steps(4);
+    let at = h.state().canvas.shown.pages[0].rect.center();
+    let nib = |h: &H| {
+        let dots: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.center.distance(at) < 0.1 && c.fill != egui::Color32::TRANSPARENT => Some((c.radius, c.fill)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dots.len(), 1, "one painted ink tip at the pointer: {dots:?}");
+        dots[0]
+    };
+    h.state_mut().run("draw.highlighter", json!({"width": 4, "color": "DF2288"})).unwrap();
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(2);
+    let thin = nib(&h);
+    h.state_mut().run("draw.highlighter", json!({"width": 16, "color": "22DF88"})).unwrap();
+    h.run_steps(2);
+    let wide = nib(&h);
+    // The dot is the chosen width at the page's scale, in the chosen colour at the
+    // highlighter's opacity.
+    let scale = h.state().canvas.shown.pages[0].scale as f32;
+    let alpha = (wordcraft_doc::freeform::InkTool::Highlighter.alpha() * 255.0).round() as u8;
+    assert_eq!(thin.0, 4.0 * scale / 2.0);
+    assert_eq!(wide.0, 16.0 * scale / 2.0);
+    assert_eq!(thin.1, egui::Color32::from_rgba_unmultiplied(0xDF, 0x22, 0x88, alpha));
+    assert_eq!(wide.1, egui::Color32::from_rgba_unmultiplied(0x22, 0xDF, 0x88, alpha));
+    assert!(!h.state().session.dirty);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.run_steps(2);
+    assert!(h.state().canvas.ink.is_some());
+    assert_eq!(nib(&h), wide);
 }
 
 /// #1455 (web): a browser can deliver a quick click, or a short drag, in one frame after a slow
