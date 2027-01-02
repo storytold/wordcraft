@@ -1643,6 +1643,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "file.open"
             | "file.close"
             | "file.options"
+            | "defaults.font"
             | "file.setAuthor"
             | "font.add"
             | "font.list"

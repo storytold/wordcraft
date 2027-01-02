@@ -417,30 +417,32 @@ fn underline(s: &mut Session, v: &Value) -> CmdResult {
     apply(s, &|c| c.underline = Some(u))
 }
 
+/// Read a supplied font name for the formatting and default-font commands.
+pub(super) fn font_name(v: &Value, k: &str) -> Result<Option<String>, CmdError> {
+    let Some(n) = v.get(k) else { return Ok(None) };
+    let n = n.as_str().map(str::trim).unwrap_or("");
+    if n.is_empty() || n.len() > 128 {
+        return Err(CmdError::Params(format!("`{k}` must be a non-empty font name of at most 128 bytes")));
+    }
+    Ok(Some(n.to_string()))
+}
+
+pub(super) fn is_east_asian_font(name: &str) -> bool {
+    let r = wordcraft_fonts::word::resolve(name, false, false);
+    !r.substituted && r.face.is_east_asian()
+}
+
 /// `format.font`: `name` is the font (Latin text, and Persian/Arabic text too); `eastAsia` sets the
 /// East Asian text's font on its own, as the Font dialog's Asian text font box does (#505).
 fn font(s: &mut Session, v: &Value) -> CmdResult {
-    let arg = |k: &str| -> Result<Option<String>, CmdError> {
-        let Some(n) = v.get(k) else { return Ok(None) };
-        let n = n.as_str().map(str::trim).unwrap_or("");
-        if n.is_empty() || n.len() > 128 {
-            return Err(CmdError::Params(format!("`{k}` must be a non-empty font name of at most 128 bytes")));
-        }
-        Ok(Some(n.to_string()))
-    };
-    let (name, east_asia) = (arg("name")?, arg("eastAsia")?);
+    let (name, east_asia) = (font_name(v, "name")?, font_name(v, "eastAsia")?);
     if name.is_none() && east_asia.is_none() {
         return Err(CmdError::Params("`name` or `eastAsia` (string) is required".into()));
     }
     // The font applies to Persian/Arabic text in the selection too (its complex-script font). A
     // Chinese, Japanese or Korean font is the East Asian text's font as well (`w:eastAsia`), as in
     // Word; choosing a Latin font leaves that text's font as it was.
-    let ea = east_asia.or_else(|| {
-        name.clone().filter(|n| {
-            let r = wordcraft_fonts::word::resolve(n, false, false);
-            !r.substituted && r.face.is_east_asian()
-        })
-    });
+    let ea = east_asia.or_else(|| name.clone().filter(|n| is_east_asian_font(n)));
     apply(s, &|c| {
         if let Some(n) = &name {
             c.font = Some(n.clone());
@@ -453,13 +455,17 @@ fn font(s: &mut Session, v: &Value) -> CmdResult {
     })
 }
 
-fn size(s: &mut Session, v: &Value) -> CmdResult {
+pub(super) fn font_size(v: &Value) -> Result<f32, CmdError> {
     let sz = p::req_f32(v, "size")?;
     if !(1.0..=1638.0).contains(&sz) {
         return Err(CmdError::Params("size must be between 1 and 1638".into()));
     }
     // Word rounds to half points.
-    let sz = (sz * 2.0).round() / 2.0;
+    Ok((sz * 2.0).round() / 2.0)
+}
+
+fn size(s: &mut Session, v: &Value) -> CmdResult {
+    let sz = font_size(v)?;
     apply(s, &|c| {
         c.size = Some(sz);
         c.size_cs = Some(sz);
