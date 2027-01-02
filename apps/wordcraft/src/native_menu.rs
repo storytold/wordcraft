@@ -203,6 +203,16 @@ fn field_focused(ctx: &egui::Context, app: &WordApp) -> bool {
     in_field(host.typing(), app.page_has_keys(host.key_window()))
 }
 
+/// Text fields need egui's clipboard events; the page runs its own commands from the keys.
+fn clipboard_mode(field: bool) -> ClipboardKeys {
+    if field { ClipboardKeys::Egui } else { ClipboardKeys::Raw }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn with_clipboard_mode(menu: NativeMenu, app: &WordApp, ctx: &egui::Context) -> NativeMenu {
+    menu.clipboard_keys(clipboard_mode(field_focused(ctx, app)))
+}
+
 /// Sends `input` to the window that has the keys, as craft's menu driver sends key equivalents and ⌘V.
 #[cfg(target_os = "macos")]
 fn send_to_field(ctx: &egui::Context, input: FieldInput) {
@@ -221,9 +231,7 @@ pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> 
     let field = field_focused(ctx, app);
     let enabled = edit_enabled_mask(app, field);
     let chords = edit_chords(keymap.as_deref());
-    // Let Cmd+V reach WordCraft's edit.paste shortcut so its clipboard loader can read rich
-    // formats, just as it does for the ribbon and context-menu Paste commands.
-    let mut menu = craft::menu::mac::install(ctx, &layout_in(lang(app), enabled, &chords).bar).map(|menu| menu.clipboard_keys(ClipboardKeys::Raw));
+    let mut menu = craft::menu::mac::install(ctx, &layout_in(lang(app), enabled, &chords).bar);
     if let Some(menu) = &mut menu {
         menu.set_modal_rules(modal_rules(field));
     } else {
@@ -287,6 +295,12 @@ impl craft::menu::Backend for FakeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_text_fields_use_egui_clipboard_events() {
+        assert_eq!(clipboard_mode(true), ClipboardKeys::Egui);
+        assert_eq!(clipboard_mode(false), ClipboardKeys::Raw);
+    }
 
     /// The catalogs translate "About WordCraft" and have no "About {app}" row.
     #[test]
