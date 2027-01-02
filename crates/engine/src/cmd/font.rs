@@ -21,6 +21,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"path"?: string, "data"?: base64, "name"?: string (file name for "data")} — a TTF, OTF, TTC, WOFF or WOFF2 file; none: pick a file"#)
             .pure(),
         CommandSpec::new("font.list", "Added Fonts", "Home › Font", list).params(r#"{"all"?: bool (also every available family)}"#).pure(),
+        CommandSpec::new("font.licence", "Font Licence", "Home › Font", licence)
+            .params(r#"{"family": string} → {"family": string, "style": string, "licence": string|null} for the family preview face, null if unavailable. The notice ends with … when shortened."#)
+            .pure(),
         CommandSpec::new("font.remove", "Remove Added Font", "Home › Font", remove).params(r#"{"family": string}"#).pure(),
         CommandSpec::new("font.loadSystem", "Load System Installed Fonts…", "Home › Font", load_system).pure(),
         CommandSpec::new("font.missing", "Missing Fonts", "Status Bar", missing)
@@ -113,6 +116,14 @@ fn list(_: &mut Session, v: &Value) -> CmdResult {
         out["families"] = json!(db.families());
     }
     Ok(out)
+}
+
+fn licence(_: &mut Session, v: &Value) -> CmdResult {
+    let family = p::str(v, "family").map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| CmdError::Params("family is required".into()))?;
+    let Some(face) = FontDb::global().preview_face(family) else {
+        return Ok(Value::Null);
+    };
+    Ok(json!({"family": face.family, "style": face.style, "licence": face.licence_preview()}))
 }
 
 fn remove(s: &mut Session, v: &Value) -> CmdResult {
@@ -259,6 +270,16 @@ fn missing(s: &mut Session, _: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_licence_reports_the_preview_face_only_for_available_families() {
+        let mut s = Session::new(Document::new());
+        let info = s.run("font.licence", &json!({"family": "Inter"})).unwrap();
+        assert_eq!(info["family"], "Inter");
+        assert!(info["licence"].as_str().unwrap().contains("Open Font License"));
+        assert!(s.run("font.licence", &json!({"family": "Wordcraft Absent Family"})).unwrap().is_null());
+        assert!(s.run("font.licence", &json!({"family": " "})).is_err());
+    }
 
     #[test]
     fn confined_automation_changes_only_a_font_store_inside_its_write_root() {
