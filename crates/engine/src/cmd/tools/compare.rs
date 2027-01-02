@@ -1353,15 +1353,20 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 for x in 0..dels.max(inss) {
                     let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
                     match (a.map(|x| &**x), b.map(|x| &**x)) {
-                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => match diff_pair(doc, pa, pb, ctx) {
-                            Some(p) => out.push(para_block(p)),
-                            None => {
+                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => {
+                            let before = *ctx.budget;
+                            if let Some(p) = diff_pair(doc, pa, pb, ctx) {
+                                out.push(para_block(p));
+                            } else {
+                                // `diff_pair` may have aligned the pair and dropped the result:
+                                // the alignment is charged once, by `revised_whole`.
+                                *ctx.budget = before;
                                 let mut revised = Block::Para(revised_whole(doc, pa, pb, ctx));
                                 mark_inserted(&mut revised, ctx);
                                 push_whole(&mut out, a, None, ctx);
                                 out.push(Arc::new(revised));
                             }
-                        },
+                        }
                         _ => push_whole(&mut out, a, b, ctx),
                     }
                     ctx.changes = ctx.changes.saturating_add(1);
