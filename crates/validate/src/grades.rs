@@ -823,6 +823,26 @@ pub(crate) const DOCTYPE_CELLS: &[DoctypeCell] = &[
     doctype_adverse(DoctypeRole::FootnotesRels, DoctypeFormKey::ExternalPublic),
 ];
 
+/// One emission from a part scan, recorded in emission order so a cached fragment can be replayed
+/// through any package accumulator's budgets identically to a fresh scan.
+#[derive(Clone)]
+pub(crate) enum Emission {
+    /// A coverage note.
+    Note(String),
+    /// A default-graded finding from a sealed [`RuleSpec`].
+    Add(&'static RuleSpec, Option<String>, String),
+    /// A site-graded finding from a sealed [`SiteGrade`].
+    AddGraded(&'static SiteGrade, Option<String>, String),
+    /// A proven default-graded finding from a sealed [`RuleSpec`].
+    AddProven(&'static RuleSpec, Option<String>, String),
+    /// An `XML-DOCTYPE` finding from a sealed [`DoctypeCell`].
+    AddDoctypeCell(&'static DoctypeCell, Option<String>, String),
+    /// Records that custom geometry was reached (`DML-COORDINATE` added to `checks_run` once).
+    RanDmlCoordinate,
+    /// A measured `DML-COORDINATE` Error finding within the `findings_per_rule + 1` emission cap.
+    DmlCoordinateError(String, String),
+}
+
 /// Tracks `COREPROP-TIMESTAMP` abstention coverage notes emitted into [`Acc::coverage`] so
 /// multi-bucket notes compact in place under note-budget pressure and any unpreserved summary
 /// folds into the surviving truncation marker instead of silently dropping an abstention name.
@@ -858,12 +878,44 @@ pub(crate) struct Acc {
     /// An entry was found whose identity could not be recovered. It could be any part, so no
     /// absence conclusion is established while this is set (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
     unknown_unreadable: bool,
+    /// When `Some`, records emissions in order for fragment caching instead of mutating
+    /// `findings`/`coverage`.
+    journal: Option<Vec<Emission>>,
+    /// Number of `Emission::Note` calls recorded in `journal` (bounded to `limits.notes + 1`
+    /// using saturating arithmetic mirroring [`Acc::allow`]).
+    journal_notes: usize,
+    /// Additional measured `DML-COORDINATE` errors counted past `findings_per_rule + 1` while journaling.
+    journal_dml_extra: usize,
+    /// H1 guard: set if an unjournalable `Acc` method (`ran`, `note_once`, or
+    /// `note_coreprop_abstains`) is invoked on a journaling accumulator, causing `take_journal`
+    /// to return `None` so the caller scans the part directly instead of caching it.
+    journal_unsupported: bool,
 }
 
 impl Acc {
     /// Create a new accumulator initialized with the specified resource limits.
     pub(crate) fn with_limits(limits: Limits) -> Acc {
         Acc { limits, ..Acc::default() }
+    }
+
+    /// Guard H1 on journaling accumulators: methods that a fragment recorder cannot faithfully
+    /// replay (`ran`, `note_once`, `note_coreprop_abstains`) disqualify the fragment so
+    /// `fragment_of` returns `None` and the caller falls back to a direct scan.
+    fn reject_if_journaling(&mut self) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.journal*1";
+            scope: "H1 guard on Acc methods that fragment journaling cannot replay";
+            loss: "none; disqualifies fragment so caller falls back to a direct scan";
+            fallback: "sets journal_unsupported so fragment_of returns None";
+            package_loss: "independent";
+        }
+
+        if self.journal.is_some() {
+            self.journal_unsupported = true;
+            return true;
+        }
+        false
     }
 
     /// Record that a validation rule was executed.
@@ -877,6 +929,9 @@ impl Acc {
             package_loss: "independent";
         }
 
+        if self.reject_if_journaling() {
+            return;
+        }
         self.checks.push(rule);
     }
 
@@ -884,15 +939,19 @@ impl Acc {
     pub(crate) fn ran_dml_coordinate(&mut self) {
         observation_contract! {
             rules: "DML-COORDINATE";
-            collections: "-";
+            collections: "field.journal*1";
             scope: "report applicability for custom geometry";
             loss: "custom geometry may be absent from the scanned XML prefix";
             fallback: "record the rule once when the scanner reaches custom geometry";
             package_loss: "independent";
         }
         if !self.dml_coordinate_checked {
-            self.ran(DML_COORDINATE.id());
             self.dml_coordinate_checked = true;
+            if let Some(journal) = &mut self.journal {
+                journal.push(Emission::RanDmlCoordinate);
+            } else {
+                self.ran(DML_COORDINATE.id());
+            }
         }
     }
 
@@ -902,13 +961,21 @@ impl Acc {
     pub(crate) fn add_dml_coordinate_error(&mut self, part: String, message: String) {
         observation_contract! {
             rules: "DML-COORDINATE";
-            collections: "-";
+            collections: "field.journal*1";
             scope: "document-wide measured DML-COORDINATE error count and capped emission";
             loss: "per-rule finding cap";
             fallback: "count every measured error across all XML parts and emit at most cap + 1 times so truncation is noted once";
             package_loss: "independent";
         }
         self.dml_coordinate_errors = self.dml_coordinate_errors.saturating_add(1);
+        if let Some(journal) = &mut self.journal {
+            if self.dml_coordinate_errors <= self.limits.findings_per_rule.saturating_add(1) {
+                journal.push(Emission::DmlCoordinateError(part, message));
+            } else {
+                self.journal_dml_extra = self.journal_dml_extra.saturating_add(1);
+            }
+            return;
+        }
         if self.dml_coordinate_errors <= self.limits.findings_per_rule.saturating_add(1) {
             self.add(&DML_COORDINATE, Some(part), message);
         }
@@ -933,6 +1000,79 @@ impl Acc {
     /// conclusions are suppressed from here on (see [`contracts_generated::PACKAGE_ABSENCE_RULES`]).
     pub(crate) fn set_unknown_unreadable(&mut self) {
         self.unknown_unreadable = true;
+    }
+
+    /// Snapshot the unknown-entry suppression flag for fragment cache keying (`FragKey`).
+    pub(crate) fn unknown_unreadable_seed(&self) -> bool {
+        self.unknown_unreadable
+    }
+
+    /// Construct a journaling fragment accumulator seeded with `seed_unknown` for [`crate::PartCache`].
+    pub(crate) fn with_fragment_journal(limits: Limits, seed_unknown: bool) -> Acc {
+        observation_contract! {
+            rules: "-";
+            collections: "field.journal*1,type.Vec*1";
+            scope: "isolated journaling accumulator constructor for PartCache fragment scanning";
+            loss: "same per-part scan budgets as Acc::with_limits";
+            fallback: "replays all emissions into the package accumulator at merge time";
+            package_loss: "independent";
+        }
+
+        let mut acc = Acc::with_limits(limits);
+        if seed_unknown {
+            acc.set_unknown_unreadable();
+        }
+        acc.journal = Some(Vec::new());
+        acc
+    }
+
+    /// Extract the recorded journal, incomplete flag, and extra `DML-COORDINATE` error count
+    /// after a part scan finishes. Returns `None` if an unsupported method (`ran`, `note_once`,
+    /// or `note_coreprop_abstains`) was invoked on the recorder (H1 guard).
+    pub(crate) fn take_journal(&mut self) -> Option<(Vec<Emission>, bool, usize)> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1,field.journal*1,type.Vec*1";
+            scope: "extracts recorded fragment emissions from a journaling Acc";
+            loss: "returns None if an unjournalable Acc method tripped the H1 guard";
+            fallback: "caller drops the fragment claim and scans the part directly";
+            package_loss: "independent";
+        }
+
+        let journal = self.journal.take().unwrap_or_default();
+        if self.journal_unsupported {
+            return None;
+        }
+        Some((journal, self.incomplete, self.journal_dml_extra))
+    }
+
+    /// Record a finding into the fragment journal, keeping the first `cap + 1` calls per rule
+    /// (mirroring [`Acc::allow`]'s counter and saturating arithmetic) so replay makes every budget
+    /// decision through [`Acc::allow`].
+    fn record_journal_finding(&mut self, rule: &'static str, emission: Emission) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.journal*1,field.rule_counts*1";
+            scope: "fragment emission journal; keeps the first cap + 1 calls per rule";
+            loss: "drops only calls past cap + 1 for a rule that Acc::allow is proven to ignore";
+            fallback: "replays retained calls verbatim through Acc::allow at merge time";
+            package_loss: "independent";
+        }
+
+        let cap = self.limits.findings_per_rule;
+        let count = self.rule_counts.entry(rule).or_insert(0);
+        let keep = if *count < cap {
+            *count += 1;
+            true
+        } else if *count == cap {
+            *count = cap.saturating_add(1);
+            true
+        } else {
+            false
+        };
+        if keep && let Some(journal) = &mut self.journal {
+            journal.push(emission);
+        }
     }
 
     /// Whether an absence-class finding must be suppressed because an entry of unknown identity
@@ -979,7 +1119,7 @@ impl Acc {
     pub(crate) fn add(&mut self, spec: &'static RuleSpec, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.findings*1";
+            collections: "field.findings*1,field.journal*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -987,6 +1127,10 @@ impl Acc {
         }
 
         if self.absence_suppressed(spec.id(), spec.severity()) {
+            return;
+        }
+        if self.journal.is_some() {
+            self.record_journal_finding(spec.id(), Emission::Add(spec, part, message));
             return;
         }
         if !self.allow(spec.id()) {
@@ -1002,7 +1146,7 @@ impl Acc {
     pub(crate) fn add_graded(&mut self, grade: &'static SiteGrade, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.findings*1";
+            collections: "field.findings*1,field.journal*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1010,6 +1154,10 @@ impl Acc {
         }
 
         if self.absence_suppressed(grade.rule(), grade.severity()) {
+            return;
+        }
+        if self.journal.is_some() {
+            self.record_journal_finding(grade.rule(), Emission::AddGraded(grade, part, message));
             return;
         }
         if !self.allow(grade.rule()) {
@@ -1024,13 +1172,17 @@ impl Acc {
     pub(crate) fn add_proven(&mut self, spec: &'static RuleSpec, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.findings*1";
+            collections: "field.findings*1,field.journal*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
             package_loss: "independent";
         }
 
+        if self.journal.is_some() {
+            self.record_journal_finding(spec.id(), Emission::AddProven(spec, part, message));
+            return;
+        }
         if !self.allow(spec.id()) {
             return;
         }
@@ -1043,7 +1195,7 @@ impl Acc {
     pub(crate) fn add_doctype_cell(&mut self, cell: &'static DoctypeCell, part: Option<String>, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.findings*1";
+            collections: "field.findings*1,field.journal*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
@@ -1051,6 +1203,10 @@ impl Acc {
         }
 
         if self.absence_suppressed(XML_DOCTYPE_ID, cell.severity()) {
+            return;
+        }
+        if self.journal.is_some() {
+            self.record_journal_finding(XML_DOCTYPE_ID, Emission::AddDoctypeCell(cell, part, message));
             return;
         }
         if !self.allow(XML_DOCTYPE_ID) {
@@ -1153,13 +1309,24 @@ impl Acc {
     pub(crate) fn note(&mut self, message: String) {
         observation_contract! {
             rules: "-";
-            collections: "field.coverage*3";
+            collections: "field.coverage*3,field.journal*1";
             scope: "report accumulator and emission budgets; no input definition collection";
             loss: "per-rule findings, total findings, or coverage-note budget";
             fallback: "preserve emitted evidence and record truncation/Incomplete; never supplies definition absence";
             package_loss: "independent";
         }
 
+        if let Some(journal) = &mut self.journal {
+            let limit = self.limits.notes;
+            if self.journal_notes < limit {
+                self.journal_notes += 1;
+                journal.push(Emission::Note(message));
+            } else if self.journal_notes == limit {
+                self.journal_notes = limit.saturating_add(1);
+                journal.push(Emission::Note(message));
+            }
+            return;
+        }
         if self.notes_exhausted || (self.coverage.len() >= self.limits.notes && !self.compact_coreprop_abstains()) {
             self.install_exhaustion_marker();
             return;
@@ -1169,6 +1336,47 @@ impl Acc {
             return;
         }
         self.coverage.push(message);
+    }
+
+    /// Replay a cached fragment's ordered emission journal through this accumulator's budgets.
+    pub(crate) fn absorb_fragment(&mut self, frag: &crate::cache::Fragment) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1,field.journal*1";
+            scope: "replays cached per-part emissions through the package accumulator";
+            loss: "per-rule finding cap or coverage-note budget";
+            fallback: "applies identical budget decisions as a fresh scan";
+            package_loss: "independent";
+        }
+
+        self.replay(frag.journal.iter().cloned(), frag.incomplete, frag.dml_coordinate_extra);
+    }
+
+    /// Replay one emission stream through this accumulator's budgets, then merge its incomplete bit
+    /// and any extra `DML-COORDINATE` error count past the emission cap.
+    pub(crate) fn replay(&mut self, journal: impl IntoIterator<Item = Emission>, incomplete: bool, dml_coordinate_extra: usize) {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "replays ordered emissions through sealed Acc entry points";
+            loss: "per-rule finding cap or coverage-note budget";
+            fallback: "applies identical budget decisions as a fresh scan";
+            package_loss: "independent";
+        }
+
+        self.incomplete |= incomplete;
+        for emission in journal {
+            match emission {
+                Emission::Note(note) => self.note(note),
+                Emission::Add(spec, part, message) => self.add(spec, part, message),
+                Emission::AddGraded(grade, part, message) => self.add_graded(grade, part, message),
+                Emission::AddProven(spec, part, message) => self.add_proven(spec, part, message),
+                Emission::AddDoctypeCell(cell, part, message) => self.add_doctype_cell(cell, part, message),
+                Emission::RanDmlCoordinate => self.ran_dml_coordinate(),
+                Emission::DmlCoordinateError(part, message) => self.add_dml_coordinate_error(part, message),
+            }
+        }
+        self.dml_coordinate_errors = self.dml_coordinate_errors.saturating_add(dml_coordinate_extra);
     }
 
     /// Record `COREPROP-TIMESTAMP` abstention coverage notes alongside their compact single-note
@@ -1185,6 +1393,9 @@ impl Acc {
             package_loss: "independent";
         }
 
+        if self.reject_if_journaling() {
+            return;
+        }
         if notes.is_empty() {
             return;
         }
@@ -1216,6 +1427,9 @@ impl Acc {
             package_loss: "independent";
         }
 
+        if self.reject_if_journaling() {
+            return;
+        }
         if !self.coverage.contains(&message) {
             self.note(message);
         }
@@ -1412,7 +1626,7 @@ mod tests {
         }
         let bytes = buf.into_inner();
         let mut acc = Acc::default();
-        let pkg = package::load(&bytes, &mut acc).unwrap();
+        let pkg = package::load(&bytes, &mut acc, None).unwrap();
         let mut roles = None;
         let mut alt_chunk = None;
         let mut custom_xml = None;
@@ -1445,5 +1659,326 @@ mod tests {
         assert_eq!((flipped_main.severity(), flipped_main.evidence()), (Severity::Warning, Evidence::ByConstruction));
         assert_eq!((flipped_layout.severity(), flipped_layout.evidence()), (Severity::Error, Evidence::ByConstruction));
         assert!(resolve_doctype_cell(&transplanted, main_role, scan::DoctypeForm::Other).is_none());
+    }
+
+    /// Snapshot of every I2 accumulator field that can influence later checks or the final report.
+    #[derive(Debug, PartialEq, Eq)]
+    struct AccStateSnapshot {
+        findings: Vec<(&'static str, Severity, Evidence, Option<String>, String)>,
+        coverage: Vec<String>,
+        checks: Vec<&'static str>,
+        incomplete: bool,
+        notes_exhausted: bool,
+        coreprop_abstains: Option<(Option<usize>, usize, String)>,
+        rule_counts: Vec<(&'static str, usize)>,
+        dml_coordinate_checked: bool,
+        dml_coordinate_errors: usize,
+        reachability_sources_noted: bool,
+        unknown_unreadable: bool,
+    }
+
+    impl AccStateSnapshot {
+        fn of(acc: &Acc) -> Self {
+            let mut rule_counts: Vec<(&'static str, usize)> = acc.rule_counts.iter().map(|(&k, &v)| (k, v)).collect();
+            rule_counts.sort_unstable_by_key(|&(k, _)| k);
+            Self {
+                findings: acc.findings.iter().map(|f| (f.rule, f.severity, f.evidence, f.part.clone(), f.message.clone())).collect(),
+                coverage: acc.coverage.clone(),
+                checks: acc.checks.clone(),
+                incomplete: acc.incomplete,
+                notes_exhausted: acc.notes_exhausted,
+                coreprop_abstains: acc.coreprop_abstains.as_ref().map(|g| (g.slot_start, g.slot_count, g.summary.clone())),
+                rule_counts,
+                dml_coordinate_checked: acc.dml_coordinate_checked,
+                dml_coordinate_errors: acc.dml_coordinate_errors,
+                reachability_sources_noted: acc.reachability_sources_noted,
+                unknown_unreadable: acc.unknown_unreadable,
+            }
+        }
+    }
+
+    /// One scanner-callable operation on `Acc`, used to compare direct execution against
+    /// record-and-replay from identical starting states.
+    #[derive(Clone)]
+    enum ScanOp {
+        Note(&'static str),
+        Add(&'static RuleSpec, &'static str, &'static str),
+        AddGraded(&'static SiteGrade, &'static str, &'static str),
+        AddProven(&'static RuleSpec, &'static str, &'static str),
+        AddDoctypeCell(&'static DoctypeCell, &'static str, &'static str),
+        RanDmlCoordinate,
+        DmlCoordinateError(&'static str, &'static str),
+        SetIncomplete,
+    }
+
+    fn apply_scan_ops(acc: &mut Acc, ops: &[ScanOp]) {
+        for op in ops {
+            match *op {
+                ScanOp::Note(m) => acc.note(m.to_string()),
+                ScanOp::Add(spec, p, m) => acc.add(spec, Some(p.to_string()), m.to_string()),
+                ScanOp::AddGraded(grade, p, m) => acc.add_graded(grade, Some(p.to_string()), m.to_string()),
+                ScanOp::AddProven(spec, p, m) => acc.add_proven(spec, Some(p.to_string()), m.to_string()),
+                ScanOp::AddDoctypeCell(cell, p, m) => acc.add_doctype_cell(cell, Some(p.to_string()), m.to_string()),
+                ScanOp::RanDmlCoordinate => acc.ran_dml_coordinate(),
+                ScanOp::DmlCoordinateError(p, m) => acc.add_dml_coordinate_error(p.to_string(), m.to_string()),
+                ScanOp::SetIncomplete => acc.set_incomplete(),
+            }
+        }
+    }
+
+    fn record_and_replay_eq(
+        label: &str,
+        limits: Limits,
+        seed_unknown: bool,
+        setup: impl Fn(&mut Acc),
+        fragments: &[&[ScanOp]],
+        after: impl Fn(&mut Acc),
+    ) -> (Acc, Acc) {
+        let mut direct = Acc::with_limits(limits);
+        let mut replayed = Acc::with_limits(limits);
+        if seed_unknown {
+            direct.set_unknown_unreadable();
+            replayed.set_unknown_unreadable();
+        }
+        setup(&mut direct);
+        setup(&mut replayed);
+        assert_eq!(AccStateSnapshot::of(&direct), AccStateSnapshot::of(&replayed), "{label}: setup diverged");
+
+        for (i, ops) in fragments.iter().enumerate() {
+            apply_scan_ops(&mut direct, ops);
+            let mut recorder = Acc::with_fragment_journal(limits, seed_unknown);
+            apply_scan_ops(&mut recorder, ops);
+            let (journal, incomplete, dml_extra) = recorder.take_journal().expect("supported scan ops must journal");
+            replayed.replay(journal, incomplete, dml_extra);
+            assert_eq!(AccStateSnapshot::of(&direct), AccStateSnapshot::of(&replayed), "{label}: I2 state diverged after fragment {i}");
+        }
+
+        after(&mut direct);
+        after(&mut replayed);
+        assert_eq!(AccStateSnapshot::of(&direct), AccStateSnapshot::of(&replayed), "{label}: I2 state diverged after post-replay calls");
+        (direct, replayed)
+    }
+
+    #[test]
+    fn fragment_journal_replay_matches_direct_acc_state() {
+        let coreprop_post = |acc: &mut Acc| {
+            let mut notes = vec!["coreprop bucket a".to_string(), "coreprop bucket b".to_string()];
+            acc.note_coreprop_abstains(&mut notes, "coreprop summary ab".to_string());
+        };
+
+        // B1: N=3, part emits 5 notes -> notes_exhausted MUST be true immediately after replay.
+        let (_, b1) = record_and_replay_eq(
+            "B1",
+            Limits { notes: 3, findings_per_rule: 2, ..Limits::default() },
+            false,
+            |_| {},
+            &[&[ScanOp::Note("n0"), ScanOp::Note("n1"), ScanOp::Note("n2"), ScanOp::Note("n3"), ScanOp::Note("n4")]],
+            coreprop_post,
+        );
+        assert!(b1.notes_exhausted);
+
+        // B2: N=3, part emits exactly 3 notes -> not exhausted after replay, exhausted by post coreprops.
+        let (_, b2) = record_and_replay_eq(
+            "B2",
+            Limits { notes: 3, findings_per_rule: 2, ..Limits::default() },
+            false,
+            |_| {},
+            &[&[ScanOp::Note("n0"), ScanOp::Note("n1"), ScanOp::Note("n2")]],
+            |acc| {
+                assert!(!acc.notes_exhausted, "B2 must not exhaust on exactly N notes");
+                coreprop_post(acc);
+            },
+        );
+        assert!(b2.notes_exhausted);
+
+        // B3: N=3, 2 prior notes + 2 fragment notes -> exhausts on 2nd fragment note.
+        let (_, b3) = record_and_replay_eq(
+            "B3",
+            Limits { notes: 3, findings_per_rule: 2, ..Limits::default() },
+            false,
+            |acc| {
+                acc.note("p0".into());
+                acc.note("p1".into());
+            },
+            &[&[ScanOp::Note("f0"), ScanOp::Note("f1")]],
+            |_| {},
+        );
+        assert!(b3.notes_exhausted);
+
+        // B4 (1-slot summary) & multi-slot compaction (Review Minor 3):
+        // Three slots filled by two distinct abstention buckets and one ordinary note; the next
+        // note compacts in place and fits without exhaustion, and the following note installs the
+        // exhaustion marker while preserving the earlier summary.
+        let (_, multi) = record_and_replay_eq(
+            "B4-multi-slot-compaction",
+            Limits { notes: 3, findings_per_rule: 2, ..Limits::default() },
+            false,
+            |acc| {
+                let mut notes = vec!["bucket 1 abstained".to_string(), "bucket 2 abstained".to_string()];
+                acc.note_coreprop_abstains(&mut notes, "compact abstention summary".to_string());
+                acc.note("ordinary note".into());
+                assert_eq!(acc.coverage.len(), 3);
+                assert!(!acc.notes_exhausted);
+                assert_eq!(acc.coreprop_abstains.as_ref().map(|g| g.slot_count), Some(2));
+            },
+            &[&[ScanOp::Note("compacting note")], &[ScanOp::Note("exhausting note"), ScanOp::Note("extra ignored note")]],
+            |_| {},
+        );
+        assert!(multi.notes_exhausted);
+        assert_eq!(multi.coverage.len(), 3);
+        assert_eq!(multi.coverage[0], "compact abstention summary");
+        assert_eq!(multi.coverage[1], "ordinary note");
+        assert!(multi.coverage[2].contains("coverage-note budget exhausted"));
+
+        // Verify intermediate state after only the first (compacting) fragment: no exhaustion yet.
+        let (_, mid) = record_and_replay_eq(
+            "B4-multi-slot-mid",
+            Limits { notes: 3, findings_per_rule: 2, ..Limits::default() },
+            false,
+            |acc| {
+                let mut notes = vec!["bucket 1 abstained".to_string(), "bucket 2 abstained".to_string()];
+                acc.note_coreprop_abstains(&mut notes, "compact abstention summary".to_string());
+                acc.note("ordinary note".into());
+            },
+            &[&[ScanOp::Note("compacting note")]],
+            |_| {},
+        );
+        assert!(!mid.notes_exhausted, "compaction must free a slot without exhausting");
+        assert_eq!(mid.coverage, vec!["compact abstention summary", "ordinary note", "compacting note"]);
+        assert_eq!(mid.coreprop_abstains.as_ref().map(|g| (g.slot_start, g.slot_count)), Some((Some(0), 1)));
+
+        // B4 with 1-slot group: N=1, 1-slot summary overwritten by marker preserves summary suffix.
+        let (_, b4_one) = record_and_replay_eq(
+            "B4-one-slot",
+            Limits { notes: 1, findings_per_rule: 2, ..Limits::default() },
+            false,
+            |acc| {
+                let mut notes = vec!["b1".to_string(), "b2".to_string(), "b3".to_string()];
+                acc.note_coreprop_abstains(&mut notes, "three-value summary".to_string());
+            },
+            &[&[ScanOp::Note("f0"), ScanOp::Note("f1")]],
+            |_| {},
+        );
+        assert!(b4_one.notes_exhausted);
+        assert!(b4_one.coverage[0].ends_with("three-value summary"), "{:?}", b4_one.coverage);
+
+        // B5: N=0 -> notes_exhausted=true, incomplete=true, empty coverage.
+        let (_, b5) = record_and_replay_eq(
+            "B5",
+            Limits { notes: 0, findings_per_rule: 1, ..Limits::default() },
+            false,
+            |_| {},
+            &[&[ScanOp::Note("n0"), ScanOp::Add(&STRUCT_TC_NO_P, "word/document.xml", "a"), ScanOp::Add(&STRUCT_TC_NO_P, "word/document.xml", "b")]],
+            coreprop_post,
+        );
+        assert!(b5.notes_exhausted && b5.incomplete && b5.coverage.is_empty());
+
+        // C1, C2, C3, C4, C5, cap=0, mixed entry points, DML extra count, and absence suppression.
+        let c1_ops = [
+            ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a1"),
+            ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a2"),
+            ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a3"),
+            ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a4"),
+            ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a5"),
+            ScanOp::Add(&STRUCT_DELTEXT, "p1", "b1"),
+            ScanOp::Add(&STRUCT_DELTEXT, "p1", "b2"),
+            ScanOp::Add(&STRUCT_DELTEXT, "p1", "b3"),
+        ];
+        let (_, c1) = record_and_replay_eq("C1", Limits { notes: 3, findings_per_rule: 2, ..Limits::default() }, false, |_| {}, &[&c1_ops], |_| {});
+        assert_eq!(c1.rule_counts.get(STRUCT_DELTEXT.id()).copied(), Some(3));
+
+        let c2_p2 = [ScanOp::Note("later part note"), ScanOp::Add(&STRUCT_DELTEXT, "p2", "b4")];
+        record_and_replay_eq("C2", Limits { notes: 4, findings_per_rule: 2, ..Limits::default() }, false, |_| {}, &[&c1_ops, &c2_p2], |_| {});
+
+        let c3_ops = [
+            ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a1"),
+            ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a2"),
+            ScanOp::Add(&STRUCT_DELTEXT, "p1", "b1"),
+            ScanOp::Add(&STRUCT_DELTEXT, "p1", "b2"),
+        ];
+        let (_, c3) = record_and_replay_eq("C3", Limits { notes: 1, findings_per_rule: 1, ..Limits::default() }, false, |_| {}, &[&c3_ops], |_| {});
+        assert!(c3.notes_exhausted);
+
+        record_and_replay_eq(
+            "C4",
+            Limits { notes: 2, findings_per_rule: 1, ..Limits::default() },
+            false,
+            |acc| {
+                acc.note("p0".into());
+                acc.note("p1".into());
+            },
+            &[&[ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a1"), ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a2"), ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a3")]],
+            coreprop_post,
+        );
+
+        record_and_replay_eq(
+            "C5",
+            Limits { notes: 4, findings_per_rule: 3, ..Limits::default() },
+            false,
+            |acc| {
+                acc.add(&STRUCT_TC_NO_P, Some("p0".into()), "pre1".into());
+                acc.add(&STRUCT_TC_NO_P, Some("p0".into()), "pre2".into());
+            },
+            &[&[ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a1"), ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a2"), ScanOp::Add(&STRUCT_TC_NO_P, "p1", "a3")]],
+            |_| {},
+        );
+
+        let mixed_ops = [
+            ScanOp::RanDmlCoordinate,
+            ScanOp::RanDmlCoordinate,
+            ScanOp::DmlCoordinateError("p1", "d1"),
+            ScanOp::DmlCoordinateError("p1", "d2"),
+            ScanOp::DmlCoordinateError("p1", "d3"),
+            ScanOp::DmlCoordinateError("p1", "d4"),
+            ScanOp::AddGraded(&DML_COORDINATE_UNMEASURED, "p1", "w1"),
+            ScanOp::AddProven(&PKG_NO_MAIN, "p1", "proven"),
+            ScanOp::AddDoctypeCell(&DOCTYPE_CELLS[0], "p1", "dt"),
+            ScanOp::Add(&REF_NOTE, "p1", "absence-class"),
+            ScanOp::SetIncomplete,
+        ];
+        for seed_unknown in [false, true] {
+            for (notes, cap) in [(0, 0), (2, 1), (4, 2)] {
+                let label = format!("mixed(seed={seed_unknown},N={notes},cap={cap})");
+                record_and_replay_eq(
+                    &label,
+                    Limits { notes, findings_per_rule: cap, ..Limits::default() },
+                    seed_unknown,
+                    |_| {},
+                    &[&mixed_ops, &mixed_ops],
+                    coreprop_post,
+                );
+            }
+        }
+
+        // Extreme limits (Review Low 1): usize::MAX must never overflow arithmetic in recorder or replay.
+        record_and_replay_eq(
+            "extreme-usize-max",
+            Limits { notes: usize::MAX, findings_per_rule: usize::MAX, ..Limits::default() },
+            false,
+            |_| {},
+            &[&mixed_ops],
+            |_| {},
+        );
+    }
+
+    #[test]
+    fn fragment_journal_h1_guard_rejects_unjournalable_calls() {
+        let limits = Limits::default();
+
+        let mut rec_ran = Acc::with_fragment_journal(limits, false);
+        rec_ran.ran("XML-MALFORMED");
+        assert!(rec_ran.checks.is_empty(), "H1 guard must not mutate checks on recorder");
+        assert!(rec_ran.take_journal().is_none(), "calling ran() on recorder must disqualify fragment");
+
+        let mut rec_note_once = Acc::with_fragment_journal(limits, false);
+        rec_note_once.note_once("deduped note".to_string());
+        assert!(rec_note_once.coverage.is_empty(), "H1 guard must not mutate coverage on recorder");
+        assert!(rec_note_once.take_journal().is_none(), "calling note_once() on recorder must disqualify fragment");
+
+        let mut rec_coreprop = Acc::with_fragment_journal(limits, false);
+        let mut notes = vec!["bucket".to_string()];
+        rec_coreprop.note_coreprop_abstains(&mut notes, "summary".to_string());
+        assert!(rec_coreprop.coverage.is_empty() && !rec_coreprop.incomplete, "H1 guard must not mutate recorder state");
+        assert!(rec_coreprop.take_journal().is_none(), "calling note_coreprop_abstains() on recorder must disqualify fragment");
     }
 }

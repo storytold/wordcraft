@@ -59,6 +59,20 @@ macro_rules! numeric_id {
                 };
                 Self { key, raw }
             }
+            /// Release spare capacity in both the parsed key and the raw diagnostic spelling.
+            pub(crate) fn shrink_to_fit(&mut self) {
+                match &mut self.key {
+                    NumericKey::Valid(s) | NumericKey::Invalid(s) => s.shrink_to_fit(),
+                }
+                self.raw.shrink_to_fit();
+            }
+            /// Retained heap allocation of this identifier (capacity of both owned strings).
+            pub(crate) fn heap_capacity(&self) -> usize {
+                let key_cap = match &self.key {
+                    NumericKey::Valid(s) | NumericKey::Invalid(s) => s.capacity(),
+                };
+                key_cap.saturating_add(self.raw.capacity())
+            }
         }
         impl PartialEq for $name {
             fn eq(&self, other: &Self) -> bool {
@@ -128,6 +142,14 @@ macro_rules! lexical_id {
             pub(crate) fn as_str(&self) -> &str {
                 &self.0
             }
+            /// Release spare capacity in the underlying string.
+            pub(crate) fn shrink_to_fit(&mut self) {
+                self.0.shrink_to_fit();
+            }
+            /// Retained heap allocation of this identifier.
+            pub(crate) fn heap_capacity(&self) -> usize {
+                self.0.capacity()
+            }
         }
         impl From<String> for $name {
             fn from(raw: String) -> Self {
@@ -161,7 +183,7 @@ lexical_id!(RelId);
 lexical_id!(StyleId);
 
 /// A role is either established or explicitly conflicting; relationship order never chooses it.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PartRole {
     #[default]
     Unknown,
@@ -403,6 +425,7 @@ pub(crate) enum DmlWarnEvidence {
 }
 
 /// The result of scanning one XML or `.rels` part.
+#[derive(Clone)]
 pub(crate) struct PartScan {
     pub malformed: Option<String>,
     pub unknown_prefixes: Vec<String>,
@@ -1492,7 +1515,7 @@ fn eof_malformed_reason(unclosed: bool, root_count: usize) -> Option<String> {
 pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -> PartScan {
     observation_contract! {
         rules: "STRUCT-TC-NO-P";
-        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*2,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
+        collections: "access.into_complete_set*2,access.invalidate*2,field.binding_entities*2,field.content_part_exemptions*2,field.content_parts*2,field.declared*8,field.frames*10,field.note_listings*1,field.note_listings_e*1,field.note_listings_f*1,field.para_ids*1,field.special_notes*2,field.unknown_prefixes*3,parser.parse_doctype_entities*1,type.BTreeMap*2,type.HashMap*1,type.HashSet*1,type.Observed*1,type.Vec*10";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -1500,6 +1523,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     }
 
     let mut buf = Vec::new();
+    #[cfg(test)]
+    test_scan_counter::record(part);
     let mut state = State { fact_cap: acc.limits.facts, ..State::default() };
     let mut out = PartScan {
         malformed: None,
@@ -1824,6 +1849,8 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     out.refs_capped = state.refs_capped;
     out.unknown_prefixes.sort_unstable();
     out.unknown_prefixes.dedup();
+    // Release the pre-dedup allocation so repeated undeclared prefixes do not retain spare slots.
+    out.unknown_prefixes.shrink_to_fit();
     out
 }
 
@@ -9422,5 +9449,37 @@ mod tests {
         let hdr = acc.finish();
         assert!(hdr.findings.is_empty(), "{hdr:?}");
         assert!(!hdr.coverage_notes.iter().any(|n| n.contains("STRUCT-TC-NO-P")), "{hdr:?}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_scan_counter {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        static COUNTS: RefCell<Option<BTreeMap<String, usize>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn record(part: &str) {
+        COUNTS.with(|cell| {
+            if let Some(map) = cell.borrow_mut().as_mut() {
+                *map.entry(part.to_string()).or_default() += 1;
+            }
+        });
+    }
+
+    pub(crate) fn count_during<R>(f: impl FnOnce() -> R) -> (R, BTreeMap<String, usize>) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                COUNTS.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        COUNTS.with(|cell| *cell.borrow_mut() = Some(BTreeMap::new()));
+        let _reset = Reset;
+        let out = f();
+        let counts = COUNTS.with(|cell| cell.borrow_mut().take()).unwrap_or_default();
+        (out, counts)
     }
 }

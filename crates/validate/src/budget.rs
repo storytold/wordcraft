@@ -254,7 +254,16 @@ mod tests {
 
     /// Build a package reader `Entry` carrying optional raw bytes for unit tests.
     fn entry_with_bytes(bytes: Option<&[u8]>) -> Entry {
-        Entry { name: String::new(), bytes: bytes.map(<[u8]>::to_vec), is_dir: false, decoded: None, decode_error: None, content_unavailable: false }
+        Entry {
+            name: String::new(),
+            bytes: bytes.map(<[u8]>::to_vec),
+            is_dir: false,
+            decoded: None,
+            decode_error: None,
+            content_unavailable: false,
+            blob: None,
+            cached: None,
+        }
     }
 
     /// Charge a raw byte payload via the `Entry` -> `RawCandidate::from_entry` boundary.

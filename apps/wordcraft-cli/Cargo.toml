@@ -27,12 +27,18 @@ wordcraft-render = { workspace = true }
 wordcraft-mcp = { workspace = true }
 wordcraft-zotero = { workspace = true }
 wordcraft-validate = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sys-locale = "0.3"
 # The system region's decimal mark (craft-i18n); already in the graph through wordcraft-mcp.
 craft = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Directory-fd traversal and symlink-free lookup (`openat`, `statat`, `readlinkat`, `Dir`).
+# Already in Cargo.lock (`wordcraft-engine`), so this adds no new crate.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
 craft-image-codecs = { workspace = true }

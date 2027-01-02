@@ -1727,6 +1727,7 @@ fn live_grade_inventory_enumerates_rules_sites_and_doctype_cells_uniquely() {
 }
 
 const REQUIRED_SOURCE_FILES: &[&str] = &[
+    "cache.rs",
     "contracts_generated.rs",
     "coreprops_timestamp.rs",
     "lib.rs",

@@ -8,7 +8,7 @@ pub(crate) struct PartId(String);
 impl PartId {
     /// Package paths compare case-insensitively, after relationship target normalization.
     pub(crate) fn new(path: &str) -> Self {
-        Self(path.trim_start_matches('/').to_ascii_lowercase())
+        Self(package::part_name_key(path))
     }
     /// The normalized identity, never a file-system path.
     pub(crate) fn as_str(&self) -> &str {
@@ -288,7 +288,7 @@ mod tests {
     fn package_registry_exception_never_grants_story_ownership() {
         let mut doc = common::Doc::minimal();
         doc.add_with_override("word/orphan.xml", common::CT_COMMENTS, format!(r#"<w:comments {}/>"#, common::NS));
-        let mut pkg = package::load(&doc.build(), &mut Acc::default()).unwrap();
+        let mut pkg = package::load(&doc.build(), &mut Acc::default(), None).unwrap();
         let graph = PartGraph::new(&pkg);
         assert!(graph.owners("word/orphan.xml").is_empty());
         assert!(!graph.unknown("word/orphan.xml"));
@@ -303,7 +303,7 @@ mod tests {
     fn graph_budget_preserves_roots_without_manufacturing_unowned_membership() {
         let mut doc = common::Doc::minimal();
         doc.add_with_override("word/orphan.xml", common::CT_HEADER, format!(r#"<w:hdr {}><w:p/></w:hdr>"#, common::NS));
-        let pkg = package::load(&doc.build(), &mut Acc::default()).unwrap();
+        let pkg = package::load(&doc.build(), &mut Acc::default(), None).unwrap();
         let graph = PartGraph::with_budget(&pkg, 0);
         assert!(graph.budget_exhausted());
         assert_eq!(graph.owners("word/document.xml"), &[OwnerId(0)]);

@@ -1,7 +1,8 @@
 //! Round 21 permanent Carbon directory-selection regressions. Independent raw-ZIP builder (stored entries, hand-written
 //! local/central/EOCD records) so every name byte, flag and extra field is explicit.
 
-use wordcraft_validate::{Report, Verdict, validate_bytes};
+use crate::validate_bytes;
+use wordcraft_validate::{Report, Verdict};
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const NS: &str = concat!(
