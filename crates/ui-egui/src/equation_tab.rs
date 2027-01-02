@@ -44,7 +44,7 @@ pub(crate) fn button_picture(id: &str) -> &'static str {
 }
 
 /// The ink math pictures are rendered in: the theme's text colour.
-fn ink(ui: &Ui) -> Color32 {
+pub(crate) fn ink(ui: &Ui) -> Color32 {
     // The craft theme's token, not egui's visuals, which the craft theme does not drive (grey ink in the light theme, #7975).
     craft::ui::style::rgba_color(craft::ui::runtime::env::Env::of(ui).tokens.color.text.normal)
 }
@@ -223,6 +223,10 @@ fn builtin_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
     }
     craft::ui::display::Divider::horizontal().show(ui);
     MenuItem::command(CommandRef::with_params("insert.equation", json!({}))).label(tl!("Insert New Equation").to_string()).show(ui);
+    MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "equation"})))
+        .label(tl!("Insert Equation from LaTeX…").to_string())
+        .enabled(app.command_enabled("insert.equation"))
+        .show(ui);
 }
 
 /// Insert › Symbols › Equation: a split button (insert a new equation, or pick a ready-made one).

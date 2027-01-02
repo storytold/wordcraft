@@ -971,6 +971,7 @@ fn the_arabic_interface_is_mirrored_and_never_panics() {
         "matchFields",
         "dropCap",
         "dateTime",
+        "equation",
         "crossReference",
     ];
     for name in dialogs {
