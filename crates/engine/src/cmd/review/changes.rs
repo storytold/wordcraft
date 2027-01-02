@@ -21,6 +21,13 @@ impl Resolution<'_> {
             Self::Reject => inserted,
         }
     }
+
+    /// Whether a doubly marked range that stays leaves its deletion pending: accepting a
+    /// selection accepts the insertion the Reviewing Pane lists, not another author's deletion
+    /// of it, which a later Accept or Accept All still applies (#10971).
+    fn keeps_deletion(self, inserted: bool, deletion: Option<u32>) -> bool {
+        matches!(self, Self::AcceptSelection(_)) && inserted && deletion.is_some() && !self.removes(inserted, deletion)
+    }
 }
 
 /// Accept or reject the tracked formatting and text of `from..to` in one paragraph (not its mark).
@@ -39,9 +46,12 @@ fn resolve_runs(para: &mut wordcraft_doc::Paragraph, from: usize, to: usize, pro
         if resolution.removes(ins, del) {
             para.delete(a, b)?;
         } else if ins || del.is_some() || fmt {
+            let keep_del = resolution.keeps_deletion(ins, del);
             para.format(a, b, &|c| {
                 c.ins = None;
-                c.del = None;
+                if !keep_del {
+                    c.del = None;
+                }
                 fmt_revisions::resolve_char(c, accept);
             })?;
         }
@@ -100,9 +110,12 @@ fn resolve_para(
             return Ok(Some(prefix_len));
         }
     }
+    let keep_del = resolution.keeps_deletion(ins.is_some(), del);
     let para = s.doc.para_mut(story, path)?;
     para.mark.ins = None;
-    para.mark.del = None;
+    if !keep_del {
+        para.mark.del = None;
+    }
     para.touch();
     Ok(None)
 }

@@ -837,19 +837,76 @@ fn accepting_a_listed_insertion_keeps_doubly_marked_text_and_mark() {
     mark_both(&mut para.mark);
 
     let mut s = Session::new(doc.clone());
+    let at = |p: &serde_json::Value| wordcraft_doc::Pos::body(p["path"][0].as_u64().unwrap() as usize, p["off"].as_u64().unwrap() as usize);
     for remaining in [1, 0] {
+        // Bea's deletion of accepted text stays listed (#10971), before the mark's insertion, so
+        // the insertion is selected where the list puts it rather than by Next Change.
         let changes = s.run("review.changes", &json!({})).unwrap();
-        assert_eq!(changes[0]["kind"], "insert");
-        s.run("review.nextChange", &json!({})).unwrap();
+        let insertion = changes.as_array().unwrap().iter().find(|c| c["kind"] == "insert").expect("an insertion is listed");
+        s.sel = crate::Selection { anchor: at(&insertion["start"]), focus: at(&insertion["end"]) };
         s.run("review.accept", &json!({})).unwrap();
         assert_eq!(s.doc.plain_text(StoryRef::Body), "North\nInserted then deleted\nSouth");
-        assert_eq!(s.run("review.changes", &json!({})).unwrap().as_array().unwrap().len(), remaining);
+        let changes = s.run("review.changes", &json!({})).unwrap();
+        let changes = changes.as_array().unwrap();
+        assert_eq!(changes.iter().filter(|c| c["kind"] == "insert").count(), remaining);
+        assert!(changes.iter().all(|c| c["kind"] == "insert" || (c["kind"] == "delete" && c["author"] == "Bea")), "{changes:?}");
     }
 
     for command in ["review.acceptAll", "review.rejectAll"] {
         let mut s = Session::new(doc.clone());
         s.run(command, &json!({})).unwrap();
         assert_eq!(s.doc.plain_text(StoryRef::Body), "North\nSouth", "{command}");
+    }
+}
+
+/// #10971: accepting text one author inserted and another then deleted accepts the insertion
+/// alone, at the caret, over the change Next Change selects and over the whole body. The second
+/// author's deletion stays pending, so accepting what is left ends where Accept All does.
+#[test]
+fn accepting_doubly_marked_text_leaves_the_other_authors_deletion_pending() {
+    use crate::Selection;
+    use wordcraft_doc::{Path, Pos, Revision, RevisionKind, StoryRef};
+
+    let mut doc = Document::from_text("North\nInserted then deleted\nSouth");
+    doc.revisions = vec![Revision::new(RevisionKind::Insert, "Ada", ""), Revision::new(RevisionKind::Delete, "Bea", "")];
+    let para = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let len = para.len();
+    let mark_both = |props: &mut wordcraft_doc::CharProps| {
+        props.ins = Some(0);
+        props.del = Some(1);
+    };
+    para.format(0, len, &mark_both).unwrap();
+    mark_both(&mut para.mark);
+    let mut all = Session::new(doc.clone());
+    all.run("review.acceptAll", &json!({})).unwrap();
+    let accepted_all = all.doc.plain_text(StoryRef::Body);
+
+    for how in ["caret", "next change", "whole body"] {
+        let mut s = Session::new(doc.clone());
+        match how {
+            "caret" => s.sel = Selection::caret(Pos::body(1, 3)),
+            "next change" => {
+                s.run("review.nextChange", &json!({})).unwrap();
+            }
+            _ => s.sel = Selection { anchor: s.doc.start_of(StoryRef::Body), focus: s.doc.end_of(StoryRef::Body) },
+        }
+        s.run("review.accept", &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "North\nInserted then deleted\nSouth", "{how}: the text stays");
+        let changes = s.run("review.changes", &json!({})).unwrap();
+        assert!(
+            changes.as_array().unwrap().iter().any(|c| c["kind"] == "delete" && c["author"] == "Bea"),
+            "{how}: Bea's deletion is still pending: {changes}"
+        );
+
+        for _ in 0..8 {
+            if s.run("review.changes", &json!({})).unwrap().as_array().unwrap().is_empty() {
+                break;
+            }
+            s.run("review.nextChange", &json!({})).unwrap();
+            s.run("review.accept", &json!({})).unwrap();
+        }
+        assert_eq!(s.doc.plain_text(StoryRef::Body), accepted_all, "{how}: accepting the rest ends where Accept All does");
+        assert_eq!(s.run("review.changes", &json!({})).unwrap(), json!([]), "{how}: nothing left to review");
     }
 }
 
