@@ -170,7 +170,7 @@ pub(crate) fn after_comment_command(app: &mut WordApp, command: &str, succeeded:
         app.canvas.pending_comment_focus = None;
     }
     reconcile_active_comment_draft(app);
-    if matches!(command, "edit.undo" | "edit.undoTo" | "edit.redo")
+    if matches!(command, "edit.undo" | "edit.undoTo" | "edit.redo" | "edit.redoTo")
         && let Some(comment) = resolved_comment_draft(app)
     {
         let _ = commit_comment(app, comment);

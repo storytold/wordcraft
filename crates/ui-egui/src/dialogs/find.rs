@@ -3,8 +3,9 @@ use serde_json::{Value, json};
 use crate::WordApp;
 
 /// The commands no search lists: the language-pack commands act on a pack the user picks in
-/// Language settings, so a search hit would run them with nothing to act on.
-pub(crate) const NOT_IN_SEARCH: [&str; 2] = ["proof.installPack", "proof.removePack"];
+/// Language settings, so a search hit would run them with nothing to act on. Undo Actions and Redo Actions
+/// need the number of steps picked in their history list; Undo and Redo are the ones to search for.
+pub(crate) const NOT_IN_SEARCH: [&str; 4] = ["proof.installPack", "proof.removePack", "edit.undoTo", "edit.redoTo"];
 
 /// What Search lists before anything is typed: common commands (#819).
 pub(crate) const SEARCH_SUGGESTIONS: [&str; 3] = ["review.spelling", "review.wordCount", "file.print"];

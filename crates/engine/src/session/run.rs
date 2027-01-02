@@ -231,7 +231,7 @@ impl Session {
         let step_depth = self.undo_steps_so_far();
         // Only the paste right after a tracked cut makes it a move. A command that fails
         // changed nothing, so the move it would have dropped is put back (`Before`).
-        if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo"))
+        if (spec.mutates || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo" | "edit.redoTo"))
             && !matches!(id, "edit.cut" | "edit.paste" | "edit.pasteMerge" | "edit.pasteSpecial")
         {
             self.pending_move = None;
@@ -693,7 +693,7 @@ impl Session {
             && (self.sel != *sel_before
                 || id.starts_with("select.")
                 || id.starts_with("caret.")
-                || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo"))
+                || matches!(id, "edit.undo" | "edit.undoTo" | "edit.redo" | "edit.redoTo"))
         {
             self.member = None;
         }

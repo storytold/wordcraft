@@ -137,4 +137,27 @@ mod tests {
         let bold = entries.iter().find(|e| e.command().id == "format.bold").expect("format.bold is searchable");
         assert!(!bold.path().is_empty(), "the entry has a path");
     }
+
+    /// #7847: with a step to undo and one to redo, each Undo and Redo command Search offers runs as Search runs it.
+    /// Those that need a number of steps are for the history lists.
+    #[test]
+    fn the_undo_and_redo_commands_search_offers_run_as_they_are() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Services::default());
+        let offered: Vec<_> = super::help_entries(&app)
+            .iter()
+            .map(|e| e.command().clone())
+            .filter(|c| c.id.starts_with("edit.undo") || c.id.starts_with("edit.redo"))
+            .collect();
+        for id in ["edit.undo", "edit.redo"] {
+            assert!(offered.iter().any(|c| c.id == id), "{id} is searchable");
+        }
+        for command in offered {
+            for text in ["a", "b"] {
+                app.run("document.setText", serde_json::json!({"text": text})).unwrap();
+            }
+            app.run("edit.undo", serde_json::json!({})).unwrap();
+            let ran = app.run(&command.id, command.params.clone());
+            assert!(ran.is_ok(), "{}: {ran:?}", command.id);
+        }
+    }
 }
