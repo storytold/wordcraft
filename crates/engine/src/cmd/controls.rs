@@ -483,8 +483,13 @@ pub fn check_edit(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
 /// that content, so the edges count. A selection being replaced is also checked by its deletion.
 pub fn check_insert(s: &mut Session) -> Result<(), CmdError> {
     let (a, _) = s.sel.ordered();
-    let refused = s.doc.insertion_locked(&a);
-    if refused { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
+    check_insert_at(s, &a)
+}
+
+/// Before an object goes in at `at`: refuse when it lands in the content of a control that can't
+/// be edited.
+pub fn check_insert_at(s: &mut Session, at: &Pos) -> Result<(), CmdError> {
+    if s.doc.insertion_locked(at) { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
 }
 
 /// After the user deleted something: a control left empty shows its placeholder again.
