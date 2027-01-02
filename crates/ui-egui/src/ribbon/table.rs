@@ -62,13 +62,13 @@ pub(super) fn table_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .styles
             .get(&id)
             .filter(|st| st.kind == wordcraft_doc::StyleKind::Table)
-            .map(wordcraft_engine::cmd::table_style::is_builtin_table_style)
+            .map(|st| (id, wordcraft_engine::cmd::table_style::is_builtin_table_style(st)))
     });
     let can_modify = current.is_some();
     // Built-in table styles can't be deleted.
-    let can_delete = current == Some(false);
+    let can_delete = matches!(current, Some((_, false)));
     row.group(RibbonGroup::new("tableStyles", tl!("Table Styles").to_string(), IconId::new("tableStyles").into()), |ui| {
-        super::galleries::table_styles(ui, app);
+        super::galleries::table_styles(ui, app, current.as_ref().map(|(id, _)| id));
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             let _ = menu_button(
                 ui,
