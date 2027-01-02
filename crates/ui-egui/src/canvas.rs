@@ -197,6 +197,8 @@ pub struct CanvasState {
     /// A drag after a double-click, triple-click or Ctrl/⌘+click: the unit it extends by, the
     /// unit first selected, and the last position the pointer hit.
     unit_drag: Option<UnitDrag>,
+    /// The note mark a plain press may follow on release. Dragging or cancelling clears it.
+    note_press: Option<Pos>,
     pub last_highlight: String,
     pub last_font_color: String,
     pub last_shading: String,
@@ -516,6 +518,7 @@ impl Default for CanvasState {
             column_drag: None,
             hf_press_switched: false,
             unit_drag: None,
+            note_press: None,
             last_highlight: "yellow".into(),
             last_font_color: "C00000".into(),
             last_shading: "FFF2CC".into(),
