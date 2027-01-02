@@ -371,6 +371,107 @@ fn part_bookmarks(doc: &wordcraft_doc::Document) -> Vec<(String, Pos)> {
     out
 }
 
+/// Lowercased names of every bookmark and `SET`/`ASK` target in the document (body and all parts).
+/// Keeps `update_fields_in` from replacing cached results with missing-bookmark errors when a
+/// target exists outside the body, with different casing, in an equation bookmark, or via
+/// `SET`/`ASK`.
+fn known_bookmark_targets(doc: &wordcraft_doc::Document) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    let stories = std::iter::once(StoryRef::Body).chain(doc.parts.keys().copied().map(StoryRef::Part));
+    for story in stories {
+        for path in doc.para_paths(story) {
+            let Some(p) = doc.para(story, &path) else { continue };
+            for o in &p.objects {
+                match o {
+                    InlineObject::BookmarkStart { name } => {
+                        names.insert(name.to_lowercase());
+                    }
+                    InlineObject::Field { instr, .. } | InlineObject::FieldStart { instr, .. } => {
+                        let kind = wordcraft_layout::fields::field_name(instr);
+                        if matches!(kind.as_str(), "SET" | "ASK")
+                            && let Some(name) =
+                                FieldCode::parse(instr).args.first().map(|n| n.trim()).filter(|n| !n.is_empty() && n.chars().count() <= 40)
+                        {
+                            names.insert(name.to_lowercase());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Lazy lookups shared across `REF` and `PAGEREF` updates in one `update_fields_with` pass.
+#[derive(Default)]
+struct RefLookup {
+    numbers: Option<std::collections::HashMap<Path, super::numbers::ParaNumber>>,
+    bookmark_paths: Option<std::collections::HashMap<String, Path>>,
+    known_targets: Option<std::collections::HashSet<String>>,
+    report_missing: bool,
+}
+
+impl RefLookup {
+    fn is_missing(&mut self, doc: &wordcraft_doc::Document, target: &str) -> bool {
+        self.report_missing
+            && !target.is_empty()
+            && !self.known_targets.get_or_insert_with(|| known_bookmark_targets(doc)).contains(&target.to_lowercase())
+    }
+
+    fn resolve_ref(
+        &mut self,
+        doc: &wordcraft_doc::Document,
+        at: (StoryRef, &Path),
+        instr: &str,
+        result: &str,
+        sets: [&std::collections::HashMap<String, String>; 2],
+    ) -> Option<String> {
+        if has_switch(instr, 'p') {
+            return None;
+        }
+        let f = FieldCode::parse(instr);
+        let target = f.args.first().map(|s| s.split('\\').next().unwrap_or("").trim_matches('"')).unwrap_or("");
+        if let Some(sw) = ['w', 'r', 'n'].into_iter().find(|c| has_switch(instr, *c)) {
+            if has_switch(instr, 'd') || has_switch(instr, 't') {
+                return None; // Preserve cached results for unsupported delimiter/text switches.
+            }
+            let numbers = self.numbers.get_or_insert_with(|| para_numbers(doc));
+            let from = (at.0 == StoryRef::Body).then_some(at.1);
+            let paths = self.bookmark_paths.get_or_insert_with(|| body_bookmark_paths(doc));
+            return paths.get(target).and_then(|tp| ref_number(numbers, tp, from, sw)).map(|r| text_result(instr, r));
+        }
+        if let Some(r) = updated_ref(doc, target, result, sets) {
+            return Some(text_result(instr, r));
+        }
+        self.is_missing(doc, target).then(|| {
+            let err = crate::locale::reference_error();
+            err.as_deref().filter(|t| !t.is_empty()).unwrap_or(REFERENCE_NOT_FOUND).to_string()
+        })
+    }
+
+    fn resolve_pageref(
+        &mut self,
+        doc: &wordcraft_doc::Document,
+        pages: &std::collections::HashMap<String, (u32, NumFormat)>,
+        instr: &str,
+    ) -> Option<String> {
+        if has_switch(instr, 'p') {
+            return None;
+        }
+        let f = FieldCode::parse(instr);
+        let target = f.args.first().map(|s| s.split('\\').next().unwrap_or("").trim_matches('"')).unwrap_or("");
+        if let Some((num, page_fmt)) = pages.get(target) {
+            let fmt = wordcraft_layout::fields::format_switch(instr).unwrap_or(*page_fmt);
+            return Some(wordcraft_layout::fields::field_number(instr, fmt, *num));
+        }
+        self.is_missing(doc, target).then(|| {
+            let err = crate::locale::bookmark_error();
+            err.as_deref().filter(|t| !t.is_empty()).unwrap_or(wordcraft_layout::fields::BOOKMARK_NOT_DEFINED).to_string()
+        })
+    }
+}
+
 /// Put `results` into their fields, clearing `w:dirty` (a computed result is no longer stale:
 /// Word's F9 clears it too).
 fn apply_results(doc: &mut wordcraft_doc::Document, results: Vec<FieldResult>) -> Result<(), CmdError> {
@@ -485,6 +586,13 @@ fn bookmark_page_pos(doc: &wordcraft_doc::Document, name: &str, pos: Pos) -> Pos
 /// [`update_fields`], or with `all` the whole document: the body (with SEQ, citations and TOC) and
 /// every part story, wherever the caret is (what printing needs).
 pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
+    update_fields_with(s, all, false)
+}
+
+/// Like [`update_fields_in`], optionally writing Word's missing-bookmark errors for explicit
+/// `references.updateFields` runs while incidental callers (`insert.field`, `fields.setCode`)
+/// keep existing unresolved references untouched.
+pub(super) fn update_fields_with(s: &mut Session, all: bool, report_missing: bool) -> Result<(), CmdError> {
     let caret_story = s.sel.focus.story;
     let in_body = all || caret_story == StoryRef::Body;
     if in_body {
@@ -507,9 +615,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
     // The document properties as the fields read and set them (`SUBJECT "New subject"`): a field
     // after one that sets a property shows the new value.
     let mut core = s.doc.core.clone();
-    // Build each body lookup once, only when a supported numeric REF needs it.
-    let mut numbers = None;
-    let mut bookmark_paths = None;
+    let mut ref_lookup = RefLookup { report_missing, ..Default::default() };
     let formula_bookmarks = FormulaBookmarks::default();
     let paths: Vec<(StoryRef, Path)> = stories.into_iter().flat_map(|st| s.doc.para_paths(st).into_iter().map(move |p| (st, p))).collect();
     // SET <name> "<text>" (ECMA-376 §17.16.5.58): the values it gives, which REF <name> shows; a
@@ -560,33 +666,14 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                     };
                     updates.push((k, text_result(instr, text)));
                 }
-                "REF" | "PAGEREF" => {
-                    let f = FieldCode::parse(instr);
-                    let target = f.args.first().map(|s| s.split('\\').next().unwrap_or("").trim_matches('"')).unwrap_or("");
-                    let r = if name == "REF" {
-                        if has_switch(instr, 'p') {
-                            None
-                        } else if let Some(sw) = ['w', 'r', 'n'].into_iter().find(|c| has_switch(instr, *c)) {
-                            if has_switch(instr, 'd') || has_switch(instr, 't') {
-                                continue; // Preserve cached results for unsupported delimiter/text switches.
-                            }
-                            let numbers = numbers.get_or_insert_with(|| para_numbers(&s.doc));
-                            let from = (story == StoryRef::Body).then_some(&path);
-                            let paths = bookmark_paths.get_or_insert_with(|| body_bookmark_paths(&s.doc));
-                            paths.get(target).and_then(|tp| ref_number(numbers, tp, from, sw))
-                        } else {
-                            updated_ref(&s.doc, target, result, [&set, &last_set])
-                        }
-                    } else if !has_switch(instr, 'p') {
-                        pages.get(target).map(|(num, page_fmt)| {
-                            let fmt = wordcraft_layout::fields::format_switch(instr).unwrap_or(*page_fmt);
-                            wordcraft_layout::fields::field_number(instr, fmt, *num)
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(r) = r {
-                        updates.push((k, if name == "REF" { text_result(instr, r) } else { r }));
+                "REF" => {
+                    if let Some(r) = ref_lookup.resolve_ref(&s.doc, (story, &path), instr, result, [&set, &last_set]) {
+                        updates.push((k, r));
+                    }
+                }
+                "PAGEREF" => {
+                    if let Some(r) = ref_lookup.resolve_pageref(&s.doc, &pages, instr) {
+                        updates.push((k, r));
                     }
                 }
                 // A value given a name (the layout draws nothing for it; its result stays).
