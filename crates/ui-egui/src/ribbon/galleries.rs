@@ -43,9 +43,11 @@ const SHAPE_COLUMNS: usize = 5;
 const WORDART_COLUMNS: usize = 4;
 /// Style sets shown in the Design tab's gallery, in order.
 const STYLE_SETS: [&str; 7] = ["default", "basic", "lines", "shaded", "casual", "centered", "minimalist"];
-/// Width of the rendered style sample in page points, the same class as the snippet sizes beside it: the
-/// first letters of the sample. The tile scales the picture into its own extent.
+/// Paper behind the letters, in points. The rest of the tile holds the style name.
 const STYLE_TILE_W: f32 = 68.0;
+const STYLE_TILE_H: f32 = 31.0;
+/// Match the built-in Heading 1 sample across the gallery.
+const STYLE_SAMPLE_PT: f32 = 20.0;
 
 /// The interface mode, read once per gallery.
 fn interface_mode(ui: &Ui) -> Mode {
@@ -60,33 +62,71 @@ fn blank_image() -> ColorImage {
     ColorImage::filled([1, 1], Color32::TRANSPARENT)
 }
 
-/// `img` cut to its left `width` pixels.
-fn crop_left(img: &ColorImage, width: usize) -> ColorImage {
+/// Centre on visible ink, keeping extra room for wide fonts and tall marks.
+/// The gallery scales the resulting image uniformly into the available space.
+fn fit_style_sample(img: ColorImage, ppp: f32) -> ColorImage {
     let [w, h] = img.size;
-    let keep = width.clamp(1, w.max(1));
-    if w == 0 || keep >= w {
-        return img.clone();
+    let Some(&paper) = img.pixels.first() else { return img };
+    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+    for (y, row) in img.pixels.chunks_exact(w).enumerate() {
+        if let Some(first) = row.iter().position(|&px| px != paper) {
+            left = left.min(first);
+            right = right.max(row.iter().rposition(|&px| px != paper).unwrap_or(first) + 1);
+            top = top.min(y);
+            bottom = y + 1;
+        }
     }
-    let mut pixels = Vec::with_capacity(keep.saturating_mul(h));
-    for row in img.pixels.chunks(w) {
-        pixels.extend_from_slice(row.get(..keep).unwrap_or(row));
-    }
-    ColorImage::new([keep, h], pixels)
+    let centred = |start: usize, end: usize, points: f32, limit: usize| {
+        let padding = (2.0 * ppp).ceil() as usize;
+        let size = ((points * ppp).round() as usize).max(end.saturating_sub(start) + padding).min(limit);
+        let origin = ((start + end).saturating_sub(size) / 2).min(limit - size);
+        (origin, size)
+    };
+    let (x, width) = centred(left, right, STYLE_TILE_W, w);
+    let (y, height) = centred(top, bottom, STYLE_TILE_H, h);
+    img.region_by_pixels([x, y], [width, height])
 }
 
-/// A Styles gallery tile: the sample letters in style `id`, the first line starting at the tile's edge.
+/// The gallery shows the style's letters and list marker on plain paper. Paragraph
+/// borders, shading and indents must not affect the size or position of the letters.
 pub(crate) fn style_tile_image(doc: &Document, id: &str, ppp: f32, dark_page: bool, dark: bool) -> ColorImage {
-    // Sample letters in the interface's script (`АаБбВвГг` in Russian).
-    let mut p = Paragraph::with_text(tl!("AaBbCcDd"), CharProps::default()).styled(id);
+    let mut sample = doc.styles.default_chr.clone();
+    for style in doc.styles.chain(id) {
+        sample.overlay(&style.chr);
+    }
+    // Resolve an unnamed font before the blank preview document can supply its own default.
+    sample.font.get_or_insert_with(|| wordcraft_doc::styles::UNNAMED_FONT.into());
+    sample.size = Some(STYLE_SAMPLE_PT);
+    sample.size_cs = Some(STYLE_SAMPLE_PT);
+    // Keep ordinary tracking and scaling. Five double-width ems with 0.1 em of tracking
+    // each still fit on the 220 pt line. Extreme spacing can wrap or overlap the letters.
+    sample.scale = sample.scale.map(|scale| scale.min(200.0));
+    sample.spacing = sample.spacing.filter(|spacing| spacing.abs() <= 0.1 * STYLE_SAMPLE_PT);
+
+    // Fit five letters (AaBbC) at heading size without splitting a translated cluster.
+    let text = tl!("AaBbCcDd");
+    let letters = wordcraft_doc::cluster::cluster_starts(text).get(5).and_then(|&end| text.get(..end)).unwrap_or(text);
+    let mut p = Paragraph::with_text(letters, sample);
+    // Keep the effective list, including a parent style's marker or a child's cancellation.
+    // Only the list definitions belong on the blank page. Override the list level's indents
+    // so even a deeply nested heading starts inside the sample.
+    let mut preview = Document::new();
+    if doc.styles.get(id).is_some_and(|s| s.kind == wordcraft_doc::StyleKind::Paragraph)
+        && let Some(list) = doc.styles.para_style_props(id).0.numbering.filter(|n| n.num != 0)
+    {
+        preview.numbering = doc.numbering.clone();
+        p.props.numbering = Some(list);
+        p.props.indent_left = Some(0.0);
+        p.props.indent_first = Some(0.0);
+    }
+    p.props.align = Some(wordcraft_doc::Align::Center);
     p.props.space_before = Some(0.0);
-    p.props.align = Some(wordcraft_doc::Align::Left);
-    // Keep hanging indents (bullets) but start the first line at the tile's left edge.
-    let first = doc.styles.resolve_para(&p.props).indent_first;
-    p.props.indent_left = Some(if first.is_finite() { (-first).max(0.0) } else { 0.0 });
-    p.props.borders = None;
-    p.props.shading = None;
-    let Some(img) = style_snippet(doc, p, 220.0, 30.0, ppp, 1.0, dark_page) else { return blank_image() };
-    let mut img = crop_left(&img, (STYLE_TILE_W * ppp).round().max(1.0) as usize);
+    // Exact and at-least spacing put the extra room above the text, which would push the small sample off the tile.
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.0));
+    // Leave room for the label and its following tab before centring on the whole line's ink.
+    let width = if p.props.numbering.is_some() { 300.0 } else { 220.0 };
+    let Some(img) = style_snippet(&preview, p, width, 40.0, ppp, 12.0, dark_page) else { return blank_image() };
+    let mut img = fit_style_sample(img, ppp);
     if dark && !dark_page {
         dim(&mut img);
     }
@@ -155,8 +195,6 @@ pub(crate) fn styles(ui: &mut Ui, app: &mut WordApp, current: Option<&str>) {
         let makers: Vec<Maker<'_>> =
             entries.iter().map(|(id, _)| Box::new(move || style_tile_image(doc, id, ppp, dark_page, dark)) as Maker<'_>).collect();
         let items = image_items("style", &entries, &makers, ppp, revision);
-        // Each tile shows the sample's first letters at their size: a large thumbnail as wide as `STYLE_TILE_W` crops
-        // them (68 by 48 points), so the sample is not scaled down, with the style's name under it.
         // The gallery takes the ribbon's own row height, so its column of three scroll buttons is as tall as the
         // three small rows beside it and the gallery fills the body.
         Gallery::new(tl!("Styles"), &items, Some(&current))
@@ -405,6 +443,138 @@ mod tests {
         );
     }
 
+    #[test]
+    fn style_sample_uses_the_page_fallback_when_no_font_is_named() {
+        let mut doc = Document::new();
+        let tile = |doc: &Document| style_tile_image(doc, "Normal", 1.0, false, false);
+        Arc::make_mut(&mut doc.styles).default_chr.font = None;
+        let unnamed = tile(&doc);
+        let paper = paper_color(&unnamed);
+        assert!(unnamed.pixels.iter().any(|&pixel| pixel != paper), "the sample must contain visible letters");
+        Arc::make_mut(&mut doc.styles).default_chr.font = Some(wordcraft_doc::styles::UNNAMED_FONT.into());
+        assert!(unnamed.pixels == tile(&doc).pixels, "the blank preview document must not supply its own default font");
+    }
+
+    #[test]
+    fn style_tiles_share_a_sample_size_and_keep_the_styles_ink() {
+        let mut doc = Document::new();
+        let tile = |doc: &Document, id| style_tile_image(doc, id, 1.0, false, false);
+        let heading = tile(&doc, "Heading1");
+        assert!(heading.pixels != tile(&doc, "Normal").pixels, "the heading keeps its own formatting");
+
+        let style = Arc::make_mut(&mut doc.styles).get_mut("Heading1").expect("built-in heading");
+        style.chr.size = Some(48.0);
+        assert!(tile(&doc, "Heading1").pixels == heading.pixels, "a larger document size must not enlarge the sample");
+    }
+
+    #[test]
+    fn style_sample_letters_are_large_and_centred() {
+        let doc = Document::new();
+        for ppp in [1.0, 1.5] {
+            for id in ["Normal", "NoSpacing", "Heading1"] {
+                let img = style_tile_image(&doc, id, ppp, false, false);
+                let paper = paper_color(&img);
+                let mut rows = img.pixels.chunks_exact(img.width());
+                let top = rows.position(|row| row.iter().any(|&px| px != paper)).expect("sample");
+                let bottom = rows.rev().position(|row| row.iter().any(|&px| px != paper)).expect("sample");
+                assert!(top.abs_diff(bottom) <= 1, "{id} has {top}px above and {bottom}px below at {ppp}x");
+                assert!((img.height() - top - bottom) as f32 >= 13.0 * ppp, "{id} letters are too small at {ppp}x");
+            }
+        }
+    }
+
+    #[test]
+    fn large_exact_line_spacing_still_shows_the_letters() {
+        let mut doc = Document::new();
+        let style = Arc::make_mut(&mut doc.styles).get_mut("Title").expect("built-in style");
+        style.chr.size = Some(40.0);
+        style.para.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(44.0));
+        let mut at_least = doc.clone();
+        let style = Arc::make_mut(&mut at_least.styles).get_mut("Title").expect("built-in style");
+        style.chr.size = Some(36.0);
+        style.para.line_spacing = Some(wordcraft_doc::props::LineSpacing::AtLeast(44.0));
+        for ppp in [1.0, 1.5] {
+            for doc in [&doc, &at_least] {
+                let img = style_tile_image(doc, "Title", ppp, false, false);
+                let paper = paper_color(&img);
+                let ink_rows = img.pixels.chunks_exact(img.width()).filter(|row| row.iter().any(|&px| px != paper)).count();
+                assert!(ink_rows as f32 >= 10.0 * ppp, "only {ink_rows} rows of ink at {ppp}x");
+            }
+        }
+    }
+
+    #[test]
+    fn paragraph_shading_does_not_shrink_style_letters() {
+        let mut doc = Document::new();
+        let plain = style_tile_image(&doc, "Normal", 1.0, false, false);
+        Arc::make_mut(&mut doc.styles).get_mut("Normal").expect("built-in style").para.shading = Some(wordcraft_doc::Rgb(240, 212, 120));
+        let shaded = style_tile_image(&doc, "Normal", 1.0, false, false);
+        assert_eq!(shaded.size, plain.size);
+        assert!(shaded.pixels == plain.pixels);
+    }
+
+    #[test]
+    fn style_tiles_show_inherited_bullets_and_numbers_unless_switched_off() {
+        use wordcraft_doc::props::NumRef;
+        use wordcraft_doc::{ListKind, Rgb, TextColor};
+
+        let tile = |doc: &Document| style_tile_image(doc, "Heading1", 1.5, false, false);
+        let plain = tile(&Document::new());
+        for kind in [ListKind::Bullet, ListKind::Numbered] {
+            let mut doc = Document::new();
+            let lists = Arc::make_mut(&mut doc.numbering);
+            let num = lists.add_list(kind);
+            let level = &mut lists.abstracts[0].levels[0];
+            level.chr.color = Some(TextColor::Rgb(Rgb(255, 0, 0)));
+            level.indent = 400.0;
+            let normal = Arc::make_mut(&mut doc.styles).get_mut("Normal").unwrap();
+            normal.para.numbering = Some(NumRef { num, level: 0 });
+            let marked = tile(&doc);
+            assert!(marked.pixels.iter().any(|px| px.r() > px.b()), "missing red list marker");
+            assert!(marked.pixels.iter().any(|px| px.b() > px.r()), "the list indent hid the blue heading");
+
+            let heading = Arc::make_mut(&mut doc.styles).get_mut("Heading1").unwrap();
+            heading.para.numbering = Some(NumRef { num: 0, level: 0 });
+            assert!(tile(&doc).pixels == plain.pixels, "the heading cancels its inherited list");
+        }
+    }
+
+    #[test]
+    fn extreme_character_spacing_keeps_the_full_style_sample() {
+        let plain = Document::new();
+        for ppp in [1.0, 1.5] {
+            let tile = |scale, spacing| {
+                let mut doc = plain.clone();
+                let chr = &mut Arc::make_mut(&mut doc.styles).get_mut("Normal").expect("built-in style").chr;
+                chr.scale = Some(scale);
+                chr.spacing = Some(spacing);
+                style_tile_image(&doc, "Normal", ppp, false, false)
+            };
+            let normal = tile(100.0, 0.0);
+            assert!(tile(100.0, 0.75).pixels != normal.pixels, "ordinary tracking should remain visible");
+            let wide = tile(200.0, 0.0);
+            for spacing in [100.0, -100.0] {
+                assert!(tile(100.0, spacing).pixels == normal.pixels, "the sample changed with {spacing} pt spacing at {ppp}x");
+                assert!(tile(600.0, spacing).pixels == wide.pixels, "the wide sample changed with {spacing} pt spacing at {ppp}x");
+            }
+        }
+    }
+
+    #[test]
+    fn wide_style_sample_keeps_its_last_letter() {
+        let plain = Document::new();
+        let mut wide = plain.clone();
+        Arc::make_mut(&mut wide.styles).get_mut("Normal").expect("built-in style").chr.scale = Some(200.0);
+        for ppp in [1.0, 1.5] {
+            let normal = style_tile_image(&plain, "Normal", ppp, false, false);
+            let img = style_tile_image(&wide, "Normal", ppp, false, false);
+            let paper = paper_color(&img);
+            let last = img.pixels.chunks_exact(img.width()).filter_map(|row| row.iter().rposition(|&p| p != paper)).max().expect("sample");
+            assert!(last >= normal.width(), "the wider sample is cut at the regular thumbnail width");
+            assert!(last + 1 < img.width(), "ink reaches the right edge at {ppp} pixels per point");
+        }
+    }
+
     /// #2: a style whose hanging indent is larger than its left indent previewed with its first line
     /// starting off the tile's left edge; the first line now starts at the edge.
     // PLAN: the sheet puts this test in previews/tests.rs; `ribbon::galleries` is private to `ribbon`, so
@@ -422,7 +592,7 @@ mod tests {
         let inked: Vec<bool> = (0..w).map(|x| (0..h).any(|y| preview.pixels.get(y * w + x).is_some_and(|p| p.a() > 0 && p.r() < 160))).collect();
         let first = inked.iter().position(|&i| i).expect("the preview has text");
         let last = inked.iter().rposition(|&i| i).unwrap_or(first);
-        // "AaBbCcDd" begins at the left margin (1 point) and is whole: it is about 60 points wide.
+        // A hanging indent must not shift the sample out of the tile.
         assert!(first < 6, "the first line starts off the tile's left edge (ink from column {first})");
         assert!(last - first > 40, "the first line is cut off by the tile's left edge (ink {first}..{last})");
     }

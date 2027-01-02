@@ -33,6 +33,7 @@ pub struct Previews {
     /// The Chinese, Japanese and Korean fonts of the font list (the Asian text font box).
     east_asian: Option<Vec<String>>,
     styles_hash: (u64, u64),
+    numbering_hash: (std::sync::Weak<wordcraft_doc::numbering::Numbering>, u64),
     style_gallery: Option<(u64, &'static str, Arc<Vec<(String, String)>>)>,
 }
 
@@ -115,12 +116,19 @@ impl Previews {
         self.style_gallery = None;
     }
 
-    /// Hash of the style sheet (recomputed only when the document revision changes).
+    /// Hash of style preview inputs, recomputed only when the document revision changes.
     // lean: the document has no styles generation, so the sheet is serialised and hashed on each
     // revision; a generation counter on the style sheet would replace this.
     pub(crate) fn styles_key(&mut self, app_doc: &Document, rev: u64) -> u64 {
         if self.styles_hash.0 != rev {
-            let s = serde_json::to_string(&(&app_doc.styles, &app_doc.settings.theme_colors)).unwrap_or_default();
+            // List markers can change independently of styles. Avoid serialising all the
+            // document's lists on each keystroke when their shared definitions haven't changed.
+            let (lists, hash) = &mut self.numbering_hash;
+            if !lists.upgrade().is_some_and(|old| Arc::ptr_eq(&old, &app_doc.numbering)) {
+                *hash = picture_key(&serde_json::to_string(&app_doc.numbering).unwrap_or_default());
+                *lists = Arc::downgrade(&app_doc.numbering);
+            }
+            let s = serde_json::to_string(&(&app_doc.styles, &app_doc.settings.theme_colors, *hash)).unwrap_or_default();
             self.styles_hash = (rev, picture_key(&s));
         }
         self.styles_hash.1
