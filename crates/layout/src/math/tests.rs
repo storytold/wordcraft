@@ -505,6 +505,19 @@ fn arrow_accents_are_visible_without_a_missing_glyph_box() {
             }
             if let Some(p) = &plain {
                 assert!(m.ascent > p.ascent && (m.width - p.width).abs() < 0.01, "{input} {chr:?}");
+                // The base's caret slots stay where the plain base puts them (the group's
+                // parentheses are not drawn, so the plain layout of `base` is the reference).
+                let base_slots: Vec<&Slot> = m.slots.iter().filter(|s| s.path == [(0, 0)]).collect();
+                assert_eq!(base_slots.len(), p.slots.len(), "{input} {chr:?} base slots");
+                for want in &p.slots {
+                    let got = base_slots.iter().find(|s| s.off == want.off).unwrap_or_else(|| panic!("{input} {chr:?}: no base slot {}", want.off));
+                    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+                    assert!(
+                        near(got.x, want.x) && near(got.y, want.y) && near(got.a, want.a) && near(got.d, want.d),
+                        "{input} {chr:?} base slot {} moved: {got:?} vs {want:?}",
+                        want.off
+                    );
+                }
             }
             let top = plain.as_ref().map_or_else(
                 || {
