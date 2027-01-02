@@ -314,6 +314,7 @@ pub(super) fn shape(s: &mut Session, v: &Value) -> CmdResult {
         effects: Default::default(),
         extra,
     };
+    let at = crate::cmd::controls::shape_insertion_pos(s)?;
     // A selected Drawing Canvas takes it in (and stays selected for the next one).
     if crate::cmd::canvas::add_member(s, obj.clone())?.is_some() {
         return sel_result(s);
@@ -322,13 +323,13 @@ pub(super) fn shape(s: &mut Session, v: &Value) -> CmdResult {
     // inserted (which is selected) stays, and so does selected text (#2019). It goes after the
     // selection and becomes the selection. (A picture does replace the selection, as in Word.)
     let props = s.typing_props();
-    let (_, at) = s.sel.ordered();
     let end = s.doc.insert_object(&at, obj, &props)?;
     s.sel = Selection { anchor: at, focus: end };
     sel_result(s)
 }
 
 pub(super) fn text_box(s: &mut Session, v: &Value) -> CmdResult {
+    crate::cmd::controls::check_insert(s)?;
     let text = p::str(v, "text").unwrap_or("").to_string();
     let w = p::f32(v, "width").unwrap_or(144.0).clamp(18.0, 2000.0);
     let h = p::f32(v, "height").unwrap_or(72.0).clamp(18.0, 2000.0);

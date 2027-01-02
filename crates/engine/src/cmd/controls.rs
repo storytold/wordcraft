@@ -464,6 +464,13 @@ pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl Int
     Ok(())
 }
 
+/// Shapes keep the selection and go after it. A selected canvas is a single object
+/// character, so its trailing edge is inside the same enclosing controls.
+pub(super) fn shape_insertion_pos(s: &mut Session) -> Result<Pos, CmdError> {
+    let (_, end) = s.sel.ordered();
+    if s.doc.insertion_locked(&end) { Err(locked(s, CANT_EDIT)) } else { Ok(end) }
+}
+
 /// Before an edit that rewrites the text of `a..b` in place (Change Case, unlinking a field):
 /// refuse when it touches the content of a control that can't be edited. Unlike a deletion,
 /// the control itself stays, so a control locked only against deletion takes the edit.
@@ -1621,6 +1628,36 @@ mod editing_tests {
         run(&mut s, "developer.richText", json!({"tag": "protected"}));
         assert_eq!(text(&s), "cat cat");
         s
+    }
+
+    #[test]
+    fn shapes_and_text_boxes_respect_locked_carets_and_selected_canvases() {
+        let mut s = replacement_control();
+        let inside = s.doc.control_ranges(StoryRef::Body)[0].content_start().off + 1;
+        select(&mut s, inside, inside);
+        run(&mut s, "insert.canvas", json!({}));
+        let canvas = s.sel.clone();
+        run(&mut s, "developer.properties", json!({"control": "protected", "lockEdit": true}));
+        for command in ["insert.textBox", "insert.shape"] {
+            select(&mut s, inside, inside);
+            refused(&mut s, command, json!({}), "can't be edited");
+            s.sel = canvas.clone();
+            refused(&mut s, command, json!({}), "can't be edited");
+        }
+    }
+
+    #[test]
+    fn a_shape_checks_only_the_end_of_the_selection_in_document_order() {
+        let mut s = replacement_control();
+        run(&mut s, "developer.properties", json!({"control": "protected", "lockEdit": true}));
+        let range = s.doc.control_ranges(StoryRef::Body)[0].clone();
+        let inside = range.content_start().off + 1;
+        select(&mut s, inside, 0);
+        refused(&mut s, "insert.shape", json!({}), "can't be edited");
+        let outside = range.end.off + wordcraft_doc::para::OBJ.len_utf8();
+        select(&mut s, outside, inside);
+        run(&mut s, "insert.shape", json!({}));
+        assert_eq!(s.sel.anchor, Pos::body(0, outside));
     }
 
     #[test]
