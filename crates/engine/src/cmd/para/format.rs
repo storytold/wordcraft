@@ -14,7 +14,7 @@ pub fn cur(s: &Session) -> wordcraft_doc::resolve::ResolvedPara {
         at = Pos { path: last, off: 0, ..at };
     }
     let props = s.doc.para_at(&at).map(|p| p.props.clone()).unwrap_or_default();
-    s.doc.styles.resolve_para(&props)
+    resolve_para(&s.doc, at.story, &at.path, &props)
 }
 
 /// The paragraph formatting of the table style of the table the paragraph at `path` is in, as
@@ -25,6 +25,16 @@ fn table_style_para(doc: &wordcraft_doc::Document, story: wordcraft_doc::StoryRe
     Some(doc.styles.table_style(table.props.style.as_deref()?)?.para)
 }
 
+fn resolve_para(
+    doc: &wordcraft_doc::Document,
+    story: wordcraft_doc::StoryRef,
+    path: &wordcraft_doc::Path,
+    props: &ParaProps,
+) -> wordcraft_doc::resolve::ResolvedPara {
+    let table = table_style_para(doc, story, path);
+    doc.styles.resolve_para_in(props, table.as_ref())
+}
+
 /// After setting the space before/after in points in the selected paragraphs: keep spacing in
 /// lines (each paragraph's own or inherited, from its style or its table's style) from winning
 /// over it, as Word does (`w:beforeLines="0"`). Paragraphs without spacing in lines are left as
@@ -33,8 +43,7 @@ pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) ->
     let story = s.sel.focus.story;
     for path in crate::cmd::selected_paths(s) {
         let Some(para) = s.doc.para(story, &path) else { continue };
-        let table = table_style_para(&s.doc, story, &path);
-        let [b, a] = s.doc.styles.resolve_para_in(&para.props, table.as_ref()).space_lines;
+        let [b, a] = resolve_para(&s.doc, story, &path, &para.props).space_lines;
         let (b, a) = (before && b != 0.0, after && a != 0.0);
         if b || a {
             let para = s.doc.para_mut(story, &path)?;
@@ -59,6 +68,20 @@ pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
     sel_result(s)
 }
 
+/// Like `fmt`, with each selected paragraph's resolved direction (its own, its style's or its
+/// table style's) given to `f` as `rtl`.
+fn fmt_dir(s: &mut Session, f: &dyn Fn(&mut ParaProps, bool)) -> CmdResult {
+    let story = s.sel.focus.story;
+    for path in crate::cmd::selected_paths(s) {
+        let Some(para) = s.doc.para(story, &path) else { continue };
+        let rtl = resolve_para(&s.doc, story, &path, &para.props).bidi;
+        let para = s.doc.para_mut(story, &path)?;
+        f(&mut para.props, rtl);
+        para.touch();
+    }
+    sel_result(s)
+}
+
 /// `a` is the alignment as seen on the page (the buttons): in a right-to-left paragraph
 /// Align Left is its end edge.
 pub(super) fn align(s: &mut Session, a: Align) -> CmdResult {
@@ -66,17 +89,12 @@ pub(super) fn align(s: &mut Session, a: Align) -> CmdResult {
     // Clicking the active alignment again returns to the start edge (Word).
     let logical = a.visual(r.bidi);
     let target = if r.align == logical && logical != Align::Left { None } else { Some(a) };
-    let focus_rtl = r.bidi;
-    fmt(s, &|p| {
-        let rtl = p.bidi.unwrap_or(focus_rtl);
-        p.align = Some(target.map_or(Align::Left, |a| a.visual(rtl)));
-    })
+    fmt_dir(s, &|p, rtl| p.align = Some(target.map_or(Align::Left, |a| a.visual(rtl))))
 }
 
 /// Set the alignment as seen on the page in every selected paragraph, in its own direction.
 pub(super) fn set_align(s: &mut Session, a: Align) -> CmdResult {
-    let focus_rtl = cur(s).bidi;
-    fmt(s, &|p| p.align = Some(a.visual(p.bidi.unwrap_or(focus_rtl))))
+    fmt_dir(s, &|p, rtl| p.align = Some(a.visual(rtl)))
 }
 
 /// Paragraph reading order (Word's Right-to-Left / Left-to-Right Text Direction buttons). Only
@@ -154,7 +172,7 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     let story = s.sel.focus.story;
     for path in crate::cmd::selected_paths(s) {
         let Some(para) = s.doc.para(story, &path) else { continue };
-        let rtl = s.doc.styles.resolve_para(&para.props.clone().overlaid(&props)).bidi;
+        let rtl = resolve_para(&s.doc, story, &path, &para.props.clone().overlaid(&props)).bidi;
         let anchor_lock = props
             .frame
             .as_ref()
@@ -186,7 +204,7 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
             points(props.indent_first.is_some(), props.indent_first_chars),
         ];
         let Some(para) = s.doc.para(story, &path) else { continue };
-        let chars = s.doc.styles.resolve_para(&para.props).indent_chars;
+        let chars = resolve_para(&s.doc, story, &path, &para.props).indent_chars;
         let [l, r, f] = [0, 1, 2].map(|i| set[i] && chars[i] != 0.0);
         if l || r || f {
             s.doc.para_mut(story, &path)?.props.cancel_char_indents(l, r, f);
@@ -215,7 +233,7 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
     for path in paths {
         let (num, left) = {
             let Some(p) = s.doc.para(a.story, &path) else { continue };
-            (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
+            (p.props.numbering.filter(|n| n.num != 0), resolve_para(&s.doc, a.story, &path, &p.props).indent_left)
         };
         let para = s.doc.para_mut(a.story, &path)?;
         match num {
@@ -243,7 +261,7 @@ pub fn outdent(s: &mut Session, _: &Value) -> CmdResult {
     for path in paths {
         let (num, left) = {
             let Some(p) = s.doc.para(a.story, &path) else { continue };
-            (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
+            (p.props.numbering.filter(|n| n.num != 0), resolve_para(&s.doc, a.story, &path, &p.props).indent_left)
         };
         let para = s.doc.para_mut(a.story, &path)?;
         match num {
