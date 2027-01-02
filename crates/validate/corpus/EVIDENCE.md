@@ -682,6 +682,28 @@ path dimensions) are graded `Warning`
 with `MsDocumented` evidence and do not fail a package. In-range integers, guide names,
 and unit-qualified coordinate measures are preserved.
 
+### Calibration fixtures 27–29 — clean-room rebuild (#10794)
+
+On 2026-12-28 (UTC), calibration fixtures `27-dml-integer-control.docx`,
+`28-dml-fractional.docx`, and `29-dml-fallback-fractional.docx` were rebuilt
+from scratch by `crates/validate/corpus/make_dml_calibration.py` on a minimal
+6-part clean-room OOXML carrier (no Office theme, no VML/`o:gfxdata`, no
+`docProps/`, byte-identical across all parts except the `a:arcTo` `wR`/`hR`
+attributes in `word/document.xml`) to replace the 2026-12-06 Word-saved-carrier
+fixtures flagged in #10794. Both desktop Word consumers were measured on the
+byte-identical rebuilt archives and reproduced the exact accept pattern
+(`27` opens / `28` refused / `29` opens), leaving all `DML-COORDINATE` grades
+unchanged. Word for the web has not been measured on fixtures 27–29.
+
+| Fixture | SHA-256 | Consumer (build) | Date (UTC) | Outcome | Notes |
+|---|---|---|---|---|---|
+| `27-dml-integer-control.docx` | `cced0469581bb0f9c18e717c577cb16a62fb614b2584f684b1ead1a7af2a8203` | Word for Windows `16.0.20625.20254` | 2026-12-28 | Opened cleanly | Clean integer-radius control (`wR="407" hR="407"` in both `mc:Choice` and `mc:Fallback`). |
+| `27-dml-integer-control.docx` | `cced0469581bb0f9c18e717c577cb16a62fb614b2584f684b1ead1a7af2a8203` | Word for Mac `16.118.1` (`16.118.26121929`) | 2026-12-28 | Opened cleanly | Clean integer-radius control (`DOCWIN=true`, 0 dialogs over 40 s AX window; also reopened cleanly after `28`'s refusal). |
+| `28-dml-fractional.docx` | `8026d82467f92b9e5d3fcf76734caaddccabf79c794a11253056172e8e7f32d3` | Word for Windows `16.0.20625.20254` | 2026-12-28 | Refused open (`0x800A1401`) | Fractional `wR`/`hR` (`407.666666666667`) in selected `mc:Choice` (`Requires="wps"`); anchored record `28-dml-fractional-win`. |
+| `28-dml-fractional.docx` | `8026d82467f92b9e5d3fcf76734caaddccabf79c794a11253056172e8e7f32d3` | Word for Mac `16.118.1` (`16.118.26121929`) | 2026-12-28 | Refused open | Blocking `AXDialog` ("Word experienced an error trying to open the file"), 0 document windows; anchored record `28-dml-fractional-mac`. |
+| `29-dml-fallback-fractional.docx` | `1c45bbf6545883ab7564560455bb263721a4494362d62ef51787069591c684f4` | Word for Windows `16.0.20625.20254` | 2026-12-28 | Opened cleanly (tolerated) | Fractional `wR`/`hR` (`407.666666666667`) in unselected `mc:Fallback` behind Supported `mc:Choice`; anchored record `29-dml-fallback-fractional-win`. |
+| `29-dml-fallback-fractional.docx` | `1c45bbf6545883ab7564560455bb263721a4494362d62ef51787069591c684f4` | Word for Mac `16.118.1` (`16.118.26121929`) | 2026-12-28 | Opened cleanly (tolerated) | `DOCWIN=true`, 0 dialogs over 40 s AX window; anchored record `29-dml-fallback-fractional-mac`. |
+
 ## Core properties `dcterms:W3CDTF` timestamp probes (#8425)
 
 **Rule (`COREPROP-TIMESTAMP`, `Error` / `Observed`):**
