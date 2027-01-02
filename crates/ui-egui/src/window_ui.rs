@@ -151,6 +151,7 @@ impl WordApp {
             session: _,
             recent_details: _,
             services: _,
+            host_ribbon_tabs: _,
             host: _,
             settings: _,
             settings_notices: _,

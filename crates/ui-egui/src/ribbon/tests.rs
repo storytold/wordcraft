@@ -38,6 +38,31 @@ pub(super) fn tab_harness(app: WordApp, tab: &str) -> Harness {
     app_harness(app, vec2(2560.0, 900.0))
 }
 
+#[test]
+fn hosted_tabs_survive_collapse_and_preserve_the_personal_layout() {
+    use egui::accesskit::Role;
+
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Default::default());
+    app.run("tools.customizeRibbon", json!({"hide": "View"})).unwrap();
+    let saved = app.prefs().ribbon;
+    app.set_host_ribbon_tabs("View, missing, view, Insert");
+    let mut h = app_harness(app, vec2(1600.0, 900.0));
+    assert_eq!(h.state().ui.tab, "View");
+    assert!(h.state_mut().run("ui.tab", json!({"tab": "Home"})).is_err());
+    for _ in 0..2 {
+        h.state_mut().run("ui.collapseRibbon", json!({})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Tab, "Home").is_none());
+        assert!(h.query_by_role_and_label(Role::Tab, "View").is_some());
+    }
+    h.get_by_role_and_label(Role::Tab, "View").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Tab, "Insert").is_focused());
+    assert_eq!(h.state().prefs().ribbon, saved);
+}
+
 /// One active ribbon draw should inspect the owning paragraph's anchor only once, even though
 /// the tab strip and Shape Format controls ask for the same box.
 #[test]

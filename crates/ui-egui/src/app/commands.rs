@@ -874,6 +874,13 @@ impl WordApp {
             "ui.highlighter" => return Some(self.highlighter_command(p)),
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
+                if let Some(tabs) = &self.host_ribbon_tabs
+                    && tab != "File"
+                    && !tabs.iter().any(|entry| entry.name == tab)
+                    && !crate::ribbon::contextual_tabs(&self.session).contains(&tab.as_str())
+                {
+                    return Some(Err(tl!("This tab is unavailable in the embedded editor.").to_string()));
+                }
                 if tab == "File" {
                     let (was_shown, was_page) = (self.ui.backstage, self.ui.backstage_page.clone());
                     self.ui.backstage = true;

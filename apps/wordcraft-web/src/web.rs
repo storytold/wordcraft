@@ -132,6 +132,11 @@ pub fn start() {
                     let requests = crate::api::install(ctx.clone());
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
+                    if app_bridge.is_some()
+                        && let Some(tabs) = query_param("ribbonTabs")
+                    {
+                        app.set_host_ribbon_tabs(&tabs);
+                    }
                     app.autosave = false;
                     app.tell_about_font_downloads();
                     // The first blank document, like every other: the Normal template's formatting

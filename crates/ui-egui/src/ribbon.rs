@@ -82,6 +82,21 @@ pub(crate) fn no_ribbon() -> RibbonOutput<String> {
 /// underline; the body on its own lighter fill, ruled above and below.
 pub(crate) const RIBBON_LOOK: RibbonLook = RibbonLook::new(36, 17).arrow(10).row(24).tabs(3).body(craft::menu::ribbon::RibbonBody::Band);
 
+impl WordApp {
+    /// Pick this editor's built-in tabs in host order. File and contextual
+    /// tabs stay available. An empty or unknown list restores the personal layout.
+    pub fn set_host_ribbon_tabs(&mut self, names: &str) {
+        let mut available = wordcraft_engine::RibbonLayout::default().tabs().into_owned();
+        let mut selected = Vec::new();
+        for name in names.split(',').map(str::trim) {
+            if let Some(i) = available.iter().position(|tab| tab.name.eq_ignore_ascii_case(name)) {
+                selected.push(available.swap_remove(i));
+            }
+        }
+        self.host_ribbon_tabs = (!selected.is_empty()).then_some(selected);
+    }
+}
+
 /// Draws the Read toolbar or the full ribbon, switching to and from the contextual Equation and
 /// Outlining tabs and showing the available tab strip. The output carries the record of the ribbon's
 /// controls for the keytips.
@@ -119,7 +134,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     // The tabs shown: File, the user's tabs in their order (Customize Ribbon, #379), then the
     // contextual ones (the Outlining tab right after File). A contextual tab (Table, Picture
     // Format) may be stored while the selection moved away, and a tab may have been hidden.
-    let user_tabs = app.session.ribbon.tabs().into_owned();
+    let user_tabs = app.host_ribbon_tabs.clone().unwrap_or_else(|| app.session.ribbon.tabs().into_owned());
     let mut names: Vec<(String, bool)> = vec![("File".to_string(), false)];
     names.extend(user_tabs.iter().filter(|e| !e.hidden).map(|e| (e.name.clone(), e.custom)));
     for ct in contextual_tabs(&app.session) {

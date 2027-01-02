@@ -421,6 +421,8 @@ pub struct WordApp {
     /// Shared like the recent list itself, so a change of agent access invalidates every window.
     pub(crate) recent_details: backstage::RecentDetails,
     pub services: Services,
+    /// This host's ordinary tabs, independent of the stored ribbon layout.
+    host_ribbon_tabs: Option<Vec<wordcraft_engine::ribbon::TabEntry>>,
     /// The app's host: files, jobs, settings sections and the language, shared with the framework.
     pub(crate) host: std::sync::Arc<craft::host::Host>,
     /// The saved preferences' store, shared with the host.

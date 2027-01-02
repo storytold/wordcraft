@@ -164,6 +164,22 @@ await init({ module_or_path: "./wordcraft-web-<hash>_bg.wasm" });
 
 The messages and both transports are the shared contract of [`craft-web-host`](https://github.com/storytold/craft-libs/tree/main/crates/web-host) (storytold/craft-libs#420), the same for every Craft app: its README lists every message, including `saved`, with the compatibility notes. In `wordcraft:ready`, `version` is the contract's (`"1"`) and `appVersion` is this app's release. WordCraft reads bytes, so a host sends `bytes`, not a `File`.
 
+### Choosing ribbon tabs for an embedded editor
+
+Both host modes accept `ribbonTabs` on the editor URL. For example,
+`?host=parent&ribbonTabs=Home,Insert,Layout,Review,View` shows those built-in
+tabs in that order. On a page with `data-host="page"`, use
+`?ribbonTabs=View,Review` on the page itself.
+
+Use the English tab names, separated by commas. Case and surrounding spaces
+do not matter. Unknown names and repeats are ignored. If no name matches,
+the editor uses the personal ribbon. Standalone sessions ignore this option.
+
+This changes the ordinary tabs for this editor instance only. It displays
+their standard groups and leaves the saved ribbon layout intact. File, the
+Quick Access Toolbar and contextual tabs such as Table Layout remain available.
+The option grants or revokes no permissions. Commands and shortcuts still work.
+
 ### Trust and limits
 
 - **Who is trusted.** In page host mode the page and WordCraft share one document, so any script on the page can drive the app: open files in it and receive what it saves. Use this mode only for a page you control. The iframe mode (`?host=parent`) answers only the parent window, on the page's own origin.
