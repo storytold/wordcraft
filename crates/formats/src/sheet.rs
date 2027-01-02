@@ -5,8 +5,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use craft_sheet::{CellRef, Value};
 
 pub const EXTENSIONS: &[&str] = &["xlsx", "xlsm", "xls", "ods"];
+/// Most rows of a sheet under its header row.
 pub const MAX_ROWS: usize = 100_000;
 pub const MAX_COLS: usize = 1_000;
+/// Most cells of a sheet under its header row, counting the empty ones before a row's last filled cell.
+pub const MAX_CELLS: usize = 4_000_000;
 pub const MAX_CELL_CHARS: usize = 32_767;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +69,7 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
         let names: Vec<String> = read.workbook.sheets.iter().map(|s| s.name.clone()).collect();
         let i = resolve(&names, pick)?;
         let sheet = &read.workbook.sheets[i];
-        return Ok((names, cells_to_rows(&sheet.cells, |c| format_value(&c.value))));
+        return Ok((names, cells_to_rows(&sheet.cells, |c| format_value(&c.value))?));
     }
     if let Ok(mut pkg) = craft_xlsx::Package::open(bytes, &craft_xlsx::Limits::default())
         && let Ok(wb) = pkg.workbook()
@@ -74,28 +77,21 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
         let names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
         let i = resolve(&names, pick)?;
         let strings = pkg.shared_strings().map_err(|e| e.to_string())?;
-        let mut grid: BTreeMap<(u32, u32), String> = BTreeMap::new();
+        let mut grid = Grid::default();
         pkg.sheet(&wb.sheets[i], |row| {
-            if (row.index as usize) < MAX_ROWS {
-                for cell in &row.cells {
-                    if (cell.at.col as usize) < MAX_COLS {
-                        let s = format_value(&cell.value.resolve(&strings, wb.date_1904));
-                        if !s.is_empty() {
-                            grid.insert((cell.at.row, cell.at.col), s);
-                        }
-                    }
-                }
+            for cell in &row.cells {
+                grid.put(cell.at.row, cell.at.col, || format_value(&cell.value.resolve(&strings, wb.date_1904)));
             }
             Ok(())
         })
         .map_err(|e| e.to_string())?;
-        return Ok((names, grid_to_rows(&grid)));
+        return Ok((names, grid.into_rows()?));
     }
     if let Ok(book) = craft_ods::read(bytes, &craft_ods::Options::default()) {
         let names: Vec<String> = book.sheets.iter().map(|s| s.name.clone()).collect();
         let i = resolve(&names, pick)?;
         let sheet = &book.sheets[i];
-        let rows = cells_to_rows(&sheet.cells, ods_value);
+        let rows = cells_to_rows(&sheet.cells, ods_value)?;
         return Ok((names, rows));
     }
     Err("not an Excel or OpenDocument spreadsheet".into())
@@ -351,17 +347,66 @@ fn iso_time(v: &str) -> Option<String> {
     })
 }
 
-fn cells_to_rows<C>(cells: &BTreeMap<CellRef, C>, fmt: impl Fn(&C) -> String) -> Vec<Vec<String>> {
-    let mut grid: BTreeMap<(u32, u32), String> = BTreeMap::new();
-    for (r, c) in cells {
-        if (r.row as usize) < MAX_ROWS && (r.col as usize) < MAX_COLS {
-            let s = fmt(c);
-            if !s.is_empty() {
-                grid.insert((r.row, r.col), s);
-            }
+/// The filled cells of a sheet, and the first limit one of them is past. Such a sheet is refused, not cut: a list must not
+/// lose records or fields without a word.
+#[derive(Default)]
+struct Grid {
+    cells: BTreeMap<(u32, u32), String>,
+    over: Option<String>,
+    /// The first and the last row with a filled cell: blank rows above the header row are dropped, and don't count.
+    rows: Option<(u32, u32)>,
+}
+
+impl Grid {
+    fn put(&mut self, row: u32, col: u32, text: impl FnOnce() -> String) {
+        if self.over.is_some() {
+            return;
+        }
+        let text = text();
+        if text.is_empty() {
+            return;
+        }
+        let (first, last) = self.rows.map_or((row, row), |(first, last)| (first.min(row), last.max(row)));
+        self.rows = Some((first, last));
+        if (last - first) as usize > MAX_ROWS {
+            self.over = Some(format!("the sheet can't have more than {MAX_ROWS} rows under its header row"));
+        } else if col as usize >= MAX_COLS {
+            self.over = Some(format!("the sheet can't have more than {MAX_COLS} columns"));
+        } else {
+            self.cells.insert((row, col), text);
         }
     }
-    grid_to_rows(&grid)
+
+    fn into_rows(self) -> Result<Vec<Vec<String>>, String> {
+        if let Some(over) = self.over {
+            return Err(over);
+        }
+        // Counted before the rows are filled up with empty cells: a value in the last column of each of 100,000 rows would
+        // become 100 million cells. The cells are in order, so the last of a row's gives its length. The header row, the
+        // first filled one, is left out at whatever width it has.
+        let header = self.rows.map(|(first, _)| first);
+        let mut cells = self.cells.keys().peekable();
+        let mut total = 0usize;
+        while let Some((row, col)) = cells.next() {
+            if Some(*row) != header && cells.peek().is_none_or(|(next, _)| next != row) {
+                total = total.saturating_add(*col as usize + 1);
+            }
+        }
+        if total > MAX_CELLS {
+            return Err(format!(
+                "the sheet can't have more than {MAX_CELLS} cells under its header row, counting the empty ones before a row's last filled cell"
+            ));
+        }
+        Ok(grid_to_rows(&self.cells))
+    }
+}
+
+fn cells_to_rows<C>(cells: &BTreeMap<CellRef, C>, fmt: impl Fn(&C) -> String) -> Result<Vec<Vec<String>>, String> {
+    let mut grid = Grid::default();
+    for (r, c) in cells {
+        grid.put(r.row, r.col, || fmt(c));
+    }
+    grid.into_rows()
 }
 
 fn grid_to_rows(grid: &BTreeMap<(u32, u32), String>) -> Vec<Vec<String>> {
@@ -385,6 +430,36 @@ fn grid_to_rows(grid: &BTreeMap<(u32, u32), String>) -> Vec<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sheet past the limits is refused; its empty cells don't count, and the last row and column allowed do.
+    #[test]
+    fn a_sheet_over_the_limits_is_refused_not_cut() {
+        let rows = |cells: &[(u32, u32, &str)]| {
+            let mut grid = Grid::default();
+            for (row, col, text) in cells {
+                grid.put(*row, *col, || (*text).to_string());
+            }
+            grid.into_rows()
+        };
+        assert_eq!(rows(&[(0, 0, "Name"), (100_000, 0, "Last"), (100_001, 0, "")]).unwrap(), [["Name"], ["Last"]]);
+        assert_eq!(rows(&[(0, 999, "Last")]).unwrap()[0].len(), 1000);
+        assert!(rows(&[(0, 0, "Name"), (100_001, 0, "Lost")]).unwrap_err().contains("100000 rows"));
+        // The rows are counted from the first filled one: blank rows above the header are dropped.
+        assert_eq!(rows(&[(1, 0, "Name"), (100_001, 0, "Last")]).unwrap(), [["Name"], ["Last"]]);
+        assert!(rows(&[(1, 0, "Name"), (100_002, 0, "Lost")]).unwrap_err().contains("100000 rows"));
+        assert!(rows(&[(100_001, 0, "Last"), (1, 0, "Name"), (100_002, 0, "Lost")]).unwrap_err().contains("100000 rows"));
+        assert!(rows(&[(0, 0, "Name"), (0, 1000, "Lost")]).unwrap_err().contains("1000 columns"));
+        // One value in each row, but as many cells as its column says: a header and 4,000 rows of 1,000 fit.
+        let sparse = |records: u32| rows(&(0..=records).map(|row| (row, 999, "v")).collect::<Vec<_>>());
+        assert_eq!(sparse(4_000).unwrap().len(), 4_001);
+        assert!(sparse(4_001).unwrap_err().contains("4000000 cells"));
+        // A narrow header row leaves no more room under it.
+        let mut narrow = vec![(0, 0, "Name")];
+        narrow.extend((1..=4_000).map(|row| (row, 999, "v")));
+        assert_eq!(rows(&narrow).unwrap().len(), 4_001);
+        narrow.push((4_001, 0, "Lost"));
+        assert!(rows(&narrow).unwrap_err().contains("4000000 cells"));
+    }
 
     /// An `.ods` package whose body is `tables` (`table:table` elements).
     fn spreadsheet(tables: &str) -> Result<Vec<u8>, craft_odf::Error> {

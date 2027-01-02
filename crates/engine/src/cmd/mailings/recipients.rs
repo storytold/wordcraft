@@ -75,9 +75,6 @@ pub fn parse_csv(text: &str, limits: &CsvLimits) -> Result<Vec<Vec<String>>, Cmd
         if text_bytes.saturating_add(cell.len()) > limits.text {
             return Err(CmdError::Failed(format!("the CSV can't have more than {} of text", text_size(limits.text))));
         }
-        if rows.len() > 100_000 {
-            break;
-        }
     }
     // The last cell, when the file doesn't end with a line break.
     end_cell(&mut row, &mut cell, &mut text_bytes, limits)?;
@@ -100,6 +97,10 @@ fn end_cell(row: &mut Vec<String>, cell: &mut String, text_bytes: &mut usize, li
 /// over the limit is refused here, while it is read.
 fn end_row(rows: &mut Vec<Vec<String>>, row: &mut Vec<String>, widest: &mut usize, limits: &CsvLimits) -> Result<(), CmdError> {
     if row.iter().any(|x| !x.is_empty()) {
+        // One more than the records, for the header.
+        if rows.len() > MAX_RECORDS {
+            return Err(CmdError::Failed(format!("the CSV can't have more than {MAX_RECORDS} records")));
+        }
         *widest = (*widest).max(row.len());
         rows.push(std::mem::take(row));
     } else {
@@ -123,13 +124,30 @@ pub const MAX_FIELDS: usize = 1_000;
 
 /// Most cells a recipient list keeps: its records times its fields. A recipient list pads every
 /// record to the header's width, so this is what a list costs, not how many values it says.
-pub const MAX_CELLS: usize = 2_000_000;
+/// Room for a full list of 40 fields.
+pub const MAX_CELLS: usize = wordcraft_formats::sheet::MAX_CELLS;
 
 /// Most bytes of cell text a recipient list keeps. The table path keeps the same budget.
 pub const MAX_TEXT_BYTES: usize = 64 << 20;
 
-/// The limits a recipient list keeps.
-pub const RECIPIENT_LIMITS: CsvLimits = CsvLimits { fields: MAX_FIELDS, cells: MAX_CELLS, text: MAX_TEXT_BYTES };
+/// The limits a recipient list's CSV is read within: the list's own, and a header row besides its cells.
+pub const RECIPIENT_LIMITS: CsvLimits = CsvLimits { fields: MAX_FIELDS, cells: MAX_CELLS + MAX_FIELDS, text: MAX_TEXT_BYTES };
+
+/// Refuses a list over the limits before its records are padded to its fields: 100,000 records of one value under 1,000
+/// field names would become 100 million cells. Refused, not cut: a merge must not leave recipients out without a word.
+fn check_shape(records: usize, fields: usize) -> Result<(), CmdError> {
+    let over = |what: String| Err(CmdError::Failed(format!("a recipient list can't have more than {what}")));
+    if records > MAX_RECORDS {
+        return over(format!("{MAX_RECORDS} records"));
+    }
+    if fields > MAX_FIELDS {
+        return over(format!("{MAX_FIELDS} fields"));
+    }
+    if records.saturating_mul(fields) > MAX_CELLS {
+        return over(format!("{MAX_CELLS} cells (its records times its fields)"));
+    }
+    Ok(())
+}
 
 pub(super) fn cell(x: &Value) -> String {
     match x {
@@ -143,7 +161,11 @@ pub(super) fn cell(x: &Value) -> String {
 /// `fields`, the columns are the objects' keys.
 fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<String>, Vec<Vec<String>>), CmdError> {
     let headers: Vec<String> = match fields {
-        Some(f) => f.iter().take(MAX_FIELDS).map(|h| cell(h).trim().to_string()).collect(),
+        Some(f) => {
+            // Before the names are copied: an over-wide list is refused for its length alone.
+            check_shape(0, f.len())?;
+            f.iter().map(|h| cell(h).trim().to_string()).collect()
+        }
         None => {
             if arr.iter().any(Value::is_array) {
                 return Err(CmdError::Params("`fields` is required when `rows` are arrays".into()));
@@ -151,17 +173,19 @@ fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<St
             let mut headers: Vec<String> = Vec::new();
             for o in arr.iter().filter_map(Value::as_object) {
                 for k in o.keys() {
-                    if !headers.contains(k) && headers.len() < MAX_FIELDS {
+                    if !headers.contains(k) {
                         headers.push(k.clone());
+                        check_shape(0, headers.len())?;
                     }
                 }
             }
             headers
         }
     };
+    // Only the arrays and objects become records; other entries are ignored and cost nothing.
+    check_shape(arr.iter().filter(|r| r.is_array() || r.is_object()).count(), headers.len())?;
     let rows = arr
         .iter()
-        .take(MAX_RECORDS)
         .filter_map(|r| match r {
             Value::Array(cells) => Some((0..headers.len()).map(|i| cells.get(i).map(cell).unwrap_or_default()).collect()),
             Value::Object(o) => Some(headers.iter().map(|h| o.get(h).map(cell).unwrap_or_default()).collect()),
@@ -296,8 +320,8 @@ fn read_file(path: &str) -> Result<Vec<u8>, CmdError> {
 
 /// Field names and records from a table's rows: with `headers`, the first row names the fields
 /// (blank names become `Column N`, repeats are numbered); otherwise every row is a record and
-/// the fields are `Column 1`…`Column N`. Records are padded or cut to the fields, and capped.
-fn header_split(mut all: Vec<Vec<String>>, headers: bool) -> Result<(Vec<String>, Vec<Vec<String>>), CmdError> {
+/// the fields are `Column 1`…`Column N`. Records are padded or cut to the fields.
+pub(super) fn header_split(mut all: Vec<Vec<String>>, headers: bool) -> Result<(Vec<String>, Vec<Vec<String>>), CmdError> {
     if all.is_empty() {
         return Err(CmdError::Failed("the recipient list is empty".into()));
     }
@@ -308,7 +332,7 @@ fn header_split(mut all: Vec<Vec<String>>, headers: bool) -> Result<(Vec<String>
         let width = all.iter().map(Vec::len).max().unwrap_or(0).min(MAX_FIELDS);
         (1..=width).map(|i| format!("Column {i}")).collect()
     };
-    all.truncate(MAX_RECORDS);
+    check_shape(all.len(), fields.len())?;
     for r in &mut all {
         r.resize(fields.len(), String::new());
     }
