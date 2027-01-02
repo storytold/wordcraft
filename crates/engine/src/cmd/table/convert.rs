@@ -411,6 +411,9 @@ pub(super) fn from_text(s: &mut Session, v: &Value) -> CmdResult {
     }
     let width = crate::cmd::page::sect(s).text_width();
     let mut t = Table::new(cells.len().max(1), cols, width);
+    // As with Insert Table, start at the paragraph's leading edge. Use the first source
+    // paragraph even for a backwards selection, leaving each cell's text direction alone.
+    t.props.bidi_visual = s.doc.para_at(&a).is_some_and(|p| s.doc.styles.resolve_para(&p.props).bidi);
     if col_width > 0.0 {
         // Every column gets that preferred width, even past the margins (layout fits the table
         // to the text width, as Word draws it); the table itself has no preferred width.
