@@ -224,7 +224,7 @@ fn privacy(s: &Session) -> Value {
 /// proofing language, or the requested template.
 fn new(s: &mut Session, v: &Value) -> CmdResult {
     let template = match v.get("template") {
-        None | Some(Value::Null) => "blank",
+        None => "blank",
         Some(Value::String(t)) => t.as_str(),
         Some(_) => return Err(CmdError::Params("`template` must be a string".into())),
     };
