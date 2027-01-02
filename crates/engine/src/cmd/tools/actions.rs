@@ -246,7 +246,11 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
                 let e = e.ok_or_else(|| CmdError::Params(format!("no Quick Part `{name}`")))?;
                 let blocks: Vec<_> = e.blocks.iter().map(|b| (**b).clone()).collect();
                 let media = s.doc.media_of_blocks(&blocks);
-                wordcraft_doc::edit::Fragment::new(blocks, Default::default(), media)
+                // The entry doesn't say which comments its markers were made for, and a saved file
+                // doesn't keep them: it comes in without comments.
+                let mut frag = wordcraft_doc::edit::Fragment::new(blocks, Default::default(), media);
+                frag.drop_comment_markers();
+                frag
             }
         };
         let at = delete_selection(s)?;

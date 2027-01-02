@@ -508,6 +508,108 @@ fn boxes_in(d: &Document, path: &Path) -> Vec<Option<u32>> {
     p.objects.iter().filter_map(|o| if let InlineObject::Shape { story, .. } = o { Some(*story) } else { None }).collect()
 }
 
+/// A box whose story the paste can't make is left empty: the comment on its text isn't copied
+/// to hang from nothing (#11741).
+#[test]
+fn a_box_left_empty_brings_no_comment() {
+    use crate::Comment;
+    let mut d = doc(&["ab", "cd"]);
+    let id = text_box(&mut d, &Pos::body(0, 1), "Inside");
+    let said = d.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("said", CharProps::default()))]);
+    d.comments.insert(0, Comment { part: said, ..Comment::default() });
+    let answer = d.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("answer", CharProps::default()))]);
+    d.comments.insert(1, Comment { part: answer, parent: Some(0), ..Comment::default() });
+    let inside = |off| Pos { story: StoryRef::Part(id), path: Path::top(0), off };
+    d.insert_object(&inside(6), InlineObject::CommentEnd { id: 0 }, &CharProps::default()).unwrap();
+    d.insert_object(&inside(0), InlineObject::CommentStart { id: 0 }, &CharProps::default()).unwrap();
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(0, 5));
+    let before = (d.comments.clone(), d.parts.len());
+
+    let mut placed = d.clone();
+    placed.insert_fragment(&Pos::body(1, 2), &f).unwrap();
+    assert_eq!(placed.comments.len(), 4, "the box's own story brings the comment and its reply");
+
+    let (_, warned) = crate::test_log::warnings(|| {
+        d.insert_fragment_with(&Pos::body(1, 2), &f, &mut |_, _| Err(DocError::Invalid("no free part id".into()))).unwrap()
+    });
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert_eq!(boxes_in(&d, &Path::top(1)), [None]);
+    assert_eq!((d.comments.clone(), d.parts.len()), before, "no comment, reply or comment text is left over");
+}
+
+/// A reply with a range of its own in text that did come in stays when its comment, on the text
+/// of a box left empty, doesn't: it then answers no comment, so a later comment given the removed
+/// id can't take it for a reply (#11741).
+#[test]
+fn a_reply_kept_without_its_comment_answers_nothing() {
+    use crate::Comment;
+    let mut d = doc(&["ab", "cd"]);
+    let id = text_box(&mut d, &Pos::body(0, 1), "Inside");
+    let said = d.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("said", CharProps::default()))]);
+    d.comments.insert(0, Comment { part: said, ..Comment::default() });
+    let answer = d.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("answer", CharProps::default()))]);
+    d.comments.insert(1, Comment { part: answer, parent: Some(0), ..Comment::default() });
+    let inside = |off| Pos { story: StoryRef::Part(id), path: Path::top(0), off };
+    d.insert_object(&inside(6), InlineObject::CommentEnd { id: 0 }, &CharProps::default()).unwrap();
+    d.insert_object(&inside(0), InlineObject::CommentStart { id: 0 }, &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 5), InlineObject::CommentEnd { id: 1 }, &CharProps::default()).unwrap();
+    d.insert_object(&Pos::body(0, 0), InlineObject::CommentStart { id: 1 }, &CharProps::default()).unwrap();
+    let f = d.copy_range(&Pos::body(0, 0), &Pos::body(0, 11));
+    let before = d.comments.len();
+
+    let (_, warned) = crate::test_log::warnings(|| {
+        d.insert_fragment_with(&Pos::body(1, 2), &f, &mut |_, _| Err(DocError::Invalid("no free part id".into()))).unwrap()
+    });
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert_eq!(d.comments.len(), before + 1, "the reply's copy stays, on the text that came in");
+    let dangling: Vec<_> = d.comments.iter().filter(|(_, c)| c.parent.is_some_and(|p| !d.comments.contains_key(&p))).collect();
+    assert!(dangling.is_empty(), "a reply names a comment that is gone: {dangling:?}");
+}
+
+/// The Spike collects from any document, and every document's first comment has the same id.
+/// Each piece's markers keep to the comment they were made for: put into either document, the
+/// Spike leaves that document's comment on its own text and the other piece's text plain (#11741).
+#[test]
+fn the_spike_keeps_the_comments_of_two_documents_apart() {
+    use crate::Comment;
+    let commented = |text: &str| {
+        let mut d = doc(&[text]);
+        let said = d.add_part(PartKind::Comment, vec![para_block(Paragraph::with_text("said", CharProps::default()))]);
+        d.comments.insert(0, Comment { part: said, ..Comment::default() });
+        d.insert_object(&Pos::body(0, text.len()), InlineObject::CommentEnd { id: 0 }, &CharProps::default()).unwrap();
+        d.insert_object(&Pos::body(0, 0), InlineObject::CommentStart { id: 0 }, &CharProps::default()).unwrap();
+        d
+    };
+    let (mut one, mut two) = (commented("one"), commented("two"));
+    let mut spike = Fragment::default();
+    for (d, n) in [(&mut one, 1), (&mut two, 2)] {
+        let end = Pos::body(0, d.para(StoryRef::Body, &Path::top(0)).unwrap().len());
+        spike.append_spike_piece(d.copy_range(&Pos::body(0, 0), &end), n).unwrap();
+        d.delete_range(&Pos::body(0, 0), &end).unwrap();
+    }
+    for (mut d, own) in [(one, "one"), (two, "two")] {
+        d.insert_fragment(&Pos::body(0, 0), &spike).unwrap();
+        let mut marked = Vec::new();
+        for path in d.para_paths(StoryRef::Body) {
+            let p = d.para(StoryRef::Body, &path).unwrap();
+            let ids: Vec<u32> = p
+                .objects
+                .iter()
+                .filter_map(|o| if let InlineObject::CommentStart { id } | InlineObject::CommentEnd { id } = o { Some(*id) } else { None })
+                .collect();
+            if !ids.is_empty() {
+                marked.push((p.text.replace(OBJ, ""), ids));
+            }
+        }
+        assert_eq!(
+            d.plain_text(StoryRef::Body).matches("one").count() + d.plain_text(StoryRef::Body).matches("two").count(),
+            2,
+            "both pieces came in"
+        );
+        assert_eq!(marked, [(own.to_string(), vec![0, 0])], "the comment of the document of \"{own}\" is on its own text only");
+    }
+}
+
 #[test]
 fn pasted_text_box_gets_its_own_story() {
     let mut d = doc(&["ab", "cd"]);

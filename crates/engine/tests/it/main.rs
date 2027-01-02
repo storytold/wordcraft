@@ -16,6 +16,7 @@ mod odt_password;
 mod odt_sections;
 mod odt_toc;
 mod page_number_preservation;
+mod pasted_comments;
 mod recovery_format;
 #[cfg(not(target_arch = "wasm32"))]
 mod rtf_sections;

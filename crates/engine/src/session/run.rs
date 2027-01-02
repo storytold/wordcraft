@@ -442,7 +442,7 @@ impl Session {
             // Restrict Editing: outside the exceptions nothing may change.
             if guard
                 && let Some((before, ..)) = context.before_doc
-                && !crate::cmd::protect::outside_unchanged(before, &self.doc, &self.author)
+                && !crate::cmd::protect::kept_outside(id, before, &self.doc, &self.author)
             {
                 return Err(CmdError::Disabled(format!("{id}: only the editable regions of this protected document can change")));
             }

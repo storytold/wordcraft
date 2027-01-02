@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use wordcraft_doc::para::{InlineObject, OBJ};
 use wordcraft_doc::props::{CellProps, CharProps, RowProps, TableProps};
-use wordcraft_doc::{Block, Blocks, ContentControl, ControlKind, Document, Path, PermRange, Pos, StoryRef};
+use wordcraft_doc::{Block, Blocks, Comment, ContentControl, ControlKind, Document, PartKind, Path, PermRange, Pos, StoryRef};
 
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 
@@ -334,7 +334,7 @@ pub(crate) fn greyed_out(s: &Session, id: &str, facts: impl FnOnce() -> Facts) -
 
 /// What a protected document lets command `id` do before it runs: `Err` refuses it; `Ok(true)`
 /// lets it run as long as it only changes the exceptions (checked afterwards with
-/// [`outside_unchanged`]).
+/// [`kept_outside`]).
 pub(crate) fn check_before(s: &Session, id: &str, params: &Value) -> Result<bool, CmdError> {
     // Refuse before Session::run forces tracking on. An explicit original is checked after load.
     if id == "review.compare" && p::str(params, "original").is_none() {
@@ -448,6 +448,16 @@ enum HoleMode {
     Controls,
 }
 
+/// Did command `id` leave everything outside the editable regions as it was ([`outside_unchanged`])?
+/// A command that writes comments made none: [`copied_comment_stories`] passes a new comment that
+/// says what one of the document's says as a pasted copy, and a comment the user writes can say
+/// the same, by the same author in the same second. Its story is outside every region, so it was
+/// refused before copies were let through, and stays so.
+pub(crate) fn kept_outside(id: &str, before: &Document, after: &Document, author: &str) -> bool {
+    let wrote_a_comment = id.starts_with("review.") && after.comments.keys().any(|c| !before.comments.contains_key(c));
+    !wrote_a_comment && outside_unchanged(before, after, author)
+}
+
 /// Did a command leave everything outside the editable regions as it was? Compares the text,
 /// run formatting and paragraph formatting outside the ranges `author` may edit, in every story
 /// (filling in forms: and that every field is still there, around its interior),
@@ -455,7 +465,7 @@ enum HoleMode {
 /// reaches the whole document: page setup, the document defaults and the existing styles
 /// (applying a style may add one), the glossary's building blocks, the document's settings and
 /// its metadata.
-pub(crate) fn outside_unchanged(before: &Document, after: &Document, author: &str) -> bool {
+fn outside_unchanged(before: &Document, after: &Document, author: &str) -> bool {
     // Protection can't change mid-command (`protection_lifted` guards undo and redo).
     let mode = if Some("forms") == before.settings.protection.as_deref() { HoleMode::Controls } else { HoleMode::Perms(author.into()) };
     let (b, a) = (&before.styles, &after.styles);
@@ -471,7 +481,26 @@ pub(crate) fn outside_unchanged(before: &Document, after: &Document, author: &st
         && comments_unchanged(before, after)
         && lists_unchanged(before, after)
         && sources_unchanged(before, after)
-        && outside(before, &mode) == outside(after, &mode)
+        && outside(before, &mode) == outside_but(after, &mode, &copied_comment_stories(before, after))
+}
+
+/// The stories of the new comments in `after` that are copies of comments `before` had: the same
+/// author, date, state and text. Pasting commented text inside an editable region gives the copy
+/// a comment of its own (#11741), whose story is in no region; like a new list or source, it
+/// changes nothing the document had. Any other new comment's story is compared, so a command that
+/// writes a new comment stays refused; one that says what a comment here says is refused by
+/// [`kept_outside`].
+fn copied_comment_stories(before: &Document, after: &Document) -> HashSet<u32> {
+    let new: Vec<&Comment> = after.comments.iter().filter(|(id, _)| !before.comments.contains_key(id)).map(|(_, c)| c).collect();
+    if new.is_empty() {
+        return HashSet::new();
+    }
+    let said = |doc: &Document, c: &Comment| {
+        (c.author.clone(), c.initials.clone(), c.date.clone(), c.date_utc.clone(), c.resolved, doc.plain_text(StoryRef::Part(c.part)))
+    };
+    let had: HashSet<_> = before.comments.values().map(|c| said(before, c)).collect();
+    let own_story = |c: &&Comment| !before.parts.contains_key(&c.part) && after.parts.get(&c.part).is_some_and(|p| p.kind == PartKind::Comment);
+    new.into_iter().filter(own_story).filter(|c| had.contains(&said(after, c))).map(|c| c.part).collect()
 }
 
 /// The comments' resolved flags: a comment's text is a part, and the parts are compared with the
@@ -543,12 +572,17 @@ fn field(control: &ContentControl) -> ContentControl {
 
 /// Everything outside the editable regions, in order.
 fn outside(doc: &Document, mode: &HoleMode) -> Vec<Piece> {
+    outside_but(doc, mode, &HashSet::new())
+}
+
+/// [`outside`], leaving out the stories `skip`.
+fn outside_but(doc: &Document, mode: &HoleMode, skip: &HashSet<u32>) -> Vec<Piece> {
     let editable: Vec<u32> = match mode {
         HoleMode::Perms(author) => doc.perm_ranges().iter().filter(|r| editable_by(r, author)).map(|r| r.id).collect(),
         HoleMode::Controls => Vec::new(),
     };
     let mut out = Vec::new();
-    let stories = std::iter::once(StoryRef::Body).chain(doc.parts.keys().map(|k| StoryRef::Part(*k)));
+    let stories = std::iter::once(StoryRef::Body).chain(doc.parts.keys().filter(|k| !skip.contains(k)).map(|k| StoryRef::Part(*k)));
     for story in stories {
         let mut open: Vec<u32> = Vec::new();
         let mut fillable: Vec<bool> = Vec::new();
