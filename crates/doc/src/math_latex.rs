@@ -525,14 +525,16 @@ impl Lp {
             }
             "|" => vec![run("‖")],
             name if FUNCTION_NAMES.contains(&name) => {
-                let mut limits = matches!(name, "lim" | "liminf" | "limsup" | "max" | "min" | "sup" | "inf" | "det" | "gcd" | "Pr");
+                let mut limits = default_limits(name);
+                let mut explicit = false;
                 while let Some(Tok::Cmd(c)) = self.peek().cloned()
                     && matches!(c.as_str(), "limits" | "nolimits")
                 {
                     limits = c == "limits";
+                    explicit = limits;
                     self.i += 1;
                 }
-                let named = self.apply_scripts(vec![MNode::Run(MRun::plain(name))], limits);
+                let named = self.apply_scripts(vec![MNode::Run(MRun::plain(name))], limits, explicit);
                 self.apply(named)
             }
             name => match symbol(name) {
@@ -553,7 +555,8 @@ impl Lp {
     }
 
     /// Attach trailing `^` / `_` scripts to `e` (handling under/over limits when `limits` is true).
-    fn apply_scripts(&mut self, mut e: Arg, limits: bool) -> Arg {
+    /// `explicit` is an explicit `\limits`, which also puts a lone `^` above the name.
+    fn apply_scripts(&mut self, mut e: Arg, limits: bool, explicit: bool) -> Arg {
         while let Some(t @ (Tok::Sup | Tok::Sub)) = self.peek().cloned() {
             self.i += 1;
             let s = self.arg();
@@ -565,9 +568,19 @@ impl Lp {
                 let lower = MNode::Lim { upper: false, e: std::mem::take(base), lim: s };
                 let upper = std::mem::take(sup);
                 e = vec![MNode::Lim { upper: true, e: vec![lower], lim: upper }];
+            } else if limits
+                && t == Tok::Sub
+                && let [MNode::Lim { upper: true, e: inner, lim: upper }] = e.as_mut_slice()
+                && matches!(inner.as_slice(), [MNode::Run(_)])
+            {
+                let lower = MNode::Lim { upper: false, e: std::mem::take(inner), lim: s };
+                let upper = std::mem::take(upper);
+                e = vec![MNode::Lim { upper: true, e: vec![lower], lim: upper }];
             } else if limits && t == Tok::Sub && matches!(e.as_slice(), [MNode::Run(_)]) {
                 e = vec![MNode::Lim { upper: false, e, lim: s }];
-            } else if limits && t == Tok::Sup && matches!(e.as_slice(), [MNode::Lim { upper: false, .. }]) {
+            } else if t == Tok::Sup
+                && ((limits && matches!(e.as_slice(), [MNode::Lim { upper: false, .. }])) || (explicit && matches!(e.as_slice(), [MNode::Run(_)])))
+            {
                 e = vec![MNode::Lim { upper: true, e, lim: s }];
             } else if any_too_deep(&e) {
                 e.extend(s);
@@ -582,7 +595,7 @@ impl Lp {
     /// A function name applied to the next atom (with its scripts).
     fn apply(&mut self, name: Arg) -> Arg {
         let mut e = self.atom();
-        e = self.apply_scripts(e, false);
+        e = self.apply_scripts(e, false, false);
         if e.is_empty() {
             return name;
         }
@@ -1034,11 +1047,42 @@ fn delimiter_node(begin: Option<char>, end: Option<char>, separator: Option<char
     output.push_str(&delim_tex(end));
 }
 
+/// Function names whose scripts sit under and over the name unless `\nolimits` says otherwise.
+fn default_limits(name: &str) -> bool {
+    matches!(name, "lim" | "liminf" | "limsup" | "max" | "min" | "sup" | "inf" | "det" | "gcd" | "Pr")
+}
+
+/// The function name of a lone plain run such as `sin` or `lim`.
+fn function_name(expression: &[MNode]) -> Option<&str> {
+    match expression {
+        [MNode::Run(run)] if run.sty == Some(MSty::Plain) && FUNCTION_NAMES.contains(&run.text.as_str()) => Some(&run.text),
+        _ => None,
+    }
+}
+
 fn limit_node(upper: bool, expression: &[MNode], limit: &[MNode], output: &mut String, depth: usize) {
-    let simple = matches!(expression, [MNode::Run(run)] if run.sty == Some(MSty::Plain) && FUNCTION_NAMES.contains(&run.text.as_str()));
-    if simple && !upper {
+    if !upper && let Some(name) = function_name(expression) {
         arg(expression, output, depth);
+        if !default_limits(name) {
+            output.push_str("\\limits");
+        }
         output.push('_');
+        braced(limit, output, depth);
+    } else if upper && function_name(expression).is_some() {
+        arg(expression, output, depth);
+        output.push_str("\\limits^");
+        braced(limit, output, depth);
+    } else if upper
+        && let [MNode::Lim { upper: false, e: inner, lim: lower }] = expression
+        && let Some(name) = function_name(inner)
+    {
+        arg(inner, output, depth);
+        if !default_limits(name) {
+            output.push_str("\\limits");
+        }
+        output.push('_');
+        braced(lower, output, depth);
+        output.push('^');
         braced(limit, output, depth);
     } else if let [MNode::GroupChr { chr, top, e: inner }] = expression {
         output.push_str(group_chr_tex(*chr, *top));
@@ -1323,6 +1367,22 @@ mod tests {
                 e: parse_latex("x"),
             }]
         );
+
+        let sin_above = parse_latex(r"\sin\limits^{b} x");
+        assert_eq!(
+            sin_above,
+            vec![MNode::Func {
+                name: vec![MNode::Lim { upper: true, e: vec![MNode::Run(MRun::plain("sin"))], lim: parse_latex("b") }],
+                e: parse_latex("x"),
+            }]
+        );
+        assert_eq!(parse_latex(r"\sin\limits^b_a x"), parse_latex(r"\sin\limits_a^b x"));
+
+        // Forced limit placement survives an export and re-import.
+        for tex in [r"\sin\limits_a x", r"\sin\limits^b x", r"\sin\limits_a^b x", r"\lim\limits^b x", r"\lim_a^b x"] {
+            let nodes = parse_latex(tex);
+            assert_eq!(parse_latex(&to_latex(&nodes)), nodes, "{tex} -> {}", to_latex(&nodes));
+        }
 
         assert_eq!(
             parse_latex(r"\max^2 x"),
