@@ -15,6 +15,7 @@ pub mod html;
 pub mod latex;
 pub mod markdown;
 pub mod mathml;
+mod mermaid;
 pub mod mht;
 pub mod model;
 pub mod odt;

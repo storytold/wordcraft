@@ -244,6 +244,364 @@ fn markdown_code_fence_outgrows_its_content() {
     assert_eq!(back.plain_text(Default::default()).trim(), line, "the code line survives a round trip");
 }
 
+/// The PNG dimensions of `bytes` (a PNG written by `craft-image-codecs`).
+fn png_size(bytes: &[u8]) -> (u32, u32) {
+    assert_eq!(bytes.get(..8), Some(&b"\x89PNG\r\n\x1a\n"[..]), "PNG signature");
+    let get = |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    (get(16), get(20))
+}
+
+/// The picture is a real drawing: transparent background with a visible share of inked pixels in
+/// several colours (shapes, strokes and text), not a blank image.
+fn assert_visible_diagram_png(png: &[u8], title: &str) {
+    let img = craft_image_codecs::decode(png).unwrap_or_else(|e| panic!("{title}: decode PNG: {e}"));
+    assert_eq!(img.layout(), craft_image_codecs::ChannelLayout::Rgba, "{title}");
+    let data = img.as_u8().unwrap_or_else(|| panic!("{title}: not 8-bit"));
+    let pixels = data.chunks_exact(4);
+    let total = data.len() / 4;
+    let inked = pixels.clone().filter(|p| p[3] > 16 && (p[0] < 245 || p[1] < 245 || p[2] < 245)).count();
+    assert!(inked > total / 50, "{title}: only {inked} of {total} pixels inked");
+    let mut colours = std::collections::BTreeSet::new();
+    for p in pixels.filter(|p| p[3] > 200) {
+        colours.insert([p[0], p[1], p[2]]);
+    }
+    assert!(colours.len() >= 3, "{title}: only {} colours, expected shapes and text", colours.len());
+}
+
+/// The diagram picture in body block `index`, as (media bytes, width, height, alt text).
+fn body_picture(doc: &Document, index: usize) -> (Vec<u8>, f32, f32, String) {
+    let Some(Block::Para(p)) = doc.body.get(index).map(|b| &**b) else { panic!("block {index} is not a paragraph") };
+    let Some(InlineObject::Image { media, w, h, alt, .. }) = p.objects.first() else { panic!("block {index} has no picture: {:?}", p.objects) };
+    let bytes = doc.media.get(media).unwrap_or_else(|| panic!("missing media {media}")).to_vec();
+    (bytes, *w, *h, alt.clone())
+}
+
+/// A ```mermaid block from the issue's example (Mermaid flowchart syntax with `<br/>` labels)
+/// renders as an inline diagram picture, not loose code paragraphs.
+#[test]
+fn mermaid_flowchart_imports_as_diagram_picture() {
+    let md = r#"# Architecture Workflow
+
+```mermaid
+flowchart TD
+    Start["Initialize System<br/>(Ready State)"] --> Process["Run Execution Loop"]
+    Process --> Check{"Is Validation Passed?"}
+    Check -->|Yes| Output["Export Deliverable"]
+    Check -->|No| Fallback["Log Diagnostic<br/>(Retry Later)"]
+    Fallback --> Process
+```
+
+After."#;
+    let (doc, warned) = crate::test_log::warnings(|| crate::markdown::import(md).unwrap());
+    assert!(warned.is_empty(), "{warned:?}");
+    let texts = para_texts(&doc);
+    assert_eq!(texts, ["Architecture Workflow", "After."], "the diagram is not text: {texts:?}");
+    let (png, w, h, alt) = body_picture(&doc, 1);
+    let (pw, ph) = png_size(&png);
+    assert!(pw >= 400 && ph >= 400, "a real drawing: {pw}x{ph}");
+    assert_visible_diagram_png(&png, "flowchart");
+    assert!((w / h - pw as f32 / ph as f32).abs() < 0.01, "aspect kept: {w}x{h} vs {pw}x{ph}");
+    assert!(w > 100.0 && h > 100.0, "diagram size {w}x{h}");
+    assert!(alt.starts_with("Mermaid diagram: flowchart TD"), "{alt}");
+    assert_eq!(doc.media.len(), 1, "one picture");
+    // Reopening compares the imported document with the file's own text; the picture bytes must
+    // be the same every time.
+    let again = crate::markdown::import(md).unwrap();
+    assert!(doc.same_content(&again), "the rendered picture is deterministic");
+}
+
+/// Top-level blocks keep their source line numbers after a Mermaid block is turned into a
+/// picture, so Markdown Source view and navigation map the caret to the right block.
+#[test]
+fn mermaid_diagram_keeps_markdown_block_line_mapping() {
+    let md = "# Title\n\n```mermaid\nflowchart TD\n  A --> B\n```\n\nAfter.\n";
+    let (doc, lines) = crate::markdown::import_on_with_lines(md, &wordcraft_doc::SectionProps::default()).unwrap();
+    assert_eq!(doc.body.len(), 3);
+    assert_eq!(lines, [0, 2, 7], "heading, diagram at its fence, and following paragraph");
+}
+
+/// Diagram types from the Mermaid syntax examples (https://mermaid.js.org/syntax/) all import as
+/// pictures, with the Markdown around them intact. Several types exercise different layout
+/// engines (graph, sequence, class, state, ER, pie, Gantt, journey, mind map, timeline, git
+/// graph, quadrant, XY chart, packet).
+#[test]
+fn mermaid_documentation_examples_import_as_pictures() {
+    let examples = [
+        (
+            "Sequence",
+            "sequenceDiagram\n    Alice->>John: Hello John, how are you?\n    loop Healthcheck\n        John->>John: Fight against hypochondria\n    end\n    John-->>Alice: Great!\n",
+        ),
+        (
+            "Class",
+            "classDiagram\n    Animal <|-- Duck\n    Animal <|-- Fish\n    Animal : +int age\n    Animal : +String gender\n    Animal: +isMammal()\n",
+        ),
+        (
+            "State",
+            "stateDiagram-v2\n    [*] --> Still\n    Still --> [*]\n    Still --> Moving\n    Moving --> Still\n    Moving --> Crash\n    Crash --> [*]\n",
+        ),
+        ("ER", "erDiagram\n    CUSTOMER ||--o{ ORDER : places\n    ORDER ||--|{ LINE-ITEM : contains\n    CUSTOMER }|..|{ DELIVERY-ADDRESS : uses\n"),
+        ("Pie", "pie title Pets adopted by volunteers\n    \"Dogs\" : 386\n    \"Cats\" : 85\n    \"Rats\" : 15\n"),
+        (
+            "Gantt",
+            "gantt\n    title A Gantt Diagram\n    dateFormat YYYY-MM-DD\n    section Section\n        A task :a1, 2024-01-01, 30d\n        Another task :after a1, 20d\n",
+        ),
+        (
+            "Journey",
+            "journey\n    title My working day\n    section Go to work\n      Make tea: 5: Me\n      Go upstairs: 3: Me\n      Do work: 1: Me, Cat\n",
+        ),
+        ("Mindmap", "mindmap\n  root((mindmap))\n    Origins\n      Long history\n    Research\n      On effectiveness\n"),
+        ("Timeline", "timeline\n    title History of Social Media Platform\n    2002 : LinkedIn\n    2004 : Facebook\n         : Google\n"),
+        ("Git", "gitGraph\n    commit\n    branch develop\n    checkout develop\n    commit\n    checkout main\n    merge develop\n"),
+        (
+            "Quadrant",
+            "quadrantChart\n    title Reach and engagement\n    x-axis Low Reach --> High Reach\n    y-axis Low Engagement --> High Engagement\n    quadrant-1 Expand\n    quadrant-2 Promote\n    quadrant-3 Re-evaluate\n    quadrant-4 Improve\n    Campaign A: [0.3, 0.6]\n",
+        ),
+        (
+            "XY",
+            "xychart-beta\n    title \"Sales Revenue\"\n    x-axis [jan, feb, mar, apr]\n    y-axis \"Revenue\" 4000 --> 11000\n    bar [5000, 6000, 7500, 8200]\n    line [5000, 6000, 7500, 8200]\n",
+        ),
+        ("Packet", "packet-beta\n    title TCP header\n    0-15: \"Source Port\"\n    16-31: \"Destination Port\"\n    32-63: \"Sequence Number\"\n"),
+    ];
+    let mut md = String::from("# Examples\n\n");
+    for (title, source) in examples {
+        md.push_str(&format!("## {title}\n\n```mermaid\n{source}```\n\nBetween {title}.\n\n"));
+    }
+    let (doc, warned) = crate::test_log::warnings(|| crate::markdown::import(&md).unwrap());
+    assert!(warned.is_empty(), "{warned:?}");
+    assert_eq!(doc.media.len(), examples.len(), "one picture per diagram");
+    assert_eq!(doc.body.len(), 1 + examples.len() * 3, "heading, diagram and paragraph for each example");
+    assert_eq!(doc.body[0].as_para().expect("title paragraph").plain_text(), "Examples");
+    for (i, (title, _)) in examples.iter().enumerate() {
+        let at = 1 + i * 3;
+        let heading = doc.body[at].as_para().expect("heading paragraph");
+        assert_eq!(heading.plain_text(), *title);
+        let (png, w, h, alt) = body_picture(&doc, at + 1);
+        let (pw, ph) = png_size(&png);
+        assert!(pw > 10 && ph > 10 && png.len() > 500, "{title}: picture {pw}x{ph}, {} bytes", png.len());
+        assert_visible_diagram_png(&png, title);
+        assert!(w > 10.0 && h > 10.0, "{title}: {w}x{h}");
+        assert!(alt.starts_with("Mermaid diagram:"), "{title}: {alt}");
+        let para = doc.body[at + 2].as_para().expect("text paragraph");
+        assert_eq!(para.plain_text(), format!("Between {title}."));
+    }
+}
+
+/// Saving Markdown writes a rendered diagram back as its fenced `mermaid` block, not as a
+/// picture placeholder, and the re-imported document has the same diagram picture.
+#[test]
+fn mermaid_markdown_export_restores_diagram_source() {
+    let md = "# Workflow\n\n```mermaid\nflowchart TD\n  Start --> Stop\n```\n\nLast paragraph.\n";
+    let doc = crate::markdown::import(md).unwrap();
+    let out = crate::markdown::export(&doc).unwrap();
+    assert!(out.contains("```mermaid\nflowchart TD\n  Start --> Stop\n```"), "{out}");
+    assert!(!out.contains("image.png") && !out.contains("![Mermaid diagram"), "{out}");
+    let back = crate::markdown::import(&out).unwrap();
+    assert!(doc.same_content(&back), "the diagram and text survive a Markdown round trip");
+}
+
+/// Export matches each diagram picture by a unique temporary token, not by text that could be a
+/// literal code example earlier in the document.
+#[test]
+fn mermaid_markdown_export_does_not_rewrite_matching_code_example() {
+    let md = "```text\n![Mermaid diagram: flowchart TD](image.png)\n```\n\n```mermaid\nflowchart TD\n  A --> B\n```\n";
+    let doc = crate::markdown::import(md).unwrap();
+    let out = crate::markdown::export(&doc).unwrap();
+    let literal = out.find("![Mermaid diagram: flowchart TD](image.png)").expect("code example kept");
+    let fence = out.find("```mermaid\nflowchart TD\n  A --> B\n```").expect("diagram fence restored");
+    assert!(literal < fence, "the code example stays before the diagram: {out}");
+    assert_eq!(out.matches("```mermaid").count(), 1, "{out}");
+}
+
+/// A diagram source that mentions every export token prefix still exports: source text is
+/// never searched for collision, only serialized document content is.
+#[test]
+fn mermaid_markdown_export_ignores_export_prefixes_in_source() {
+    let prefixes: String = (0..64).map(|i| format!("WCMERMAIDEXPORT{i}TOKEN")).collect::<Vec<_>>().join(" ");
+    let source = format!("flowchart TD\n%% {prefixes}\n  A --> B\n");
+    let doc = crate::markdown::import(&format!("```mermaid\n{source}```\n")).unwrap();
+    let out = crate::markdown::export(&doc).unwrap();
+    assert!(out.contains("```mermaid\n") && out.contains("A --> B"), "{out}");
+    assert!(!out.contains("image.png"), "{out}");
+}
+
+/// If every export token collides with document text, Markdown export reports an error rather
+/// than silently writing image placeholders without the diagram source.
+#[test]
+fn mermaid_markdown_export_errors_when_every_token_collides() {
+    let examples: String = (0..64).map(|i| format!("![WCMERMAIDEXPORT{i}TOKEN0END](image.png)\n")).collect();
+    let md = format!("```text\n{examples}```\n\n```mermaid\nflowchart TD\n  A --> B\n```\n");
+    let doc = crate::markdown::import(&md).unwrap();
+    let error = crate::markdown::export(&doc).unwrap_err();
+    assert!(error.contains("collides with document text"), "{error}");
+}
+
+/// A Mermaid picture inside a table cell has no block-level Markdown table representation:
+/// export reports an error instead of emitting a malformed table row.
+#[test]
+fn mermaid_markdown_export_rejects_diagram_inside_table() {
+    let doc = crate::markdown::import("```mermaid\nflowchart TD\n  A --> B\n```\n").unwrap();
+    let picture = doc.body[0].clone();
+    let mut table = Table::new(1, 1, 400.0);
+    table.rows[0].cells[0].blocks = vec![picture];
+    let mut doc = doc;
+    doc.body = vec![Arc::new(Block::Table(table))];
+    let error = crate::markdown::export(&doc).unwrap_err();
+    assert!(error.contains("inside a table"), "{error}");
+}
+
+/// An unrelated PNG that merely carries a `wordcraft:mermaid` text key is not rewritten into a
+/// Mermaid fence, because its pixels do not match the generated diagram fingerprint.
+#[test]
+fn mermaid_markdown_export_ignores_ordinary_png_with_mermaid_text_key() {
+    let mut image = craft_image_codecs::Image::from_u8(2, 2, craft_image_codecs::ChannelLayout::Rgba, vec![255; 16]).unwrap();
+    image.meta.text.push(("wordcraft:mermaid".into(), "flowchart TD\n  A --> B\n".into()));
+    let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let mut doc = Document::new();
+    let media = doc.add_media(png, "png");
+    let mut p = Paragraph::with_text("", CharProps::default());
+    p.insert_object(
+        0,
+        InlineObject::Image {
+            media,
+            w: 20.0,
+            h: 20.0,
+            alt: "Mermaid diagram: flowchart TD".into(),
+            float: Default::default(),
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        },
+        &CharProps::default(),
+    )
+    .unwrap();
+    doc.body = vec![para_block(p)];
+    let out = String::from_utf8(export("md", &doc).unwrap().unwrap()).unwrap();
+    assert!(!out.contains("```mermaid"), "{out}");
+    assert!(out.contains("![Mermaid diagram: flowchart TD](image.png)"), "{out}");
+}
+
+/// Diagram restoration uses its PNG metadata, not the editable alt text: changing the label
+/// still writes the Mermaid fence back.
+#[test]
+fn mermaid_markdown_export_ignores_edited_alt_text() {
+    let doc = crate::markdown::import("```mermaid\nflowchart TD\n  A --> B\n```\n").unwrap();
+    let mut doc = doc;
+    let Block::Para(p) = &mut *Arc::make_mut(&mut doc.body[0]) else { panic!("diagram paragraph") };
+    let Some(InlineObject::Image { alt, .. }) = p.objects.first_mut() else { panic!("diagram picture") };
+    *alt = "Order processing workflow".into();
+    let out = crate::markdown::export(&doc).unwrap();
+    assert!(out.contains("```mermaid\nflowchart TD\n  A --> B\n```"), "{out}");
+    assert!(!out.contains("image.png") && !out.contains("Order processing workflow"), "{out}");
+}
+
+/// A failed Mermaid block keeps its Code paragraph identity, so Markdown export writes a fenced
+/// code block rather than un-fenced text.
+#[test]
+fn mermaid_failed_diagram_exports_fenced_code() {
+    let doc = crate::markdown::import("Before.\n\n```mermaid\nflowchart TD\n  A --> \n```\n").unwrap();
+    let out = crate::markdown::export(&doc).unwrap();
+    assert!(out.contains("Before."), "{out}");
+    assert!(out.contains("```\nflowchart TD\n  A --> \n```\n"), "{out}");
+}
+
+/// A list-contained fence is not treated as a top-level diagram: replacing it with a placeholder
+/// would merge into the list item and lose its source. It stays as code in the list instead.
+#[test]
+fn mermaid_fence_inside_list_stays_code() {
+    for md in ["- Item\n\n  ```mermaid\n  flowchart TD\n    A --> B\n  ```\n", "1. Item\n\n   ```mermaid\n   flowchart TD\n     A --> B\n   ```\n"] {
+        let (doc, warned) = crate::test_log::warnings(|| crate::markdown::import(md).unwrap());
+        assert!(warned.is_empty(), "{warned:?}");
+        assert!(doc.media.is_empty(), "a list-contained fence is not rendered: {md:?}");
+        let text = doc.plain_text(wordcraft_doc::StoryRef::Body);
+        assert!(text.contains("Item") && text.contains("flowchart TD") && text.contains("A --> B"), "{text:?}");
+        assert!(!text.contains('\u{E000}'), "no placeholder leaks into the document: {text:?}");
+    }
+    // A top-level fence indented up to three spaces is still top-level.
+    let doc = crate::markdown::import("  ```mermaid\n  flowchart TD\n    A --> B\n  ```\n").unwrap();
+    assert_eq!(doc.media.len(), 1, "indented top-level fence renders");
+}
+
+/// User paragraphs whose text equals a placeholder through HTML entities or Markdown escapes are
+/// not mistaken for the generated heading when a real diagram follows them.
+#[test]
+fn mermaid_placeholder_cannot_collide_with_decoded_entity_text() {
+    let md = "\u{E000}wordcraft\\-mermaid-0-0\u{E001}\n\n&#xE000;wordcraftmermaid0x0&#xE001;\n\n```mermaid\nflowchart TD\n  A --> B\n```\n";
+    let doc = crate::markdown::import(md).unwrap();
+    assert_eq!(doc.media.len(), 1, "the real diagram is rendered");
+    let text = doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.contains("\u{E000}wordcraft-mermaid-0-0\u{E001}"), "{text:?}");
+    assert!(text.contains("\u{E000}wordcraftmermaid0x0\u{E001}"), "{text:?}");
+    assert!(!text.contains("flowchart TD"), "{text:?}");
+}
+
+/// If source text conflicts with every placeholder prefix attempt, import stops trying and keeps
+/// the Mermaid block as ordinary code instead of scanning unboundedly.
+#[test]
+fn mermaid_placeholder_prefix_conflicts_keep_diagram_as_code() {
+    let conflicts: String = (0..8).map(|nonce| format!("\u{E000}wordcraftmermaid{nonce}x")).collect();
+    let md = format!("{conflicts}\n\n```mermaid\nflowchart TD\n  A --> B\n```\n");
+    let (doc, warned) = crate::test_log::warnings(|| crate::markdown::import(&md).unwrap());
+    assert!(warned.iter().any(|w| w.contains("conflicts with Mermaid placeholder names")), "{warned:?}");
+    assert!(doc.media.is_empty(), "no diagram is rendered when the placeholder namespace conflicts");
+    let text = doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.contains("flowchart TD") && text.contains("A --> B"), "{text:?}");
+}
+
+/// Packet ranges are bounded before the SVG renderer expands every bit into a cell.
+#[test]
+fn mermaid_packet_range_over_limit_falls_back_without_rendering() {
+    let md = "```mermaid\npacket-beta\n0-100000000: \"x\"\n```\n";
+    let (doc, warned) = crate::test_log::warnings(|| crate::markdown::import(md).unwrap());
+    assert!(warned.iter().any(|w| w.contains("packet diagram") && w.contains("could not be rendered")), "{warned:?}");
+    assert!(doc.media.is_empty(), "the huge packet diagram is not drawn");
+    let Block::Para(code) = &*doc.body[0] else { panic!("not a paragraph") };
+    assert!(code.plain_text().contains("packet-beta") && code.props.keep_lines == Some(true));
+}
+
+/// A mermaid example inside another language's fence is that language's code, not a diagram; a
+/// tilde fence also works, and an unclosed mermaid fence still renders.
+#[test]
+fn mermaid_fence_rules_match_commonmark() {
+    let md = "````markdown\n```mermaid\nflowchart TD\n  A --> B\n```\n````\n\n<!--\n```mermaid\nflowchart TD\n  Commented --- Out\n```\n-->\n\n~~~mermaid\nflowchart LR\n  X --> Y\n~~~\n\n```mermaid\npie\n  \"A\" : 1\n";
+    let (doc, warned) = crate::test_log::warnings(|| crate::markdown::import(md).unwrap());
+    assert!(warned.is_empty(), "{warned:?}");
+    assert_eq!(doc.media.len(), 2, "only the two top-level mermaid fences render");
+    let texts = doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(texts.contains("```mermaid") && texts.contains("A --> B"), "the example stays literal code: {texts}");
+    assert!(
+        !texts.contains("Commented") && !texts.contains("X --> Y") && !texts.contains("pie"),
+        "rendered or commented diagrams leave no source text: {texts}"
+    );
+}
+
+/// Invalid Mermaid syntax keeps the source as one grouped code paragraph without spell checking,
+/// and logs a warning saying so.
+#[test]
+fn invalid_mermaid_falls_back_to_one_non_proofed_code_paragraph() {
+    let md = "Before.\n\n```mermaid\nflowchart TD\n  A --> \n```\n\nAfter.";
+    let (doc, warned) = crate::test_log::warnings(|| crate::markdown::import(md).unwrap());
+    assert!(warned.iter().any(|w| w.contains("Mermaid") && w.contains("could not be rendered")), "{warned:?}");
+    assert!(doc.media.is_empty(), "no broken picture is added");
+    let texts = para_texts(&doc);
+    assert_eq!(texts, ["Before.", "flowchart TD\n  A -->", "After."], "diagram source is one paragraph: {texts:?}");
+    let Block::Para(code) = &*doc.body[1] else { panic!("not a paragraph") };
+    assert_eq!(code.plain_text(), "flowchart TD\n  A --> ", "the source is kept as written");
+    assert_eq!(code.props.keep_lines, Some(true), "the fallback code card does not split across pages");
+    let props = code.runs.first().expect("code run").props.clone();
+    assert_eq!(props.no_proof, Some(true), "diagram syntax is not spell-checked");
+}
+
+/// An oversized Mermaid block is refused before parsing and stays as grouped source code.
+#[test]
+fn oversized_mermaid_block_falls_back_without_rendering() {
+    let md = format!("```mermaid\nflowchart TD\n{}\n```\n", "A --> B\n".repeat(20_000));
+    let (doc, warned) = crate::test_log::warnings(|| crate::markdown::import(&md).unwrap());
+    assert!(warned.iter().any(|w| w.contains("over the 128 KB limit")), "{warned:?}");
+    assert!(doc.media.is_empty(), "nothing is rendered");
+    let Block::Para(code) = &*doc.body[0] else { panic!("not a paragraph") };
+    assert!(code.plain_text().contains("flowchart TD") && code.props.keep_lines == Some(true));
+}
+
 #[test]
 fn html_round_trip() {
     check_round_trip("html", true);
