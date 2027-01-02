@@ -219,6 +219,15 @@ impl<'a> PageTextTool<'a> {
         revision_under(&*self.app, layout, page, x, y, &at)
     }
 
+    /// The tip for the styles and direct formatting under `pos`, while their markers show.
+    fn style_tip(&self, pos: Pos2) -> Option<String> {
+        let (page, x, y) = page_of(self.body.pages, pos)?;
+        let layout = &*self.layout;
+        let story = pointer_story(&*self.app, layout, page, x, y, self.app.session.sel.focus.story);
+        let at = layout.hit(page, x, y, story)?;
+        super::style_markers::tip(&*self.app, layout, page, x, y, &at)
+    }
+
     /// Highlighter mode over page text (not over an object handle, off the page, in the selection
     /// bar, or while the Format Painter is armed): the colour name and pointer position (#6461).
     fn highlighter_at(&self, pointer: &ToolPointer) -> Option<(&str, Pos2)> {
@@ -340,7 +349,7 @@ impl CanvasTool for PageTextTool<'_> {
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         // PLAN: assumed `ToolContext::tip(&mut self, tip: impl Into<Tooltip>)` (canvas-w1, S-L238).
         // A link's tip comes first: following the link is what a click there can do.
-        if let Some(tip) = self.link_tip(pointer.pos).or_else(|| self.revision_tip(pointer.pos)) {
+        if let Some(tip) = self.link_tip(pointer.pos).or_else(|| self.revision_tip(pointer.pos)).or_else(|| self.style_tip(pointer.pos)) {
             cx.tip(tip);
         }
     }

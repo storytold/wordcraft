@@ -4,6 +4,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use wordcraft_doc::StyleSheet;
 use wordcraft_doc::props::{CharProps, ParaProps};
 
 use super::sel_result;
@@ -77,26 +78,60 @@ fn style_name(s: &Session, id: &str) -> String {
     s.doc.styles.get(id).map(|st| st.name.clone()).unwrap_or_else(|| id.to_string())
 }
 
-/// What the Style Inspector shows, as JSON.
-pub fn inspect(s: &Session) -> Value {
-    let pp = para_props(s);
+/// The paragraph formatting that departs from the paragraph's style: `[{"prop", "value"}]`.
+pub fn direct_para(styles: &StyleSheet, pp: &ParaProps) -> Vec<Value> {
     let pstyle = pp.style.clone().unwrap_or_else(|| "Normal".into());
-    let styles = &s.doc.styles;
-    let para_base = ParaProps { style: Some(pstyle.clone()), ..Default::default() };
-    let pbase = serde_json::to_value(styles.resolve_para(&para_base)).unwrap_or(Value::Null);
-    let pdiff = differences(&pp, &PARA_SKIP, &pbase, &|mut one: ParaProps| {
+    let base = ParaProps { style: Some(pstyle.clone()), ..Default::default() };
+    let base = serde_json::to_value(styles.resolve_para(&base)).unwrap_or(Value::Null);
+    differences(pp, &PARA_SKIP, &base, &|mut one: ParaProps| {
         one.style = Some(pstyle.clone());
         serde_json::to_value(styles.resolve_para(&one)).unwrap_or(Value::Null)
-    });
+    })
+}
 
-    let cp = char_props(s);
+/// The character formatting that departs from the styles of a run in a paragraph of style
+/// `pstyle`: `[{"prop", "value"}]`.
+pub fn direct_chars(styles: &StyleSheet, pstyle: &str, cp: &CharProps) -> Vec<Value> {
     let cstyle = cp.style.clone();
-    let char_base = CharProps { style: cstyle.clone(), ..Default::default() };
-    let cbase = serde_json::to_value(styles.resolve_char(Some(&pstyle), &char_base)).unwrap_or(Value::Null);
-    let cdiff = differences(&cp, &CHAR_SKIP, &cbase, &|mut one: CharProps| {
+    let base = CharProps { style: cstyle.clone(), ..Default::default() };
+    let base = serde_json::to_value(styles.resolve_char(Some(pstyle), &base)).unwrap_or(Value::Null);
+    differences(cp, &CHAR_SKIP, &base, &|mut one: CharProps| {
         one.style = cstyle.clone();
-        serde_json::to_value(styles.resolve_char(Some(&pstyle), &one)).unwrap_or(Value::Null)
-    });
+        serde_json::to_value(styles.resolve_char(Some(pstyle), &one)).unwrap_or(Value::Null)
+    })
+}
+
+/// What the Style Inspector shows, as JSON.
+pub fn inspect(s: &Session) -> Value {
+    levels(s, &para_props(s), &char_props(s))
+}
+
+/// [`inspect`] where [`super::format::state`] reads the paragraph style, so that style and this
+/// formatting are always the same paragraph's: a selection's focus, not its start.
+pub fn inspect_shown_style(s: &Session) -> Value {
+    let at = super::format::style_position(s);
+    let Some(para) = s.doc.para_at(&at) else { return inspect(s) };
+    let chars = if at != s.sel.focus {
+        // A selected text box: its first character.
+        para.props_of_char(at.off).clone()
+    } else if s.sel.focus == s.sel.anchor {
+        s.caret_props()
+    } else if s.sel.focus < s.sel.anchor {
+        para.props_of_char(at.off).clone()
+    } else {
+        // The selection's last character.
+        para.props_at(at.off).clone()
+    };
+    levels(s, &para.props, &chars)
+}
+
+/// The paragraph and character levels of text with these props.
+fn levels(s: &Session, pp: &ParaProps, cp: &CharProps) -> Value {
+    let pstyle = pp.style.clone().unwrap_or_else(|| "Normal".into());
+    let pdiff = direct_para(&s.doc.styles, pp);
+
+    let cstyle = cp.style.clone();
+    let cdiff = direct_chars(&s.doc.styles, &pstyle, cp);
 
     json!({
         "paragraph": {

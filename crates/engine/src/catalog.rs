@@ -132,6 +132,8 @@ Home|Styles|Update Style to Match|styles.updateToMatch
 Home|Styles|Delete Style|styles.delete
 Home|Styles|Styles Pane|styles.pane
 Home|Styles|Style Inspector|styles.inspector
+Home|Styles|Style Markers|styles.markers
+Home|Styles|Direct Formatting Markers|styles.directMarkers
 Home|Styles|Manage Styles|styles.manage
 Home|Styles|Apply Styles|styles.apply
 Home|Styles|Character Style|format.charStyle
