@@ -11,7 +11,8 @@ mod canvas;
 mod ime;
 mod shortcuts;
 
-pub(crate) use canvas::{mod_shift_v_key_pressed, page_input, tick_paste_wait, window_cancel};
+pub use canvas::TableReleases;
+pub(crate) use canvas::{end_table_press, mod_shift_v_key_pressed, page_input, table_inputs, tick_paste_wait, window_cancel};
 pub(crate) use ime::report_editor;
 #[cfg(test)]
 use ime::{ImeProof, MAX_IME_COMMIT_BYTES, MAX_IME_PREEDIT_BYTES, classify_ime_proof};

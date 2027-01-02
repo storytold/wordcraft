@@ -3,6 +3,7 @@ use craft::behavior::editor::{EditorInput, SurroundingUnit};
 use craft::behavior::intent::{EditCommand, Granularity, MoveMods, NavMove};
 use craft::ui::canvas::ToolPass;
 use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+use craft::ui::runtime::keys::{self, Intents};
 
 use super::ime::{
     MAX_IME_COMMIT_BYTES, MAX_IME_PREEDIT_BYTES, delete_in_equation, delete_surrounding, delete_surrounding_bytes, ime_report, ime_stamp,
@@ -36,9 +37,18 @@ struct Batch {
 
 /// The page's editor input of one pass: text, editing keys, clipboard and IME, in the order they
 /// arrived. While keytips are showing every key belongs to them, so nothing here runs.
-pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ctx: &egui::Context) {
+pub fn page_input(app: &mut WordApp, mut tabs: &[usize], pass: &ToolPass, ctx: &egui::Context) {
+    let inputs = &pass.editor_input;
     if app.keytips_active {
         return;
+    }
+    // Only during a table press: take the tab-character shortcut in page order instead of letting
+    // the app run it next frame over a selection that a later Tab has already made.
+    if (app.canvas.table_press.is_some() || app.canvas.table_resize.as_ref().is_some_and(|d| !d.on_ruler())) && app.command_enabled("text.insertTab")
+    {
+        for chord in tab_chords(ctx) {
+            keys::claim(ctx, pass.id, chord);
+        }
     }
     // A body or equation replacement interrupted the composition: the framework drops the old
     // composition's late events until the platform answers.
@@ -68,12 +78,17 @@ pub fn page_input(app: &mut WordApp, inputs: &[EditorInput], pass: &ToolPass, ct
         committing: false,
         replacing: false,
     };
-    for e in inputs {
+    for i in 0..=inputs.len() {
         // A key closed the window (Mod+W) or brought another forward: the pass's other inputs
         // were typed in this one and are dropped.
         if app.windows.shown() != window {
             break;
         }
+        while tabs.first() == Some(&i) {
+            tabs = &tabs[1..];
+            let _ = app.run("text.insertTab", json!({}));
+        }
+        let Some(e) = inputs.get(i) else { break };
         if stale_composition(app, e, &mut batch) {
             continue;
         }
@@ -175,6 +190,177 @@ fn ignored_paste(app: &mut WordApp, ctx: &egui::Context, e: &EditorInput) -> boo
         return true;
     }
     false
+}
+
+/// Whether the input can change the document or the selection: typed text, a deletion, a new paragraph, Tab,
+/// Shift+Tab, a caret move, Escape, or an editing command other than Copy.
+fn outdates_table_press(e: &EditorInput) -> bool {
+    matches!(
+        e,
+        EditorInput::Text(_)
+            | EditorInput::Delete { .. }
+            | EditorInput::DeleteSurrounding { .. }
+            | EditorInput::Newline { .. }
+            | EditorInput::Tab
+            | EditorInput::BackTab
+            | EditorInput::Move(..)
+            | EditorInput::Cancel
+            | EditorInput::Edit(
+                EditCommand::Cut | EditCommand::Paste | EditCommand::Delete | EditCommand::SelectAll | EditCommand::Undo | EditCommand::Redo
+            )
+    )
+}
+
+/// Ends the press held on a table: a drag of a border (not a ruler's), or a press on the move handle or a selection area.
+/// The press looks its starting point up again when it moves or ends, in the document and the selection as they are
+/// then, so what changes either while the button is down ends it (#10118).
+pub(crate) fn end_table_press(app: &mut WordApp) {
+    app.canvas.table_press = None;
+    crate::table_resize::drop_page_drag(app);
+}
+
+fn primary_up(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. })
+}
+
+/// Install before Craft on windows that can report a lost release. Craft can defer a real button-up
+/// with a focus change, then supply an up of its own. Remember the releases each window received
+/// before that split, without taking any events. Even the press and release can arrive together.
+#[derive(Default)]
+pub struct TableReleases(egui::ViewportIdMap<usize>);
+
+impl TableReleases {
+    fn pending(ctx: &egui::Context) -> bool {
+        let window = ctx.viewport_id();
+        ctx.with_plugin(|ups: &mut Self| ups.0.contains_key(&window)).unwrap_or(false)
+    }
+
+    /// A redraw can supply an up even before the keys between the press and the real release arrive.
+    pub(crate) fn waiting(ctx: &egui::Context) -> bool {
+        Self::pending(ctx) && !keys::pass_events(ctx).iter().any(|(_, event)| primary_up(event))
+    }
+}
+
+impl egui::Plugin for TableReleases {
+    fn debug_name(&self) -> &'static str {
+        "TableReleases"
+    }
+
+    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // A click that the window filtered out (for example to dismiss a menu) cannot end a new press.
+        if self.0.contains_key(&input.viewport_id)
+            && input.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. }))
+            && !ctx.input_for(input.viewport_id, |i| i.pointer.primary_down())
+        {
+            self.0.remove(&input.viewport_id);
+        }
+        let count = input.events.iter().filter(|e| primary_up(e)).count();
+        if count != 0 {
+            *self.0.entry(input.viewport_id).or_default() += count;
+        }
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        if self.0.is_empty() {
+            return;
+        }
+        let window = ui.ctx().viewport_id();
+        let Some(pending) = self.0.get_mut(&window) else { return };
+        // Only a routed up accounts for one we received. The press itself may still be queued, so the
+        // button state at the end of this pass cannot tell us whether the click is over.
+        let seen = keys::pass_events(ui.ctx()).iter().filter(|(_, event)| primary_up(event)).count();
+        if seen < *pending {
+            *pending -= seen;
+        } else {
+            self.0.remove(&window);
+        }
+    }
+}
+
+/// The tab character's current single-key bindings, including the user's changes. Do not claim a
+/// chord that actually belongs to another command.
+fn tab_chords(ctx: &egui::Context) -> Vec<craft::keymap::Chord> {
+    use craft::ui::runtime::commands::{self, CommandRef};
+    let tab = CommandRef::new("text.insertTab");
+    let os = craft::ui::runtime::windows::os_of(ctx);
+    commands::bindings(ctx, &tab)
+        .into_iter()
+        .filter(|b| b.trigger.press == craft::keymap::PressKind::Single)
+        .map(|b| b.trigger.chord.effective(os))
+        .filter(|c| commands::holder(ctx, c).as_ref() == Some(&tab))
+        .collect()
+}
+
+/// End an existing press before the controls take its release. Return the places in the editor
+/// input list where the tab-character command must run, before a later edit can move the caret.
+pub(crate) fn table_inputs(app: &mut WordApp, pass: &ToolPass, intents: &mut Intents, ctx: &egui::Context) -> Vec<usize> {
+    let mut tabs = Vec::new();
+    if app.keytips_active {
+        return tabs;
+    }
+    let chords = tab_chords(ctx);
+    while let Some((_, place)) = keys::take_first_claimed_placed(ctx, pass.id, &chords) {
+        tabs.push(place.unwrap_or(usize::MAX));
+    }
+    if pass.editor_input.is_empty() && tabs.is_empty() {
+        return tabs;
+    }
+    let events = keys::pass_events(ctx);
+    let release = events.iter().find_map(|(at, event)| primary_up(event).then_some(*at));
+    // Only a genuinely missing up precedes the batch. A deferred one still follows this pass's edits.
+    let recovered = release.is_none() && crate::table_resize::drag_release(ctx).is_some() && !TableReleases::pending(ctx);
+    // The tab character is an app command, not the Tab that navigates. A move can still finish,
+    // but the release must not select the whole table over the command's insertion point.
+    if !recovered
+        && tabs.first().is_some_and(|at| release.is_none_or(|up| *at < up))
+        && let Some(press) = &mut app.canvas.table_press
+    {
+        *press = crate::table_mouse::TablePress::MoveOnly;
+    }
+    let mut cancel = false;
+    let mut next = 0;
+    for (i, input) in pass.editor_input.iter().enumerate() {
+        let place = input_place(input, intents);
+        if let Some(at) = place {
+            while tabs.get(next).is_some_and(|tab| *tab < at) {
+                tabs[next] = i;
+                next += 1;
+            }
+        }
+        if !recovered && outdates_table_press(input) {
+            // A clipboard delivery can also carry an edit command. Only a key or typed text takes precedence.
+            cancel |= release.is_none_or(|up| {
+                place.is_some_and(|at| {
+                    let key = events.iter().any(|(n, e)| *n == at && matches!(e, egui::Event::Key { pressed: true, .. }));
+                    at < up && (matches!(input, EditorInput::Text(_)) || key)
+                })
+            });
+        }
+    }
+    tabs[next..].fill(pass.editor_input.len());
+    if cancel {
+        end_table_press(app);
+    }
+    tabs
+}
+
+/// Look up the input in the page's copy of the routed intents. A shortcut can have the same key or even the same
+/// text as a later edit. An input method's deletion has no intent, but the next input can still precede the release.
+fn input_place(input: &EditorInput, intents: &mut Intents) -> Option<usize> {
+    use craft::behavior::intent::Intent;
+
+    let routed = intents.take_where_placed(|intent| match (input, intent) {
+        (EditorInput::Text(a), Intent::Text(b)) => a == b,
+        (EditorInput::Move(mv, m), Intent::Move(other, mods)) => (mv, m) == (other, mods),
+        (EditorInput::Delete { forward, by, shift, .. }, Intent::Delete { forward: f, by: b, shift: s, .. }) => (forward, by, shift) == (f, b, s),
+        (EditorInput::Edit(a), Intent::Edit(b)) => a == b,
+        (EditorInput::Newline { .. }, Intent::Submit)
+        | (EditorInput::Tab, Intent::Tab)
+        | (EditorInput::BackTab, Intent::BackTab)
+        | (EditorInput::Cancel, Intent::Cancel) => true,
+        _ => false,
+    });
+    routed.and_then(|(_, place)| place)
 }
 
 /// Whether the input is a key's, not text or an input method's.

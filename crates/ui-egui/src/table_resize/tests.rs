@@ -5,18 +5,24 @@ use crate::test_harness::AppFrames as _;
 
 pub(crate) type H = egui_kittest::Harness<'static, WordApp>;
 
-/// The whole window with a 2×3 table whose first cell's text is selected.
+/// The whole window with a 2×3 table whose first cell's text is selected, and a clipboard that a test can read.
 pub(crate) fn table_window() -> H {
     table_window_stepping(0.25)
 }
 
 /// The same, each step `dt` seconds apart (short enough for a double-click: 1/60).
 pub(crate) fn table_window_stepping(dt: f32) -> H {
+    table_window_with(dt, crate::test_harness::install_spec())
+}
+
+pub(crate) fn table_window_with(dt: f32, spec: craft::ui::InstallSpec) -> H {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
     a.run("text.insert", json!({"text": "Product"})).unwrap();
     a.run("select.text", json!({"text": "Product"})).unwrap();
-    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(dt).build_ui_state(
+    let spec = move || spec.clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).with_step_dt(dt).build_ui_state(
         |ui, app: &mut WordApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
@@ -329,6 +335,137 @@ fn a_ctrl_drag_shares_the_change_among_the_columns_right_of_it() {
     assert!((a1.w - (a.w + 30.0)).abs() < 1.0, "{a:?} → {a1:?}");
     assert!((b1.w - (b.w - 15.0)).abs() < 1.0 && (c1.w - (c.w - 15.0)).abs() < 1.0, "{b1:?} {c1:?}");
     assert!((c1.right() - c.right()).abs() < 1.0, "the table keeps its width");
+}
+
+/// #10118: a drag of a column border leaves the keyboard on the page, so what is typed next goes on in the text.
+#[test]
+fn typing_goes_on_after_a_column_border_drag() {
+    let mut h = table_window();
+    h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+    let a = cell(&mut h, 0, 0);
+    let y = a.y + a.h / 2.0;
+    let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+    drag(&mut h, start, end);
+    assert!(cell(&mut h, 0, 0).w > a.w, "the column is wider");
+    h.event(egui::Event::Text("s".into()));
+    h.app_frame();
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert_eq!(text.split('\t').next(), Some("Products"));
+}
+
+/// #10118: text typed while a border is held ends the drag with its preview, so the release does not look the border
+/// up again in the changed document. The text goes in, and the release changes no width.
+#[test]
+fn typing_while_a_border_is_held_ends_the_drag() {
+    let mut h = table_window();
+    h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+    let a = cell(&mut h, 0, 0);
+    let y = a.y + a.h / 2.0;
+    let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+    h.event(egui::Event::PointerMoved(start));
+    steps(&mut h, 2);
+    button(&h, start, true);
+    h.app_frame();
+    h.event(egui::Event::PointerMoved(end));
+    steps(&mut h, 2);
+    assert!(h.state().canvas.table_resize.is_some(), "a drag is in progress");
+    h.event(egui::Event::Text("s".into()));
+    h.app_frame();
+    assert!(h.state().canvas.table_resize.is_none(), "the typed text ended the drag");
+    let text = h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    assert!(text.contains('s'), "the text went in");
+    let depth = h.state().session.undo_depth();
+    button(&h, end, false);
+    steps(&mut h, 3);
+    assert_eq!(h.state().session.undo_depth(), depth, "the release applied no resize");
+}
+
+/// #10118: Tab, Shift+Tab, an arrow key or Select All while a border is held ends the drag too: each can move the
+/// selection, which picks the rows the release resizes, and Tab in the last cell adds a row.
+#[test]
+fn a_key_that_moves_the_selection_while_a_border_is_held_ends_the_drag() {
+    use egui::{Key, Modifiers};
+    for (modifiers, key) in
+        [(Modifiers::NONE, Key::Tab), (Modifiers::SHIFT, Key::Tab), (Modifiers::NONE, Key::ArrowDown), (Modifiers::COMMAND, Key::A)]
+    {
+        let mut h = table_window();
+        h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+        let a = cell(&mut h, 0, 0);
+        let y = a.y + a.h / 2.0;
+        let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+        h.event(egui::Event::PointerMoved(start));
+        steps(&mut h, 2);
+        button(&h, start, true);
+        h.app_frame();
+        h.event(egui::Event::PointerMoved(end));
+        steps(&mut h, 2);
+        assert!(h.state().canvas.table_resize.is_some(), "a drag is in progress");
+        h.key_press_modifiers(modifiers, key);
+        h.app_frame();
+        assert!(h.state().canvas.table_resize.is_none(), "{modifiers:?} {key:?} ended the drag");
+        button(&h, end, false);
+        steps(&mut h, 3);
+        assert_eq!(cell(&mut h, 0, 0).w, a.w, "{modifiers:?} {key:?}: the release applied no resize");
+    }
+}
+
+/// #10118: one pass can bring the key and the release, and the borders take the release first. Tab before it still ends
+/// the drag; Tab after it leaves the resize as it was made.
+#[test]
+fn tab_and_the_release_of_a_border_in_one_pass_count_in_their_order() {
+    for tab_first in [true, false] {
+        let mut h = table_window();
+        let a = cell(&mut h, 0, 0);
+        let y = a.y + a.h / 2.0;
+        let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+        h.event(egui::Event::PointerMoved(start));
+        steps(&mut h, 2);
+        button(&h, start, true);
+        h.app_frame();
+        h.event(egui::Event::PointerMoved(end));
+        steps(&mut h, 2);
+        let modifiers = egui::Modifiers::NONE;
+        let mut batch = [
+            egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers },
+            egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers },
+        ];
+        if !tab_first {
+            batch.reverse();
+        }
+        // Not through `event`, which runs a frame for each.
+        h.input_mut().events.extend(batch);
+        steps(&mut h, 3);
+        assert_eq!(cell(&mut h, 0, 0).w > a.w, !tab_first, "Tab first: {tab_first}");
+    }
+}
+
+/// #10118: a border drag ended by a key still leaves the press held; its release clears it, so the next border drag
+/// starts and resizes.
+#[test]
+fn a_border_drag_starts_after_a_key_ended_the_held_one() {
+    let mut h = table_window();
+    h.state_mut().run("select.collapse", json!({"end": true})).unwrap();
+    let a = cell(&mut h, 0, 0);
+    let y = a.y + a.h / 2.0;
+    let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+    h.event(egui::Event::PointerMoved(start));
+    steps(&mut h, 2);
+    button(&h, start, true);
+    h.app_frame();
+    h.event(egui::Event::PointerMoved(end));
+    steps(&mut h, 2);
+    h.key_press_modifiers(egui::Modifiers::NONE, egui::Key::Tab);
+    h.app_frame();
+    assert!(h.state().canvas.table_resize.is_none(), "Tab ended the drag");
+    steps(&mut h, 2);
+    button(&h, end, false);
+    steps(&mut h, 3);
+    assert_eq!(cell(&mut h, 0, 0).w, a.w, "the release applied no resize");
+    let a = cell(&mut h, 0, 0);
+    let y = a.y + a.h / 2.0;
+    let (start, end) = (screen(&mut h, a.right(), y), screen(&mut h, a.right() + 30.0, y));
+    drag(&mut h, start, end);
+    assert!(cell(&mut h, 0, 0).w > a.w + 20.0, "the next border drag resized the column");
 }
 
 /// The table's left edge, under the resize arrow just outside it, drags the table in; the
