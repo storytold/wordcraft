@@ -38,19 +38,22 @@ pub(super) fn autofit(s: &mut Session, v: &Value) -> CmdResult {
 /// Give every cell the width of the grid columns it spans, so the cells' preferred widths
 /// (saved to .docx) agree with the grid.
 pub(crate) fn sync_cell_widths(t: &mut Table) {
-    let grid = t.grid.clone();
-    for row in &mut t.rows {
+    let (grid, ncols) = (t.grid.clone(), t.cols());
+    let mut rows = std::mem::take(&mut t.rows);
+    for row in &mut rows {
         // A row's cells start after the grid columns it skips (`w:gridBefore`).
         let mut g = row.first_grid();
         for c in &mut row.cells {
             let span = c.span();
             let w: f32 = grid.get(g..g.saturating_add(span).min(grid.len())).unwrap_or(&[]).iter().sum();
             if w > 0.0 {
-                c.props.width = Some(w);
+                // A cell's width leaves out the cell spacing beside it.
+                c.props.width = Some(w - t.cell_spacing_beside(g, span, ncols)).filter(|w| *w > 0.0);
             }
             g = g.saturating_add(span);
         }
     }
+    t.rows = rows;
 }
 
 /// Set the width of the grid column cell `c` of row `r` starts in. The table's preferred width

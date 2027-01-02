@@ -42,11 +42,24 @@ pub struct MergeEdges {
     pub top: Vec<Placed>,
     /// When the row is the last on a page: the closing bottom border of a merge running on.
     pub end: Vec<Placed>,
-    /// `(x, w)` of each vertical merge in this row that continues onto the following row.
-    pub spans: Vec<(f32, f32)>,
-    /// `(x, w)` of each vertical merge that ends in this row: it too continues past the first part
-    /// of the row when the row is split.
-    pub ends: Vec<(f32, f32)>,
+    /// Each vertical merge in this row that continues onto the following row.
+    pub spans: Vec<MergeSpan>,
+    /// Each vertical merge that ends in this row: it too continues past the first part of the row
+    /// when the row is split.
+    pub ends: Vec<MergeSpan>,
+    /// When the row is not the first on a page: the sides of merges through the cell spacing above it.
+    pub joins: Vec<Placed>,
+}
+
+/// A vertical merge in a row, for closing it at the bottom of a page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MergeSpan {
+    pub x: f32,
+    pub w: f32,
+    /// How far above the row's bottom the merged cell closes (the cell spacing and half its border),
+    /// and the table's shading there.
+    pub inset: f32,
+    pub under: Option<Rgb>,
 }
 
 /// A cell of a [`RowLayout`].
@@ -58,6 +71,9 @@ pub struct CellPart {
     pub items: std::ops::Range<usize>,
     /// Laid-out content, excluding this cell's background, borders and hit area.
     pub(crate) content: std::ops::Range<usize>,
+    /// In a table with cell spacing, from the row's top and bottom to the cell's box
+    /// ([`CellBox::inset`]).
+    pub(crate) inset: Option<(f32, f32)>,
     /// Where its content ends below the row's top, its last paragraph's space after included
     /// (what the part of the row left on a page must hold); `None` for turned text and a cell
     /// covered by a vertical merge.
@@ -210,14 +226,21 @@ fn merged_min_height(t: &Table, ri: usize, g: usize) -> Option<f32> {
 /// the table's outer borders are centred on its left and right edges and stand inside its height.
 struct Spaced {
     gap: f32,
-    /// The table's outer borders (its inside ones are its cells').
+    /// The table's outer borders as drawn (its inside ones are its cells').
     outer: Borders,
     nrows: usize,
+    rtl: bool,
 }
 
 impl Spaced {
     fn of(t: &Table, tborders: &Borders) -> Option<Spaced> {
-        Some(Spaced { gap: t.props.cell_spacing?.pt(), outer: Borders { between: None, inside_v: None, ..*tborders }, nrows: t.rows.len() })
+        let gap = t.props.cell_spacing?.pt();
+        let rtl = t.props.bidi_visual;
+        let mut outer = Borders { between: None, inside_v: None, ..*tborders };
+        if rtl {
+            std::mem::swap(&mut outer.left, &mut outer.right);
+        }
+        Some(Spaced { gap, outer, nrows: t.rows.len(), rtl })
     }
 
     /// From row `ri`'s top to its cells' boxes, and from those to its bottom.
@@ -226,38 +249,49 @@ impl Spaced {
         (edge(ri == 0, self.outer.top), edge(ri + 1 == self.nrows, self.outer.bottom))
     }
 
-    /// From the grid lines `x0` and `x1` of a table `width` wide in to the box of the cell between them.
-    fn beside(&self, (x0, x1): (f32, f32), width: f32) -> (f32, f32) {
+    /// From the grid lines at the left and right of `span` columns from `g` on, of `ncols`, in to the
+    /// box of the cell between them.
+    fn beside(&self, g: usize, span: usize, ncols: usize) -> (f32, f32) {
         let side = |at_edge: bool| if at_edge { 2.0 * self.gap } else { self.gap };
-        (side(x0 <= 0.01), side(x1 >= width - 0.01))
+        let (start, end) = (side(g == 0), side(g.saturating_add(span) >= ncols));
+        if self.rtl { (end, start) } else { (start, end) }
     }
 
-    /// The [`CellBox::inset`] of `c` in row `ri`, or where it is merged with cells below it (`cont`
-    /// as in [`cont_height`]), from the bottom of the last of their rows.
-    fn cell_inset(&self, cont: &[Vec<usize>], ri: usize, c: &CellBox) -> (f32, f32) {
-        let (top, bottom) = c.inset;
-        if c.vmerge != VMerge::Restart {
-            return (top, bottom);
-        }
-        let end = (ri + 1..cont.len()).take_while(|&k| cont.get(k).is_some_and(|v| v.contains(&c.g))).last().unwrap_or(ri);
-        (top, bottom + self.above_below(end).1 - self.above_below(ri).1)
+    /// How much further from the bottom of row `end` than from that of row `ri` the boxes stand.
+    fn further_up(&self, ri: usize, end: usize) -> f32 {
+        self.above_below(end).1 - self.above_below(ri).1
     }
 
     /// `bounds` widened to the reach of the outer borders of a table `width` wide.
     fn bounds(&self, bounds: (f32, f32), width: f32) -> (f32, f32) {
-        (bounds.0.min(-border_outset(self.outer.left)), bounds.1.max(width + border_outset(self.outer.right)))
+        let (left, right) = (rule_half(self.outer.left), rule_half(self.outer.right));
+        let cap = [self.outer.top, self.outer.bottom].iter().flatten().filter(|b| b.is_visible()).map(border_cap_radius).fold(0.0, f32::max);
+        (
+            bounds.0.min(-border_outset(self.outer.left)).min(-left - cap),
+            bounds.1.max(width + border_outset(self.outer.right)).max(width + right + cap),
+        )
     }
 
     /// The table's outer borders beside row `ri`, `h` high, and above and below the first and last
-    /// rows, and its shading `fill` behind the row.
-    fn push_outline(&self, items: &mut Vec<Placed>, ri: usize, (width, h): (f32, f32), fill: Option<Rgb>) {
+    /// rows, and its shading `fill` behind the row, but where a merged cell of a row above covers
+    /// it (`cells`): the shading there is behind that cell ([`push_merge_shading`]).
+    fn push_outline(&self, items: &mut Vec<Placed>, ri: usize, (width, h): (f32, f32), fill: Option<Rgb>, cells: &[CellBox]) {
         if let Some(color) = fill {
-            items.push(Placed::Fill { rect: Rect::new(0.0, 0.0, width, h), color });
+            let mut covered: Vec<(f32, f32)> = cells.iter().filter(|c| c.vmerge == VMerge::Continue).map(|c| (c.x, c.x + c.w)).collect();
+            covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+            covered.push((width, width));
+            let mut x = 0.0f32;
+            for (x0, x1) in covered {
+                if x0 > x {
+                    items.push(Placed::Fill { rect: Rect::new(x, 0.0, x0 - x, h), color });
+                }
+                x = x.max(x1);
+            }
         }
         let (top, bottom) = (ri == 0, ri + 1 == self.nrows);
         let half = |b: Option<Border>| band(b) / 2.0;
         let (y0, y1) = (if top { half(self.outer.top) } else { 0.0 }, if bottom { h - half(self.outer.bottom) } else { h });
-        let (x0, x1) = (-half(self.outer.left), width + half(self.outer.right));
+        let (x0, x1) = (-rule_half(self.outer.left), width + rule_half(self.outer.right));
         let mut rule = |on: bool, b: Option<Border>, (x0, y0, x1, y1): (f32, f32, f32, f32)| {
             if let Some(border) = b.filter(|b| on && b.is_visible()) {
                 items.push(Placed::Rule { x0, y0, x1, y1, border });
@@ -270,22 +304,28 @@ impl Spaced {
     }
 }
 
+/// The shading `fill` of a table with cell spacing behind a merged cell at `x`, `w` wide
+/// and `h` high with the rows it goes on to.
+fn push_merge_shading(items: &mut Vec<Placed>, (x, w): (f32, f32), h: f32, fill: Option<Rgb>) {
+    if let Some(color) = fill {
+        items.push(Placed::Fill { rect: Rect::new(x, 0.0, w, h), color });
+    }
+}
+
+/// Half the width a border is drawn with.
+fn rule_half(b: Option<Border>) -> f32 {
+    b.filter(Border::is_visible).map_or(0.0, |b| crate::display::rule_width(&b) / 2.0)
+}
+
 /// The room a border takes in a row.
 fn band(b: Option<Border>) -> f32 {
     b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
 }
 
-/// How much wider than the cells in them `span` columns from `g` on are, of `ncols`: the cell spacing
-/// at either side.
-fn spacing_beside(t: &Table, g: usize, span: usize, ncols: usize) -> f32 {
-    let gap = t.props.cell_spacing.map_or(0.0, |s| s.pt());
-    gap * (2 + usize::from(g == 0) + usize::from(g.saturating_add(span) >= ncols)) as f32
-}
-
 /// The width cell `cell` at grid column `g` asks of its columns: its own (`w:tcW`), which leaves the
-/// cell spacing beside it out.
+/// cell spacing beside it out. `None` without one it can have.
 fn asked_width(t: &Table, cell: &wordcraft_doc::table::Cell, g: usize, ncols: usize) -> Option<f32> {
-    cell.props.width.map(|w| w + spacing_beside(t, g, cell.span(), ncols))
+    cell.props.width.filter(|w| w.is_finite() && *w > 0.0).map(|w| w + t.cell_spacing_beside(g, cell.span(), ncols))
 }
 
 /// The number of grid columns of `t` ([`Table::cols`]), which walks every row (each row counted
@@ -423,7 +463,7 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
         for (ci, cell) in row.cells.iter().enumerate() {
             let span = cell.span();
             let margins = cell.props.resolved_margins(margins_def);
-            let side = margins[1].max(0.0) + margins[3].max(0.0) + spacing_beside(t, g, span, ncols) + spaced_borders(&cell_borders, ri, ci);
+            let side = margins[1].max(0.0) + margins[3].max(0.0) + t.cell_spacing_beside(g, span, ncols) + spaced_borders(&cell_borders, (ri, ci), g);
             let text = style.as_ref().map(|st| region_text(st, region_of(t, style.as_ref(), ri, g, span, ncols)));
             let env = crate::para::ParaEnv {
                 doc,
@@ -497,8 +537,8 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
     }
     // A column no cell starts in still needs room for its margins.
     let floor = margins_def[1].max(0.0) + margins_def[3].max(0.0) + EMPTY_TEXT;
-    cols.iter_mut().for_each(|c| {
-        c.0 = c.0.max(floor);
+    cols.iter_mut().enumerate().for_each(|(g, c)| {
+        c.0 = c.0.max(floor + t.cell_spacing_beside(g, 1, ncols));
         c.1 = c.1.max(c.0);
     });
     cols
@@ -561,7 +601,8 @@ const RTL_FLOAT_BARE_START: f32 = 0.72;
 fn first_row_left_border(t: &Table, borders: &Borders, cell: usize) -> f32 {
     let row = t.rows.first();
     let table_side = |b: Borders| if cell == 0 { b.left } else { b.inside_v };
-    let own = row.and_then(|r| r.cells.get(cell)).and_then(|c| c.props.borders.and_then(|b| b.left));
+    // With cell spacing the cell's own border stands inside the table's.
+    let own = row.and_then(|r| r.cells.get(cell)).filter(|_| t.props.cell_spacing.is_none()).and_then(|c| c.props.borders.and_then(|b| b.left));
     let exception = row.and_then(|r| r.props.exceptions.as_ref()).and_then(|e| e.borders).and_then(table_side);
     own.or(exception).or(table_side(*borders)).filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
 }
@@ -728,19 +769,39 @@ impl<'a> CellBorders<'a> {
 
     /// The borders cell `ci` of row `ri` draws, as [`cell_borders`] gives them.
     pub fn of(&self, ri: usize, ci: usize) -> Borders {
+        self.at(ri, ci, self.t.grid_col(ri, ci))
+    }
+
+    /// [`Self::of`] for a cell known to start at grid column `g`.
+    fn at(&self, ri: usize, ci: usize, g: usize) -> Borders {
         let t = self.t;
         let Some(cell) = t.rows.get(ri).and_then(|row| row.cells.get(ci)) else { return Borders::default() };
-        let (g, span) = (t.grid_col(ri, ci), cell.span());
+        let span = cell.span();
         let look = self.style.as_ref().map(|st| region_look(st, region_of(t, Some(st), ri, g, span, self.ncols)));
         resolved_cell_borders(t, ri, ci, (g, span, self.ncols), look.as_ref().map(|l| l.borders.as_slice()), self.tborders)
+    }
+
+    /// How far inside its rows and columns the area of cell `ci` of row `ri` ([`Placed::Cell`]) stands
+    /// in a table with cell spacing (left, top, right, bottom); `None` in any other. The area of a
+    /// cell covered by a merge is as high as its row.
+    pub fn spacing_around(&self, ri: usize, ci: usize) -> Option<[f32; 4]> {
+        let sp = Spaced::of(self.t, &self.tborders)?;
+        let cell = self.t.rows.get(ri)?.cells.get(ci)?;
+        let g = self.t.grid_col(ri, ci);
+        let (left, right) = sp.beside(g, cell.span(), self.ncols);
+        let (above, below) = sp.above_below(ri);
+        let b = self.at(ri, ci, g);
+        let (bl, br) = if sp.rtl { (b.right, b.left) } else { (b.left, b.right) };
+        let high = if cell.props.vmerge == VMerge::Continue { 0.0 } else { 1.0 };
+        Some([left + band(bl) / 2.0, (above + band(b.top) / 2.0) * high, right + band(br) / 2.0, (below + band(b.bottom) / 2.0) * high])
     }
 }
 
 /// The width of the left and right borders of a cell in a table with cell spacing, where they stand
-/// inside it (`borders` is `None` in any other).
-fn spaced_borders(borders: &Option<CellBorders>, ri: usize, ci: usize) -> f32 {
+/// inside it (`borders` is `None` in any other), for cell `ci` of row `ri`, at grid column `g`.
+fn spaced_borders(borders: &Option<CellBorders>, (ri, ci): (usize, usize), g: usize) -> f32 {
     borders.as_ref().map_or(0.0, |b| {
-        let b = b.of(ri, ci);
+        let b = b.at(ri, ci, g);
         band(b.left) + band(b.right)
     })
 }
@@ -1060,6 +1121,15 @@ pub(crate) fn merge_rows_after(t: &Table, ri: usize) -> usize {
     most
 }
 
+impl RowLayout {
+    /// The items of the table itself beside the row's cells, before theirs: the outer borders and the
+    /// shading of a table with cell spacing.
+    fn outline(&self) -> &[Placed] {
+        let first = self.cells.first().map_or(self.items.len(), |c| c.items.start);
+        self.items.get(..first).unwrap_or(&[])
+    }
+}
+
 impl TableLayout {
     /// Whether row `ri` has any vertically merged restart cell whose alignment or turned text
     /// can change when the merge runs past the bottom of the page it starts on.
@@ -1127,6 +1197,7 @@ impl TableLayout {
         // At least one turned restart cell needs re-layout at the shorter line length; rebuild
         // the row's item list in one pass so cell ranges stay consistent.
         let mut items = Vec::with_capacity(row.items.len());
+        items.extend_from_slice(row.outline());
         let mut cells = Vec::with_capacity(row.cells.len());
         for (ci, part) in row.cells.iter().enumerate() {
             let first = items.len();
@@ -1156,7 +1227,7 @@ impl TableLayout {
                     if let Some(suffix) = row.items.get(tn.content.end..part.items.end) {
                         items.extend(suffix.iter().cloned());
                     }
-                    cells.push(CellPart { top: part.top, items: first..items.len(), content: content_start..content_end, end: None, align: None });
+                    cells.push(CellPart { items: first..items.len(), content: content_start..content_end, end: None, align: None, ..*part });
                     continue;
                 }
             }
@@ -1185,7 +1256,7 @@ impl TableLayout {
                     Some(CellAlign { valign: al.valign, dy: al.dy, height: al.height })
                 }
             });
-            cells.push(CellPart { top: part.top, items: first..items.len(), content, end, align });
+            cells.push(CellPart { items: first..items.len(), content, end, align, ..*part });
         }
         Some(RowLayout { height: row.height, items, bottom: row.bottom, edge: row.edge, cells, merge: row.merge.clone() })
     }
@@ -1217,6 +1288,10 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
         let mut g = row.first_grid();
         let mut cells = Vec::with_capacity(row.cells.len());
         let mut rh = 0.0f32;
+        let gaps = spaced.as_ref().map_or(0.0, |sp| {
+            let (above, below) = sp.above_below(ri);
+            above + below
+        });
         // The tallest cell margins plus border bands in the row.
         let mut row_insets = 0.0f32;
         let mut row_below = 0.0f32;
@@ -1270,9 +1345,12 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             let (band_t, band_b) = if let Some(sp) = &spaced {
                 // Its box from the middle of its left border to that of its right one.
                 let (bl, br) = (band(borders.left), band(borders.right));
-                let (left, right) = sp.beside((x0, x1), acc);
+                let (left, right) = sp.beside(g, span, ncols);
                 (x0, x1) = (x0 + left + bl / 2.0, x1 - right - br / 2.0);
-                x1 = x1.max(x0);
+                if x1 < x0 {
+                    // No room for the spacing: a box of no width inside the column.
+                    (x0, x1) = (x0.midpoint(x1), x0.midpoint(x1));
+                }
                 (margins[1], margins[3]) = (margins[1] + bl / 2.0, margins[3] + br / 2.0);
                 let (above, below) = sp.above_below(ri);
                 let (bt, bb) = (band(borders.top), band(borders.bottom));
@@ -1322,7 +1400,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     turned_across(cell, &probe) <= cw + 0.01
                 });
                 let len = match (row.props.height, row.props.height_rule, wrapped) {
-                    (Some(h), HeightRule::Exact, _) if h > 0.0 => (h + row_bottom - insets).clamp(4.0, TURNED_LIMIT),
+                    (Some(h), HeightRule::Exact, _) if h > 0.0 => (h + row_bottom + gaps - insets).clamp(4.0, TURNED_LIMIT),
                     (_, _, Some(h)) => h,
                     _ => {
                         let probe = layout_box(ctx, BoxInput::cell(story, &cell.blocks, &cpath, TURNED_MAX, text, depth)).items;
@@ -1408,10 +1486,6 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
         // a 30pt row with 5pt margins and 0.5pt borders is 40.5pt tall even when its text needs less.
         // An exact height gains only the bottom margin: it runs from the top border to the bottom
         // of the text area (a 35pt row with 4pt margins steps 39pt).
-        let gaps = spaced.as_ref().map_or(0.0, |sp| {
-            let (above, below) = sp.above_below(ri);
-            above + below
-        });
         let rh = match (row.props.height, row.props.height_rule) {
             (Some(h), HeightRule::Exact) if h > 0.0 => h + row_bottom + gaps,
             (Some(h), _) if h > 0.0 => rh.max(h + row_insets),
@@ -1428,7 +1502,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
         );
         rows.push(cells);
     }
-    grow_vertical_merges(t, &rows, &mut heights);
+    grow_vertical_merges(t, &mut rows, &mut heights, spaced.as_ref());
     finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, spaced })
 }
 
@@ -1482,12 +1556,12 @@ fn hide_end_mark_below_float(blocks: &Blocks, items: &mut [Placed], at: EndMark<
     true
 }
 
-fn grow_vertical_merges(t: &Table, rows: &[Vec<CellBox>], heights: &mut [f32]) {
+fn grow_vertical_merges(t: &Table, rows: &mut [Vec<CellBox>], heights: &mut [f32], spaced: Option<&Spaced>) {
     // Vertically merged cells: grow the last row of the merge if the content is taller.
     for ri in 0..rows.len() {
         let restarts: Vec<(usize, f32, usize)> =
             rows.get(ri).map(|r| r.iter().filter(|c| c.vmerge == VMerge::Restart).map(|c| (c.g, c.h, c.span)).collect()).unwrap_or_default();
-        for (g, h, _) in restarts {
+        for (g, mut h, _) in restarts {
             let mut end = ri;
             while rows.get(end + 1).is_some_and(|r| r.iter().any(|c| c.g == g && c.vmerge == VMerge::Continue)) {
                 end += 1;
@@ -1496,6 +1570,13 @@ fn grow_vertical_merges(t: &Table, rows: &[Vec<CellBox>], heights: &mut [f32]) {
             // a later row, not on the prefix's last row.
             if end + 1 == rows.len() && t.rows.get(end + 1).is_some_and(|r| row_continues_vmerge(r, g)) {
                 continue;
+            }
+            // The merged cell closes as far above the bottom of its last row as the cells there.
+            if let Some(more) = spaced.map(|sp| sp.further_up(ri, end))
+                && let Some(c) = rows.get_mut(ri).and_then(|r| r.iter_mut().find(|c| c.g == g))
+            {
+                c.h += more;
+                h += more;
             }
             let have: f32 = heights.get(ri..=end).map(|s| s.iter().sum()).unwrap_or(0.0);
             if h > have
@@ -1566,6 +1647,12 @@ fn border_cap_radius(border: &Border) -> f32 {
     if border.style == BorderStyle::Wave { 0.4 * crate::display::rule_width(border) } else { 0.0 }
 }
 
+/// The last row of the vertical merge that cell `g` of row `ri` is part of (`cont` as in
+/// [`cont_height`]).
+fn merge_end(cont: &[Vec<usize>], ri: usize, g: usize) -> usize {
+    (ri + 1..cont.len()).take_while(|&k| cont.get(k).is_some_and(|v| v.contains(&g))).last().unwrap_or(ri)
+}
+
 /// Set `map`'s value for `key`, or remove it.
 fn set_or_remove<T>(map: &mut std::collections::HashMap<usize, T>, key: usize, value: Option<T>) {
     match value {
@@ -1613,6 +1700,10 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
     let mut merge_fill: std::collections::HashMap<usize, Rgb> = std::collections::HashMap::new();
     let mut merge_picture: std::collections::HashMap<usize, &wordcraft_doc::props::CellPicture> = std::collections::HashMap::new();
     let mut merges: Vec<(usize, Vec<MergeRestart>)> = Vec::new();
+    // Shading of a table with cell spacing, and how far above the last row's bottom its merged cells
+    // stand.
+    let under = t.props.shading.filter(|_| spaced.is_some());
+    let mut merge_below: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
     for (ri, cells) in rows.into_iter().enumerate() {
         let rh = heights.get(ri).copied().unwrap_or(0.0);
         let exact = t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0));
@@ -1621,6 +1712,10 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         let mut parts = Vec::with_capacity(cells.len());
         let mut row_has_merge = false;
         let mut row_merges: Vec<MergeRestart> = Vec::new();
+        if let Some(sp) = &spaced {
+            sp.push_outline(&mut items, ri, (total, rh), under, &cells);
+            border_bounds = sp.bounds(border_bounds, total);
+        }
         for (ci, c) in cells.into_iter().enumerate() {
             let first = items.len();
             // A restart cell spans several rows: its height is their sum.
@@ -1632,12 +1727,14 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             } else {
                 rh
             };
-            if let Some(sp) = spaced.as_ref().filter(|_| ci == 0) {
-                sp.push_outline(&mut items, ri, (total, rh), t.props.shading);
-                border_bounds = sp.bounds(border_bounds, total);
+            let (inset_t, inset_b) = c.inset;
+            // A merged cell closes where the cells of its last row do.
+            let merged_b =
+                inset_b + spaced.as_ref().filter(|_| c.vmerge != VMerge::None).map_or(0.0, |sp| sp.further_up(ri, merge_end(&cont, ri, c.g)));
+            let rect = Rect::new(c.x, inset_t, c.w, (span_h - inset_t - merged_b).max(0.0));
+            if c.vmerge == VMerge::Restart {
+                push_merge_shading(&mut items, (c.x, c.w), span_h, under);
             }
-            let (inset_t, inset_b) = spaced.as_ref().map_or(c.inset, |sp| sp.cell_inset(&cont, ri, &c));
-            let rect = Rect::new(c.x, inset_t, c.w, (span_h - inset_t - inset_b).max(0.0));
             if c.vmerge != VMerge::Continue
                 && let Some(f) = c.fill
             {
@@ -1741,14 +1838,15 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 set_or_remove(&mut merge_fill, c.g, c.fill);
                 set_or_remove(&mut merge_picture, c.g, pic);
             }
+            let span = MergeSpan { x: c.x, w: c.w, inset: inset_b, under };
             if !last_of_merge {
-                merge.spans.push((c.x, c.w));
+                merge.spans.push(span);
                 if let Some(e) = bottom {
                     merge.end.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
                 }
             } else {
                 if c.vmerge == VMerge::Continue {
-                    merge.ends.push((c.x, c.w));
+                    merge.ends.push(span);
                 }
                 if let Some(e) = bottom {
                     items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
@@ -1756,7 +1854,8 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             }
             if c.vmerge == VMerge::Continue {
                 let left = cont_height(&cont, &heights, ri, c.g, rh);
-                let cont_rect = Rect::new(c.x, 0.0, c.w, left);
+                let cont_rect = Rect::new(c.x, y0, c.w, (left - y0 - merged_b).max(0.0));
+                push_merge_shading(&mut merge.top, (c.x, c.w), left, under);
                 if let Some(color) = merge_fill.get(&c.g) {
                     merge.top.push(Placed::Fill { rect: cont_rect, color: *color });
                 }
@@ -1765,8 +1864,13 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
                 }
             }
-            // A merged cell's sides run on through the cell spacing between its rows.
-            push_sides(&mut items, &b, (x0, x1), (if c.vmerge == VMerge::Continue { 0.0 } else { y0 }, if last_of_merge { y1 } else { rh }));
+            push_sides(&mut items, &b, (x0, x1), (y0, y1));
+            // A merged cell's sides run on through the cell spacing between its rows on a page.
+            if spaced.is_some() && c.vmerge == VMerge::Continue {
+                let above = merge_below.get(&c.g).copied().unwrap_or(0.0);
+                push_sides(&mut merge.joins, &b, (x0, x1), (-above, y0));
+            }
+            set_or_remove(&mut merge_below, c.g, (!last_of_merge).then_some(inset_b));
             items.push(Placed::Cell {
                 rect: if c.vmerge == VMerge::Continue { Rect::new(c.x, 0.0, c.w, rh) } else { rect },
                 covered: c.vmerge == VMerge::Continue,
@@ -1779,7 +1883,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
             });
             let top = c.margins[0] + if spaced.is_some() { inset_t + band(top) / 2.0 } else { band(top) };
-            parts.push(CellPart { top, items: first..items.len(), content, end, align });
+            parts.push(CellPart { top, items: first..items.len(), content, inset: spaced.is_some().then_some((inset_t, inset_b)), end, align });
         }
         if row_has_merge && !row_merges.is_empty() {
             merges.push((ri, row_merges));
@@ -1836,7 +1940,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let areas: Vec<Rect> =
         row.items.iter().filter_map(|it| if let Placed::Cell { rect, covered: false, .. } = it { Some(*rect) } else { None }).collect();
     let background = |it: &Placed| matches!(it, Placed::Clip { rect, .. } if areas.contains(rect));
-    // Each cell's items: every item of a row is in one of its cells.
+    // Each cell's items: every item of a row is in one of its cells or the table's outline.
     let (mut cells, mut ends, realign) = cells_from_top(row, limit);
     // A nested table's cell is deeper than the row's own.
     let own_depth = row.items.iter().filter_map(|it| if let Placed::Cell { table, .. } = it { Some(table.0.len()) } else { None }).min();
@@ -1975,12 +2079,22 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let rest = (row.height - height).max(0.0);
     let geo_shift = |bottom: f32, shift: f32| if bottom >= row.height - 0.01 { rest } else { shift };
     let (mut a, mut b) = (Vec::new(), Vec::new());
+    for it in row.outline() {
+        split_box_item(it, SplitBox { inset: (0.0, 0.0), height: row.height, cut, rest }, &mut a, &mut b, false);
+    }
     let mut parts = Vec::with_capacity(cells.len());
     for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
         let start = b.len();
         let mut content = start..start;
         for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
             record_split_content_boundary(&c.content, &mut content, index, b.len());
+            // The box of a cell with space around it closes and opens again that far from the cut.
+            if let Some(inset) = c.inset
+                && !c.content.contains(&index)
+            {
+                split_box_item(it, SplitBox { inset, height: row.height, cut, rest }, &mut a, &mut b, true);
+                continue;
+            }
             // A background picture: the part above the cut stays, and the continuation's area
             // shows the rest of it, from the cut down.
             if let Placed::Clip { rect, spin, items: pictures } = it
@@ -2063,35 +2177,11 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                     a.extend(above.map(cell_at));
                     b.extend(below.map(cell_at));
                 }
-                Placed::Rule { x0, y0, x1, y1, border } => {
-                    if (y0 - y1).abs() < 0.01 {
-                        // Horizontal: the top edge stays, the bottom edge moves; both fragments close.
-                        if *y0 <= 0.01 {
-                            a.push(it.clone());
-                            b.push(Placed::Rule { x0: *x0, y0: 0.0, x1: *x1, y1: 0.0, border: *border });
-                        } else if *y0 >= row.height - 0.01 {
-                            a.push(Placed::Rule { x0: *x0, y0: cut, x1: *x1, y1: cut, border: *border });
-                            b.push(Placed::Rule { x0: *x0, y0: y0 - rest, x1: *x1, y1: y1 - rest, border: *border });
-                        } else if *y0 <= cut {
-                            a.push(it.clone());
-                        } else {
-                            b.push(Placed::Rule { x0: *x0, y0: y0 - shift, x1: *x1, y1: y1 - shift, border: *border });
-                        }
-                    } else {
-                        let (t, bt) = (y0.min(*y1), y0.max(*y1));
-                        if t < cut {
-                            a.push(Placed::Rule { x0: *x0, y0: t, x1: *x1, y1: bt.min(cut), border: *border });
-                        }
-                        if bt > cut {
-                            let shift = geo_shift(bt, shift);
-                            b.push(Placed::Rule { x0: *x0, y0: (t - shift).max(0.0), x1: *x1, y1: bt - shift, border: *border });
-                        }
-                    }
-                }
+                Placed::Rule { .. } => split_rule(it, (row.height, cut, rest), shift, &mut a, &mut b),
             }
         }
         record_split_content_boundary(&c.content, &mut content, c.items.end, b.len());
-        parts.push(CellPart { top: c.top, items: start..b.len(), content, end: end.map(|e| e - shift), align: None });
+        parts.push(CellPart { top: c.top, items: start..b.len(), content, inset: c.inset, end: end.map(|e| e - shift), align: None });
     }
     // The part left on the page is placed and never split again.
     Some((
@@ -2104,9 +2194,10 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             // Every merge in the row runs on from this part, those ending in the row too.
             merge: MergeEdges {
                 top: row.merge.top.clone(),
-                end: at_y(&row.merge.end, cut),
+                end: moved_by(&row.merge.end, cut - row.height),
                 spans: [row.merge.spans.as_slice(), &row.merge.ends].concat(),
                 ends: Vec::new(),
+                joins: row.merge.joins.clone(),
             },
         },
         RowLayout {
@@ -2117,28 +2208,116 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
             cells: parts,
             merge: MergeEdges {
                 top: shorter(&row.merge.top, row.height - height),
-                end: at_y(&row.merge.end, height),
+                end: moved_by(&row.merge.end, height - row.height),
                 spans: row.merge.spans.clone(),
                 ends: row.merge.ends.clone(),
+                joins: Vec::new(),
             },
         },
     ))
 }
 
-/// Horizontal rules of a merge's edge moved to `y`.
-fn at_y(items: &[Placed], y: f32) -> Vec<Placed> {
+/// Split the border `it` of a row `height` high at `cut` onto this page (`a`) and its continuation (`b`):
+/// what runs to the row's bottom moves up by `rest`, the others by `shift`, their cell's.
+fn split_rule(it: &Placed, (height, cut, rest): (f32, f32, f32), shift: f32, a: &mut Vec<Placed>, b: &mut Vec<Placed>) {
+    let Placed::Rule { x0, y0, x1, y1, border } = it else { return };
+    if (y0 - y1).abs() < 0.01 {
+        // Horizontal: the top edge stays, the bottom edge moves; both fragments close.
+        if *y0 <= 0.01 {
+            a.push(it.clone());
+            b.push(Placed::Rule { x0: *x0, y0: 0.0, x1: *x1, y1: 0.0, border: *border });
+        } else if *y0 >= height - 0.01 {
+            a.push(Placed::Rule { x0: *x0, y0: cut, x1: *x1, y1: cut, border: *border });
+            b.push(Placed::Rule { x0: *x0, y0: y0 - rest, x1: *x1, y1: y1 - rest, border: *border });
+        } else if *y0 <= cut {
+            a.push(it.clone());
+        } else {
+            b.push(Placed::Rule { x0: *x0, y0: y0 - shift, x1: *x1, y1: y1 - shift, border: *border });
+        }
+    } else {
+        let (t, bt) = (y0.min(*y1), y0.max(*y1));
+        if t < cut {
+            a.push(Placed::Rule { x0: *x0, y0: t, x1: *x1, y1: bt.min(cut), border: *border });
+        }
+        if bt > cut {
+            let shift = if bt >= height - 0.01 { rest } else { shift };
+            b.push(Placed::Rule { x0: *x0, y0: (t - shift).max(0.0), x1: *x1, y1: bt - shift, border: *border });
+        }
+    }
+}
+
+/// Copies of a merge's closing borders `by` points further down.
+fn moved_by(items: &[Placed], by: f32) -> Vec<Placed> {
+    let mut items = items.to_vec();
+    items.iter_mut().for_each(|it| it.translate(0.0, by));
     items
-        .iter()
-        .map(
-            |it| {
-                if let Placed::Rule { x0, x1, border, .. } = it {
-                    Placed::Rule { x0: *x0, y0: y, x1: *x1, y1: y, border: *border }
-                } else {
-                    it.clone()
-                }
-            },
-        )
-        .collect()
+}
+
+/// Where a cell's box (or a table's outline, with no `inset`) is split: `inset` from the top and bottom
+/// of its row, `height` high and split at `cut`, whose continuation is `rest` lower than the row.
+#[derive(Clone, Copy)]
+struct SplitBox {
+    inset: (f32, f32),
+    height: f32,
+    cut: f32,
+    rest: f32,
+}
+
+impl SplitBox {
+    /// The parts of what runs from `top` to `bottom` beside the cut: on this page, and in the
+    /// continuation. What starts above the box (shading behind it, a covered cell's area) isn't
+    /// `inset`.
+    fn sides(&self, top: f32, bottom: f32) -> [Option<(f32, f32)>; 2] {
+        let (above, below) = if top < self.inset.0 - 0.01 { (0.0, 0.0) } else { self.inset };
+        let part = |t: f32, b: f32| (b > t).then_some((t, b));
+        [part(top, bottom.min(self.cut - below)), part(above, bottom - self.rest)]
+    }
+}
+
+/// Split `it`, an item of a cell's box or of a table's outline that stays in place around the text, onto
+/// this page (`a`) and its continuation (`b`). With `closes` its horizontal borders are drawn on
+/// both sides of the cut.
+fn split_box_item(it: &Placed, at: SplitBox, a: &mut Vec<Placed>, b: &mut Vec<Placed>, closes: bool) {
+    let area = |rect: &Rect| at.sides(rect.y, rect.bottom()).map(|p| p.map(|(t, bt)| Rect::new(rect.x, t, rect.w, bt - t)));
+    match it {
+        Placed::Rule { x0, y0, x1, y1, border } if (y0 - y1).abs() < 0.01 => {
+            let rule = |y: f32| Placed::Rule { x0: *x0, y0: y, x1: *x1, y1: y, border: *border };
+            if *y0 <= at.height - *y0 {
+                a.push(it.clone());
+                b.extend(closes.then(|| rule(*y0)));
+            } else {
+                a.extend(closes.then(|| rule((at.cut - at.inset.1).max(0.0))));
+                b.push(rule(*y0 - at.rest));
+            }
+        }
+        Placed::Rule { x0, y0, x1, y1, border } => {
+            let side = |(y0, y1): (f32, f32)| Placed::Rule { x0: *x0, y0, x1: *x1, y1, border: *border };
+            let [above, below] = at.sides(y0.min(*y1), y0.max(*y1));
+            a.extend(above.map(side));
+            b.extend(below.map(side));
+        }
+        Placed::Fill { rect, color } => {
+            let [above, below] = area(rect);
+            a.extend(above.map(|rect| Placed::Fill { rect, color: *color }));
+            b.extend(below.map(|rect| Placed::Fill { rect, color: *color }));
+        }
+        Placed::Clip { rect, spin, items } => {
+            let [above, below] = area(rect);
+            b.extend(below.map(|r| {
+                // The continuation shows the rest of the picture.
+                let shown = above.map_or(0.0, |a| a.h);
+                Placed::Clip { rect: r, spin: *spin, items: moved_by(items, r.y - rect.y - shown) }
+            }));
+            a.extend(above.map(|rect| Placed::Clip { rect, spin: *spin, items: items.clone() }));
+        }
+        Placed::Cell { rect, covered, table, row, cell, story, clip } => {
+            let [above, below] = area(rect);
+            let cell_at = |rect| Placed::Cell { rect, covered: *covered, table: table.clone(), row: *row, cell: *cell, story: *story, clip: *clip };
+            a.extend(above.map(cell_at));
+            b.extend(below.map(cell_at));
+        }
+        other => a.push(other.clone()),
+    }
 }
 
 /// Shorten a merge's continuation backgrounds by the height removed from its first row.
@@ -2449,7 +2628,7 @@ fn column_content(
                 let (lo, hi) = blocks_content(ctx, &cell.blocks, text.as_ref(), depth, cell_at.as_deref());
                 any |= hi > 0.0;
                 let m = cell.props.resolved_margins(margins_def);
-                let side = m[1] + m[3] + spacing_beside(t, g, span, ncols) + spaced_borders(&cell_borders, ri, ci);
+                let side = m[1] + m[3] + t.cell_spacing_beside(g, span, ncols) + spaced_borders(&cell_borders, (ri, ci), g);
                 let need = (lo + side, hi + side);
                 match cols.get_mut(g) {
                     Some(col) if span == 1 => *col = (col.0.max(need.0), col.1.max(need.1)),
@@ -2627,7 +2806,8 @@ fn apply_cell_widths(t: &Table, grid: &mut [f32]) {
                 return;
             }
             if cell.props.width_pct.is_some()
-                && cell.props.width.is_some_and(|absolute| !absolute.is_finite() || (absolute - width).abs() > WIDTH_EPSILON)
+                && cell.props.width.is_some()
+                && asked_width(t, cell, g, grid.len()).is_none_or(|absolute| (absolute - width).abs() > WIDTH_EPSILON)
             {
                 return;
             }

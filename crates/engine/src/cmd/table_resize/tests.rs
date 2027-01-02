@@ -661,3 +661,26 @@ fn triple_click_selects_a_cell_only_on_its_last_paragraph() {
         assert_eq!(moved, !last, "last paragraph {last}: the column moves only without a cell selection");
     }
 }
+
+/// With space between the cells the grid lines are between their boxes: a border drag moves one of
+/// them, and the table and its other columns stay as wide as they were.
+#[test]
+fn a_column_border_drag_keeps_the_width_with_cell_spacing() {
+    let mut s = table_session(2, 3);
+    let tp = Path(vec![s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32]);
+    let t = s.doc.table_mut(StoryRef::Body, &tp).unwrap();
+    t.props.cell_spacing = Some(wordcraft_doc::props::CellSpacing::points(3.0));
+    crate::cmd::table::sync_cell_widths(t);
+    s.touch();
+    let boxes = |s: &mut Session| [0, 1, 2].map(|c| cell_rect(s, 0, c));
+    let before = boxes(&mut s);
+    let (x, y) = (before[0].right() + 3.0, before[0].y + before[0].h / 2.0);
+    for _ in 0..2 {
+        s.run("table.resizeDrag", &json!({"page": 0, "x": x, "y": y, "toX": x + 30.0, "toY": y})).unwrap();
+        s.run("table.resizeDrag", &json!({"page": 0, "x": x + 30.0, "y": y, "toX": x, "toY": y})).unwrap();
+    }
+    s.run("table.resizeDrag", &json!({"page": 0, "x": x, "y": y, "toX": x + 30.0, "toY": y})).unwrap();
+    let after = boxes(&mut s);
+    assert!((after[0].w - before[0].w - 30.0).abs() < 0.1, "{before:?} → {after:?}");
+    assert!((after[2].x - before[2].x).abs() < 0.1 && (after[2].right() - before[2].right()).abs() < 0.1, "{before:?} → {after:?}");
+}

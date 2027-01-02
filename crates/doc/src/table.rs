@@ -204,6 +204,13 @@ impl Table {
         self.rows.get(r).map(|row| row.first_grid() + row.cells.iter().take(c).map(Cell::span).sum::<usize>()).unwrap_or(0)
     }
 
+    /// How much wider than the cell in them `span` columns from grid column `g` on are, of `ncols`:
+    /// the cell spacing at either side of it, twice that at the table's edges.
+    pub fn cell_spacing_beside(&self, g: usize, span: usize, ncols: usize) -> f32 {
+        let gap = self.props.cell_spacing.map_or(0.0, |s| s.pt());
+        gap * (2 + usize::from(g == 0) + usize::from(g.saturating_add(span) >= ncols)) as f32
+    }
+
     /// Cell index in row `r` that covers grid column `g`.
     pub fn cell_at_grid(&self, r: usize, g: usize) -> Option<usize> {
         let row = self.rows.get(r)?;
