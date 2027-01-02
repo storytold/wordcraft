@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 
-use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
+use craft::behavior::{DisplayOrder, EditEvent, IconId, ItemSource, Selection, SelectionChange, keyed};
 use craft::keymap::Mods;
 use craft::ui::contract::{Bind, CollectionEvent, Props, SelectMode, Show, ShowCollection};
 use craft::ui::display::Text;
 use craft::ui::list::{List, ListRow, RowEvent};
-use craft::ui::primitives::Span;
+use craft::ui::primitives::{IconSpec, Span};
 use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::TextField;
@@ -17,8 +17,8 @@ use wordcraft_doc::{Document, Path, Pos, StoryRef};
 
 use super::WordApp;
 
-/// The Navigation pane's tabs: the `nav_tab` value and the label's catalog key, in order.
-const TABS: [(&str, &str); 3] = [("headings", "Headings"), ("pages", "Pages"), ("results", "Results")];
+/// The Navigation pane's tabs: saved name, label and icon, in keyboard order.
+const TABS: [(&str, &str, &str); 3] = [("pages", "Pages", "multiplePages"), ("headings", "Headings", "outline"), ("results", "Results", "find")];
 
 /// A row's place and its text, as the keyed source of a flat list reads them.
 type Place = (usize, String);
@@ -34,9 +34,9 @@ pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
     search(app, ui, &ctx);
     tabs(app, ui);
     match app.ui.nav_tab.as_str() {
-        "pages" => pages(app, ui),
+        "headings" => headings(app, ui, &ctx),
         "results" => results(app, ui),
-        _ => headings(app, ui, &ctx),
+        _ => pages(app, ui),
     }
 }
 
@@ -95,19 +95,22 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
 }
 
 fn tabs(app: &mut WordApp, ui: &mut Ui) {
-    let labels: Vec<Place> = TABS.iter().enumerate().map(|(at, (_, label))| (at, tl!(label).to_owned())).collect();
-    let shown = TABS.iter().position(|(key, _)| *key == app.ui.nav_tab).unwrap_or(0);
-    let out = TabStrip::new(tl!("Navigation views").to_owned())
-        .kind(TabKind::Panel)
-        .shown(shown)
-        .show_items(ui, &places(&labels), &mut |key, _| Tab::new(labels.get(*key).map(|label| label.1.clone()).unwrap_or_default()));
+    let labels: Vec<Place> = TABS.iter().enumerate().map(|(at, (_, label, _))| (at, tl!(label).to_owned())).collect();
+    let shown = TABS.iter().position(|(key, ..)| *key == app.ui.nav_tab).unwrap_or(0);
+    let out = TabStrip::new(tl!("Navigation views").to_owned()).kind(TabKind::Panel).shown(shown).show_items(ui, &places(&labels), &mut |key, _| {
+        let tab = Tab::new(labels.get(*key).map(|label| label.1.clone()).unwrap_or_default());
+        match TABS.get(*key) {
+            Some((_, _, icon)) => tab.icon(IconSpec::svg(IconId::new(icon))),
+            None => tab,
+        }
+    });
 
     // A click or the keyboard arrives as a selection event; `out.picked` is only the overflow menu's pick.
     let clicked = out.response.events.iter().rev().find_map(|event| match event {
         CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
         _ => None,
     });
-    if let Some((key, _)) = out.picked.or(clicked).and_then(|k| TABS.get(k)) {
+    if let Some((key, ..)) = out.picked.or(clicked).and_then(|k| TABS.get(k)) {
         app.ui.nav_tab = (*key).into();
     }
 }

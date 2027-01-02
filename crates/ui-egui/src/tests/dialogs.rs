@@ -543,11 +543,38 @@ fn nav_pane_inline_harness() -> egui_kittest::Harness<'static, WordApp> {
     })
 }
 
+/// #6675: the first view and keyboard order agree, without resetting the last choice.
+#[test]
+fn nav_pane_starts_on_pages_and_remembers_the_keyboard_choice() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+    let mut h = nav_pane_inline_harness();
+    h.state_mut().run("view.navigationPane", json!({"value": true})).unwrap();
+    h.run_steps(4);
+    let pages = h.get_by_role_and_label(Role::Tab, "Pages");
+    assert_eq!(pages.accesskit_node().is_selected(), Some(true));
+    pages.focus();
+    h.step();
+    h.key_press(egui::Key::ArrowRight);
+    h.run_steps(4);
+    assert!(h.get_by_role_and_label(Role::Tab, "Headings").is_focused());
+    assert_eq!(h.get_by_role_and_label(Role::Tab, "Pages").accesskit_node().is_selected(), Some(true));
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert_eq!(h.get_by_role_and_label(Role::Tab, "Headings").accesskit_node().is_selected(), Some(true));
+    for open in [false, true] {
+        h.state_mut().run("view.navigationPane", json!({"value": open})).unwrap();
+        h.run_steps(4);
+    }
+    assert_eq!(h.get_by_role_and_label(Role::Tab, "Headings").accesskit_node().is_selected(), Some(true));
+}
+
 /// #8945: clicking a Navigation pane tab shows that view (the tab strip's selection event, not its overflow pick).
 #[test]
 fn nav_pane_tabs_switch_on_click() {
     // A page view that comes to rest draws once more at its exact size, so a switch settles in a few more frames.
     let mut h = nav_pane_inline_harness();
+    h.state_mut().ui.nav_tab = "headings".into(); // The first click on Pages must change the view.
     h.state_mut().session.view.nav_pane = true;
     for _ in 0..2 {
         h.step();

@@ -220,7 +220,7 @@ impl Default for Prefs {
             legacy_interface_size: None,
             animations: theme::Animations::default(),
             legacy_dark: None,
-            nav_tab: "headings".into(),
+            nav_tab: "pages".into(),
             nav_pane: false,
             styles_pane_dock: wordcraft_engine::StylesPaneDock::Right,
             styles_pane_float: None,
