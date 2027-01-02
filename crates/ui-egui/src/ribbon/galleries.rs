@@ -159,15 +159,27 @@ pub(crate) fn styles(ui: &mut Ui, app: &mut WordApp, current: Option<&str>) {
         // them (68 by 48 points), so the sample is not scaled down, with the style's name under it.
         // The gallery takes the ribbon's own row height, so its column of three scroll buttons is as tall as the
         // three small rows beside it and the gallery fills the body.
-        Gallery::new(tl!("Styles"), &items, Some(&current))
+        let gallery = Gallery::new(tl!("Styles"), &items, Some(&current))
             .tiles(6, 3)
             .thumb(ThumbSize::Large)
             .aspect(ThumbAspect::new(17, 12))
             .caption(CaptionPlace::Below)
             .framed()
-            .more(GalleryMore::Command(CommandRef::with_params("view.stylesPane", json!({"value": true}))))
-            .show(ui)
+            .more(GalleryMore::Command(CommandRef::with_params("view.stylesPane", json!({"value": true}))));
+        let ctx = ui.ctx().clone();
+        if !ui.is_sizing_pass() && app.chrome.focus_styles_pass == Some(ctx.cumulative_pass_nr()) {
+            let (out, took) = craft::ui::runtime::focus::request_first_in(&ctx, || gallery.show(ui));
+            if took {
+                app.chrome.focus_styles_pass = None;
+            }
+            out
+        } else {
+            gallery.show(ui)
+        }
     };
+    if !ui.is_sizing_pass() {
+        crate::keytips::note_menu_button(ui.ctx(), out.response.id, Some("ui.focusStylesGallery"));
+    }
     if let Some(id) = out.picked {
         let _ = app.run("para.style", json!({"style": id}));
     }

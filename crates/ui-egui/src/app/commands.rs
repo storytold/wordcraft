@@ -884,6 +884,14 @@ impl WordApp {
                 }
                 json!({"tab": self.ui.tab})
             }
+            "ui.focusStylesGallery" => {
+                let Some(ctx) = self.ctx.as_ref().filter(|_| self.ui.tab == "Home" && !self.ui.backstage) else {
+                    return Some(Err(tl!("Open the Home tab to use the Styles gallery.").into()));
+                };
+                self.chrome.focus_styles_pass = Some(ctx.cumulative_pass_nr());
+                ctx.request_repaint();
+                json!({"requested": true})
+            }
             "ui.backstage" => {
                 let pg = s("page");
                 if pg == Some("close") && p.get("value").and_then(Value::as_bool) != Some(false) {
