@@ -4,7 +4,7 @@ use super::floats::{AreaKind, WrapArea, align_in, body_wraps, rel_exclusions};
 use super::flow::again;
 use super::headers::{begins_section, header_items_cap, header_table_areas, placed_cost};
 use super::notes::table_notes;
-use super::page::{PageBuilder, PageFrame, page_frame};
+use super::page::{FrontLayer, PageBuilder, PageFrame, page_frame};
 use super::para::block_spans;
 use super::placed::Placed;
 use super::{Anchor, Arc, HeightRule, Path, Rect, StoryRef, TableFloat, ViewMode, WrapText, table};
@@ -773,7 +773,9 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
             pb.advance(block, body_top);
             continue;
         }
-        if let Some(pg) = pb.page() {
+        if let Some(pg) = pb.pages.last_mut() {
+            let behind = pb.behind.last().copied().unwrap_or(0);
+            let start = pg.items.len().saturating_sub(behind);
             let mut y = r.y;
             for row in &tl.rows {
                 for it in &row.items {
@@ -782,6 +784,12 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
                     pg.items.push(it);
                 }
                 y += row.height;
+            }
+            let end = pg.items.len().saturating_sub(behind);
+            if start < end
+                && let Some(f) = pb.front.last_mut()
+            {
+                f.push((FrontLayer::FloatTable, start..end));
             }
             pg.float_tables.push(Path::top(block));
         }

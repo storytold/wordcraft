@@ -1184,6 +1184,13 @@ pub(crate) fn push_para(
 /// entries of the fills taken out, keeping the order of the rest. The joined fills are marked
 /// and taken out together, so a long run of shaded paragraphs (Web view's one page) costs one pass.
 pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
+    // A raised floating cell can touch a matching body band. Joining them would move the
+    // cell's shading behind intervening body borders (#7728).
+    fn same_container(a: Option<&Placed>, b: Option<&Placed>) -> bool {
+        matches!((a, b), (Some(Placed::Lines { story: s, path: p, .. }), Some(Placed::Lines { story: t, path: q, .. }))
+            if s == t && p.parent() == q.parent())
+    }
+
     let shading = |items: &[Placed], k: usize| match (items.get(k), items.get(k + 1)) {
         (Some(Placed::Fill { rect, color }), Some(Placed::Lines { para, .. })) if para.rp.shading == Some(*color) => Some((*rect, *color)),
         _ => None,
@@ -1196,6 +1203,7 @@ pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
     while k < items.len() {
         if let Some((rect, color)) = shading(items, k) {
             if let Some(o) = open
+                && same_container(items.get(o + 1), items.get(k + 1))
                 && let Some(Placed::Fill { rect: above, color: c }) = items.get_mut(o)
                 && *c == color
                 && near(above.x, rect.x)

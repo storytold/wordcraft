@@ -1200,7 +1200,7 @@ fn goto(s: &mut Session, v: &Value) -> CmdResult {
         let l = s.layout();
         let idx = crate::p::page_index(pg).min(l.pages.len().saturating_sub(1));
         let target = l.pages.get(idx).and_then(|page| {
-            page.items.iter().find_map(|it| match it {
+            page.reading_items().find_map(|it| match it {
                 wordcraft_layout::Placed::Lines { story, path, para, l0, .. } if *story == StoryRef::Body => {
                     para.lines.get(*l0).map(|ln| Pos { story: *story, path: path.clone(), off: ln.start })
                 }

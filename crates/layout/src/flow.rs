@@ -6,7 +6,7 @@ use super::floats::{
     drawing_wrap, drawn_size, fitting, float_rect, floating, late_floats, left_out_objects, place_late, place_objects, rel_exclusions, wrap_area,
 };
 use super::notes::{DECOR_STORY, NoteBox, para_notes};
-use super::page::{FrameColumn, PageBuilder, PageFrame, item_bottom};
+use super::page::{FrameColumn, FrontLayer, PageBuilder, PageFrame, item_bottom};
 use super::placed::Placed;
 use super::table_flow::table_start_need;
 use super::{
@@ -1331,7 +1331,7 @@ fn add_items(pb: &mut PageBuilder, behind: Vec<Placed>, items: Vec<Placed>, rais
         if !raised.is_empty()
             && let Some(f) = pb.front.last_mut()
         {
-            f.push(at.saturating_add(raised.start)..at.saturating_add(raised.end));
+            f.push((FrontLayer::Object, at.saturating_add(raised.start)..at.saturating_add(raised.end)));
         }
         for (i, it) in behind.into_iter().enumerate() {
             pg.items.insert(i.min(pg.items.len()), it);

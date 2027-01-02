@@ -68,7 +68,7 @@ impl AccessDescriber for DocumentDescriber {
                     pictures.insert((path.0.clone(), *off), Rect::from_min_size(min, egui::vec2(rect.w * scale, rect.h * scale)));
                 }
             }
-            for it in &page.items {
+            for it in page.reading_items() {
                 let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, x, y, turn } = it else { continue };
                 let place = LinePlace { x: *x, y: *y, turn: *turn, scale, origin: pp.rect.min };
                 if !walk.paragraph(path, para, *l0..*l1, &place, &pictures) {
@@ -607,5 +607,63 @@ mod tests {
         describer.describe(&placed, &mut out);
         assert!(!out.is_empty() && out.len() <= MAX_NODES);
         assert!(describer.selection().is_some(), "an offset past the end lands at the end");
+    }
+
+    /// #7728 review: a body floating table paints after later body paragraphs so their shading
+    /// cannot cover it, but the accessibility tree must keep it in document reading order between
+    /// the paragraphs before and after it.
+    #[test]
+    fn floating_table_stays_in_reading_order_between_paragraphs() {
+        use wordcraft_doc::para::Anchor;
+        use wordcraft_doc::props::TableFloat;
+        use wordcraft_doc::{Block, Paragraph, Table, para_block};
+
+        let mut doc = Document::from_text("Before table\nAfter table");
+        let mut t = Table::new(1, 1, 150.0);
+        t.props.style = None;
+        t.props.fixed = true;
+        t.props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: [9.0, 0.0, 9.0, 0.0], ..Default::default() });
+        t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Floating cell", Default::default()))];
+        doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(t)).unwrap();
+
+        let app = Rc::new(RefCell::new(crate::WordApp::new(wordcraft_engine::Session::new(doc), Default::default())));
+        {
+            let mut a = app.borrow_mut();
+            let laid = a.session.layout();
+            assert_eq!(laid.pages[0].float_tables, [Path::top(1)]);
+            let after_idx = laid.pages[0]
+                .items
+                .iter()
+                .position(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if path.0 == [2]))
+                .expect("after paragraph lines");
+            let cell_idx = laid.pages[0]
+                .items
+                .iter()
+                .position(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if path.0.first() == Some(&1) && path.0.len() > 1))
+                .expect("floating table cell lines");
+            assert!(cell_idx > after_idx, "paint order keeps floating table after later body text");
+        }
+
+        let f = shown(&app, None);
+        let tree = f.tree();
+        let table = tree.with_role(role(accesskit::Role::Table))[0];
+        let parent = tree.parent_of_key(table).expect("table sits inside the document node");
+        let blocks: Vec<(Option<Role>, String)> = tree
+            .children_of(parent)
+            .into_iter()
+            .map(|child| {
+                let mut s = String::new();
+                text(tree, child, &mut s);
+                (tree.role_of(child), s)
+            })
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![
+                (Some(role(accesskit::Role::Paragraph)), "Before table\n".to_string()),
+                (Some(role(accesskit::Role::Table)), "Floating cell\n".to_string()),
+                (Some(role(accesskit::Role::Paragraph)), "After table\n".to_string()),
+            ]
+        );
     }
 }

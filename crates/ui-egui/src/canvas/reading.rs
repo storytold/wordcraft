@@ -41,8 +41,7 @@ pub(super) fn web_layout_width(avail_px: f32, scale: f32) -> f32 {
 /// can currently see, even when the caret is elsewhere in the document.
 pub(super) fn reading_page_start(layout: &DocLayout, page: usize) -> Option<Pos> {
     let p = layout.pages.get(page)?;
-    p.items
-        .iter()
+    p.reading_items()
         .find_map(|item| match item {
             Placed::Lines { story: StoryRef::Body, path, para, l0, .. } => Some(Pos::new(StoryRef::Body, path.clone(), para.lines.get(*l0)?.start)),
             _ => None,

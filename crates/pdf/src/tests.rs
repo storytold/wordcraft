@@ -5725,3 +5725,53 @@ fn viewer_preferences_update_leaves_unexpected_files_alone() {
         assert_eq!(crate::viewer_prefs::display_doc_title(case.clone()), case);
     }
 }
+
+/// #7728 review: a heading inside a body floating table stays in document reading order in the
+/// PDF outline even though the table paints after later body paragraphs on the page.
+#[test]
+fn floating_table_heading_keeps_bookmark_order() {
+    use hayro_syntax::object::{Dict, String as PdfString};
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::TableFloat;
+    use wordcraft_doc::{Path, StoryRef};
+
+    let mut d = Document::new();
+    let h1_before = Paragraph::with_text("First heading", CharProps::default()).styled("Heading1");
+    let mut t = Table::new(1, 1, 150.0);
+    t.props.style = None;
+    t.props.fixed = true;
+    t.props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: [9.0, 0.0, 9.0, 0.0], ..Default::default() });
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Table heading", CharProps::default()).styled("Heading2"))];
+    let h1_after = Paragraph::with_text("Second heading", CharProps::default()).styled("Heading1");
+    d.body = vec![para_block(h1_before), Arc::new(Block::Table(t)), para_block(h1_after)];
+
+    let laid = wordcraft_layout::layout(&d, &mut wordcraft_layout::LayoutCache::new(), &LayoutOptions::default());
+    assert_eq!(laid.pages.len(), 1);
+    assert_eq!(laid.pages[0].float_tables, [Path::top(1)]);
+    let after_idx = laid.pages[0]
+        .items
+        .iter()
+        .position(|it| matches!(it, wordcraft_layout::Placed::Lines { story: StoryRef::Body, path, .. } if path.0 == [2]))
+        .expect("second heading lines");
+    let cell_idx = laid.pages[0]
+        .items
+        .iter()
+        .position(
+            |it| matches!(it, wordcraft_layout::Placed::Lines { story: StoryRef::Body, path, .. } if path.0.first() == Some(&1) && path.0.len() > 1),
+        )
+        .expect("table heading lines");
+    assert!(cell_idx > after_idx, "paint order keeps floating table after later body text");
+
+    let pdf = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap();
+    let outline = catalog.get::<Dict<'_>>(b"Outlines").unwrap();
+    let title = |node: &Dict<'_>| pdf_text_string(node.get::<PdfString<'_>>(b"Title").unwrap().as_bytes());
+    let first = outline.get::<Dict<'_>>(b"First").unwrap();
+    assert_eq!(title(&first), "First heading");
+    let child = first.get::<Dict<'_>>(b"First").expect("table heading nests under first heading");
+    assert_eq!(title(&child), "Table heading");
+    assert!(child.get::<Dict<'_>>(b"Next").is_none());
+    let second = first.get::<Dict<'_>>(b"Next").unwrap();
+    assert_eq!(title(&second), "Second heading");
+    assert!(second.get::<Dict<'_>>(b"First").is_none(), "second heading must not inherit the table heading");
+}

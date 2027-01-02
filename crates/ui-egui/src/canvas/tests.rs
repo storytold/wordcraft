@@ -4918,3 +4918,37 @@ fn format_painter_click_or_drag_delivered_in_one_frame_paints_the_target() {
         assert!(s.painter.is_none(), "drag={drag}: the painter is used up");
     }
 }
+
+/// #7728 review: Read mode's page-start anchor lands in a body floating table that opens a page
+/// rather than skipping to the later paragraph painted before it.
+#[test]
+fn reading_page_start_lands_in_leading_floating_table() {
+    use wordcraft_doc::para::Anchor;
+    use wordcraft_doc::props::TableFloat;
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Table, para_block};
+
+    let mut doc = Document::from_text("After table");
+    let mut t = Table::new(1, 1, 150.0);
+    t.props.style = None;
+    t.props.fixed = true;
+    t.props.float = Some(TableFloat { h_rel: Anchor::Column, v_rel: Anchor::Paragraph, dist: [9.0, 0.0, 9.0, 0.0], ..Default::default() });
+    t.rows[0].cells[0].blocks = vec![para_block(Paragraph::with_text("Floating cell", Default::default()))];
+    doc.insert_block(StoryRef::Body, &Path::top(0), Block::Table(t)).unwrap();
+
+    let opts = wordcraft_layout::LayoutOptions { view: wordcraft_layout::ViewMode::Read, web_width: 400.0, read_height: 600.0, ..Default::default() };
+    let laid = wordcraft_layout::layout(&doc, &mut wordcraft_layout::LayoutCache::new(), &opts);
+    assert_eq!(laid.pages[0].float_tables, [Path::top(0)]);
+    let after_idx = laid.pages[0]
+        .items
+        .iter()
+        .position(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if path.0 == [1]))
+        .expect("after paragraph lines");
+    let cell_idx = laid.pages[0]
+        .items
+        .iter()
+        .position(|it| matches!(it, Placed::Lines { story: StoryRef::Body, path, .. } if path.0.first() == Some(&0) && path.0.len() > 1))
+        .expect("floating table cell lines");
+    assert!(cell_idx > after_idx, "paint order keeps floating table after later body text");
+
+    assert_eq!(reading::reading_page_start(&laid, 0), Some(Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0)));
+}
