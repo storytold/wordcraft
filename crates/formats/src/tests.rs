@@ -1617,3 +1617,58 @@ fn odt_export_gives_header_positional_tabs_a_stop() {
     let tabs = first_tabs(&header.blocks);
     assert!(tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == wordcraft_doc::props::TabAlign::Right), "{tabs:?}");
 }
+
+/// On A4 with 1-inch margins (~451 pt), a Header-styled paragraph with no plain tabs inherits the
+/// style's 234 pt centre stop, which would catch the exported plain tab before the right/margin
+/// positional tab's new stop unless cleared (#11616).
+#[test]
+fn odt_export_header_style_ptab_clears_stops_before_it() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    use wordcraft_doc::props::{TabAlign, TabLeader};
+    let mut d = Document::from_text("Body");
+    d.last_section.page_w = 595.28;
+    d.last_section.page_h = 841.89;
+    d.last_section.margin_left = 72.0;
+    d.last_section.margin_right = 72.0;
+    let width = d.last_section.text_width();
+    let mut p = Paragraph::with_text("Title", CharProps::default());
+    p.props.style = Some("Header".into());
+    let n = p.len();
+    p.insert_object(
+        n,
+        InlineObject::PositionalTab { align: PTabAlign::Right, relative_to: PTabBase::Margin, leader: TabLeader::None },
+        &CharProps::default(),
+    )
+    .unwrap();
+    let n = p.len();
+    p.insert_text(n, "Page 1", &CharProps::default()).unwrap();
+    d.parts.insert(1, wordcraft_doc::Part { kind: wordcraft_doc::PartKind::Header, blocks: vec![para_block(p)], ..Default::default() });
+    d.last_section.headers.default = Some(1);
+    let back = import("odt", &export("odt", &d).unwrap().unwrap()).unwrap().unwrap();
+    let header = back.last_section.headers.default.and_then(|id| back.parts.get(&id)).expect("header survives");
+    let tabs = first_tabs(&header.blocks);
+    assert!(tabs.iter().any(|t| (t.pos - width).abs() < 1.0 && t.align == TabAlign::Right), "expected right stop at {width}: {tabs:?}");
+    assert!(!tabs.iter().any(|t| t.pos >= 0.0 && t.pos < width - 0.5), "expected no own stop before {width}: {tabs:?}");
+}
+
+/// A `QUOTE` field has no ODF element, so its result is written as text, with its tabs: the
+/// paragraph's own stop those land on stays (#11616).
+#[test]
+fn odt_export_keeps_stops_a_field_results_tab_lands_on() {
+    use wordcraft_doc::para::{PTabAlign, PTabBase};
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    let mut d = Document::new();
+    let mut p = ptab_para(PTabAlign::Right, PTabBase::Margin, (0.0, 0.0)).as_para().unwrap().clone();
+    p.props.tabs = Some(vec![TabStop { pos: 100.0, align: TabAlign::Left, leader: TabLeader::None }]);
+    p.insert_object(
+        0,
+        InlineObject::Field { instr: "QUOTE".into(), result: "A\tB".into(), locked: false, dirty: false, code: false, form: String::new() },
+        &CharProps::default(),
+    )
+    .unwrap();
+    d.body = vec![para_block(p)];
+    let back = import("odt", &export("odt", &d).unwrap().unwrap()).unwrap().unwrap();
+    assert_eq!(back.body[0].as_para().unwrap().plain_text(), "A\tBLeft\tRight");
+    let tabs = first_tabs(&back.body);
+    assert!(tabs.iter().any(|t| (t.pos - 100.0).abs() < 1.0 && t.align == TabAlign::Left), "{tabs:?}");
+}
