@@ -2629,7 +2629,7 @@ fn font_dialog_effects_stand_two_to_a_line_and_kerning_on_one() {
     let check = egui::accesskit::Role::CheckBox;
     let same_line = |a: egui::Rect, b: egui::Rect| (a.center().y - b.center().y).abs() < 1.0 && a.max.x <= b.min.x;
     assert!(same_line(rect(&h, check, "Bold"), rect(&h, check, "Italic")), "Italic stands beside Bold");
-    assert!(same_line(rect(&h, check, "Underline"), rect(&h, check, "Strikethrough")), "Strikethrough stands beside Underline");
+    assert!(same_line(rect(&h, check, "Strikethrough"), rect(&h, check, "Double strikethrough")), "Double strikethrough stands beside Strikethrough");
     let kern = rect(&h, check, "Kerning for fonts:");
     // The size field and the text after it share the name; the field comes first.
     let size = h.query_all_by_label("Points and above").map(|node| node.rect()).min_by(|a, b| a.min.x.total_cmp(&b.min.x)).expect("the kerning size");
@@ -3894,4 +3894,344 @@ fn special_characters_uses_the_dialog_width_for_names_and_shortcuts() {
     let left = table.left() - dialog.left();
     let right = dialog.right() - table.right();
     assert!(right <= left * 2.0, "table {table:?} leaves unused space in {dialog:?}");
+}
+
+/// Font dialog: Word's Underline style and Underline color boxes, and Double strikethrough.
+mod font_underline {
+    use super::*;
+    use wordcraft_doc::Rgb;
+    use wordcraft_doc::props::{CharProps, Underline};
+
+    fn char_at(app: &WordApp, i: usize) -> CharProps {
+        app.session.doc.para_at(&Pos::body(0, 0)).map(|p| p.props_of_char(i).clone()).unwrap_or_default()
+    }
+
+    /// `text` with every character selected, in a harness.
+    fn selected(text: &str, setup: &[Json]) -> egui_kittest::Harness<'static, WordApp> {
+        let mut app = app_with(text);
+        let _ = app.run("select.all", json!({}));
+        for props in setup {
+            let _ = app.run("format.set", json!({ "props": props }));
+        }
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        h
+    }
+
+    /// Two runs with different underline styles: "Alpha " double, "beta" wave, all selected.
+    fn mixed_styles() -> egui_kittest::Harness<'static, WordApp> {
+        let mut app = app_with("Alpha beta");
+        let _ = app.run("select.all", json!({}));
+        let _ = app.run("format.set", json!({"props": {"underline": "double"}}));
+        let _ = app.run("select.text", json!({"text": "beta"}));
+        let _ = app.run("format.set", json!({"props": {"underline": "wave"}}));
+        let _ = app.run("select.all", json!({}));
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        h
+    }
+
+    /// `format.state` names the selection's underline style, and says whether it is all double struck.
+    #[test]
+    fn format_state_reports_underline_style_and_double_strike() {
+        let mut app = app_with("Example");
+        let _ = app.run("select.all", json!({}));
+        let _ = app.run("format.set", json!({"props": {"underline": "dotDash", "doubleStrike": true}}));
+        let st = app.session.run("format.state", &json!({})).unwrap_or_default();
+        assert_eq!(st.get("underlineStyle"), Some(&json!("dotDash")));
+        assert_eq!(st.get("doubleStrike"), Some(&json!(true)));
+        assert_eq!(st.get("underline"), Some(&json!(true)), "the plain flag stays");
+    }
+
+    /// The dialog opens with the text's own underline style and colour and its double strikethrough.
+    #[test]
+    fn font_dialog_shows_the_underline_style_colour_and_double_strike() {
+        let mut h = selected("Example", &[json!({"underline": "double", "doubleStrike": true}), json!({"underlineColor": "C00000"})]);
+        assert_eq!(char_at(h.state(), 0).underline_color, Some(Rgb(0xC0, 0, 0)), "setup: red underline");
+        apply_font(&mut h, |f| {
+            assert_eq!((f.underline.as_str(), f.underline_color.as_str(), f.double_strike), ("double", "C00000", true));
+        });
+    }
+
+    /// Each entry of the Underline style box applies that style, not a single underline, in one undo step.
+    #[test]
+    fn font_dialog_applies_each_underline_style() {
+        for (name, u) in [
+            ("words", Underline::Words),
+            ("double", Underline::Double),
+            ("thick", Underline::Thick),
+            ("dotted", Underline::Dotted),
+            ("dash", Underline::Dash),
+            ("dotDash", Underline::DotDash),
+            ("dotDotDash", Underline::DotDotDash),
+            ("wave", Underline::Wave),
+            ("wavyDouble", Underline::DoubleWave),
+            ("none", Underline::None),
+        ] {
+            let mut h = selected("Example", &[json!({"underline": "single"})]);
+            let depth = h.state().session.undo_depth();
+            apply_font(&mut h, |f| f.underline = name.into());
+            assert_eq!(char_at(h.state(), 0).underline, Some(u), "{name}");
+            assert_eq!(h.state().session.undo_depth(), depth + 1, "one undo step, {name}");
+        }
+    }
+
+    /// Guard: OK after changing only the size keeps a red underline red.
+    #[test]
+    fn font_dialog_keeps_the_underline_colour() {
+        let mut h = selected("Example", &[json!({"underline": "single"}), json!({"underlineColor": "C00000"})]);
+        apply_font(&mut h, |f| f.size = Some(14.0));
+        let c = char_at(h.state(), 0);
+        assert_eq!((c.underline, c.underline_color, c.size), (Some(Underline::Single), Some(Rgb(0xC0, 0, 0)), Some(14.0)));
+    }
+
+    /// Automatic underline colour drops the run's own colour, in the same undo step as the rest of OK.
+    #[test]
+    fn font_dialog_automatic_underline_colour_drops_the_colour() {
+        let mut h = selected("Example", &[json!({"underline": "single"}), json!({"underlineColor": "C00000"})]);
+        let depth = h.state().session.undo_depth();
+        apply_font(&mut h, |f| {
+            f.underline_color = "auto".into();
+            f.size = Some(13.0);
+        });
+        let c = char_at(h.state(), 0);
+        assert_eq!((c.underline_color, c.size), (None, Some(13.0)));
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "one undo step");
+    }
+
+    /// Ticking Double strikethrough clears Strikethrough, as in Word, and OK applies it.
+    #[test]
+    fn font_dialog_double_strikethrough_replaces_strikethrough() {
+        let mut h = selected("Example", &[json!({"strike": true})]);
+        let id = open_named(&mut h, "font", json!({}));
+        h.get_by_label("Double strikethrough").click();
+        h.run_steps(3);
+        confirm(&mut h, id);
+        let c = char_at(h.state(), 0);
+        assert_eq!(c.double_strike, Some(true));
+        assert_ne!(c.strike, Some(true), "strikethrough is off");
+    }
+
+    /// Ticking one strikethrough clears the other on every run, also when only some of the selection
+    /// has it and its box is therefore empty already. Left alone, both runs keep what they have.
+    #[test]
+    fn font_dialog_strikethrough_replaces_a_mixed_other_one() {
+        for (label, set, cleared) in [("Double strikethrough", "doubleStrike", "strike"), ("Strikethrough", "strike", "doubleStrike")] {
+            for ticked in [true, false] {
+                let mut app = app_with("Alpha beta");
+                let _ = app.run("select.text", json!({"text": "Alpha "}));
+                let _ = app.run("format.set", json!({"props": {cleared: true}}));
+                let _ = app.run("select.all", json!({}));
+                let mut h = app_harness(app);
+                h.run_steps(2);
+                let id = open_named(&mut h, "font", json!({}));
+                if ticked {
+                    h.get_by_label(label).click();
+                    h.run_steps(3);
+                }
+                confirm(&mut h, id);
+                for i in [0, 7] {
+                    let c = char_at(h.state(), i);
+                    let (on, off) = if set == "strike" { (c.strike, c.double_strike) } else { (c.double_strike, c.strike) };
+                    assert_eq!(on == Some(true), ticked, "{label}, ticked {ticked}: {set} on character {i}");
+                    assert_eq!(off == Some(true), !ticked && i == 0, "{label}, ticked {ticked}: {cleared} on character {i}");
+                }
+            }
+        }
+    }
+
+    /// Text without an underline whose runs kept different underline colours: an underline with Automatic picked drops
+    /// them, one with the colour left alone keeps them.
+    #[test]
+    fn font_dialog_automatic_clears_mixed_colours_of_plain_text() {
+        for pick in [true, false] {
+            let mut app = app_with("Alpha beta");
+            for (word, color) in [("Alpha", "C00000"), ("beta", "0000FF")] {
+                let _ = app.run("select.text", json!({"text": word}));
+                let _ = app.run("format.set", json!({"props": {"underline": "none", "underlineColor": color}}));
+            }
+            let _ = app.run("select.text", json!({"text": " "}));
+            let _ = app.run("format.set", json!({"props": {"underlineColor": "00FF00"}}));
+            let _ = app.run("select.all", json!({}));
+            let mut h = app_harness(app);
+            h.run_steps(2);
+            apply_font(&mut h, |f| {
+                assert_eq!((f.underline.as_str(), f.underline_color.as_str()), ("none", ""), "setup");
+                f.underline = "single".into();
+                if pick {
+                    f.underline_color = "auto".into();
+                }
+            });
+            for (i, color) in [(0, Rgb(0xC0, 0, 0)), (7, Rgb(0, 0, 0xFF))] {
+                let c = char_at(h.state(), i);
+                assert_eq!((c.underline, c.underline_color), (Some(Underline::Single), (!pick).then_some(color)), "Automatic picked: {pick}");
+            }
+        }
+    }
+
+    /// An underline picked with its colour left on Automatic is one command, so F4 underlines the next text too.
+    #[test]
+    fn font_dialog_underline_can_be_repeated() {
+        let mut app = app_with("Alpha beta");
+        let _ = app.run("select.text", json!({"text": "Alpha"}));
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        apply_font(&mut h, |f| f.underline = "double".into());
+        assert_eq!(char_at(h.state(), 0).underline, Some(Underline::Double));
+        let app = h.state_mut();
+        let _ = app.run("select.text", json!({"text": "beta"}));
+        app.run("edit.repeat", json!({})).expect("the underline is repeated");
+        assert_eq!(char_at(app, 7).underline, Some(Underline::Double));
+    }
+
+    /// Automation that sets one field changes that field only: strikethrough on some of the text stays.
+    #[test]
+    fn font_dialog_field_set_by_automation_leaves_the_rest() {
+        let mut app = app_with("Alpha beta");
+        let _ = app.run("select.text", json!({"text": "Alpha"}));
+        let _ = app.run("format.set", json!({"props": {"doubleStrike": true}}));
+        let _ = app.run("select.all", json!({}));
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        let id = open_named(&mut h, "font", json!({}));
+        set_field(&mut h, "font", "size", json!(15.0));
+        confirm(&mut h, id);
+        let (a, b) = (char_at(h.state(), 0), char_at(h.state(), 7));
+        assert_eq!((a.size, a.double_strike, b.size), (Some(15.0), Some(true), Some(15.0)));
+        assert_ne!(b.double_strike, Some(true));
+    }
+
+    /// Set As Default takes an underline whose colour is Automatic.
+    #[test]
+    fn font_set_as_default_with_an_automatic_underline() {
+        let mut h = selected("Example", &[]);
+        let id = open_named(&mut h, "font", json!({}));
+        if let Some(host) = h.state_mut().dialog_host.get_mut_by_id::<FontHost>(id) {
+            host.form_mut().underline = "single".into();
+            host.form_mut().underline_color = "auto".into();
+        }
+        h.run_steps(2);
+        press(&mut h, "Set As Default");
+        press(&mut h, "OK");
+        let normal = h.state().session.doc.styles.resolve_char(Some("Normal"), &Default::default());
+        assert_eq!(normal.underline, Underline::Single, "open dialogs: {:?}", open_keys(h.state()));
+    }
+
+    /// Set As Default with an Automatic underline colour clears the colour the defaults had, in this document and, for
+    /// all documents, in the saved template; the rest of the defaults stays.
+    #[test]
+    fn font_set_as_default_automatic_clears_a_coloured_default() {
+        for all in [false, true] {
+            let (app, store) = app_with_template();
+            let mut h = app_harness(app);
+            h.run_steps(2);
+            let red = json!({"props": {"underline": "double", "underlineColor": "C00000", "shading": "FFFF00"}, "scope": "new"});
+            h.state_mut().run("format.setDefault", red).expect("setup");
+            let normal = |doc: &wordcraft_doc::Document| {
+                let r = doc.styles.resolve_char(Some("Normal"), &Default::default());
+                (r.underline, r.underline_color, r.shading)
+            };
+            let was = (Underline::Double, Some(Rgb(0xC0, 0, 0)), Some(Rgb(0xFF, 0xFF, 0)));
+            assert_eq!((normal(&h.state().session.doc), normal(&restarted(&store))), (was, was), "setup");
+            open_named(&mut h, "font", json!({}));
+            assert_eq!(fields_of(h.state(), "font")["underlineColor"], json!("C00000"), "setup: the dialog shows the colour");
+            set_field(&mut h, "font", "underlineColor", json!("auto"));
+            press(&mut h, "Set As Default");
+            set_field(&mut h, "setDefault", "all", json!(all));
+            press(&mut h, "OK");
+            let automatic = (was.0, None, was.2);
+            assert_eq!(normal(&h.state().session.doc), automatic, "this document, all {all}");
+            assert_eq!(normal(&restarted(&store)), if all { automatic } else { was }, "new documents, all {all}");
+        }
+    }
+
+    /// Automation that switches one strikethrough on clears the other, as ticking its box does; text with both keeps
+    /// both while another field is set.
+    #[test]
+    fn font_dialog_strike_set_by_automation_clears_the_other() {
+        let both = json!({"strike": true, "doubleStrike": true});
+        for (setup, field, value, want) in [
+            (json!({"strike": true}), "doubleStrike", json!(true), (false, true)),
+            (json!({"doubleStrike": true}), "strike", json!(true), (true, false)),
+            (both.clone(), "size", json!(15.0), (true, true)),
+            (both, "strike", json!(false), (false, true)),
+        ] {
+            let mut h = selected("Example", std::slice::from_ref(&setup));
+            let id = open_named(&mut h, "font", json!({}));
+            set_field(&mut h, "font", field, value);
+            let shown = fields_of(h.state(), "font");
+            assert_eq!((&shown["strike"], &shown["doubleStrike"]), (&json!(want.0), &json!(want.1)), "{setup}, {field} set");
+            confirm(&mut h, id);
+            let c = char_at(h.state(), 0);
+            assert_eq!((c.strike == Some(true), c.double_strike == Some(true)), want, "{setup}, {field} set, after OK");
+        }
+        // Double strikethrough on some of the text shows an empty box: it is cleared there too.
+        let mut app = app_with("Alpha beta");
+        let _ = app.run("select.text", json!({"text": "Alpha"}));
+        let _ = app.run("format.set", json!({"props": {"doubleStrike": true}}));
+        let _ = app.run("select.all", json!({}));
+        let mut h = app_harness(app);
+        h.run_steps(2);
+        let id = open_named(&mut h, "font", json!({}));
+        set_field(&mut h, "font", "strike", json!(true));
+        confirm(&mut h, id);
+        for i in [0, 7] {
+            let c = char_at(h.state(), i);
+            assert_eq!((c.strike, c.double_strike == Some(true)), (Some(true), false), "character {i}");
+        }
+    }
+
+    /// Guard: text whose runs have different underline styles keeps them when OK changes only the size.
+    #[test]
+    fn font_dialog_leaves_mixed_underline_styles_alone() {
+        let mut h = mixed_styles();
+        apply_font(&mut h, |f| {
+            assert_eq!(f.underline, "", "setup: the style box is blank");
+            f.size = Some(15.0);
+        });
+        assert_eq!((char_at(h.state(), 0).underline, char_at(h.state(), 0).size), (Some(Underline::Double), Some(15.0)));
+        assert_eq!((char_at(h.state(), 7).underline, char_at(h.state(), 7).size), (Some(Underline::Wave), Some(15.0)));
+    }
+
+    /// Double wave with a new size: OK applies both (the style box's `w:u` name is one `format.set`
+    /// reads), and the name `format.state` reports can be sent back.
+    #[test]
+    fn font_dialog_applies_double_wave_with_the_size() {
+        let mut h = selected("Example", &[]);
+        apply_font(&mut h, |f| {
+            f.underline = "wavyDouble".into();
+            f.size = Some(16.0);
+        });
+        assert_eq!((char_at(h.state(), 0).underline, char_at(h.state(), 0).size), (Some(Underline::DoubleWave), Some(16.0)));
+        let app = h.state_mut();
+        let st = app.session.run("format.state", &json!({})).unwrap_or_default();
+        let name = st.get("underlineStyle").cloned().unwrap_or_default();
+        assert_eq!(name, json!("wavyDouble"));
+        let _ = app.run("format.set", json!({"props": {"underline": "single"}}));
+        assert!(app.run("format.set", json!({"props": {"underline": name}})).is_ok(), "the reported name is accepted");
+        assert_eq!(char_at(app, 0).underline, Some(Underline::DoubleWave));
+    }
+
+    /// Text whose runs mix underline styles: a colour picked in Underline color applies to every run,
+    /// each keeping its own style.
+    #[test]
+    fn font_dialog_colours_mixed_underline_styles() {
+        let mut h = mixed_styles();
+        apply_font(&mut h, |f| f.underline_color = "FF0000".into());
+        let red = Some(Rgb(0xFF, 0, 0));
+        assert_eq!((char_at(h.state(), 0).underline, char_at(h.state(), 0).underline_color), (Some(Underline::Double), red));
+        assert_eq!((char_at(h.state(), 7).underline, char_at(h.state(), 7).underline_color), (Some(Underline::Wave), red));
+    }
+
+    /// Guard: text that already has both Strikethrough and Double strikethrough (from a file) keeps
+    /// both when OK is pressed without touching either.
+    #[test]
+    fn font_dialog_keeps_strike_and_double_strike_left_alone() {
+        let mut h = selected("Example", &[json!({"strike": true, "doubleStrike": true})]);
+        let id = open_named(&mut h, "font", json!({}));
+        h.run_steps(3);
+        confirm(&mut h, id);
+        let c = char_at(h.state(), 0);
+        assert_eq!((c.strike, c.double_strike), (Some(true), Some(true)));
+    }
 }

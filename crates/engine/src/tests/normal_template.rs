@@ -611,3 +611,29 @@ fn font_default_colour_goes_back_to_automatic() {
     run(&mut s, "format.setDefault", json!({"props": {"color": "Auto"}}));
     assert_eq!(colour(&store), wordcraft_doc::TextColor::Auto);
 }
+
+/// `"underlineColor": "auto"` clears a coloured underline from the defaults and keeps their other
+/// formatting; a call that leaves the colour out keeps it.
+#[test]
+fn an_automatic_underline_colour_clears_the_default_one() {
+    use wordcraft_doc::Rgb;
+    use wordcraft_doc::props::Underline;
+    let red = Some(Rgb(0xC0, 0, 0));
+    let look = |d: &Document| {
+        let r = d.styles.resolve_char(Some("Normal"), &Default::default());
+        (r.underline, r.underline_color, r.font.clone())
+    };
+    for scope in ["document", "new"] {
+        let store = MemoryStore::new();
+        let mut s = session(&store);
+        run(&mut s, "format.setDefault", json!({"props": {"font": "Georgia", "underline": "wave", "underlineColor": "C00000"}}));
+        run(&mut s, "format.setDefault", json!({"props": {"size": 14.0}}));
+        let before = (Underline::Wave, red, "Georgia".to_string());
+        assert_eq!((look(&s.doc), look(&session(&store).normal_document())), (before.clone(), before.clone()), "setup");
+        run(&mut s, "format.setDefault", json!({"props": {"underlineColor": "auto"}, "scope": scope}));
+        let after = (Underline::Wave, None, "Georgia".to_string());
+        assert_eq!(look(&s.doc), after, "{scope}");
+        assert_eq!((s.doc.styles.default_chr.underline_color, s.doc.styles.get("Normal").unwrap().chr.underline_color), (None, None));
+        assert_eq!(look(&session(&store).normal_document()), if scope == "new" { after } else { before }, "the template, {scope}");
+    }
+}
