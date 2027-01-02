@@ -49,6 +49,9 @@ pub struct Prefs {
     pub date_time_language: String,
     /// Saved preference for updating inserted date/time fields automatically (defaults to false).
     pub date_time_update: bool,
+    /// Last submitted Find and Replace options. Search and replacement text stay in the session.
+    pub find_options: craft::text::find::FindOptions,
+    pub find_options_expanded: bool,
     /// Colours picked in the Colors dialog (More Colors…), most recent first (#606).
     pub recent_colors: Vec<String>,
     /// The font pickers' stars and Recently Used Fonts (the section at the top of the font list,
@@ -213,6 +216,8 @@ impl Default for Prefs {
             date_time_format: String::new(),
             date_time_language: String::new(),
             date_time_update: false,
+            find_options: Default::default(),
+            find_options_expanded: false,
             recent_colors: Vec::new(),
             font_picker: craft::font_manager::picker::FontPickerSettings::default(),
             theme: theme::Appearance::default(),

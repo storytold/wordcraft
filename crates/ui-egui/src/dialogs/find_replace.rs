@@ -3,7 +3,7 @@
 
 use craft::text::find::FindOptions;
 use craft::text::ui::find::{FindReplaceDialog, FindRequest, FindTab, GoToKind};
-use craft::ui::dialog::{DialogId, dialog_id};
+use craft::ui::dialog::{DialogId, StackDialog, dialog_id};
 use serde_json::{Value, json};
 
 use super::find::goto_page;
@@ -61,7 +61,15 @@ fn build(app: &WordApp, tab: FindTab, query: String) -> FindReplaceDialog {
         regex: s.find.regex,
         ..FindOptions::default()
     };
-    FindReplaceDialog::new(query, tab).word(true).options(options).highlighted(s.find.highlight).go_to_kinds(kinds(app))
+    // Seed only a fresh dialog. Navigation or an automation search may already have set its own options.
+    let options = if s.find.query.is_empty() && options == FindOptions::default() { app.ui.find_options } else { options };
+    let mut dialog = FindReplaceDialog::new(query, tab).word(true).options(options).highlighted(s.find.highlight).go_to_kinds(kinds(app));
+    if app.ui.find_options_expanded
+        && let Some(ctx) = app.ctx.as_ref()
+    {
+        let _ = dialog.set_json_field(ctx, "more", json!(true));
+    }
+    dialog
 }
 
 /// Keeps the bookmark names current while the dialog is open.
@@ -74,14 +82,21 @@ fn prepare(app: &mut WordApp, id: DialogId) {
 }
 
 fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
-    let request = match app.dialog_host.get_mut_by_id::<Keyed<FindReplaceDialog>>(id) {
-        Some(d) => d.inner_mut().take_request(),
-        None => {
-            let _ = app.dialog_host.take_by_id::<Keyed<FindReplaceDialog>>(id);
-            return Settle::Done;
-        }
+    let Some(d) = app.dialog_host.get_mut_by_id::<Keyed<FindReplaceDialog>>(id) else {
+        let _ = app.dialog_host.take_by_id::<Keyed<FindReplaceDialog>>(id);
+        return Settle::Done;
     };
-    if let Some(request) = request {
+    if let Some(request) = d.inner_mut().take_request() {
+        match &request {
+            FindRequest::FindNext { options, .. }
+            | FindRequest::Replace { options, .. }
+            | FindRequest::ReplaceAll { options, .. }
+            | FindRequest::Highlight { options, .. } => {
+                app.ui.find_options = *options;
+                app.ui.find_options_expanded = d.json_fields().is_some_and(|fields| fields["more"] == true);
+            }
+            _ => {}
+        }
         let message = run_request(app, request);
         if let Some(d) = app.dialog_host.get_mut_by_id::<Keyed<FindReplaceDialog>>(id) {
             d.inner_mut().set_message(message);

@@ -1244,6 +1244,61 @@ fn changing_font_to_missing_announces_note_in_live_region() {
 
 // ---------------------------------------------------------------- Find and Replace
 
+/// #6930: remember how the writer searched without saving what they searched for.
+#[test]
+fn find_dialog_reopens_with_the_last_used_options_only() {
+    let mut h = app_harness(app_with("note42 NOTE42"));
+    open_named(&mut h, "replace", json!({}));
+    set_field(&mut h, "find", "more", json!(true));
+    set_field(&mut h, "find", "matchCase", json!(true));
+    set_field(&mut h, "find", "regex", json!(true));
+    set_field(&mut h, "find", "find", json!("note[0-9]+"));
+    set_field(&mut h, "find", "replace", json!("revised"));
+    press(&mut h, "Replace All");
+    assert_eq!(body_of(h.state()), "revised NOTE42");
+    let stored = serde_json::to_string(&h.state().prefs()).unwrap();
+    assert!(!stored.contains("note[0-9]+") && !stored.contains("revised"));
+
+    let mut app = app_with("page8 PAGE8");
+    app.apply_prefs(serde_json::from_str(&stored).unwrap());
+    assert!(!app.session.find.regex, "dialog defaults must not change a plain Navigation search");
+    let mut h = app_harness(app);
+    open_named(&mut h, "replace", json!({}));
+    let fields = fields_of(h.state(), "find");
+    assert_eq!(fields["regex"], true);
+    assert_eq!(fields["matchCase"], true);
+    assert_eq!(fields["more"], true);
+    set_field(&mut h, "find", "find", json!("page[0-9]+"));
+    set_field(&mut h, "find", "replace", json!("sheet"));
+    press(&mut h, "Replace All");
+    assert_eq!(body_of(h.state()), "sheet PAGE8");
+
+    // A non-regex search in this session takes precedence over startup preferences.
+    let mut app = app_with("one two");
+    app.apply_prefs(serde_json::from_str(&stored).unwrap());
+    app.run("edit.advancedFind", json!({"text": "one", "wholeWord": true})).unwrap();
+    let mut h = app_harness(app);
+    open_named(&mut h, "find", json!({}));
+    let fields = fields_of(h.state(), "find");
+    assert_eq!(fields["regex"], false);
+    assert_eq!(fields["wholeWord"], true);
+}
+
+#[test]
+fn find_dialog_keeps_expanded_options_even_for_plain_text() {
+    let mut h = app_harness(app_with("note"));
+    open_named(&mut h, "find", json!({}));
+    set_field(&mut h, "find", "more", json!(true));
+    set_field(&mut h, "find", "find", json!("note"));
+    press(&mut h, "Find Next");
+
+    let mut app = app_with("page");
+    app.apply_prefs(h.state().prefs());
+    let mut h = app_harness(app);
+    open_named(&mut h, "replace", json!({}));
+    assert_eq!(fields_of(h.state(), "find")["more"], true);
+}
+
 /// #4177: Replace All in the Find and Replace dialog, with Regular expressions on, expands
 /// capture groups (`$2 $1`, `\2 \1`, `${name}`) instead of inserting them literally.
 #[test]
