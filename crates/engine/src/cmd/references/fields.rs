@@ -32,7 +32,9 @@ pub(super) fn caption(s: &mut Session, v: &Value) -> CmdResult {
     let placement = caption_placement(s, v);
     let text = p::str(v, "text").unwrap_or("");
     crate::cmd::para::ensure_builtin_style(s, "Caption");
-    let (story, at) = insert_caption(&mut s.doc, &placement, caption_paragraph(v, text)?)?;
+    let mut para = caption_paragraph(v, text)?;
+    set_caption_direction(s, &placement, &mut para);
+    let (story, at) = insert_caption(&mut s.doc, &placement, para)?;
     update_seq(s)?;
     let off = s.doc.para(story, &at).map_or(0, |p| p.len());
     s.sel = Selection::caret(Pos { story, path: at, off });
@@ -72,6 +74,31 @@ fn caption_paragraph(v: &Value, text: &str) -> Result<Paragraph, CmdError> {
         para.insert_text(para.len(), &format!(": {text}"), &CharProps::default())?;
     }
     Ok(para)
+}
+
+/// A caption outside the table belongs to the whole table. A drawing selected
+/// inside a cell gets a caption in that cell, in its anchor paragraph's direction.
+fn set_caption_direction(s: &Session, placement: &CaptionPlacement, caption: &mut Paragraph) {
+    let styles = &s.doc.styles;
+    if styles.chain("Caption").iter().rev().take_while(|st| st.id != "Normal").any(|st| st.para.bidi.is_some()) {
+        return;
+    }
+    let pos = &s.sel.focus;
+    let (rtl, table) = if let CaptionPlacement::Block { at, .. } = placement
+        && at.depth() == 0
+        && let Some(&top) = pos.path.0.first()
+        && let Some(t) = s.doc.table(pos.story, &Path::top(top as usize))
+    {
+        (t.props.bidi_visual, None)
+    } else if let Some(anchor) = s.doc.para_at(pos) {
+        let table = crate::cmd::para::table_style_para(&s.doc, pos.story, &pos.path);
+        (styles.resolve_para_in(&anchor.props, table.as_ref()).bidi, table)
+    } else {
+        return;
+    };
+    if rtl != styles.resolve_para_in(&caption.props, table.as_ref()).bidi {
+        caption.props.bidi = Some(rtl);
+    }
 }
 
 fn caption_site(s: &Session, v: &Value) -> (StoryRef, Path) {

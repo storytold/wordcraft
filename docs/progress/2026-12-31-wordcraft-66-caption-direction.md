@@ -1,0 +1,1 @@
+- 2026-12-31 · New captions follow the direction of their drawing’s paragraph or the table they accompany, unless the Caption style specifies a direction (#66).
