@@ -174,7 +174,9 @@ impl<'a> PageTextTool<'a> {
             {
                 d.last = pos.clone();
                 let params = json!({"unit": d.unit, "start": d.start, "end": d.end, "pos": pos});
-                let _ = app.run("select.dragUnit", params);
+                // Pointer-driven drag updates keep the view in place so wheel scrolling
+                // during selection does not snap back to the caret (#12592).
+                let _ = app.run_keep_view("select.dragUnit", params);
                 app.session.set_page_hint(page);
                 app.canvas.glide.restart(craft::platform::clock::monotonic_ms());
             }
