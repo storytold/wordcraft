@@ -446,6 +446,61 @@ fn shape_format_groups_and_ungroups_without_switching_tabs() {
     assert!(s.why_disabled("arrange.group").is_none(), "both shapes remain selected");
 }
 
+#[test]
+fn page_setup_previews_show_proportions_and_the_margins_they_apply() {
+    // Collect the page outline and text areas from the sample column, away from
+    // the radio mark at the front of the row and its full-width hover background.
+    fn sample(h: &Harness, label: &str) -> Vec<egui::Rect> {
+        let row = h.query_all(menu_row(label)).next().unwrap().rect();
+        let mut boxes: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if row.contains_rect(r.rect) && r.rect.left() > row.center().x => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        boxes.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert!(!boxes.is_empty(), "missing preview for {label}");
+        boxes
+    }
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    let mut h = tab_harness(app, "Layout");
+    let dismiss = |h: &mut Harness| {
+        h.key_press(egui::Key::Escape);
+        crate::test_harness::frames(h, 3);
+    };
+    click_button(&mut h, "Orientation");
+    let portrait = sample(&h, "Portrait")[0];
+    let landscape = sample(&h, "Landscape")[0];
+    assert!(portrait.width() < portrait.height() && landscape.width() > landscape.height());
+    click_row(&mut h, "Landscape");
+    click_button(&mut h, "Size");
+    let a4 = sample(&h, "A4")[0];
+    assert!(a4.width() > a4.height() && a4.area() > sample(&h, "A5")[0].area());
+    let paper = h.query_all(menu_row("A4")).next().unwrap().accesskit_node().label().unwrap();
+    click_row(&mut h, "A4");
+    let s = &h.state().session;
+    let section = wordcraft_engine::cmd::page::sect(s);
+    assert!(paper.contains(&format!("{} × {}", s.format_length(section.page_w), s.format_length(section.page_h))), "{paper}");
+    click_button(&mut h, "Columns");
+    let left = sample(&h, "Left");
+    let right = sample(&h, "Right");
+    assert!(left[0].width() < left[1].width() && right[0].width() > right[1].width());
+    dismiss(&mut h);
+    click_button(&mut h, "Margins");
+    assert!(sample(&h, "Narrow")[1].width() > sample(&h, "Wide")[1].width());
+    let details = h.query_all(menu_row("Mirrored")).next().unwrap().accesskit_node().description().unwrap().to_string();
+    click_row(&mut h, "Mirrored");
+    let s = &h.state().session;
+    let section = wordcraft_engine::cmd::page::sect(s);
+    assert!(s.doc.settings.mirror_margins);
+    for value in [section.margin_left, section.margin_right] {
+        assert!(details.contains(&s.format_length(value)), "{details}");
+    }
+}
+
 /// #1206: Margins, Orientation, Size and Columns mark the caret section's setting, as Word
 /// does. Every value differs from a new document's, so a default can't satisfy it.
 #[test]

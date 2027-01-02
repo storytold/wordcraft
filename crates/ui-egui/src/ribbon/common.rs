@@ -184,20 +184,44 @@ pub(super) fn size_field(ui: &mut Ui, app: &mut WordApp, label: &str, key: &str,
     });
 }
 
+/// Page Setup samples use the same scale within a menu, including rows with a second
+/// line of measurements. The outline shows the sheet, the solid area its text room.
+pub(super) fn page_sample(w: f32, h: f32, longest: f32, margins: Option<[f32; 4]>) -> FacePaint {
+    let key = crate::previews::picture_key(&([w, h, longest].map(f32::to_bits), margins.map(|m| m.map(f32::to_bits))));
+    FacePaint::new(key, move |cx, slot| {
+        let scale = slot.height().min(slot.width() / 2.0) / longest.max(1.0);
+        let page = egui::Rect::from_center_size(slot.center(), egui::vec2(w, h) * scale);
+        let stroke = egui::Stroke::new(cx.stroke_width(craft::ui::primitives::StrokeWidth::Thin), cx.ink());
+        cx.painter.rect_stroke(page, 0.0, stroke, egui::StrokeKind::Inside);
+        if let Some([top, bottom, left, right]) = margins {
+            let text = egui::Rect::from_min_max(page.min + egui::vec2(left, top) * scale, page.max - egui::vec2(right, bottom) * scale);
+            if text.is_positive() {
+                cx.painter.rect_filled(text, 0.0, cx.ink());
+            }
+        }
+    })
+}
+
 /// Layout › Size: the named paper sizes, then More Paper Sizes… for a custom size in Page
 /// Setup (#1433).
 pub(crate) fn size_menu(ui: &mut Ui, app: &mut WordApp) {
     // The current paper size is checked.
     let x = wordcraft_engine::cmd::page::sect(&app.session);
     let current = wordcraft_geom::paper_name(x.page_w, x.page_h);
+    let longest = wordcraft_geom::PAPER_SIZES.iter().map(|(_, _, h)| *h).fold(0.0, f32::max);
     for (n, w, h) in wordcraft_geom::PAPER_SIZES {
         // Paper names are the industry's (Letter, A4, B5 (JIS)) and stay as they are; the
         // envelopes say what they are. Sizes in the measurement unit, written the region's
         // way (`21 cm × 29,7 cm`, #838).
         let name = if n.starts_with("Envelope ") { tl!(n) } else { n };
-        let (width, height) = (app.session.format_length(*w), app.session.format_length(*h));
+        let (w, h) = if x.landscape { (*h, *w) } else { (*w, *h) };
+        let (width, height) = (app.session.format_length(w), app.session.format_length(h));
         let label = crate::i18n::fmt(tl!("{paper}   {width} × {height}"), &[("paper", name), ("width", &width), ("height", &height)]);
-        MenuItem::command(CommandRef::with_params("layout.size", json!({"name": n}))).label(label).check(current == Some(*n)).show(ui);
+        MenuItem::command(CommandRef::with_params("layout.size", json!({"name": n})))
+            .label(label)
+            .check(current == Some(*n))
+            .sample(ThumbAspect::new(2, 1), page_sample(w, h, longest, None))
+            .show(ui);
     }
     Divider::horizontal().show(ui);
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "pageSetup"}))).label(tl!(crate::dialogs::PAPER_LABELS.more)).show(ui);
