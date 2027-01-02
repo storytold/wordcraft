@@ -157,6 +157,8 @@ pub(crate) enum AfterSave {
 pub(crate) struct FilePanelQueue {
     waiting: VecDeque<u64>,
     active: Option<u64>,
+    #[cfg(target_os = "macos")]
+    raise: bool,
 }
 
 enum FilePick {
@@ -198,6 +200,10 @@ impl WordApp {
             return queue.active;
         }
         queue.active = None;
+        #[cfg(target_os = "macos")]
+        {
+            queue.raise = false;
+        }
         while let Some(&owner) = self.file_panel_queue.as_ref()?.waiting.front() {
             if self.window_file_dialog_mut(owner).is_some_and(|dialog| matches!(dialog.pick, FilePick::Queued(_))) {
                 return Some(owner);
@@ -205,6 +211,19 @@ impl WordApp {
             self.file_panel_queue.as_mut()?.waiting.pop_front();
         }
         None
+    }
+
+    /// Opening a new document works without a window. An import belongs to its requesting
+    /// window, even when the user switched windows before the desktop pumped the request.
+    #[cfg(target_os = "macos")]
+    pub fn file_panel_is_document_bound(&mut self, owner: u64) -> bool {
+        self.window_file_dialog_mut(owner).is_some_and(|dialog| !matches!(dialog.after, AfterPick::OpenDocument { .. }))
+    }
+
+    /// A duplicate command in this window asks the desktop to reveal the existing picker.
+    #[cfg(target_os = "macos")]
+    pub fn take_file_panel_raise(&mut self, owner: u64) -> bool {
+        self.file_panel_queue.as_mut().is_some_and(|queue| queue.active == Some(owner) && std::mem::take(&mut queue.raise))
     }
 
     /// Submit the oldest queued pick for its owner. The desktop host chooses the panel's parent.
@@ -241,6 +260,12 @@ impl WordApp {
     /// dialog is open.
     pub(crate) fn ask_file(&mut self, req: PickRequest, after: AfterPick) -> Asked {
         if self.file_dialog_open() {
+            #[cfg(target_os = "macos")]
+            if let Some(queue) = &mut self.file_panel_queue
+                && queue.active == Some(self.windows.shown())
+            {
+                queue.raise = true;
+            }
             log::debug!("file dialog already open; ignoring {req:?}");
             self.status(tl!("A file dialog is already open."));
             return Asked::Busy;
