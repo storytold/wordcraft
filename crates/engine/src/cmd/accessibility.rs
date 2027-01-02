@@ -20,10 +20,14 @@ use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
 const MAX_ISSUES: usize = 500;
 /// This many empty paragraphs in a row look like spacing made with Enter.
 const BLANK_RUN: usize = 3;
+/// A conservative content-based threshold for a document of more than a page or so.
+/// The accessibility checker need not paginate the document (or change with its view).
+const LONG_DOCUMENT_WORDS: usize = 600;
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips.
 pub fn check(doc: &Document) -> Vec<Value> {
     let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()] };
+    c.missing_headings();
     c.document_language();
     c.run();
     c.visual_headings();
@@ -75,6 +79,66 @@ fn visible_text_boxes(object: &InlineObject) -> impl Iterator<Item = (u32, Optio
 }
 
 impl Checker<'_> {
+    /// Tip for a substantial body of prose without an outline a reader can navigate.
+    fn missing_headings(&mut self) {
+        let doc = self.doc;
+        let mut words = 0usize;
+        let mut contents = doc.field_ranges(StoryRef::Body);
+        contents.retain(|range| wordcraft_layout::fields::field_name(&range.instr) == "TOC");
+        contents.sort_unstable_by(|a, b| a.start.cmp(&b.start));
+        let mut contents = contents.iter().peekable();
+        for path in doc.para_paths(StoryRef::Body) {
+            let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
+            let resolved = doc.styles.resolve_para(&p.props);
+            // Imported tables of contents can use custom styles, while ordinary
+            // prose can use a style whose name merely starts with TOC.
+            while contents.next_if(|range| range.end.path < path).is_some() {}
+            if matches!(resolved.style.as_str(), "TOCHeading" | "TOC1" | "TOC2" | "TOC3" | "TOC4" | "TOC5" | "TOC6" | "TOC7" | "TOC8" | "TOC9") {
+                continue;
+            }
+            let heading = resolved.outline_level.is_some();
+            if !heading && (words >= LONG_DOCUMENT_WORDS || path.0.len() > 1) {
+                continue;
+            }
+            // Count the text a reader receives, including field results and excluding
+            // hidden text and tracked deletions. Keep words that straddle formatting runs.
+            let mut dropped: Vec<_> = p
+                .run_ranges()
+                .filter(|(_, c)| c.del.is_some() || doc.styles.resolve_char(p.props.style.as_deref(), c).hidden)
+                .map(|(range, _)| range)
+                .collect();
+            while let Some(range) = contents.peek().filter(|r| r.start.path <= path) {
+                let from = if range.start.path == path { range.start.off } else { 0 };
+                let to = if range.end.path == path { range.end.off } else { p.len() };
+                dropped.push(from..to);
+                if range.end.path > path {
+                    break;
+                }
+                contents.next();
+            }
+            for (off, obj) in p.objects_with_offsets() {
+                if let InlineObject::Field { instr, .. } = obj
+                    && wordcraft_layout::fields::field_name(instr) == "TOC"
+                {
+                    dropped.push(off..off.saturating_add(OBJ.len_utf8()));
+                }
+            }
+            let visible = p.text_without(&dropped);
+            if heading && !visible.trim().is_empty() {
+                return;
+            }
+            if path.0.len() == 1 {
+                words = words.saturating_add(wordcraft_doc::count_words(&visible));
+            }
+        }
+        if words >= LONG_DOCUMENT_WORDS {
+            self.push(json!({
+                "kind": "tip", "rule": "missingHeadings", "issue": "Long document has no headings",
+                "fix": "Apply Heading styles in Home › Styles",
+            }));
+        }
+    }
+
     fn document_language(&mut self) {
         let (_, defaults) = self.doc.styles.para_style_props("Normal");
         // OOXML can give the default separately for Latin, complex-script and East Asian text.
@@ -614,6 +678,90 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    fn missing_heading_tip(doc: &Document) -> Option<serde_json::Value> {
+        super::check(doc).into_iter().find(|i| i["rule"] == "missingHeadings")
+    }
+
+    #[test]
+    fn accessibility_missing_headings_distinguishes_custom_prose_from_imported_contents() {
+        let mut doc = Document::from_text(&"body ".repeat(super::LONG_DOCUMENT_WORDS));
+        let p = doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.props.style = Some("TOCNotes".into());
+        assert!(missing_heading_tip(&doc).is_some());
+        let p = doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.insert_object(p.len(), wordcraft_doc::InlineObject::FieldEnd, &Default::default()).unwrap();
+        p.insert_object(0, wordcraft_doc::InlineObject::FieldStart { instr: "TOC".into(), locked: false, dirty: false }, &Default::default())
+            .unwrap();
+        assert!(missing_heading_tip(&doc).is_none());
+    }
+
+    #[test]
+    fn accessibility_missing_headings_is_a_tip_for_substantial_body_text() {
+        let short = Document::from_text(&"body ".repeat(super::LONG_DOCUMENT_WORDS - 1));
+        assert!(missing_heading_tip(&short).is_none());
+        let long = Document::from_text(&"body ".repeat(super::LONG_DOCUMENT_WORDS));
+        let tip = missing_heading_tip(&long).unwrap();
+        assert_eq!(tip["kind"], "tip");
+        assert!(tip["action"].is_null(), "the checker must leave the choice of heading to the writer");
+
+        let mut s = Session::new(long);
+        let before = s.doc.clone();
+        let selection = s.sel.clone();
+        let report = s.run("file.accessibility", &json!({})).unwrap();
+        assert_eq!(report["issues"].as_array().unwrap().iter().filter(|i| i["rule"] == "missingHeadings").count(), 1);
+        assert!(s.accessibility_findings().contains(&tip), "the pane obtains the same tip");
+        assert_eq!(s.doc, before);
+        assert_eq!(s.sel, selection);
+    }
+
+    #[test]
+    fn accessibility_missing_headings_matches_the_resolved_visible_outline() {
+        use wordcraft_doc::{Path, StoryRef};
+        let long = Document::from_text(&format!("Chapter one\n{}", "body ".repeat(super::LONG_DOCUMENT_WORDS)));
+        for style in ["Normal", "Title", "Heading1"] {
+            let mut doc = long.clone();
+            doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.style = Some(style.into());
+            assert_eq!(missing_heading_tip(&doc).is_some(), style != "Heading1", "{style}");
+        }
+        let mut doc = long.clone();
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.outline_level = Some(2);
+        assert!(missing_heading_tip(&doc).is_none(), "direct outline levels count");
+        for hide in [true, false] {
+            let mut doc = doc.clone();
+            let p = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            p.format(0, p.len(), &|c| {
+                if hide {
+                    c.hidden = Some(true);
+                } else {
+                    c.del = Some(0);
+                }
+            })
+            .unwrap();
+            assert!(missing_heading_tip(&doc).is_some(), "hidden or deleted heading, hide={hide}");
+        }
+
+        for hide in [true, false] {
+            let mut doc = long.clone();
+            // Even a long headingless document can become short when revisions are accepted.
+            let p = doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+            p.format(0, p.len(), &|c| {
+                if hide {
+                    c.hidden = Some(true);
+                } else {
+                    c.del = Some(0);
+                }
+            })
+            .unwrap();
+            assert!(missing_heading_tip(&doc).is_none());
+        }
+
+        let mut data = Session::new(Document::new());
+        data.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        data.run("text.insert", &json!({"text": "datum ".repeat(super::LONG_DOCUMENT_WORDS)})).unwrap();
+        assert!(data.sel.focus.path.cell().is_some(), "text was entered in a table cell");
+        assert!(missing_heading_tip(&data.doc).is_none(), "a data table is not a long prose document");
     }
 
     #[test]
