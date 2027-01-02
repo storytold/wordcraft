@@ -188,7 +188,7 @@ impl TextEffects {
 
 /// Our WordArt styles (Shape Format › WordArt Styles, Insert › WordArt): id and label. Their
 /// colours come from the document's theme ([`art_style`]).
-pub const ART_STYLES: [(&str, &str); 8] = [
+pub const ART_STYLES: [(&str, &str); 12] = [
     ("solid", "Solid Accent"),
     ("outlined", "Light with Outline"),
     ("hollow", "Hollow"),
@@ -197,6 +197,10 @@ pub const ART_STYLES: [(&str, &str); 8] = [
     ("glowing", "Soft Glow"),
     ("reflected", "Accent with Reflection"),
     ("sunset", "Warm Gradient with Outline"),
+    ("outlineShadow", "Outline with Offset Shadow"),
+    ("lightGradient", "Light Gradient with Dark Outline"),
+    ("gradientReflection", "Gradient with Reflection"),
+    ("hollowGlow", "Hollow with Glow"),
 ];
 
 /// The text effects of WordArt style `id` (see [`ART_STYLES`]) in theme colours `theme` (dk1,
@@ -230,6 +234,20 @@ pub fn art_style(id: &str, theme: &[Rgb]) -> Option<TextEffects> {
         },
         "reflected" => TextEffects { fill: solid(accent), reflection: Some(Reflection::default()), ..Default::default() },
         "sunset" => TextEffects { fill: grad(accent2, slot(8)), outline: line(dark, 0.5), ..Default::default() },
+        "outlineShadow" => TextEffects {
+            fill: solid(light),
+            outline: line(dark, 1.0),
+            shadow: Some(Shadow { color: accent2, transparency: 10.0, blur: 0.0, distance: 2.5, angle: 45.0, rot_with_shape: false }),
+            ..Default::default()
+        },
+        "lightGradient" => TextEffects { fill: grad(light, slot(9)), outline: line(dark, 0.75), ..Default::default() },
+        "gradientReflection" => TextEffects { fill: grad(slot(8), dark), reflection: Some(Reflection::default()), ..Default::default() },
+        "hollowGlow" => TextEffects {
+            fill: Some(TextFill::None),
+            outline: line(accent, 1.25),
+            glow: Some(Glow { color: slot(7), size: 4.0, transparency: 50.0 }),
+            ..Default::default()
+        },
         _ => return None,
     };
     Some(fx)

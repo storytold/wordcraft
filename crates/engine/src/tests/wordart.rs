@@ -199,6 +199,20 @@ fn dragging_a_line_end_moves_it_freely() {
 }
 
 #[test]
+fn decorative_text_presets_keep_combined_effects_through_docx() {
+    for style in ["outlineShadow", "lightGradient", "gradientReflection", "hollowGlow"] {
+        let mut s = Session::new(Document::from_text("Title"));
+        run(&mut s, "select.text", json!({"text": "Title"}));
+        run(&mut s, "wordArt.style", json!({"style": style}));
+        let effects = |doc: &Document| doc.para_at(&Pos::body(0, 0)).unwrap().props_at(0).text_effects.clone().unwrap();
+        let before = effects(&s.doc);
+        let bytes = crate::io::save_bytes("title.docx", &s.doc).unwrap();
+        let reopened = crate::io::open_bytes("title.docx", &bytes).unwrap();
+        assert_eq!(effects(&reopened), before, "{style}");
+    }
+}
+
+#[test]
 fn wordart_is_inserted_styled_and_bent() {
     let mut s = Session::new(Document::new());
     let r = run(&mut s, "insert.wordArt", json!({"text": "Hello", "style": "gradient", "transform": "textArchUp"}));
