@@ -280,7 +280,7 @@ fn split_columns(s: &mut Session, l: &DocLayout, page: usize, x: f32, (ya, yb): 
     let boxes = cell_boxes(l, page);
     let hit = |r: &Rect| {
         let overlap = yb.min(r.bottom()) - ya.max(r.y);
-        x > r.x + SNAP && x < r.right() - SNAP && overlap >= r.h * 0.5
+        x > r.x + SNAP && x < r.right() - SNAP && overlap > 0.0
     };
     let Some((story, tp, cells)) = crossed(&boxes, (x, (ya + yb) / 2.0), hit) else {
         return Err(CmdError::Failed("the line doesn't cross a table cell".into()));
@@ -376,7 +376,7 @@ fn split_rows(s: &mut Session, l: &DocLayout, page: usize, y: f32, (xa, xb): (f3
     let boxes = cell_boxes(l, page);
     let hit = |r: &Rect| {
         let overlap = xb.min(r.right()) - xa.max(r.x);
-        y > r.y + SNAP && y < r.bottom() - SNAP && overlap >= r.w * 0.5
+        y > r.y + SNAP && y < r.bottom() - SNAP && overlap > 0.0
     };
     let Some((story, tp, cells)) = crossed(&boxes, ((xa + xb) / 2.0, y), hit) else {
         return Err(CmdError::Failed("the line doesn't cross a table cell".into()));
@@ -600,6 +600,30 @@ mod tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    #[test]
+    fn drawing_across_part_of_a_cell_splits_it_but_touching_its_edge_does_not() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.table", &json!({"rows": 3, "cols": 3})).unwrap();
+        let first = cell_rect(&mut s, 0, 0);
+        let right = cell_rect(&mut s, 0, 2);
+        let below = cell_rect(&mut s, 2, 0);
+        // Right to left, ending a quarter of the way into the first cell.
+        let y = first.y + first.h / 2.0;
+        s.run("table.draw", &json!({"page": 0, "x0": right.x, "y0": y, "x1": first.right() - first.w / 4.0, "y1": y})).unwrap();
+        let t = first_table(&s);
+        assert_eq!(t.rows[1].cells[0].props.vmerge, VMerge::None);
+        assert_eq!(t.rows[1].cells[1].props.vmerge, VMerge::None);
+        assert_eq!(t.rows[1].cells[2].props.vmerge, VMerge::Continue);
+        s.run("edit.undo", &json!({})).unwrap();
+
+        // Start in the last quarter of the first row and stop at the third.
+        let x = first.x + first.w / 2.0;
+        s.run("table.draw", &json!({"page": 0, "x0": x, "y0": first.bottom() - first.h / 4.0, "x1": x, "y1": below.y})).unwrap();
+        let t = first_table(&s);
+        assert_eq!(t.rows[0].cells.len(), t.rows[1].cells.len());
+        assert!(t.rows[0].cells.len() > t.rows[2].cells.len());
     }
 
     /// A rectangle drawn on the page inserts a one-cell table of its size; undo takes it out.
