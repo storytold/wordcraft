@@ -9,6 +9,28 @@ use wordcraft_doc::{Document, StoryRef};
 
 /// Longest quoted anchor text (characters).
 const MAX_QUOTE: usize = 200;
+
+/// Appends `c` to a comment's quote (its text and its length in characters), collapsing
+/// whitespace as it goes: a run of whitespace becomes one space and none is kept at the start, so
+/// the limit counts the characters that are exported. A quote that already holds more than
+/// [`MAX_QUOTE`] characters (the quote is cut to that later) takes nothing more, so a long range
+/// of paragraphs keeps no more than that. The length is kept beside the text: a full quote costs
+/// nothing per character. A space at the end is not counted, as the export drops it.
+fn push_quote(q: &mut (String, usize), c: char) {
+    let spaced = q.0.ends_with(' ');
+    if q.1 - usize::from(spaced) > MAX_QUOTE {
+        return;
+    }
+    if c.is_whitespace() {
+        if q.1 > 0 && !spaced {
+            q.0.push(' ');
+            q.1 += 1;
+        }
+    } else {
+        q.0.push(c);
+        q.1 += 1;
+    }
+}
 const MAX_COMMENTS: usize = 5_000;
 const MAX_REPLIES: usize = 200;
 const MAX_PARENT_CHAIN: usize = 64;
@@ -52,7 +74,7 @@ pub fn notes(doc: &Document) -> Vec<Note> {
     // Anchor order and the text between each comment's start and end.
     let mut order: Vec<u32> = Vec::new();
     let mut seen = HashSet::new();
-    let mut quotes: HashMap<u32, String> = HashMap::new();
+    let mut quotes: HashMap<u32, (String, usize)> = HashMap::new();
     let mut open: Vec<u32> = Vec::new();
     for path in doc.para_paths(StoryRef::Body) {
         let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
@@ -75,14 +97,11 @@ pub fn notes(doc: &Document) -> Vec<Note> {
                 continue;
             }
             for id in &open {
-                let q = quotes.entry(*id).or_default();
-                if q.chars().count() <= MAX_QUOTE {
-                    q.push(c);
-                }
+                push_quote(quotes.entry(*id).or_default(), c);
             }
         }
         for id in &open {
-            quotes.entry(*id).or_default().push(' ');
+            push_quote(quotes.entry(*id).or_default(), ' ');
         }
     }
     for id in doc.comments.keys() {
@@ -106,7 +125,7 @@ pub fn notes(doc: &Document) -> Vec<Note> {
         if root(doc, id) != id {
             continue;
         }
-        let quote = quotes.get(&id).map(|q| q.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        let quote = quotes.get(&id).map(|(q, _)| q.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
         let quote = if quote.chars().count() > MAX_QUOTE { format!("{}…", quote.chars().take(MAX_QUOTE).collect::<String>()) } else { quote };
         let replies =
             replies.get(&id).into_iter().flatten().filter_map(|r| doc.comments.get(r)).map(|r| (author(&r.author), text_of(doc, r.part))).collect();
