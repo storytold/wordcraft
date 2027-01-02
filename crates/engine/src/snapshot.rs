@@ -82,7 +82,7 @@ pub(super) type LayoutEntry = (
     (bool, wordcraft_layout::HideDeleted, bool),
     NumeralMode,
     Option<wordcraft_layout::TypingWord>,
-    (bool, bool),
+    (bool, Option<bool>), // hidden text, field codes (None always shows results)
 );
 
 /// The layouts last made, newest first. Two, so two windows on one document with different

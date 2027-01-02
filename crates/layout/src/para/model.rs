@@ -399,8 +399,8 @@ pub struct ParaEnv<'a> {
     pub label: Option<(String, Level)>,
     pub fields: &'a FieldCtx,
     pub show_hidden: bool,
-    /// Show field codes instead of results ([`crate::LayoutOptions::field_codes`]).
-    pub field_codes: bool,
+    /// Show field codes instead of results, or always use results when None.
+    pub field_codes: Option<bool>,
     /// Which tracked deletions to leave out, like hidden text (all of them in the final, "No
     /// Markup" text).
     pub hide_deleted: crate::HideDeleted,
