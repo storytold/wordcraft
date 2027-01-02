@@ -264,10 +264,16 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
     let next = f.path.with_last(f.path.last() + 1);
     if let Some(Block::Para(_)) = s.doc.block(f.story, &next) {
         let b = Pos { story: f.story, path: next, off: 0 };
-        check_join_controls(s, &b)?;
         if s.doc.settings.track_changes {
             // Tracked: the paragraph mark is marked deleted (or removed, when this author
             // inserted it). A mark left in place as a deletion is stepped over, as in Word.
+            // Only the removal joins the paragraphs, so only it checks the controls it moves.
+            let joins = s.doc.para_at(&f).is_some_and(|p| {
+                p.mark.del.is_none() && p.mark.ins.and_then(|i| s.doc.revisions.get(i as usize)).is_some_and(|rv| rv.author == s.author)
+            });
+            if joins {
+                check_join_controls(s, &b)?;
+            }
             let blocks = s.doc.container(f.story, &f.path).map(|c| c.len());
             s.sel = Selection { anchor: f.clone(), focus: b.clone() };
             delete_selection(s)?;
@@ -276,6 +282,7 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
             }
             return sel_result(s);
         }
+        check_join_controls(s, &b)?;
         crate::cmd::controls::check_delete(s, &f, &b)?;
         let at = s.doc.delete_range(&f, &b)?;
         s.sel = Selection::caret(at);
