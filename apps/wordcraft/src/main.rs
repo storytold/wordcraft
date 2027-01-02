@@ -993,6 +993,13 @@ fn main() -> eframe::Result {
             let ctx = ctx.clone();
             app_services.refresh_user_fonts = Some(prefs::user_font_refresh(catalog, move || ctx.request_repaint()));
         }
+        // On X11 input methods talk to the window over XIM, whose spot typing doesn't move
+        // (#2932).
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+            app_services.xim = matches!(cc.display_handle().map(|h| h.as_raw()), Ok(RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)));
+        }
         let mut app = WordApp::new(session, app_services).with_host(host).with_settings(settings.clone());
         // Drawn by the processor (WARP, llvmpipe; #2221), animations that follow the system stop.
         if let Some(state) = &cc.wgpu_render_state {

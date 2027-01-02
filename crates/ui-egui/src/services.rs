@@ -46,4 +46,7 @@ pub struct Services {
     pub intake: Option<craft::platform::open::FileIntake>,
     /// Desktop (Linux/BSD): publish `text` to the X11/Wayland primary selection (#6473).
     pub set_primary_text: Option<Box<dyn Fn(&str) -> bool>>,
+    /// Desktop on X11: input methods talk to the window over XIM, so typing doesn't move the input
+    /// method's spot (`ime_spot`, #2932).
+    pub xim: bool,
 }
