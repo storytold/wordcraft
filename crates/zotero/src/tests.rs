@@ -714,7 +714,7 @@ fn bibliography_moved_out_of_a_shared_note_keeps_field_ids() {
     z.ok("Field_setCode", json!([1, bib_id, "TEMP"]));
     let roe_id = z.cite(1, "(Roe 2021)");
     let zane_id = z.cite(1, "(Zane 2022)");
-    // Now the code becomes BIBL: the field relocates to the body, ahead of both citations in
+    // Now the code becomes BIBL: the field relocates to the body, behind both citations in
     // list order (a rotation, not an adjacent swap), and every id must still map correctly.
     z.ok("Field_setCode", json!([1, bib_id, BIBL]));
     z.ok("Field_setText", json!([1, bib_id, r"{\rtf Doe, J. (2020).\par}", true]));
@@ -722,6 +722,67 @@ fn bibliography_moved_out_of_a_shared_note_keeps_field_ids() {
     assert!(z.text().contains("Doe, J. (2020)."), "bibliography text in body: {}", z.text());
     let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
     assert_eq!(f, json!([[roe_id, zane_id, bib_id], [CITE, CITE, BIBL], [1, 1, 0]]));
+}
+
+#[test]
+fn bibliography_moved_with_a_nested_field_keeps_every_field_id() {
+    use wordcraft_doc::{CharProps, PartKind};
+    let mut z = Z::new("Text. ", 6);
+    z.begin();
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 1]));
+    let bib_id = r[0].as_u64().unwrap();
+    z.ok("Field_setCode", json!([1, bib_id, "TEMP"]));
+    z.cite(1, "(Zane 2022)");
+    // A field nested inside the bibliography's result, as a crafted file can hold.
+    let note = *z.s.doc.parts.iter().find(|(_, p)| p.kind == PartKind::Footnote).unwrap().0;
+    let outer = fields::list(&z.s.doc).into_iter().find(|f| f.start.story == StoryRef::Part(note)).unwrap();
+    let c = CharProps::default();
+    let mut at =
+        z.s.doc
+            .insert_object(&outer.content_start(), InlineObject::FieldStart { instr: fields::stored_code(CITE), locked: false, dirty: false }, &c)
+            .unwrap();
+    at = z.s.doc.insert_text(&at, "(Roe 2021)", &c).unwrap();
+    z.s.doc.insert_object(&at, InlineObject::FieldEnd, &c).unwrap();
+    let before = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(before[1], json!(["TEMP", CITE, CITE]));
+    let ids: Vec<u64> = serde_json::from_value(before[0].clone()).unwrap();
+    // The edit came from outside the bridge, so the ids are numbered afresh.
+    let (bib_id, roe_id, zane_id) = (ids[0], ids[1], ids[2]);
+    z.ok("Field_setCode", json!([1, bib_id, BIBL]));
+    // The body field comes after the note's citation, and its nested citation goes with it.
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f, json!([[zane_id, bib_id, roe_id], [CITE, BIBL, CITE], [1, 0, 0]]));
+    let text = z.ok("Field_getText", json!([1, roe_id]));
+    assert!(text.as_str().unwrap().contains("Roe"), "{text}");
+}
+
+#[test]
+fn a_note_with_a_table_stays_when_the_bibliography_leaves_it() {
+    use wordcraft_doc::{Block, PartKind, Table};
+    let mut z = Z::new("Text. ", 6);
+    z.begin();
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 1]));
+    let bib_id = r[0].as_u64().unwrap();
+    let note = *z.s.doc.parts.iter().find(|(_, p)| p.kind == PartKind::Footnote).unwrap().0;
+    let n = z.s.doc.story(StoryRef::Part(note)).unwrap().len();
+    z.s.doc.insert_block(StoryRef::Part(note), &Path::top(n), Block::Table(Table::new(1, 1, 100.0))).unwrap();
+    z.ok("Field_setCode", json!([1, bib_id, BIBL]));
+    assert_eq!(note_count(&z.s.doc, PartKind::Footnote), 1, "the note's table is not lost");
+    assert!(z.s.doc.story(StoryRef::Part(note)).unwrap().iter().any(|b| b.as_table().is_some()));
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f, json!([[bib_id], [BIBL], [0]]));
+}
+
+#[test]
+fn the_caret_leaves_a_note_the_bibliography_move_removed() {
+    let mut z = Z::new("Text. ", 6);
+    z.begin();
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 1]));
+    let bib_id = r[0].as_u64().unwrap();
+    assert!(matches!(z.s.sel.focus.story, StoryRef::Part(_)), "the caret starts in the transient note");
+    z.ok("Field_setCode", json!([1, bib_id, BIBL]));
+    let bib = fields::list(&z.s.doc).remove(0);
+    assert_eq!(z.s.sel, Selection::caret(bib.after()));
 }
 
 /// #898: a click just after a citation puts the caret before its hidden field end. Zotero must

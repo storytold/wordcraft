@@ -450,6 +450,9 @@ impl Bridge {
             return Ok(());
         }
         self.begin_edit(s);
+        // The fields inside this one (they follow it in document order and start before its end).
+        let end = f.after();
+        let nested = self.fields(s).iter().skip(k).take_while(|g| g.start.story == f.start.story && g.start < end).count().max(1);
         let saved = s.sel.clone();
         let frag = s.doc.copy_range(&f.start, &f.after());
         s.doc.delete_range(&f.start, &f.after()).map_err(|e| e.to_string())?;
@@ -487,15 +490,28 @@ impl Bridge {
         // Keep the moved field's id attached to it: ids are positional, and moving between
         // stories can change the field's index when it was not last in its note (the fields
         // behind it keep their relative order, so this is a rotation, not a swap).
+        // The field's nested fields travel with it (the copied range holds them), so the whole
+        // run of ids from `k` is moved, not the field's id alone.
         let list = self.fields(s);
-        if let Some(k2) = list.iter().position(|f| f.start == at)
+        let k2 = list.iter().position(|g| g.start == at);
+        if let Some(k2) = k2
             && k2 != k
             && k < self.ids.len()
         {
-            let moved = self.ids.remove(k);
-            self.ids.insert(k2.min(self.ids.len()), moved);
+            let upto = (k + nested).min(self.ids.len());
+            let moved: Vec<u64> = self.ids.drain(k..upto).collect();
+            let to = k2.min(self.ids.len());
+            self.ids.splice(to..to, moved);
         }
-        s.sel = saved;
+        // A selection in the note the move removed would be clamped to an unrelated place:
+        // put the caret after the moved field instead.
+        let gone = |p: &Pos| matches!(p.story, StoryRef::Part(pid) if !s.doc.parts.contains_key(&pid));
+        if gone(&saved.anchor) || gone(&saved.focus) {
+            let after = k2.and_then(|k2| list.get(k2)).map_or_else(|| at.clone(), ZField::after);
+            s.sel = Selection::caret(after);
+        } else {
+            s.sel = saved;
+        }
         Self::end_edit(s);
         Ok(())
     }
@@ -642,12 +658,12 @@ fn remove_empty_note(s: &mut Session, f: &ZField) -> Option<Pos> {
     let blocks = s.doc.story(StoryRef::Part(id))?;
     let mut rest = String::new();
     for b in blocks {
-        if let Some(p) = b.as_para() {
-            rest.push_str(&p.text);
-            // A picture, shape, equation... is content too, even though it has no text.
-            if !p.objects.iter().all(|o| o.is_marker() || matches!(o, InlineObject::NoteRef { .. })) {
-                return None;
-            }
+        // A table is content too: the note stays when anything but paragraphs is left in it.
+        let p = b.as_para()?;
+        rest.push_str(&p.text);
+        // A picture, shape, equation... is content too, even though it has no text.
+        if !p.objects.iter().all(|o| o.is_marker() || matches!(o, InlineObject::NoteRef { .. })) {
+            return None;
         }
     }
     if rest.chars().any(|c| c != OBJ && !c.is_whitespace()) {
