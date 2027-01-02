@@ -331,6 +331,119 @@ fn a_paragraph_flush_above_the_table_keeps_the_row_bar() {
     assert_eq!(spot_at(&mut s, 10.0, r0.y + 0.3), Some(Spot::Row(0)), "even at the very top of the row");
 }
 
+/// A row the button adds inside a vertical merge is selected as any other, and typing over it goes
+/// into its first cell that shows; when the merges cover the whole row, into the merge's first cell.
+#[test]
+fn typing_after_the_insert_button_inside_a_vertical_merge_shows() {
+    for (wide, at) in [(false, (1, 1)), (true, (0, 0))] {
+        let mut s = table_session(3, 2);
+        let tp = table_path(&s);
+        let t = s.doc.table_mut(StoryRef::Body, &tp).unwrap();
+        t.merge(0, 2, 0, 0);
+        if wide {
+            t.merge(0, 2, 1, 1);
+        }
+        crate::cmd::table::row(&mut s, true).unwrap();
+        crate::cmd::table::select_range(&mut s, StoryRef::Body, &tp, (1, 1), (0, usize::MAX)).unwrap();
+        s.run("text.insert", &json!({"text": "x"})).unwrap();
+        let t = first_table(&s);
+        assert_eq!((t.rows.len(), t.vertical_extent(0, 0)), (4, Some((0, 4))));
+        let found: Vec<(usize, usize)> =
+            (0..4).flat_map(|r| (0..2).map(move |c| (r, c))).filter(|(r, c)| para(&s, *r, *c).plain_text() == "x").collect();
+        assert_eq!(found, [at], "both columns merged: {wide}");
+    }
+}
+
+/// Typing or pasting over whole rows whose first cell a merge covers empties the cells one by one:
+/// a locked content control in any of them refuses it, with everything left as it was.
+#[test]
+fn replacing_rows_that_begin_in_a_merge_keeps_a_locked_control() {
+    let mut s = table_session(3, 3);
+    let tp = table_path(&s);
+    fill(&mut s);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().merge(0, 2, 0, 0);
+    let locked = cell_pos(&s, 1, 1);
+    s.run("caret.set", &json!({"pos": crate::cmd::pos_json(&locked)})).unwrap();
+    s.run("developer.checkBox", &json!({"tag": "keep"})).unwrap();
+    let edits = [("text.insert", json!({"text": "x"})), ("edit.paste", json!({"text": "x"})), ("edit.pasteText", json!({"text": "x"}))];
+    for (track, lock) in [(false, true), (true, true), (false, false), (true, false)] {
+        s.run("developer.properties", &json!({"control": "keep", "lockDelete": lock})).unwrap();
+        s.doc.settings.track_changes = track;
+        for (id, params) in &edits {
+            crate::cmd::table::select_range(&mut s, StoryRef::Body, &tp, (1, 2), (0, usize::MAX)).unwrap();
+            let before = s.doc.clone();
+            let r = s.run(id, params);
+            if lock {
+                assert!(r.is_err(), "{id}, tracked: {track}");
+                assert!(s.status.contains("can't be deleted"), "{}", s.status);
+                assert_eq!(s.doc, before, "{id}, tracked: {track}");
+            } else {
+                r.unwrap();
+                assert!(para(&s, 1, 1).plain_text().contains('x'), "{id}, tracked: {track}: in the first cell that shows");
+                s.run("edit.undo", &json!({})).unwrap();
+                assert_eq!(s.doc, before, "{id}, tracked: {track}");
+            }
+        }
+    }
+}
+
+/// Paste Special without a format only asks for one: the selected rows stay until it is picked.
+#[test]
+fn opening_paste_special_over_rows_that_begin_in_a_merge_changes_nothing() {
+    let mut s = table_session(3, 3);
+    let tp = table_path(&s);
+    fill(&mut s);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().merge(0, 2, 0, 0);
+    crate::cmd::table::select_range(&mut s, StoryRef::Body, &tp, (1, 2), (0, usize::MAX)).unwrap();
+    let before = s.doc.clone();
+    s.run("edit.pasteSpecial", &json!({"text": "x"})).unwrap();
+    assert_eq!(s.doc, before);
+    s.run("edit.pasteSpecial", &json!({"text": "x", "as": "text"})).unwrap();
+    assert_eq!(para(&s, 1, 1).plain_text(), "x", "the rows were still selected");
+}
+
+/// A control locked against deletion that holds two paragraphs of a cell refuses the edit, though
+/// neither paragraph alone is all of it.
+#[test]
+fn replacing_rows_that_begin_in_a_merge_keeps_a_locked_control_of_two_paragraphs() {
+    let mut s = table_session(3, 3);
+    let tp = table_path(&s);
+    fill(&mut s);
+    s.doc.table_mut(StoryRef::Body, &tp).unwrap().merge(0, 2, 0, 0);
+    let start = cell_pos(&s, 1, 1);
+    s.run("caret.set", &json!({"pos": crate::cmd::pos_json(&start)})).unwrap();
+    s.run("text.insert", &json!({"text": "one"})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    let end = Pos { off: s.doc.para(StoryRef::Body, &s.sel.focus.path).unwrap().len(), ..s.sel.focus.clone() };
+    assert_ne!(start.path, end.path);
+    s.sel = Selection { anchor: start, focus: end };
+    s.run("developer.richText", &json!({"tag": "keep"})).unwrap();
+    s.run("developer.properties", &json!({"control": "keep", "lockDelete": true})).unwrap();
+    for (id, params) in [("text.insert", json!({"text": "x"})), ("edit.pasteText", json!({"text": "x"}))] {
+        crate::cmd::table::select_range(&mut s, StoryRef::Body, &tp, (1, 2), (0, usize::MAX)).unwrap();
+        let before = s.doc.clone();
+        assert!(s.run(id, &params).is_err(), "{id}");
+        assert_eq!(s.doc, before, "{id}");
+    }
+}
+
+/// When the merges cover every selected cell and the merge's first cell begins with a nested table,
+/// the text goes into that cell's own paragraph.
+#[test]
+fn typing_over_covered_rows_stays_in_a_merge_that_begins_with_a_table() {
+    let mut s = table_session(3, 2);
+    let tp = table_path(&s);
+    let t = s.doc.table_mut(StoryRef::Body, &tp).unwrap();
+    t.rows[0].cells[0].blocks.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::Table::new(1, 1, 50.0))));
+    t.merge(0, 2, 0, 0);
+    t.merge(0, 2, 1, 1);
+    crate::cmd::table::select_range(&mut s, StoryRef::Body, &tp, (1, 2), (0, usize::MAX)).unwrap();
+    s.run("text.insert", &json!({"text": "x"})).unwrap();
+    let blocks = &first_table(&s).rows[0].cells[0].blocks;
+    assert!(blocks[0].as_table().is_some());
+    assert_eq!(blocks[1].as_para().unwrap().plain_text(), "x");
+}
+
 /// The insert buttons add a row or column at their border, one undo step, and select it (as
 /// Word does); typing then goes into its first cell.
 #[test]

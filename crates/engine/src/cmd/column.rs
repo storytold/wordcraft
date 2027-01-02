@@ -178,6 +178,15 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     {
         return r;
     }
+    // Without a format Paste Special only opens its dialog: what is selected stays until one is picked.
+    if id == "edit.pasteSpecial" && p::str(v, "as").is_none() {
+        return run(s, v);
+    }
+    // Text put in the place of whole rows goes into their first cell that shows. (Paste looks at
+    // the selected cells first: a copied table goes over them.)
+    if mutates && (id == "text.insert" || (id.starts_with("edit.paste") && !matches!(id, "edit.paste" | "edit.pasteFormat"))) {
+        clear_rows_from_covered_cell(s)?;
+    }
     let Some(mut segs) = s.column_segments().map(<[(Pos, Pos)]>::to_vec) else { return run(s, v) };
     let cells = s.cell_range().is_some();
     match id {
@@ -225,7 +234,7 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
             r
         }
         _ if mutates => {
-            let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
+            let at = block_start(s, &segs);
             s.sel = Selection::caret(at);
             s.column = None;
             run(s, v)
@@ -240,6 +249,21 @@ pub(super) fn delete_cell_segments(s: &mut Session) -> Result<(), CmdError> {
         && let Some(segments) = s.column_segments().map(<[(Pos, Pos)]>::to_vec)
     {
         delete(s, &segments)?;
+    }
+    clear_rows_from_covered_cell(s)
+}
+
+/// Whole rows are replaced from their first cell on. When a vertical merge covers that one, nothing
+/// put there would show: empty the cells and put the caret in the first that does.
+fn clear_rows_from_covered_cell(s: &mut Session) -> Result<(), CmdError> {
+    if s.cell_range().is_some_and(|c| c.stream)
+        && let Some(segs) = s.column.as_ref().map(|c| c.segments.clone())
+        && let (Some((first, _)), Some((_, last))) = (segs.first(), segs.last())
+        && first.path != block_start(s, &segs).path
+    {
+        // Paragraph by paragraph no piece would hold all of a control that runs over several.
+        super::controls::check_delete(s, first, last)?;
+        delete(s, &segs)?;
     }
     Ok(())
 }
@@ -274,9 +298,34 @@ fn copy(s: &mut Session, segs: &[(Pos, Pos)]) -> CmdResult {
     super::edit::copy_result(s, f, text)
 }
 
+/// Where the caret goes when an edit takes the place of the block: its top-left corner, or of
+/// whole cells the first one that isn't covered by a vertical merge, where nothing is drawn.
+fn block_start(s: &Session, segs: &[(Pos, Pos)]) -> Pos {
+    let Some((first, _)) = segs.first() else { return s.sel.focus.clone() };
+    let at = s.cell_range().and_then(|range| {
+        let t = s.doc.table(range.story, &range.table)?;
+        let depth = range.table.0.len();
+        let cell = |q: &Pos| Some((*q.path.0.get(depth)? as usize, *q.path.0.get(depth + 1)? as usize));
+        let shown = segs.iter().find(|(a, _)| cell(a).is_some_and(|(r, c)| t.uncovered_cell(r, c) == (r, c)));
+        if let Some((a, _)) = shown {
+            return Some(a.clone());
+        }
+        let (r, c) = cell(first)?;
+        let (r, c) = t.uncovered_cell(r, c);
+        let mut cell = range.table.0.clone();
+        cell.extend([r as u32, c as u32]);
+        // The cell can begin with a nested table: a paragraph of its own comes before one in there.
+        let path = s.doc.para_paths(range.story).into_iter().filter(|p| p.0.starts_with(&cell)).min_by_key(|p| p.0.len())?;
+        Some(Pos { story: range.story, path, off: 0 })
+    });
+    s.doc.clamp(at.as_ref().unwrap_or(first))
+}
+
 /// Delete each row's piece (bottom up, so earlier positions stay valid) and leave the caret at
 /// the block's top-left corner.
 fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
+    // Found before the selection moves from piece to piece: it is what tells whole cells.
+    let at = block_start(s, segs);
     for (a, b) in segs.iter().rev() {
         let (a, b) = (s.doc.clamp(a), s.doc.clamp(b));
         if a == b || a.path != b.path || a.story != b.story {
@@ -286,8 +335,7 @@ fn delete(s: &mut Session, segs: &[(Pos, Pos)]) -> Result<(), CmdError> {
         s.sel = Selection { anchor: a, focus: b };
         super::delete_selection_effect(s)?;
     }
-    let at = segs.first().map(|(a, _)| s.doc.clamp(a)).unwrap_or_else(|| s.sel.focus.clone());
-    s.sel = Selection::caret(at);
+    s.sel = Selection::caret(s.doc.clamp(&at));
     s.column = None;
     s.column_mode = false;
     s.goal_x = None;
