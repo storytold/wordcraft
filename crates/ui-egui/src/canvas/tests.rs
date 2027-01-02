@@ -667,10 +667,15 @@ fn selection_bar_clicks_select_lines() {
     h.app_frame();
     let sel = h.state().session.sel.clone();
     assert_eq!((sel.anchor, sel.focus), (Pos::body(0, 0), Pos::body(2, 0)), "extended by lines");
-    // Hovering the bar shows the arrow, not the I-beam.
+    // A painted pointer's direction is in the resolved cursor, not the platform icon.
+    use craft::behavior::cursor::{Cursor, PaintedCursor};
     h.event(Event::PointerMoved(at));
     h.app_frame();
-    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Default);
+    let bar = craft::ui::runtime::cursor::current(&h.ctx);
+    assert!(
+        matches!(bar, Some(Cursor::Painted(PaintedCursor::Arrow { toward: Some(dir), .. })) if dir.x > 0.0 && dir.y < 0.0),
+        "the left selection bar points up and right into the line: {bar:?}"
+    );
 }
 
 /// A right-to-left paragraph's selection bar is the right margin; the left margin beside it
@@ -769,9 +774,11 @@ fn an_armed_format_painter_changes_the_pointer() {
     assert_eq!(cursor_after(&mut h, None, over_text), Some(text.clone()), "no painter yet");
     assert_eq!(cursor_after(&mut h, Some("edit.formatPainter"), over_text), Some(Cursor::System(CursorIcon::Copy)), "armed");
     assert_eq!(cursor_after(&mut h, Some("edit.formatPainter"), over_text), Some(text), "turned off");
-    h.state_mut().run("edit.formatPainter", json!({})).unwrap();
-    let bar = cursor_after(&mut h, None, over_bar);
-    assert!(matches!(bar, None | Some(Cursor::System(CursorIcon::Default))), "the selection bar keeps its arrow: {bar:?}");
+    let bar = cursor_after(&mut h, Some("edit.formatPainter"), over_bar);
+    assert!(
+        matches!(bar, Some(Cursor::Painted(PaintedCursor::Arrow { toward: Some(dir), .. })) if dir.x > 0.0 && dir.y < 0.0),
+        "the selection bar keeps its arrow: {bar:?}"
+    );
 
     // A held drag keeps the pointer it started with when it leaves the paper (#8434).
     let beside = page_to_screen(h.state_mut(), c.page, -40.0, c.top + c.height / 2.0).expect("beside the page");
