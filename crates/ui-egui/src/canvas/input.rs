@@ -425,6 +425,7 @@ pub(crate) fn handle_secondary_selection(app: &mut WordApp, body: &PageBody<'_>,
     match layout.equation_hit(page, x, y, app.session.sel.focus.story) {
         Some((pos, inner)) => {
             app.session.set_selection(wordcraft_engine::Selection::caret(pos));
+            app.session.set_page_hint(page);
             let _ = app.run("equation.edit", json!({"pos": serde_json::to_value(&inner).unwrap_or_default()}));
             return;
         }

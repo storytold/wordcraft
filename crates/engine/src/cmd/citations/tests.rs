@@ -1106,6 +1106,34 @@ fn a_toc_and_cross_references_reuse_their_bookmarks_on_one_heading() {
     }
 }
 
+/// #12281: imported headings can have a bookmark before a page break. Both the
+/// cached number and the link target must follow the heading onto the next page.
+#[test]
+fn toc_page_and_link_follow_a_break_after_a_bookmark() {
+    for old in ["Mine", "_Toc000000007"] {
+        let mut s = Session::new(Document::from_text("Front\nKilns"));
+        s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+        s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        let props = CharProps::default();
+        p.insert_text(0, "\u{0C}", &props).unwrap();
+        p.insert_object(p.len(), InlineObject::BookmarkEnd { name: old.into() }, &props).unwrap();
+        p.insert_object(0, InlineObject::BookmarkStart { name: old.into() }, &props).unwrap();
+        s.run("caret.docStart", &json!({})).unwrap();
+        for cmd in ["references.toc", "references.updateToc", "references.updateFields"] {
+            s.run(cmd, &json!({})).unwrap();
+            let (instr, page) = fields(&s).into_iter().find(|(i, _)| i.starts_with("PAGEREF ")).unwrap();
+            assert_eq!(page, "2", "{cmd} with {old}");
+            let bookmarks = s.doc.bookmarks();
+            assert_eq!(bookmarks.len(), 2, "{cmd} should reuse the new target");
+            assert!(bookmarks.iter().any(|(name, pos)| name == old && pos.off == 0));
+            let target = instr.split_whitespace().nth(1).unwrap();
+            let (_, pos) = bookmarks.iter().find(|(name, _)| name == target).unwrap();
+            assert!(s.doc.para_at(pos).unwrap().text[..pos.off].ends_with('\u{0C}'), "{cmd} with {old}");
+        }
+    }
+}
+
 /// A heading's `_Toc` bookmark after its page break is found although another bookmark starts
 /// before the break.
 #[test]
@@ -1150,4 +1178,33 @@ fn a_ref_bookmark_after_another_mark_before_a_page_break_is_not_reused() {
         see.objects.iter().filter_map(|o| if let InlineObject::Field { result, .. } = o { Some(result.as_str()) } else { None }).collect();
     assert_eq!(pages, ["2", "2"]);
     assert_eq!(s.doc.bookmarks().iter().filter(|(n, _)| n.starts_with("_Ref")).count(), 2);
+}
+
+/// #12296: a range can include a heading's page break. Its marks take no space.
+#[test]
+fn heading_page_follows_a_break_inside_a_comment_or_editable_range() {
+    for (open, close) in [
+        (InlineObject::CommentStart { id: 1 }, InlineObject::CommentEnd { id: 1 }),
+        (InlineObject::PermStart { id: 2, group: "everyone".into(), editor: String::new() }, InlineObject::PermEnd { id: 2 }),
+    ] {
+        let mut s = Session::new(Document::from_text("Front\nKilns\nSee "));
+        s.run("select.text", &json!({"text": "Kilns"})).unwrap();
+        s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+        let p = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+        let props = CharProps::default();
+        p.insert_text(0, "\u{0C}", &props).unwrap();
+        p.insert_object(p.len(), close, &props).unwrap();
+        p.insert_object(0, open, &props).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("insert.crossReference", &json!({"to": "heading", "target": "Kilns", "show": "page"})).unwrap();
+        s.run("caret.docStart", &json!({})).unwrap();
+        for cmd in ["references.toc", "references.updateToc", "references.updateFields"] {
+            s.run(cmd, &json!({})).unwrap();
+            let refs: Vec<_> = fields(&s).into_iter().filter(|(i, _)| i.starts_with("PAGEREF ")).collect();
+            for prefix in ["PAGEREF _Ref", "PAGEREF _Toc"] {
+                let (_, page) = refs.iter().find(|(i, _)| i.starts_with(prefix)).unwrap();
+                assert_eq!(page, "2", "{cmd} with {prefix}");
+            }
+        }
+    }
 }

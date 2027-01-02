@@ -73,10 +73,10 @@ pub struct DocState {
     pub(super) cache: LayoutCache,
     pub(super) layout: LayoutSlots,
     pub(super) typing: Option<TypedWord>,
-    pub(super) originals: std::collections::HashMap<String, String>,
+    pub(super) originals: std::sync::Arc<std::collections::HashMap<String, String>>,
     pub(super) md_source: Option<crate::cmd::md_source::MdSource>,
     pub(super) md_file: crate::cmd::md_source::FileText,
-    pub(super) picture_looks: std::collections::HashMap<String, crate::cmd::objects::PictureLook>,
+    pub(super) picture_looks: std::sync::Arc<std::collections::HashMap<String, crate::cmd::objects::PictureLook>>,
     pub(super) versions: Vec<(String, String, Document)>,
     pub(super) autosave: bool,
     pub(super) bib_style: String,
@@ -517,8 +517,8 @@ impl Session {
         self.add(doc, 0)
     }
 
-    /// Adds `doc` to the session and makes it active, parking the previously active document
-    /// and applying any pending Markdown Source text first.
+    /// Adds `doc` with its own opening zoom, parking the previous document and applying
+    /// any pending Markdown Source text first.
     fn add(&mut self, mut doc: Document, untitled: u32) -> u64 {
         crate::cmd::md_source::apply(self);
         doc.ensure_nonempty();
@@ -531,6 +531,9 @@ impl Session {
         self.swap_doc(&mut d);
         self.others.push(d);
         self.stop_reading_elsewhere();
+        if self.prefs.default_zoom.is_some() {
+            self.apply_document_zoom();
+        }
         id
     }
 
@@ -603,6 +606,9 @@ impl Session {
                 let mut fresh = DocState::new(doc, self.untitled_count, view);
                 self.order = vec![fresh.document_id];
                 self.swap_doc(&mut fresh);
+                if self.prefs.default_zoom.is_some() {
+                    self.apply_document_zoom();
+                }
                 self.forget_recovery_copy(&fresh);
             }
         }

@@ -245,6 +245,10 @@ impl WordApp {
             self.status(tl!("A file dialog is already open."));
             return Asked::Busy;
         }
+        if matches!(after, AfterPick::OpenDocument { .. }) {
+            // A retry retires the old notice even if the new picker is cancelled.
+            self.backstage_state.browse_error = None;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let req = with_default_folder(req, self.session.prefs.default_file_location.as_deref(), self.session.path.is_some());
         let fallback = req.fallback || self.fallback_chooser;
@@ -384,8 +388,7 @@ impl WordApp {
                 match after {
                     AfterPick::OpenDocument { .. } => {
                         let r = self.run("file.open", json!({"path": name, "data": data}));
-                        self.ui.backstage = false;
-                        r
+                        self.finish_document_pick(&name, r)
                     }
                     AfterPick::Picture => self.insert_or_change_picture(json!({"data": data})),
                     AfterPick::Recipients => self.load_recipients(json!({"path": name, "data": data})),
@@ -434,14 +437,29 @@ impl WordApp {
         Ok(json!({"added": added, "failed": failed, "skipped": skipped}))
     }
 
+    /// A picked path or named bytes failed to open with no document (#1464): there is no status
+    /// bar. Keep Browse and the reason together, also when Browse came from the empty window.
+    fn finish_document_pick(&mut self, path: &str, result: Result<Value, String>) -> Result<Value, String> {
+        if let Err(error) = &result
+            && !self.has_document()
+        {
+            self.ui.backstage = true;
+            self.ui.backstage_page = "open".into();
+            self.backstage_state.open_error = None;
+            self.backstage_state.browse_error = Some(Self::open_failure_message(path, error));
+        } else {
+            self.ui.backstage = false;
+        }
+        result
+    }
+
     /// Do what the dialog was for with the picked path (`None`: the user cancelled).
     pub(crate) fn finish_pick(&mut self, after: AfterPick, picked: Option<String>) -> Result<Value, String> {
         match after {
             AfterPick::OpenDocument { document } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 let r = self.open_file(&path, Some(document));
-                self.ui.backstage = false;
-                r
+                self.finish_document_pick(&path, r)
             }
             AfterPick::Picture => {
                 let Some(path) = picked else {

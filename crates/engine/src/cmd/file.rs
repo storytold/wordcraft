@@ -237,6 +237,7 @@ fn new(s: &mut Session, v: &Value) -> CmdResult {
 /// Open a document, using the saved proofing default only for plain text and Markdown. A file
 /// that is already open becomes the active document instead (`"alreadyOpen": true`). The file
 /// replaces an untouched blank document; otherwise it opens beside the open documents.
+/// Applies the opening-zoom preference only to the newly opened document.
 fn open(s: &mut Session, v: &Value) -> CmdResult {
     let Some(path) = p::str(v, "path") else {
         s.push_ui_request(json!({"open": "openFile"}));
@@ -263,9 +264,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
             s.add_opened_document(doc);
         }
     }
-    if let Some(z) = s.doc.settings.zoom {
-        super::view::restore_zoom(s, z);
-    } else if s.view.fit.is_empty() {
+    if !s.apply_document_zoom() && s.view.fit.is_empty() {
         // Plain text and DOCX saved at 100% have no zoom entry. Unless a fit mode is
         // active, open them at 100% regardless of the previous page layout.
         super::view::restore_zoom(s, wordcraft_doc::Zoom { percent: 100, fit: None });
@@ -738,7 +737,8 @@ fn properties(s: &mut Session, v: &Value) -> CmdResult {
     let c = &mut s.doc.core;
     let set = |dst: &mut String, k: &str| {
         if let Some(x) = p::str(v, k) {
-            *dst = x.to_string();
+            // A copied manual line break is `\n` (#3383).
+            *dst = p::line_feeds(x);
         }
     };
     set(&mut c.title, "title");
@@ -775,6 +775,8 @@ fn properties(s: &mut Session, v: &Value) -> CmdResult {
             if value.len() > MAX_CUSTOM_VALUE {
                 return Err(bad_value());
             }
+            let value = p::line_feeds(value);
+            let value = value.as_str();
             if name.trim().is_empty() || name.chars().count() > MAX_CUSTOM_NAME {
                 return Err(CmdError::Params(format!("custom property names are 1–{MAX_CUSTOM_NAME} characters")));
             }
