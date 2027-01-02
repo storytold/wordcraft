@@ -36,6 +36,11 @@ pub(crate) fn note_info(doc: &Document, hide_deleted: HideDeleted, pages: &HashM
             return false;
         }
         if let Some(InlineObject::NoteRef { kind, id, .. }) = p.objects.get(k) {
+            // A second mark of one note (a tracked replacement's copy beside the struck-out
+            // mark, #11889) shows the note's number and takes none of its own.
+            if m.contains_key(id) {
+                return true;
+            }
             while sections.get(si).is_some_and(|(end, _)| block > *end) && si + 1 < sections.len() {
                 si += 1;
             }
