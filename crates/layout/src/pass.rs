@@ -38,8 +38,8 @@ impl Mode {
 struct Tops {
     body: f32,
     first: f32,
-    foot: f32,
-    first_foot: f32,
+    foot: [f32; 2],
+    first_foot: [f32; 2],
 }
 
 /// A section being laid out: its index, its properties as laid out (turned for vertical text),
@@ -260,7 +260,7 @@ fn new_page_builder<'p>(
         col_break_page: None,
         sect_beneath: false,
         beneath: false,
-        foot_top: f32::MAX,
+        foot_top: [f32::MAX; 2],
         leading_floor: 0.0,
         early,
         seeded: 0,
@@ -321,8 +321,22 @@ fn section_tops(ctx: &mut Ctx, hf: &HfLinks, (si, sect): (usize, &SectionProps),
     let fb = |i: Option<u32>| hf.defining_width(true, si, i);
     let body = if fixed { sect.margin_top.abs() } else { with_pct_base(ctx, hb(heads.default), |c| body_top_for(c, sect, heads.default)) };
     let first = if fixed || !sect.title_page { body } else { with_pct_base(ctx, hb(heads.first), |c| body_top_for(c, sect, heads.first)) };
-    let foot = if fixed { f32::MAX } else { with_pct_base(ctx, fb(feet.default), |c| foot_top_for(c, sect, feet.default)) };
-    let first_foot = if fixed || !sect.title_page { foot } else { with_pct_base(ctx, fb(feet.first), |c| foot_top_for(c, sect, feet.first)) };
+    let measure = |ctx: &mut Ctx, id| with_pct_base(ctx, fb(id), |c| foot_top_for(c, sect, id));
+    let odd = if fixed { f32::MAX } else { measure(ctx, feet.default) };
+    let mut foot = [odd; 2];
+    // Measure a distinct even footer in its own right. A frame in a table cell can make
+    // either footer taller, just as ordinary paragraphs can.
+    if !fixed && ctx.doc.settings.even_odd_headers && feet.even.is_some() && feet.even != feet.default {
+        // A probe for a different page must not use up the body's labels, equations or boxes.
+        let counters = std::mem::take(&mut ctx.counters);
+        let boxes = std::mem::take(&mut ctx.boxes);
+        let chains = std::mem::take(&mut ctx.chains);
+        foot[1] = super::flow::again(ctx, 0, |c| measure(c, feet.even));
+        ctx.counters = counters;
+        ctx.boxes = boxes;
+        ctx.chains = chains;
+    }
+    let first_foot = if fixed || !sect.title_page { foot } else { [measure(ctx, feet.first); 2] };
     Tops { body, first, foot, first_foot }
 }
 
@@ -368,9 +382,8 @@ fn end_previous_section<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLink
     pb.page_format = prev.page_num_format;
     ctx.fields.page_format = prev.page_num_format;
     pb.sect_idx = si - 1;
-    let (ph, pf) = (hf.heads.set(si - 1), hf.feet.set(si - 1));
-    let top = body_top_for(ctx, prev, ph.default);
-    pb.foot_top = foot_top_for(ctx, prev, pf.default);
+    // `pb.foot_top` still holds the previous section's odd and even footer measurements.
+    let top = body_top_for(ctx, prev, hf.heads.set(si - 1).default);
     // `begin_section_state` has laid the separators out for the new section's text width.
     let doc = ctx.doc;
     let seps = if doc.footnote_separators.is_empty() {

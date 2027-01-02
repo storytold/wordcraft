@@ -152,11 +152,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         return false;
     }
     // Page tables do not contribute to the footer text's intrinsic height.
-    if frame.is_none()
-        && !in_cell
-        && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footer))
-        && t.props.float.is_some_and(|f| f.v_rel == Anchor::Page)
-    {
+    if frame.is_none() && !in_cell && is_footer(ctx, story) && t.props.float.is_some_and(|f| f.v_rel == Anchor::Page) {
         return false;
     }
     let layout = table::layout_table(ctx, story, t, path, width, depth + 1, in_cell);
@@ -198,12 +194,8 @@ fn is_legacy_header(ctx: &Ctx, story: StoryRef) -> bool {
         && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Header))
 }
 
-/// Whether `story` is a footer in a document of Word 2007 to Word 2010's layout (compatibility
-/// modes 12 to 14), whose text keeps its place beside the footer's own floating objects (#6805).
-/// Word 2003's layout (mode 11) places them otherwise, not modelled here.
-fn is_legacy_footer(ctx: &Ctx, story: StoryRef) -> bool {
-    matches!(ctx.doc.settings.effective_compat_mode(), 12..=14)
-        && matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footer))
+fn is_footer(ctx: &Ctx, story: StoryRef) -> bool {
+    matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::Footer))
 }
 
 /// How far a top and bottom object at `r` in such a footer, with its distance above, reaches
@@ -252,6 +244,208 @@ fn legacy_header_reach(text_bottom: f32, reach: &[(f32, f32)]) -> f32 {
     reach.iter().filter(|(top, _)| *top < text_bottom).map(|(_, bottom)| *bottom).fold(0.0, f32::max)
 }
 
+/// One paragraph of a text frame, measured at the box width until we know the frame's width.
+struct FramedPara<'a> {
+    p: &'a Paragraph,
+    path: Vec<u32>,
+    pl: Arc<ParaLayout>,
+    label: Option<(String, super::Level)>,
+    eq_start: u32,
+    top: f32,
+    edges: Edges,
+}
+
+impl FramedPara<'_> {
+    /// Whether it shows. One whose text and mark are left out (hidden, say) has no height: it takes
+    /// no part in the frame's size, spacing, boxes and shading, and only its caret line is placed.
+    fn shows(&self) -> bool {
+        self.pl.height > 0.0
+    }
+
+    /// Whether it draws anything: an empty line without a number, borders or shading doesn't.
+    fn draws(&self) -> bool {
+        let rp = &self.pl.rp;
+        self.pl.label.is_some() || rp.borders.is_some() || rp.shading.is_some() || self.pl.clusters.iter().any(para::takes_room)
+    }
+}
+
+/// Lay the paragraphs out at one width and stack them, those of one border group joined in one
+/// box. Returns the frame's height: their text, with the space and the border room *between*
+/// them (the outer borders lie outside the frame, as a single paragraph's do). The frame itself
+/// stays out of the surrounding text flow.
+fn frame_height(
+    ctx: &mut Ctx,
+    run: &mut [FramedPara<'_>],
+    widths: (f32, f32),
+    table: Option<&para::CellText>,
+    paged: bool,
+    allow_same_style_space: bool,
+) -> f32 {
+    let (width, fw) = widths;
+    let cell = table.map(|t| &t.para);
+    if (fw - width).abs() > 0.01 {
+        for part in run.iter_mut() {
+            let label = part.label.take();
+            let layout = |ctx: &mut Ctx| ctx.para_labelled(part.p, fw, table, &[], 0.0, label);
+            part.pl = again(ctx, part.eq_start, |ctx| if paged { crate::table_flow::with_cell_pages(ctx, &part.path, layout) } else { layout(ctx) });
+        }
+    }
+    // Borders join only when their paragraphs' sides are at the same place, as laid out: the
+    // indents count characters in each paragraph mark's font size, a list level's indent and a
+    // hanging first line.
+    let visible = run.iter().filter(|part| part.shows());
+    let grouped: Vec<bool> = visible
+        .clone()
+        .zip(visible.skip(1))
+        .map(|(a, b)| {
+            border_group(ctx.doc, a.p, b.p, cell) && (a.pl.rp.borders.is_none() || text_sides(&a.pl, 0.0, fw) == text_sides(&b.pl, 0.0, fw))
+        })
+        .collect();
+    // Where the last paragraph's text ends, and where its bottom border's room does.
+    let mut height = 0.0;
+    let mut end = 0.0;
+    // The bottom of its lines, and its shading, if it has no borders.
+    let mut lines_end = 0.0;
+    let mut band = None;
+    let mut previous = None;
+    let mut listed = false;
+    let mut auto = false;
+    let mut after = 0.0;
+    for (i, part) in run.iter_mut().filter(|part| part.shows()).enumerate() {
+        let rp = &part.pl.rp;
+        let mut y = end + after;
+        let (contextual, before) = paragraph_spacing(ParagraphSpacing {
+            index: i,
+            listed: part.pl.label.is_some(),
+            style: &rp.style,
+            contextual: rp.contextual_spacing,
+            before_auto: rp.before_auto,
+            space_before: rp.space_before,
+            allow_same_style_space,
+            previous_style: previous.as_ref(),
+            previous_listed: listed,
+            previous_after_auto: auto,
+            previous_after: &mut after,
+            y: &mut y,
+            sum_paragraph_spacing: ctx.doc.settings.sum_paragraph_spacing,
+        });
+        let (above, below) = (i.checked_sub(1).is_some_and(|k| grouped.get(k) == Some(&true)), grouped.get(i) == Some(&true));
+        let mut edges = Edges::own(&part.pl, 0, part.pl.lines.len());
+        if above {
+            edges.top = 0.0;
+        }
+        if below {
+            edges.bottom = 0.0;
+        }
+        edges.joined = [above, below];
+        part.top = if i == 0 { 0.0 } else { y + before.max(0.0) + edges.top };
+        // A group's shading and side borders run on through the space between its paragraphs.
+        if above && Band::reaches_up(band, &part.pl, 0.0, fw, None) {
+            edges.up = (part.top - lines_end).max(0.0);
+        }
+        part.edges = edges;
+        lines_end = part.top + part.pl.lines.last().map_or(0.0, |l| l.top + l.height);
+        band = Band::of(&part.pl, 0.0, fw, None);
+        height = part.top + part.pl.height;
+        end = height + edges.bottom;
+        previous = Some((rp.style.clone(), contextual));
+        listed = part.pl.label.is_some();
+        auto = rp.after_auto;
+        after = rp.space_after;
+    }
+    height
+}
+
+/// Fit editing positions to the frame itself. The row and wrapping must also clear what
+/// actually prints past its edge: the first paragraph can wrap onto another line just as
+/// a later paragraph can. An empty line at the end adds no ink.
+fn frame_area(mut r: Rect, run: &mut [FramedPara<'_>], text: f32, exact: bool) -> Rect {
+    if !exact {
+        // The text can be taller than the limit in `float_rect`.
+        r.h = r.h.max(text);
+    }
+    place_unseen(run, r.h);
+    if exact && let Some(last) = run.iter().rfind(|part| part.draws()) {
+        r.h = r.h.max(last.top + last.pl.height);
+    }
+    r
+}
+
+/// The footer distance is to the bottom of the footer (ECMA-376 §17.6.11, pgMar).
+/// Only a frame that moves with the footer can lower that edge. Keep its reach above
+/// the anchor separate: it shortens the body but doesn't move the footer.
+#[derive(Default)]
+struct FooterReach {
+    frame_bottom: f32,
+    above: f32,
+}
+
+fn place_frame(
+    page: Option<PageFrame>,
+    (width, y): (f32, f32),
+    (fw, text): (f32, f32),
+    fr: &wordcraft_doc::props::TextFrame,
+    run: &mut [FramedPara<'_>],
+    footer: Option<&mut FooterReach>,
+) -> (Rect, Float) {
+    let h = fr.h.map_or(text, |h| if fr.h_exact { h } else { h.max(text) });
+    let float = frame_float(fr);
+    let mut r = float_rect(page, (0.0, width), y, fw, h, &float);
+    let moving = footer.filter(|_| float.v_rel == Anchor::Paragraph);
+    if moving.is_some() && page.is_none() {
+        // The height probe has no page origin yet, but it does know the anchor. Align
+        // the stated height just as float_rect does when placing the footer on the page.
+        r.y = align_in((y, 0.0), float.y, r.h, float.v_align);
+    }
+    let r = frame_area(r, run, text, fr.h_exact && fr.h.is_some());
+    if let Some(reach) = moving {
+        reach.frame_bottom = reach.frame_bottom.max(r.bottom());
+        // The outer borders lie outside the frame. A hidden paragraph has neither edge.
+        for part in run.iter().filter(|part| part.shows()) {
+            let top = r.y + part.top;
+            reach.above = reach.above.max(part.edges.top - top);
+            if part.edges.bottom > 0.0 {
+                reach.frame_bottom = reach.frame_bottom.max(top + part.pl.height + part.edges.bottom);
+            }
+        }
+    }
+    (r, float)
+}
+
+/// A trailing blank without room takes no space, but still needs a line for editing. Fit
+/// that line inside the frame, leaving the cached paragraph at its ordinary height.
+fn place_unseen(run: &mut [FramedPara<'_>], h: f32) {
+    if !run.iter().any(FramedPara::shows) {
+        return;
+    }
+    let mut last_top = 0.0;
+    for part in run {
+        let hidden = !part.shows();
+        if !hidden && (part.top == 0.0 || part.top + part.pl.height <= h + 0.01 || part.draws()) {
+            last_top = part.top + part.pl.lines.last().map_or(0.0, |l| l.top);
+            continue;
+        }
+        let pl = Arc::make_mut(&mut part.pl);
+        let text = if hidden { 0.0 } else { pl.lines.first().map_or(0.0, |l| l.text_asc + l.text_desc) };
+        // The first paragraph can overflow the frame itself. Limit the caret by the
+        // frame, not just by the (possibly shorter) band below its last line's top.
+        let caret = text.min(h - last_top).max(crate::hit::LEAST_CARET).min(h);
+        part.top = if hidden { last_top.min(h - caret) } else { h - caret };
+        pl.frame_caret = Some(caret);
+        if !hidden {
+            // Selection and accessibility use the line box, and composition uses its baseline.
+            // Fit the ascent and descent together, even in a frame shorter than the font.
+            pl.height = caret;
+            for line in &mut pl.lines {
+                line.top = 0.0;
+                line.height = caret;
+                line.baseline = caret * line.text_asc / (line.text_asc + line.text_desc).max(f32::EPSILON);
+                line.leading = 0.0;
+            }
+        }
+    }
+}
+
 /// Lay out a block list into a free-standing box of `width` (no page breaks): table cells,
 /// headers, footers, notes, text boxes. Returns items relative to (0, 0) and the height. `frame`
 /// says where the box sits on its page, for floating objects positioned relative to the page or
@@ -289,12 +483,13 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let legacy_header_contours = legacy_header && ctx.doc.settings.effective_compat_mode() == 14;
     // Top and bottom objects of such a header: where each starts and ends.
     let mut legacy_reach: Vec<(f32, f32)> = Vec::new();
-    // A footer of Word 2007 to 2010's layout: its text stays put too, an object that would run
-    // off the page is moved up to end at its edge, and only a top and bottom object starting
-    // above the text makes the footer reach higher (#6805).
-    let legacy_footer = !in_cell && is_legacy_footer(ctx, story);
+    let footer = !in_cell && is_footer(ctx, story);
+    let mut reach = FooterReach::default();
+    // A footer of Word 2007 to 2010's layout (modes 12 to 14, not 11): its text stays put too,
+    // an object that would run off the page is moved up to end at its edge, and only a top and
+    // bottom object starting above the text makes the footer reach higher (#6805).
+    let legacy_footer = footer && matches!(ctx.doc.settings.effective_compat_mode(), 12..=14);
     let legacy_footer_contours = legacy_footer && ctx.doc.settings.effective_compat_mode() == 14;
-    let mut reach_above = 0.0f32;
     let mut table_areas = Vec::new();
     let mut page_table_wraps = Vec::new();
     let mut y = 0.0f32;
@@ -309,6 +504,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let frames = !matches!(story, StoryRef::Part(id) if ctx.doc.parts.get(&id).is_some_and(|p| p.kind == wordcraft_doc::PartKind::TextBox));
     // Nor in a table cell for a frame placed on the page: Word keeps its text in the cell.
     let cell_frame = |fr: &wordcraft_doc::props::TextFrame| !in_cell || fr.v_anchor == "text";
+    let mut framed = Vec::new();
     // The bottom of the last paragraph's lines.
     let mut prev_end = 0.0f32;
     // And its shading, if it has no borders.
@@ -333,6 +529,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 } else {
                     Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame)
                 };
+                let original = p;
                 let p = taken.as_ref().map_or(p, |t| &t.para);
                 let label = ctx.next_label(p);
                 let listed = label.is_some();
@@ -343,21 +540,28 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         ctx.para_labelled(p, width, table, exclusions, before, label)
                     }
                 };
+                let eq_start = ctx.eq_count;
                 let mut pl = layout(ctx, width, &[], 0.0, label.clone());
-                // A text frame (a footer's page number in a frame, say) is placed apart, like a
-                // floating object, and the text after it wraps around it; it takes no room in
-                // the flow.
+                // Adjacent paragraphs with the same framePr share one frame (ECMA-376 Part 1,
+                // §17.3.1.11). Position it once, with one wrap area, after its last paragraph.
                 if let Some(fr) = pl.rp.frame.clone().filter(|fr| frames && cell_frame(fr)) {
-                    let fw = fr.w.unwrap_or_else(|| natural_width(&pl)).clamp(1.0, 1584.0);
-                    let pf = if (fw - width).abs() > 0.01 { layout(ctx, fw, &[], 0.0, label) } else { pl };
-                    let h = match fr.h {
-                        Some(h) if fr.h_exact => h,
-                        Some(h) => h.max(pf.height),
-                        None => pf.height,
-                    };
-                    let float = frame_float(&fr);
-                    let r = float_rect(frame, (0.0, width), y, fw, h, &float);
-                    push_para(&mut items, (story, &path), &pf, (0, pf.lines.len()), (r.x, r.y), fw, Edges::own(&pf, 0, pf.lines.len()));
+                    framed.push(FramedPara { p: original, path, pl, label, eq_start, top: 0.0, edges: Edges::default() });
+                    if blocks
+                        .get(i + 1)
+                        .and_then(|b| b.as_para())
+                        .is_some_and(|next| ctx.doc.styles.resolve_para_in(&next.props, table.map(|t| &t.para)).frame.as_ref() == Some(&fr))
+                    {
+                        continue;
+                    }
+                    // The widest paragraph that shows; where none does, the widest of all.
+                    let any = framed.iter().any(FramedPara::shows);
+                    let widest = || framed.iter().filter(|part| part.shows() == any).map(|part| natural_width(&part.pl)).fold(0.0, f32::max);
+                    let fw = fr.w.unwrap_or_else(widest).clamp(1.0, 1584.0);
+                    let text = frame_height(ctx, &mut framed, (width, fw), table, paged, allow_same_style_space);
+                    let (r, float) = place_frame(frame, (width, y), (fw, text), &fr, &mut framed, (footer && any).then_some(&mut reach));
+                    for part in framed.drain(..) {
+                        push_para(&mut items, (story, &part.path), &part.pl, (0, part.pl.lines.len()), (r.x, r.y + part.top), fw, part.edges);
+                    }
                     excl.extend(wrap_area(r, &float, None));
                     float_tables.push(r);
                     continue;
@@ -425,7 +629,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         legacy_reach.extend(legacy_reach_of(float, r));
                     } else if keeps_legacy_text(legacy_footer, legacy_footer_contours, float.wrap) {
                         // Nor the legacy footer's.
-                        reach_above = reach_above.max(place_legacy_footer_object(frame, float, &mut r));
+                        reach.above = reach.above.max(place_legacy_footer_object(frame, float, &mut r));
                     } else {
                         let outline = ctx.wrap_outline(o, (r.w, r.h));
                         excl.extend(wrap_area(r, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice)));
@@ -540,7 +744,9 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let floats_bottom = float_tables.iter().map(|r| r.bottom()).fold(float_objects_bottom, f32::max);
     ctx.hide_deleted = outer_hide;
     ctx.joined = outer_joined;
-    BoxLayout { items, height: y.max(0.0), reach_above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
+    // Text that wrapped below a frame has already made room for it.
+    let height = y.max(reach.frame_bottom);
+    BoxLayout { items, height, reach_above: reach.above, floats_bottom, last_top: last_top.max(0.0), mark_top, table_areas, page_table_wraps }
 }
 
 /// Where the paragraph's last line starts (the paragraph placed at `top`) when that line holds
@@ -641,9 +847,10 @@ pub(crate) struct BoxLayout {
     pub(crate) items: Vec<Placed>,
     pub(crate) table_areas: Vec<Rect>,
     pub(crate) page_table_wraps: Vec<WrapArea>,
+    /// The text flow, including the lower extent of a footer's paragraph-relative frames.
     pub(crate) height: f32,
-    /// How far the box's own objects reach above its top and take room there: a legacy footer's
-    /// top and bottom object set above its text (#6805). The text stays where `height` puts it.
+    /// How far such a frame or a legacy footer's top and bottom object (#6805) reaches above
+    /// the footer. The text stays where `height` puts it.
     pub(crate) reach_above: f32,
     pub(crate) floats_bottom: f32,
     pub(crate) last_top: f32,

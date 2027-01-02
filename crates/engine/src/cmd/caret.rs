@@ -6,7 +6,7 @@ use wordcraft_doc::para::{NBSP, OBJ};
 use wordcraft_doc::props::TextDirection;
 use wordcraft_doc::{InlineObject, Paragraph, Path, Pos, StoryRef};
 use wordcraft_geom::{Point, Rect};
-use wordcraft_layout::hit::{LineHit, page_lines};
+use wordcraft_layout::hit::{LineHit, line_targets};
 use wordcraft_layout::{Placed, ViewMode};
 
 use super::{parse_pos, sel_result};
@@ -368,9 +368,9 @@ fn visual_cell_neighbor(s: &mut Session, from: &Pos, cell: usize, left: bool, lo
             |story: StoryRef, p: &Path| story == from.story && p.0.starts_with(&target) && (s.view.show_markup || !wholly_deleted(s, story, p));
         // Its text as areas on the page: each upright line, and each turned paragraph as a whole.
         let area = |line: &LineHit| Rect::new(line.left, line.top, line.right - line.left, line.bottom - line.top);
-        let lines = page_lines(l.pages.get(*page)?, from.story);
+        let lines = line_targets(l.pages.get(*page)?, from.story);
         let turned = items(*page).filter_map(|it| match it {
-            Placed::Lines { story, path, .. } if *story == from.story => Some((path, it.turned_bounds()?)),
+            Placed::Lines { story, path, para, .. } if *story == from.story && para.frame_caret.is_none() => Some((path, it.turned_bounds()?)),
             _ => None,
         });
         // How far the column of a text is from the edge where the caret comes in: a table in the cell has columns of its own.

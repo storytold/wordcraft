@@ -186,6 +186,200 @@ fn a_tall_footer_pushes_the_body_up() {
     assert!((l.pages[0].body.bottom() - (792.0 - 72.0)).abs() < 0.01, "{:?}", l.pages[0].body);
 }
 
+fn footer_line(text: &str, frame: Option<wordcraft_doc::props::TextFrame>) -> Arc<Block> {
+    let mut p = Paragraph::with_text(text, Default::default());
+    p.props.frame = frame;
+    p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(14.0));
+    p.props.space_before = Some(0.0);
+    p.props.space_after = Some(0.0);
+    para_block(p)
+}
+
+#[test]
+fn a_footer_frame_ends_at_the_footer_distance() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let lines = ["Workshop notes", "Seed exchange", "Garden hall", "Sunday morning"];
+    for (separate, distance) in [(true, 36.0), (false, 36.0), (true, 72.0)] {
+        let mut d = Document::from_text("Body");
+        d.last_section.footer = distance;
+        let frame = TextFrame { w: Some(192.0), v_anchor: "text".into(), y: 0.05, ..Default::default() };
+        let blocks = if separate {
+            lines.iter().map(|s| footer_line(s, Some(frame.clone()))).collect()
+        } else {
+            vec![footer_line(&lines.join("\n"), Some(frame))]
+        };
+        let id = d.add_part(PartKind::Footer, blocks);
+        d.last_section.footers.default = Some(id);
+        let l = lay(&d);
+        let page = &l.pages[0];
+        let (top, bottom) = extent(&page.footer, StoryRef::Part(id)).unwrap();
+        assert!((bottom - top - 14.0 * lines.len() as f32).abs() < 0.01);
+        assert!((page.h - bottom - distance).abs() < 0.01, "footer ends at {bottom} on a {} pt page", page.h);
+        assert!(page.body.bottom() <= top + 0.01);
+    }
+}
+
+#[test]
+fn a_footer_frame_counts_once_and_only_when_it_moves_with_the_text() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let frame = TextFrame { v_anchor: "text".into(), wrap: "notBeside".into(), h: Some(14.0), h_exact: true, ..Default::default() };
+    let stamp = |anchor: &str, y| TextFrame { v_anchor: anchor.into(), x: 300.0, y, wrap: "none".into(), ..Default::default() };
+    for following in [true, false] {
+        let mut blocks = vec![
+            footer_line("Events", None),
+            footer_line("Garden\nTerrace", Some(frame.clone())),
+            footer_line("", Some(frame.clone())),
+            footer_line("Proof", Some(stamp("page", 680.0))),
+            footer_line("Copy", Some(stamp("margin", 500.0))),
+        ];
+        if following {
+            blocks.push(footer_line("Bookings", None));
+        }
+        let id = d.add_part(PartKind::Footer, blocks);
+        d.last_section.footers.default = Some(id);
+        let l = lay(&d);
+        let page = &l.pages[0];
+        let y =
+            |i| page.footer.iter().find_map(|it| if let Placed::Lines { path, y, .. } = it { (path.0 == [i]).then_some(*y) } else { None }).unwrap();
+        let end = y(1) + 28.0;
+        if following {
+            assert!((y(5) - end).abs() < 0.01);
+        }
+        let bottom = if following { y(5) + 14.0 } else { end };
+        assert!((bottom - (page.h - d.last_section.footer)).abs() < 0.01, "footer ends at {bottom}");
+        assert!((y(1) - y(0) - 14.0).abs() < 0.01);
+        assert!((y(3) - 680.0).abs() < 0.01);
+        assert!((y(4) - (d.last_section.margin_top + 500.0)).abs() < 0.01);
+    }
+}
+
+#[test]
+fn an_aligned_footer_frame_reserves_room_above_its_anchor() {
+    use wordcraft_doc::props::{Border, Borders, TextFrame};
+    crate::test_fonts();
+    for align in [Some("bottom"), Some("center"), None] {
+        let mut d = Document::from_text("Body");
+        let frame = TextFrame { v_anchor: "text".into(), y: -10.0, y_align: align.map(String::from), wrap: "none".into(), ..Default::default() };
+        let id = d.add_part(PartKind::Footer, vec![footer_line("One\nTwo\nThree\nFour", Some(frame))]);
+        let border = Border { space: 3.0, ..Border::single(1.0) };
+        d.para_mut(StoryRef::Part(id), &Path::top(0)).unwrap().props.borders = Some(Borders::all(border));
+        d.last_section.footers.default = Some(id);
+        let l = lay(&d);
+        let page = &l.pages[0];
+        let (top, bottom) = extent(&page.footer, StoryRef::Part(id)).unwrap();
+        let room = border.space + border.width;
+        assert!((page.h - bottom - room - d.last_section.footer).abs() < 0.01, "{align:?}: bottom {bottom}");
+        assert!((page.body.bottom() - (top - room)).abs() < 0.01, "{align:?}: body {:?}, frame at {top}", page.body);
+    }
+}
+
+#[test]
+fn a_footer_frame_takes_room_on_the_pages_that_show_it() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::from_text("First\nEven\nOdd\nRestart");
+    d.settings.even_odd_headers = true;
+    for i in [1, 2] {
+        d.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.page_break_before = Some(true);
+    }
+    let frame = TextFrame { v_anchor: "text".into(), w: Some(200.0), ..Default::default() };
+    let first = d.add_part(PartKind::Footer, vec![footer_line("A\nB\nC", Some(frame.clone()))]);
+    let even = d.add_part(PartKind::Footer, vec![footer_line("A\nB\nC\nD", Some(frame))]);
+    let p = d.para_mut(StoryRef::Part(even), &Path::top(0)).unwrap();
+    for field in ["PAGE", "NUMPAGES"] {
+        p.insert_object(p.len(), pageref(field, ""), &Default::default()).unwrap();
+    }
+    let odd = d.add_part(PartKind::Footer, vec![footer_line("Programme", None)]);
+    let mut section = d.last_section.clone();
+    section.title_page = true;
+    section.footers = wordcraft_doc::section::HeaderSet { first: Some(first), even: Some(even), default: Some(odd) };
+    d.para_mut(StoryRef::Body, &Path::top(2)).unwrap().section = Some(Box::new(section));
+    d.last_section.page_num_start = Some(6);
+    let l = lay(&d);
+    assert_eq!(footer_shown(&l), ["", "2/4", "", "6/4"]);
+    for (page, id) in l.pages.iter().zip([first, even, odd, even]) {
+        assert_eq!(page.footer_story, Some(id));
+        let (top, bottom) = extent(&page.footer, StoryRef::Part(id)).unwrap();
+        let limit = page.h - d.last_section.margin_bottom.max(d.last_section.footer + (bottom - top));
+        assert!((page.body.bottom() - limit).abs() < 0.01, "page {}: body {:?}, expected bottom {limit}", page.number, page.body);
+        assert!((page.h - bottom - d.last_section.footer).abs() < 0.01);
+    }
+}
+
+fn footer_cell(lines: Vec<Arc<Block>>) -> Arc<Block> {
+    let mut table = wordcraft_doc::Table::new(1, 1, 300.0);
+    table.rows[0].cells[0].blocks = lines;
+    Arc::new(Block::Table(table))
+}
+
+#[test]
+fn a_shared_frame_in_an_even_footer_cell_keeps_the_body_clear() {
+    use wordcraft_doc::props::TextFrame;
+    crate::test_fonts();
+    let mut d = Document::new();
+    d.settings.even_odd_headers = true;
+    // Enough lines to fill both pages without the tall footer, but not with it.
+    d.body = (1..=90).map(|i| footer_line(&format!("Entry {i}"), None)).collect();
+    let frame = TextFrame { v_anchor: "text".into(), w: Some(200.0), ..Default::default() };
+    let lines = (1..=8).map(|i| footer_line(&format!("Contact {i}"), Some(frame.clone()))).collect();
+    let odd = d.add_part(PartKind::Footer, vec![footer_line("Programme", None)]);
+    let even = d.add_part(PartKind::Footer, vec![footer_cell(lines)]);
+    d.last_section.footers.default = Some(odd);
+    d.last_section.footers.even = Some(even);
+    let l = lay(&d);
+    let page = &l.pages[1];
+    assert_eq!(page.footer_story, Some(even));
+    let (top, bottom) = extent(&page.footer, StoryRef::Part(even)).unwrap();
+    let (_, end) = extent(&page.items, StoryRef::Body).unwrap();
+    assert!((bottom - top - 8.0 * 14.0).abs() < 0.01, "footer lines at {top}..{bottom}");
+    assert!(end <= top + 0.01, "body ends at {end}, footer starts at {top}");
+    assert!(page.body.bottom() <= top + 0.01);
+    assert_eq!(l.pages.len(), 3);
+    let rows = l.pages.iter().flat_map(|p| &p.items).filter_map(|item| match item {
+        Placed::Lines { story: StoryRef::Body, path, .. } => Some(path.clone()),
+        _ => None,
+    });
+    assert!(rows.eq((0..d.body.len()).map(Path::top)));
+}
+
+#[test]
+fn a_short_even_footer_frees_the_room_taken_by_the_odd_pages_table() {
+    use wordcraft_doc::props::TextFrame;
+    use wordcraft_doc::styles::Style;
+    crate::test_fonts();
+    let mut d = Document::new();
+    d.settings.even_odd_headers = true;
+    d.body = vec![footer_line("Entry", None); 82];
+    let mut base = Style { id: "Address".into(), ..Default::default() };
+    base.para.frame = Some(TextFrame { v_anchor: "text".into(), w: Some(200.0), ..Default::default() });
+    let styles = Arc::make_mut(&mut d.styles);
+    styles.upsert(base);
+    styles.upsert(Style { id: "Venue".into(), based_on: Some("Address".into()), ..Default::default() });
+    let even = d.add_part(PartKind::Footer, vec![footer_line("Programme", None)]);
+    d.last_section.footers.even = Some(even);
+    for style in [Some("Venue"), None] {
+        let mut line = Paragraph::with_text("Venue details", Default::default());
+        line.props.style = style.map(String::from);
+        line.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(14.0));
+        line.props.space_after = Some(0.0);
+        let table = footer_cell(vec![footer_cell(vec![para_block(line); 8])]);
+        let odd = d.add_part(PartKind::Footer, vec![table]);
+        d.last_section.footers.default = Some(odd);
+        let l = lay(&d);
+        let (first, second) = (&l.pages[0], &l.pages[1]);
+        let (top, _) = extent(&first.footer, StoryRef::Part(odd)).unwrap();
+        let (_, end) = extent(&second.items, StoryRef::Body).unwrap();
+        assert!(first.body.bottom() <= top + 0.01);
+        assert!(end > top, "even page stopped at {end} for an odd footer at {top}");
+        assert_eq!(second.footer_story, Some(even));
+        assert!((second.body.bottom() - (second.h - d.last_section.margin_bottom)).abs() < 0.01);
+        assert_eq!(l.pages.len(), 2);
+    }
+}
+
 #[test]
 fn a_linked_tall_header_pushes_the_next_sections_body_down() {
     crate::test_fonts();
