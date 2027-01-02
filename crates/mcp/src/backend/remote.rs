@@ -252,6 +252,9 @@ impl Remote {
     fn exchange(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         let mut replayed = false;
         loop {
+            if self.client.as_ref().is_some_and(|c| !c.is_usable()) {
+                self.client = None;
+            }
             if self.client.is_none() {
                 self.reconnect().map_err(|c| self.connect_error(c, !self.connected))?;
             }
@@ -596,5 +599,24 @@ mod tests {
         r.client = None;
         assert_eq!(r.call("engine.execute", json!({"command": "file.new"})).unwrap(), json!(1));
         assert_eq!(app.seen.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn a_mutation_after_the_server_closed_the_idle_connection_reconnects_and_runs() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let app =
+            fake_app(|_| true, move |_| if c.fetch_add(1, Ordering::SeqCst) == 0 { Some((json!({"ok": true, "result": 1}), true)) } else { ok(2) });
+        let mut r = Remote::connect_with(&format!("127.0.0.1:{}", app.port), fixed_token(tok('1'))).unwrap();
+        assert_eq!(r.call("document.inspect", json!({})).unwrap(), json!(1));
+        let start = std::time::Instant::now();
+        while r.client.as_ref().is_some_and(|client| client.is_usable()) && start.elapsed() < WAIT {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(r.client.as_ref().is_some_and(|client| !client.is_usable()));
+
+        assert_eq!(r.call("engine.execute", json!({"command": "para.alignCenter"})).unwrap(), json!(2));
+        assert_eq!(app.tokens.try_iter().count(), 2);
+        assert_eq!(app.seen.try_iter().count(), 2);
     }
 }
