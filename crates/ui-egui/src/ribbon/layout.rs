@@ -91,17 +91,20 @@ pub(super) fn orientation_items(ui: &mut Ui, app: &mut WordApp) {
 
 pub(super) fn columns_items(ui: &mut Ui, app: &mut WordApp) {
     let current = wordcraft_engine::cmd::page::columns_preset_at(&app.session);
+    let rtl = wordcraft_engine::cmd::page::sect(&app.session).rtl;
     for (label, k, widths) in
         [("One", "one", &[1_u8][..]), ("Two", "two", &[1, 1]), ("Three", "three", &[1, 1, 1]), ("Left", "left", &[1, 2]), ("Right", "right", &[2, 1])]
     {
         let params = if matches!(k, "left" | "right") { json!({"preset": k}) } else { json!({"count": widths.len()}) };
-        let sample = FacePaint::new(crate::previews::picture_key(&widths), move |cx, slot| {
+        let sample = FacePaint::new(crate::previews::picture_key(&(widths, rtl)), move |cx, slot| {
             let gap = slot.width() / 10.0;
             let unit = (slot.width() - gap * (widths.len() - 1) as f32) / f32::from(widths.iter().sum::<u8>());
+            // The first column stands at the right edge of a right-to-left section, as in `column_boxes`.
             let mut start = slot.min;
             for &weight in widths {
                 let w = unit * f32::from(weight);
-                cx.painter.rect_filled(egui::Rect::from_min_size(start, egui::vec2(w, slot.height())), 0.0, cx.ink());
+                let x = if rtl { slot.min.x + slot.max.x - start.x - w } else { start.x };
+                cx.painter.rect_filled(egui::Rect::from_min_size(egui::pos2(x, start.y), egui::vec2(w, slot.height())), 0.0, cx.ink());
                 start.x += w + gap;
             }
         });
