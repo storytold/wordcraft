@@ -29,7 +29,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"page": n, "x0": pt, "y0": pt, "x1": pt, "y1": pt, "story"?: StoryRef} (a pen stroke in page points, 0-based page: a rectangle at least 12 pt each way outside any table inserts a one-cell table of that size at the paragraph under its start; a straight vertical or horizontal line inside a table splits the cells it crosses there. In the app the button turns the pen on.)"#,
         ),
         CommandSpec::new("table.eraser", "Eraser", "Table Layout › Draw", eraser).params(
-            r#"{"page": n, "x": pt, "y": pt} (removes the border between two cells within 4 pt of the point: cells that make one rectangle merge, including cells merged down the same rows; otherwise the border is hidden along the whole edge. In the app the button turns the eraser on.)"#,
+            r#"{"page": n, "x": pt, "y": pt, "reach"?: pt} (removes the border between two cells within `reach` of the point, default 4 pt: cells that make one rectangle merge, including cells merged down the same rows; otherwise the border is hidden along the whole edge. In the app the button turns the eraser on.)"#,
         ),
     ]
 }
@@ -459,13 +459,19 @@ pub struct EraseTarget {
 
 /// The border between two cells nearest page point (`x`, `y`), within [`ERASER_REACH`].
 pub fn erase_target(l: &DocLayout, page: usize, x: f32, y: f32) -> Option<EraseTarget> {
-    if !x.is_finite() || !y.is_finite() {
+    erase_target_with_reach(l, page, x, y, ERASER_REACH)
+}
+
+/// The preview and click share the same tolerance in page points. A window
+/// converts the table tools' screen distance using the placement of this page.
+pub fn erase_target_with_reach(l: &DocLayout, page: usize, x: f32, y: f32, reach: f32) -> Option<EraseTarget> {
+    if !x.is_finite() || !y.is_finite() || !reach.is_finite() || reach < 0.0 {
         return None;
     }
     let boxes = cell_boxes(l, page);
     let mut best: Option<(f32, usize, EraseTarget)> = None;
     let mut offer = |d: f32, depth: usize, e: EraseTarget| {
-        if d <= ERASER_REACH && best.as_ref().is_none_or(|(bd, bdepth, _)| d < *bd - 0.01 || (d <= *bd + 0.01 && depth > *bdepth)) {
+        if d <= reach && best.as_ref().is_none_or(|(bd, bdepth, _)| d < *bd - 0.01 || (d <= *bd + 0.01 && depth > *bdepth)) {
             best = Some((d, depth, e));
         }
     };
@@ -473,7 +479,7 @@ pub fn erase_target(l: &DocLayout, page: usize, x: f32, y: f32) -> Option<EraseT
         let (ar, ab) = (a.rect.right(), a.rect.bottom());
         let same = |b: &&CellBox| b.story == a.story && b.table == a.table;
         // The border on a's right, shared with the next cell of its row.
-        if (x - ar).abs() <= ERASER_REACH
+        if (x - ar).abs() <= reach
             && y >= a.rect.y
             && y <= ab
             && let Some(b) = boxes.iter().filter(same).find(|b| b.row == a.row && b.cell == a.cell + 1 && (b.rect.x - ar).abs() <= 1.5)
@@ -490,7 +496,7 @@ pub fn erase_target(l: &DocLayout, page: usize, x: f32, y: f32) -> Option<EraseT
             offer((x - ar).abs(), a.table.0.len(), e);
         }
         // The border below a, shared with a cell of the next row.
-        if (y - ab).abs() <= ERASER_REACH
+        if (y - ab).abs() <= reach
             && x >= a.rect.x
             && x <= ar
             && let Some(b) =
@@ -518,7 +524,16 @@ fn eraser(s: &mut Session, v: &Value) -> CmdResult {
     if l.pages.get(page).is_none() {
         return Err(CmdError::Params(format!("no page {page}")));
     }
-    let e = erase_target(&l, page, x, y).ok_or_else(|| CmdError::Failed("there's no border between two cells there".into()))?;
+    let target = if v.get("reach").is_some() {
+        let reach = p::req_f32(v, "reach")?;
+        if reach < 0.0 {
+            return Err(CmdError::Params("`reach` cannot be negative".into()));
+        }
+        erase_target_with_reach(&l, page, x, y, reach)
+    } else {
+        erase_target(&l, page, x, y)
+    };
+    let e = target.ok_or_else(|| CmdError::Failed("there's no border between two cells there".into()))?;
     let (story, tp) = (e.story, e.table.clone());
     let t = s.doc.table_mut(story, &tp)?;
     let ((r, c), (r2, c2)) = (e.first, e.second);
