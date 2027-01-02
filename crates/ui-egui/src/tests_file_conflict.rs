@@ -535,3 +535,60 @@ fn byte_only_import_asks_for_save_as_prefilled_and_never_overwrites_same_named_f
     assert_eq!(files.requests().len(), asked);
     assert_eq!(io::open_path(&existing).unwrap().plain_text(wordcraft_doc::StoryRef::Body), "Disk Existing disk file");
 }
+
+#[test]
+fn successful_autosave_retry_clears_deferred_conflict() {
+    let d = Scratch::new();
+    let mut a = app(&d);
+    let path = d.file("original.docx");
+    let aside = d.file("aside.docx");
+    a.execute("file.autosave", json!({"value": true})).unwrap();
+    assert!(a.autosaves() && a.session.dirty);
+
+    // Defer conflict presentation behind an open Save Changes prompt.
+    assert_eq!(a.run("file.close", json!({})).unwrap()["pending"], "saveChanges");
+    std::fs::rename(&path, &aside).unwrap();
+    a.autosave_tick(monotonic_ms() + 10_000.0);
+    assert!(!a.autosaves());
+    assert_eq!(prompt(&a), Some("saveChanges"));
+    assert!(a.pending_autosave_conflict.is_some());
+
+    // Restore the exact original file and explicitly re-enable AutoSave; automatic retry succeeds.
+    std::fs::rename(&aside, &path).unwrap();
+    a.execute("file.autosave", json!({"value": true})).unwrap();
+    assert!(a.autosaves());
+    a.autosave_tick(monotonic_ms() + 20_000.0);
+    assert!(!a.session.dirty);
+    assert_eq!(io::open_path(&path).unwrap().plain_text(wordcraft_doc::StoryRef::Body), "Local edit");
+    assert!(a.pending_autosave_conflict.is_none(), "successful AutoSave retry must clear queued conflict");
+
+    // Cancelling Save Changes must not open an obsolete Save conflict dialog.
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    a.window_work(&egui::Context::default());
+    assert!(a.dialog_host.is_empty(), "obsolete Save conflict dialog must not appear after successful retry");
+}
+
+#[test]
+fn save_conflict_dialog_shows_retained_file_detail_and_keeps_save_copy() {
+    use egui_kittest::kittest::Queryable;
+
+    let d = Scratch::new();
+    let (mut a, files) = app_with_picker(&d);
+    let path = d.file("original.docx");
+    let detail = "restoring the previous file from /tmp/backup.orig also failed; the new copy is at /tmp/.wordcraft-save-new.tmp";
+    let conflict = io::FileConflict::new(&path).with_detail(detail);
+    assert!(conflict.to_string().contains(detail));
+
+    crate::dialogs::prompts::open_save_conflict(&mut a, conflict);
+    assert_eq!(prompt(&a), Some("saveConflict"));
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|_| a);
+    h.run_steps(4);
+    assert!(h.query_by_label_contains(detail).is_some(), "retained-file detail must be visible in Save conflict dialog");
+    h.get_by_label("Save copy…").click();
+    h.run_steps(4);
+    assert!(h.state().file_dialog_open(), "Save copy action must remain available");
+    files.answer(Picked::Cancelled);
+    h.run_steps(4);
+    assert!(h.state().dialog_host.is_empty());
+}

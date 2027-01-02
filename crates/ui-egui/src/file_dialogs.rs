@@ -627,6 +627,9 @@ impl WordApp {
                 // `fail_save_as` reaches both.
                 let result = picked.map(|path| self.run("file.save", json!({"path": path})));
                 if matches!(&result, Some(Ok(v)) if v.get("copyOnly").and_then(Value::as_bool) == Some(true)) {
+                    self.clear_save_as_error();
+                    self.backstage_state.save_as_notice =
+                        Some(tl!("Saved a copy. To use it for Save or AutoSave, choose a location WordCraft can read.").to_string());
                     return match after {
                         AfterSave::Closing => self.continue_after_save(result, false),
                         _ => Ok(json!({"saved": true, "copyOnly": true})),
@@ -686,6 +689,7 @@ impl WordApp {
     /// and on the Save As page, whose render loop skips the status bar while Backstage is open.
     fn fail_save_as(&mut self, error: &str) {
         self.status(error.to_string());
+        self.backstage_state.save_as_notice = None;
         self.backstage_state.save_as_error = Some(error.to_string());
     }
 

@@ -19,11 +19,49 @@ mod file_version;
 pub(crate) use file_version::FileVersion;
 
 /// A refused native save. The caller retains edits and can choose a separate destination.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{}: file changed or is unavailable. It may have been changed or removed by another program. Save a copy to keep your edits.", path.display())]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileConflict {
     pub path: std::path::PathBuf,
+    pub detail: Option<String>,
 }
+
+impl FileConflict {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into(), detail: None }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        if !detail.is_empty() {
+            self.detail = Some(detail);
+        }
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_optional_detail(self, detail: Option<String>) -> Self {
+        match detail {
+            Some(detail) => self.with_detail(detail),
+            None => self,
+        }
+    }
+}
+
+impl std::fmt::Display for FileConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: file changed or is unavailable. It may have been changed or removed by another program. Save a copy to keep your edits.",
+            self.path.display()
+        )?;
+        if let Some(detail) = self.detail.as_deref().filter(|d| !d.is_empty()) {
+            write!(f, " ({detail})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for FileConflict {}
 
 /// Formats WordCraft opens.
 pub const OPEN_EXTS: &[&str] = &[
@@ -1097,6 +1135,18 @@ fn write_checked(
     policy: safe_save::FallbackPolicy,
     target: DocumentSaveTarget<'_>,
 ) -> Result<SavedFile, crate::CmdError> {
+    write_checked_with_ops(path, bytes, unchanged, policy, target, &mut safe_save::RealOps)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_checked_with_ops(
+    path: &std::path::Path,
+    bytes: &[u8],
+    unchanged: Option<FileStamp>,
+    policy: safe_save::FallbackPolicy,
+    target: DocumentSaveTarget<'_>,
+    ops: &mut impl safe_save::SaveOps,
+) -> Result<SavedFile, crate::CmdError> {
     use crate::CmdError;
     let mut owned = target.expected.map(|v| v.owns(path)).transpose().map_err(CmdError::FileConflict)?.unwrap_or(false);
     #[cfg(test)]
@@ -1132,15 +1182,23 @@ fn write_checked(
         }
         Ok(())
     };
-    match safe_save::write_checked(path, bytes, policy, unchanged.is_some(), target.recovery_root, check) {
+    let save = safe_save::SavePolicy { fallback: policy, conditional: unchanged.is_some(), recovery_root: target.recovery_root };
+    match safe_save::write_checked_with_ops(path, bytes, save, check, ops) {
         Ok(meta) => Ok(SavedFile { stamp: FileStamp::of(&meta), version: FileVersion::saved(path, bytes) }),
-        Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) && owned => Err(CmdError::FileConflict(FileConflict { path: path.to_owned() })),
+        Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) && owned => {
+            Err(CmdError::FileConflict(FileConflict::new(path).with_optional_detail(safe_save::error_context(&e))))
+        }
         Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) => Err(CmdError::Failed(e.to_string())),
-        Err(e) if safe_save::has_error::<FileConflict>(&e) => Err(CmdError::FileConflict(FileConflict { path: path.to_owned() })),
+        Err(e) if safe_save::has_error::<FileConflict>(&e) => {
+            Err(CmdError::FileConflict(FileConflict::new(path).with_optional_detail(safe_save::error_context(&e))))
+        }
         Err(e) => {
             // Preparation can fail before the first callback if the destination disappeared.
-            if owned && let Some(version) = target.expected {
-                version.verify(path).map_err(CmdError::FileConflict)?;
+            if owned
+                && let Some(version) = target.expected
+                && let Err(conflict) = version.verify(path)
+            {
+                return Err(CmdError::FileConflict(conflict.with_detail(e.to_string())));
             }
             Err(CmdError::Failed(format!("{}: {e}", path.display())))
         }

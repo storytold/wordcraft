@@ -83,10 +83,10 @@ pub(super) enum FallbackPolicy {
 }
 
 #[derive(Clone, Copy)]
-struct SavePolicy<'a> {
-    fallback: FallbackPolicy,
-    conditional: bool,
-    recovery_root: Option<&'a Path>,
+pub(super) struct SavePolicy<'a> {
+    pub(super) fallback: FallbackPolicy,
+    pub(super) conditional: bool,
+    pub(super) recovery_root: Option<&'a Path>,
 }
 
 /// Writes `bytes` safely to `path`, replacing an existing destination atomically via a
@@ -115,7 +115,7 @@ pub(super) fn write_checked(
     write_checked_with_ops(path, bytes, SavePolicy { fallback: policy, conditional, recovery_root }, check, &mut RealOps)
 }
 
-fn write_checked_with_ops(
+pub(super) fn write_checked_with_ops(
     path: &Path,
     bytes: &[u8],
     save: SavePolicy<'_>,
@@ -392,6 +392,22 @@ pub(super) fn has_error<T: std::error::Error + 'static>(err: &io::Error) -> bool
     false
 }
 
+pub(super) fn error_context(err: &io::Error) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = err.get_ref().map(|e| e as &(dyn std::error::Error + 'static));
+    while let Some(e) = cur {
+        if let Some(wrapped) = e.downcast_ref::<ErrorWithContext>() {
+            parts.push(wrapped.context.as_str());
+        }
+        cur = e.source();
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    parts.reverse();
+    Some(parts.join("; "))
+}
+
 /// `e`, then `why`, then how to save anyway: Save As to another folder, or access to this one.
 fn guided(e: io::Error, why: &str) -> io::Error {
     let access = if cfg!(target_os = "macos") {
@@ -477,9 +493,9 @@ fn attach_leftover_dir(err: io::Error, leftover_dir: Option<&Path>) -> io::Error
 }
 
 fn both_copies_left_error(err: io::Error, restore_err: io::Error, backup: &Path, temp: &Path) -> io::Error {
-    io::Error::new(
-        err.kind(),
-        format!("{err}; restoring the previous file from {} also failed ({restore_err}); the new copy is at {}", backup.display(), temp.display()),
+    attach_cleanup_error(
+        err,
+        &format!("restoring the previous file from {} also failed ({restore_err}); the new copy is at {}", backup.display(), temp.display()),
     )
 }
 
@@ -615,7 +631,7 @@ pub(crate) fn backup_open_file_fingerprint(file: &mut File) -> io::Result<String
     fingerprint_open_file(file).map(|fp| fp.encode())
 }
 
-trait SaveOps {
+pub(super) trait SaveOps {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn create_dir(&self, path: &Path) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
@@ -656,7 +672,7 @@ trait SaveOps {
     }
 }
 
-struct RealOps;
+pub(super) struct RealOps;
 
 impl SaveOps for RealOps {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -1509,7 +1525,7 @@ fn retain_move_aside_backup(
     prune_retained_backup_dirs(destination, Some(&holder.dir), ops);
 }
 
-enum WriteNewError {
+pub(super) enum WriteNewError {
     /// Partial or failed I/O while writing the new bytes: restore the pre-save backup, unless the
     /// destination holds something this write cannot have left.
     Io(io::Error),
@@ -4314,5 +4330,107 @@ mod tests {
 
         prune_retained_backup_dirs(&target, None, &RealOps);
         assert!(malformed_orig.exists(), "malformed committed record must be skipped without panicking or deleting backup.orig");
+    }
+
+    #[test]
+    fn conflict_conversion_preserves_retained_file_locations_and_copy_notices() {
+        struct FailInstallAndRollbackOps {
+            destination: PathBuf,
+        }
+        impl SaveOps for FailInstallAndRollbackOps {
+            fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && to.exists() {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                fs::rename(from, to)
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination && from.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".wordcraft-save-")) {
+                    return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                }
+                if to == self.destination {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                RealOps.restore_no_replace(from, to)
+            }
+        }
+
+        // 1) Backup move-aside where both install and rollback fail keeps typed FileConflict
+        //    AND retains both kept file paths in the error text.
+        let d = Scratch::new();
+        let path = d.target();
+        fs::write(&path, b"Original intact.").unwrap();
+        let (_, version) = crate::io::FileVersion::read(&path).unwrap();
+        let mut ops = FailInstallAndRollbackOps { destination: path.clone() };
+        let target = crate::io::DocumentSaveTarget { expected: Some(&version), ..Default::default() };
+        let err = crate::io::write_checked_with_ops(&path, b"New content.", None, FallbackPolicy::ReplaceOnly, target, &mut ops).err().unwrap();
+        let crate::CmdError::FileConflict(conflict) = &err else {
+            panic!("expected FileConflict, got {err}");
+        };
+        assert_eq!(conflict.path, path);
+        assert!(conflict.detail.as_deref().is_some_and(|d| d.contains("backup.orig") && d.contains(".wordcraft-save-")));
+        let msg = err.to_string();
+        assert!(msg.contains("restoring the previous file"), "missing rollback notice: {msg}");
+        assert!(msg.contains("backup.orig"), "missing backup location: {msg}");
+        assert!(msg.contains(".wordcraft-save-"), "missing staged copy location: {msg}");
+
+        // 2 & 3) Check rejections after destination disappears (both FileConflict and ChangedOnDisk)
+        //        keep typed FileConflict AND preserve the complete-copy notice.
+        struct DisappearingDestOps {
+            destination: PathBuf,
+        }
+        impl SaveOps for DisappearingDestOps {
+            fn rename(&self, _from: &Path, to: &Path) -> io::Result<()> {
+                if to == self.destination {
+                    let _ = fs::remove_file(to);
+                    return Err(io::Error::from(io::ErrorKind::NotFound));
+                }
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+            fn create_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.create_dir(path)
+            }
+            fn remove_file(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_file(path)
+            }
+            fn remove_dir(&self, path: &Path) -> io::Result<()> {
+                RealOps.remove_dir(path)
+            }
+            fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.hard_link(from, to)
+            }
+            fn restore_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+                RealOps.restore_no_replace(from, to)
+            }
+        }
+
+        for conditional in [false, true] {
+            let d = Scratch::new();
+            let path = d.target();
+            fs::write(&path, b"Original intact.").unwrap();
+            let stamp = crate::io::file_stamp(&path);
+            let (_, version) = crate::io::FileVersion::read(&path).unwrap();
+            let mut ops = DisappearingDestOps { destination: path.clone() };
+            let target = crate::io::DocumentSaveTarget { expected: Some(&version), ..Default::default() };
+            let unchanged = conditional.then(|| stamp.unwrap());
+            let err =
+                crate::io::write_checked_with_ops(&path, b"New content.", unchanged, FallbackPolicy::ReplaceOnly, target, &mut ops).err().unwrap();
+            assert!(matches!(err, crate::CmdError::FileConflict(_)), "conditional={conditional}: expected FileConflict, got {err}");
+            let msg = err.to_string();
+            assert!(msg.contains("a complete copy was kept at"), "conditional={conditional}: missing copy notice: {msg}");
+            assert!(msg.contains(".wordcraft-save-"), "conditional={conditional}: missing staged copy path: {msg}");
+        }
     }
 }

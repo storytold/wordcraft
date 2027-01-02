@@ -1285,3 +1285,99 @@ fn byte_only_open_asks_for_save_as_and_preserves_same_named_file() {
     assert_eq!(disk.run("file.save", &json!({})).unwrap()["saved"], true);
     assert_eq!(io::open_path(&existing).unwrap().plain_text(StoryRef::Body), "Disk edit Existing disk file");
 }
+
+#[test]
+fn byte_only_text_import_completes_first_save_as_and_preserves_other_text_rules() {
+    let scratch = Scratch::new();
+    let existing = scratch.path("note.txt");
+    std::fs::write(&existing, "Existing disk note").unwrap();
+
+    let data = wordcraft_engine::cmd::insert::base64_encode(b"Imported note");
+    let mut session = Session::new(Document::new());
+    session.run("file.open", &json!({"path": existing, "data": data})).unwrap();
+    assert!(session.path.is_none());
+    assert_eq!(session.import_name(), Some("note.txt"));
+
+    session.run("text.insert", &json!({"text": "Edited "})).unwrap();
+    session.ui_requests.clear();
+    assert_eq!(session.run("file.save", &json!({})).unwrap()["saved"], false);
+    assert!(session.ui_requests.iter().any(|req| req["open"] == "saveAs"));
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "Existing disk note");
+
+    // Explicit copy export of a byte-only text import remains a copy.
+    let exported = scratch.path("exported.txt");
+    let copy_res = session.run("file.saveAs", &json!({"path": exported, "copy": true})).unwrap();
+    assert_eq!(copy_res["saved"], true);
+    assert_eq!(copy_res["savedDocument"], false);
+    assert!(session.path.is_none());
+    assert!(session.dirty);
+    assert_eq!(session.import_name(), Some("note.txt"));
+
+    // Write-only destination stays copy-only and leaves the document unsaved.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let write_only = scratch.path("write-only.txt");
+        std::fs::write(&write_only, "Unrelated").unwrap();
+        std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if std::fs::File::open(&write_only).is_err() {
+            let wo = session.run("file.saveAs", &json!({"path": write_only})).unwrap();
+            std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(wo["copyOnly"], true);
+            assert_eq!(wo["savedDocument"], false);
+            assert!(session.path.is_none());
+            assert!(session.dirty);
+            assert_eq!(session.import_name(), Some("note.txt"));
+        } else {
+            std::fs::set_permissions(&write_only, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    // Choosing a readable .txt destination completes the first Save As.
+    let chosen = scratch.path("chosen.txt");
+    let first = session.run("file.saveAs", &json!({"path": chosen})).unwrap();
+    assert_eq!(first["saved"], true);
+    assert_eq!(first["savedDocument"], true);
+    assert_eq!(session.path.as_deref(), Some(chosen.as_path()));
+    assert_eq!(session.import_name(), None);
+    assert!(!session.dirty);
+    assert_eq!(std::fs::read_to_string(&chosen).unwrap(), "Edited Imported note");
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "Existing disk note");
+
+    // Subsequent ordinary Save writes directly without asking again, with conflict protection.
+    session.run("text.insert", &json!({"text": "Again "})).unwrap();
+    session.ui_requests.clear();
+    let second = session.run("file.save", &json!({})).unwrap();
+    assert_eq!(second["saved"], true);
+    assert_eq!(second["savedDocument"], true);
+    assert!(session.ui_requests.is_empty());
+    assert!(!session.dirty);
+    assert_eq!(std::fs::read_to_string(&chosen).unwrap(), "Edited Again Imported note");
+
+    std::fs::write(&chosen, "External change").unwrap();
+    session.run("text.insert", &json!({"text": "Conflict "})).unwrap();
+    assert!(matches!(session.run("file.save", &json!({})), Err(wordcraft_engine::CmdError::FileConflict(_))));
+    assert_eq!(std::fs::read_to_string(&chosen).unwrap(), "External change");
+
+    // Disk-opened .txt Save As to another .txt still stays a copy.
+    let mut disk_txt = Session::new(Document::new());
+    disk_txt.run("file.open", &json!({"path": existing})).unwrap();
+    disk_txt.run("text.insert", &json!({"text": "Local "})).unwrap();
+    let other_txt = scratch.path("other.txt");
+    let disk_copy = disk_txt.run("file.saveAs", &json!({"path": other_txt})).unwrap();
+    assert_eq!(disk_copy["saved"], true);
+    assert_eq!(disk_copy["savedDocument"], false);
+    assert_eq!(disk_txt.path.as_deref(), Some(existing.as_path()));
+    assert!(disk_txt.dirty);
+
+    // DOCX (byte-only or disk) Save As to .txt still stays a copy.
+    let docx_bytes = io::save_bytes("report.docx", &Document::from_text("Docx body")).unwrap();
+    let mut imported_docx = Session::new(Document::new());
+    imported_docx.run("file.open", &json!({"path": "report.docx", "data": wordcraft_engine::cmd::insert::base64_encode(&docx_bytes)})).unwrap();
+    imported_docx.run("text.insert", &json!({"text": "Edit "})).unwrap();
+    let docx_to_txt = imported_docx.run("file.saveAs", &json!({"path": scratch.path("from-docx.txt")})).unwrap();
+    assert_eq!(docx_to_txt["saved"], true);
+    assert_eq!(docx_to_txt["savedDocument"], false);
+    assert!(imported_docx.path.is_none());
+    assert!(imported_docx.dirty);
+}

@@ -608,7 +608,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     {
         #[cfg(not(target_arch = "wasm32"))]
         if s.file_version.is_some() {
-            return Err(CmdError::FileConflict(crate::io::FileConflict { path }));
+            return Err(CmdError::FileConflict(crate::io::FileConflict::new(path)));
         }
         return Err(CmdError::Failed(format!("{} was changed or removed by another program after it was opened or saved here", name())));
     }
@@ -667,15 +667,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     let mut metric_font_notices = None;
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
-    // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
-    // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
-    // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
-    let own_file = s.path.as_deref() == Some(path.as_path());
-    let markdown_to_markdown = super::md_source::is_markdown_file(&path)
-        && (s.path.as_deref().is_some_and(super::md_source::is_markdown_file)
-            || s.import_name().map(std::path::Path::new).is_some_and(super::md_source::is_markdown_file));
-    let saves_document =
-        own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str());
+    let saves_document = saves_document_target(s, &path, &ext);
     #[cfg(not(target_arch = "wasm32"))]
     let recovery_root = s.recovery_root().map(std::path::Path::to_path_buf);
     #[cfg(not(target_arch = "wasm32"))]
@@ -785,6 +777,21 @@ fn is_word_2003_file(_path: &std::path::Path) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn allow_in_place_save(as_copy: bool, encrypted: bool, saves_document: bool, ext: &str, has_recovery: bool) -> bool {
     !as_copy && !encrypted && saves_document && ext != "pdf" && has_recovery
+}
+
+/// Whether saving to `path` (with lower-case `ext`) saves the active document rather than writing
+/// a lossy copy. A document's own file always counts (#2376); Markdown-to-Markdown moves there;
+/// a byte-only native plain-text import completes its first Save As to a `.txt` destination.
+fn saves_document_target(s: &Session, path: &std::path::Path, ext: &str) -> bool {
+    let own_file = s.path.as_deref() == Some(path);
+    let markdown_to_markdown = super::md_source::is_markdown_file(path)
+        && (s.path.as_deref().is_some_and(super::md_source::is_markdown_file)
+            || s.import_name().map(std::path::Path::new).is_some_and(super::md_source::is_markdown_file));
+    let imported_text_to_text = s.path.is_none() && ext == "txt" && s.import_name().is_some_and(|name| crate::io::ext_of(name) == "txt");
+    own_file
+        || markdown_to_markdown
+        || imported_text_to_text
+        || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext)
 }
 
 fn save_as(s: &mut Session, v: &Value) -> CmdResult {

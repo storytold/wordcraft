@@ -11,7 +11,7 @@ use craft::ui::text::TextField;
 use egui::Ui;
 use serde_json::json;
 
-use super::{error_line, heading, label, subheading};
+use super::{error_line, heading, info_line, label, subheading};
 use crate::WordApp;
 
 /// Recovery is a separate copy. Leaving this page never discards it.
@@ -72,6 +72,8 @@ pub(super) fn save_as(ui: &mut Ui, app: &mut WordApp) {
     heading(ui, "Save As");
     if let Some(error) = app.backstage_state.save_as_error.clone() {
         error_line(ui, &error);
+    } else if let Some(notice) = app.backstage_state.save_as_notice.clone() {
+        info_line(ui, &notice);
     }
     if clicked(&Button::new(label("Browse…")).id_salt("save-as-browse").show(ui)) {
         app.save_as_dialog();

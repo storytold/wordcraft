@@ -225,7 +225,7 @@ impl FileVersion {
         if resolved_spelling(path).is_some_and(|p| p == self.resolved) || fs::canonicalize(path).is_ok_and(|p| p == self.resolved) {
             return Ok(true);
         }
-        let conflict = || FileConflict { path: path.to_path_buf() };
+        let conflict = || FileConflict::new(path);
         let current = match entry_identity(path, EntryKind::File) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return self.owns_missing(&absolute),
             Ok(identity) => identity,
@@ -241,7 +241,7 @@ impl FileVersion {
                 Err(_) => return Err(conflict()),
             }
         }
-        let Some(original) = &self.identity else { return Err(FileConflict { path: path.to_path_buf() }) };
+        let Some(original) = &self.identity else { return Err(FileConflict::new(path)) };
         #[cfg(windows)]
         {
             // Length is mutable: a changed-size hard link still belongs to the original file.
@@ -268,7 +268,7 @@ impl FileVersion {
                 Ok(true) => return Ok(true),
                 Ok(false) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(FileConflict { path: path.to_path_buf() }),
+                Err(_) => return Err(FileConflict::new(path)),
             }
         }
         Ok(false)
@@ -295,7 +295,7 @@ impl FileVersion {
             }
             Ok(<[u8; 32]>::from(digest.finalize()) == self.digest)
         };
-        if check().unwrap_or(false) { Ok(()) } else { Err(FileConflict { path: path.to_path_buf() }) }
+        if check().unwrap_or(false) { Ok(()) } else { Err(FileConflict::new(path)) }
     }
 
     /// Keep the identity of serialized bytes without reading a later writer's content.

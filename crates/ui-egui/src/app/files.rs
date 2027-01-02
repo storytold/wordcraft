@@ -877,6 +877,9 @@ impl WordApp {
                     self.autosave_choice = None;
                     self.status_long(tl!("Saved a copy. To use it for Save or AutoSave, choose a location WordCraft can read."));
                 }
+                Ok(v) if v.get("savedDocument").and_then(Value::as_bool) == Some(true) => {
+                    self.pending_autosave_conflict = None;
+                }
                 Ok(_) => {}
             }
         }

@@ -562,6 +562,66 @@ fn write_only_autosave_picker_writes_a_copy_and_keeps_the_document_unsaved() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn copy_only_save_as_clears_stale_error_and_shows_notice_on_backstage() {
+    use egui_kittest::kittest::Queryable;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("backstage-save-as-copy-only-clears-error");
+    let bogus = dir.join("does-not-exist").join("out.docx");
+    let target = dir.join("copy.docx");
+    std::fs::write(&target, b"Unrelated destination").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o200)).unwrap();
+    if std::fs::File::open(&target).is_ok() {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+
+    let (mut a, shown) = async_app();
+    typed(&mut a);
+    a.ui.backstage = true;
+    a.ui.backstage_page = "saveAs".into();
+
+    // First Save As fails and leaves an error on the Save As page.
+    a.save_as(AfterSave::Nothing);
+    answer(&shown, Some(&bogus.to_string_lossy()));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["saved"], false);
+    let old_error = a.backstage_state.save_as_error.clone().expect("failed Save As records error");
+    assert!(a.ui.backstage);
+
+    // Retry succeeds as copy-only on an unreadable destination.
+    a.save_as(AfterSave::Nothing);
+    answer(&shown, Some(&target.to_string_lossy()));
+    let result = a.poll_file_dialog().unwrap().unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(result, json!({"saved": true, "copyOnly": true}));
+    assert!(a.backstage_state.save_as_error.is_none(), "stale Save As error must be cleared");
+    assert!(a.ui.backstage, "Backstage stays open on copy-only write");
+    assert!(a.session.path.is_none() && a.session.dirty);
+    assert!(!a.autosaves());
+    assert!(saved_text(&target).contains(UNSAVED));
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|_| a);
+    h.run_steps(4);
+    assert!(h.query_by_label_contains(&old_error).is_none(), "stale failure must not remain visible");
+    assert!(
+        h.query_by_label_contains("Saved a copy. To use it for Save or AutoSave, choose a location WordCraft can read.").is_some(),
+        "copy-only explanation must be visible on the Save As page"
+    );
+    // A subsequent readable Save As clears the notice and closes Backstage.
+    let readable = dir.join("saved.docx");
+    h.state_mut().save_as(AfterSave::Nothing);
+    answer(&shown, Some(&readable.to_string_lossy()));
+    assert_eq!(h.state_mut().poll_file_dialog().unwrap().unwrap()["saved"], true);
+    assert!(h.state().backstage_state.save_as_error.is_none());
+    assert!(h.state().backstage_state.save_as_notice.is_none());
+    assert!(!h.state().ui.backstage);
+    assert_eq!(h.state().session.path.as_deref(), Some(readable.as_path()));
+    assert!(!h.state().session.dirty);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// While a dialog is open, more Save As / Open / Export / Picture clicks don't open a second one.
 #[test]
 fn a_second_dialog_while_one_is_open_is_ignored() {

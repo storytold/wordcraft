@@ -320,9 +320,13 @@ fn settle_embedded(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
 pub(crate) fn open_save_conflict(app: &mut WordApp, conflict: wordcraft_engine::io::FileConflict) {
     let name = conflict.path.file_name().unwrap_or(conflict.path.as_os_str()).to_string_lossy();
     let question = crate::i18n::fmt(tl!("{name} changed or is unavailable."), &[("name", &name)]);
-    let prompt = StandardPrompt::custom(question)
+    let mut prompt = StandardPrompt::custom(question)
         .title(tl!("Save conflict"))
-        .paragraph(tl!("Your edits are still here. Save them to a different file to keep both versions."))
+        .paragraph(tl!("Your edits are still here. Save them to a different file to keep both versions."));
+    if let Some(detail) = conflict.detail.as_deref().filter(|d| !d.is_empty()) {
+        prompt = prompt.paragraph(detail.to_owned());
+    }
+    let prompt = prompt
         .button(PromptChoice::Cancel, tl!("Keep editing"))
         .button(PromptChoice::Proceed, tl!("Save copy…"))
         .tag((app.session.document_id(), conflict));
