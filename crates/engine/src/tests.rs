@@ -13655,6 +13655,31 @@ fn print_markup_exports_comments() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn export_pdf_only_attaches_an_editable_snapshot_on_request() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Unsaved draft"}));
+    let path = std::env::temp_dir().join(format!("wordcraft-embedded-source-{}.pdf", std::process::id()));
+    run(&mut s, "file.exportPdf", json!({"path": path}));
+    let plain = std::fs::read(&path).unwrap();
+    let has_files = |bytes: &[u8]| bytes.windows(b"/EmbeddedFiles".len()).any(|w| w == b"/EmbeddedFiles");
+    assert!(!has_files(&plain));
+
+    run(&mut s, "file.exportPdf", json!({"path": path, "embedSource": true, "strict": true}));
+    let pdf = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(has_files(&pdf));
+    // The DOCX stream is already zipped. Read that package back from the PDF.
+    let start = pdf.windows(4).position(|w| w == b"PK\x03\x04").unwrap();
+    let end = pdf[start..].windows(10).position(|w| w == b"\nendstream").unwrap();
+    let reopened = wordcraft_docx::read(&pdf[start..start + end]).unwrap();
+    assert_eq!(reopened.plain_text(StoryRef::Body), text(&s));
+    assert!(s.dirty);
+    s.prefs.print_markup = true;
+    assert!(s.run("file.exportPdf", &json!({"path":path, "embedSource":true})).is_err());
+    assert!(!path.exists());
+}
+
 /// Kerning for fonts (`w:kern`) at the selection, for the Font dialog: the size it starts at, 0
 /// when off, null when the selected text differs.
 #[test]

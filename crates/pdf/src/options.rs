@@ -27,6 +27,8 @@ pub struct PdfOptions {
     pub sheet_collate: bool,
     /// Pages to export (0-based layout page indexes, in output order); `None` = all.
     pub pages: Option<Vec<usize>>,
+    /// Optional editable DOCX snapshot for a full, unmarked export.
+    pub docx_source: Option<super::krilla::Data>,
     /// Title / author overrides (default: the document properties).
     pub title: Option<String>,
     pub author: Option<String>,
@@ -101,6 +103,7 @@ impl Default for PdfOptions {
             sheet_copies: 1,
             sheet_collate: true,
             pages: None,
+            docx_source: None,
             title: None,
             author: None,
             tagged: true,

@@ -142,10 +142,18 @@ pub(crate) fn export_pdf(
     opts: &crate::io::ExportOptions,
     inspect: impl FnOnce(&wordcraft_layout::DocLayout),
 ) -> Result<Vec<u8>, String> {
+    let mut pdf = crate::strict::pdf_options(opts);
+    if opts.embed_source {
+        if opts.markup {
+            return Err("Turn off Print Markup to attach the editable document".into());
+        }
+        // Keep the editable fields as they are, before preparing the printed copy.
+        pdf.docx_source = Some(wordcraft_docx::write(doc).map_err(|e| e.to_string())?.into());
+    }
     // Output shows the fields Word fills in as it prints.
     let out = crate::cmd::references::output_fields(doc);
     let doc = out.as_ref().unwrap_or(doc);
-    crate::strict::export_pdf(&pdf_document(doc), opts, inspect)
+    crate::strict::export_pdf(&pdf_document(doc), opts.strict, &pdf, inspect)
 }
 
 /// A UTC date and time (a `Z` or an offset) as Word writes `w:date`: the wall-clock time in the
