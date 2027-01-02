@@ -152,7 +152,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"id"?: n (an open document, see view.switchWindows; default the active one), "force"?: bool (discard unsaved changes; without it a document with unsaved changes is an error and stays open)} → {"closed": id, "active": id, "documents": [{"id", "title", "path", "dirty", "active"}]}; closing the last document leaves a new blank one"#)
             .pure(),
         CommandSpec::new("file.properties", "Properties", "File › Info", properties)
-            .params(r#"{"title"?, "subject"?, "author"?, "keywords"?, "comments"?, "category"?, "custom"?: {name: string | {"value": string, "linkTarget"?: string | null} | null (removes)}}; text values and bookmark targets are at most 1 MiB; a string keeps an existing target, an object replaces it (omitted/null target unlinks)"#),
+            .params(r#"{"title"?, "subject"?, "author"?, "keywords"?, "comments"?, "category"?, "custom"?: {name: string | {"value": string, "linkTarget"?: string | null} | null (removes)}}; text values and bookmark targets are at most 1 MiB; a string keeps an existing target, an object replaces it (omitted/null target unlinks). Refreshes matching unlocked DOCPROPERTY fields. Removing a property clears their results"#),
         CommandSpec::new("file.info", "Info", "File", info).pure(),
         CommandSpec::new("file.setAuthor", "User Name", "File › Options › General", set_author)
             .params(r#"{"name": string (author of new tracked changes and comments)}"#)
@@ -751,12 +751,13 @@ fn properties(s: &mut Session, v: &Value) -> CmdResult {
         let Some(m) = custom.as_object() else {
             return Err(CmdError::Params("`custom` must be an object of name → text, linked text value, or null".into()));
         };
+        let mut values = std::collections::HashMap::new();
         // Removals first: a case-only rename sends the old spelling as null and the new one
         // with its value, and `set_custom_prop` matches names case-insensitively, so setting
         // first would keep the old spelling (object keys are sorted, either spelling may lead).
         for (name, val) in m {
-            if val.is_null() {
-                s.doc.remove_custom_prop(name);
+            if val.is_null() && s.doc.remove_custom_prop(name) {
+                values.insert(name.to_ascii_lowercase(), "");
             }
         }
         for (name, val) in m {
@@ -784,12 +785,14 @@ fn properties(s: &mut Session, v: &Value) -> CmdResult {
                 return Err(CmdError::Params(format!("custom property bookmark targets are at most {MAX_CUSTOM_VALUE} bytes")));
             }
             s.doc.set_custom_prop(name, value);
+            values.insert(name.to_ascii_lowercase(), value);
             if let Some(target) = target
                 && let Some(prop) = s.doc.custom_props.iter_mut().find(|p| p.name.eq_ignore_ascii_case(name))
             {
                 prop.link_target = target.map(str::to_string);
             }
         }
+        super::references::refresh_custom_fields(&mut s.doc, &values)?;
     }
     let mut out = serde_json::to_value(&s.doc.core).unwrap_or(Value::Null);
     if let Some(o) = out.as_object_mut() {

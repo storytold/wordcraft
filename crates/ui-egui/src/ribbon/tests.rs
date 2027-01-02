@@ -185,6 +185,25 @@ fn click_row(h: &mut Harness, name: &str) {
     crate::test_harness::frames(h, 3);
 }
 
+#[test]
+fn quick_parts_inserts_a_reusable_text_property_from_the_menu() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("file.properties", json!({"custom":{"Team name":"Cedar"}})).unwrap();
+    let mut h = tab_harness(app, "Insert");
+    click_button(&mut h, "Quick Parts");
+    h.get(menu_row("Document Property")).focus();
+    h.step();
+    h.key_press(egui::Key::ArrowRight);
+    crate::test_harness::frames(&mut h, 4);
+    h.get(menu_row("Insert property “Team name”")).focus();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    crate::test_harness::frames(&mut h, 4);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Cedar");
+    h.state_mut().run("file.properties", json!({"custom":{"Team name":"Birch"}})).unwrap();
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Birch");
+}
+
 /// #10814: the caption group's one update command rebuilds generated caption lists beyond figures.
 #[test]
 fn references_ribbon_names_the_generated_list_update() {

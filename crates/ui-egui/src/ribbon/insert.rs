@@ -259,6 +259,15 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     for name in parts {
                         MenuItem::command(CommandRef::with_params("insert.quickParts", json!({"insert": name}))).label(name).show(ui);
                     }
+                    Menu::submenu_row(ui, crate::tl!("Document Property"), |ui, _| {
+                        MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "customProperties"})))
+                            .label(crate::tl!("Advanced Properties…"))
+                            .show(ui);
+                        for prop in app.session.doc.custom_props.iter().filter(|p| wordcraft_engine::cmd::insert::can_insert_property(p)) {
+                            let label = crate::i18n::fmt(crate::tl!("Insert property “{name}”"), &[("name", &prop.name)]);
+                            MenuItem::command(CommandRef::with_params("insert.docProperty", json!({"custom": prop.name}))).label(label).show(ui);
+                        }
+                    });
                     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "field"}))).label(crate::tl!("Field…")).show(ui);
                 },
             );

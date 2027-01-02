@@ -175,6 +175,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .key(crate::cmd::non_mac("Alt+F3"))
             .params(r#"{"save"?: name, "in"?: "document", "insert"?: name, "delete"?: name} → {"parts": names, "document": the document's AutoText}"#),
         CommandSpec::new("insert.docProperty", "Document Property", "Insert › Text › Quick Parts", |s, v| {
+            if v.get("custom").is_some() {
+                return crate::cmd::insert::custom_property(s, v);
+            }
             let name = p::str(v, "name").unwrap_or("Title").to_string();
             let c = &s.doc.core;
             let val = match name.to_lowercase().as_str() {
@@ -197,7 +200,7 @@ pub fn specs() -> Vec<CommandSpec> {
             s.sel = Selection::caret(end);
             sel_result(s)
         })
-        .params(r#"{"name": "Title|Author|Subject|Keywords|Comments|Category"}"#),
+        .params(r#"{"name": "Title|Author|Subject|Keywords|Comments|Category"} or {"custom": name of an existing unlinked text property} (refreshed by file.properties)"#),
         CommandSpec::new("insert.signatureLine", "Signature Line", "Insert › Text", |s, v| {
             let signer = p::str(v, "signer").unwrap_or("").to_string();
             let title = p::str(v, "title").unwrap_or("").to_string();

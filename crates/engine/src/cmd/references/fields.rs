@@ -371,6 +371,40 @@ fn part_bookmarks(doc: &wordcraft_doc::Document) -> Vec<(String, Pos)> {
     out
 }
 
+/// A property edit refreshes just the specified names. Running a full field update here could
+/// also execute unrelated SET fields or change dates and numbering.
+pub(in crate::cmd) fn refresh_custom_fields(
+    doc: &mut wordcraft_doc::Document,
+    values: &std::collections::HashMap<String, &str>,
+) -> Result<(), CmdError> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    // A single property can be repeated throughout an imported document. Bound the total
+    // expansion and fail the whole command before applying any partial field updates.
+    let mut budget = 32usize << 20;
+    let mut updates = Vec::new();
+    for story in std::iter::once(StoryRef::Body).chain(doc.parts.keys().copied().map(StoryRef::Part)) {
+        for path in doc.para_paths(story) {
+            let Some(para) = doc.para(story, &path) else { continue };
+            for (k, object) in para.objects.iter().enumerate() {
+                let InlineObject::Field { instr, result, locked: false, .. } = object else { continue };
+                if wordcraft_layout::fields::field_name(instr) != "DOCPROPERTY" {
+                    continue;
+                }
+                let Some(name) = doc_property_arg(instr) else { continue };
+                let Some(&value) = values.get(&name.to_ascii_lowercase()) else { continue };
+                let text = text_result(instr, value.to_owned());
+                budget = budget.checked_sub(text.len()).ok_or_else(|| CmdError::Failed("property fields exceed 32 MiB".into()))?;
+                if text != *result {
+                    updates.push((story, path.clone(), k, text));
+                }
+            }
+        }
+    }
+    apply_results(doc, updates)
+}
+
 /// Put `results` into their fields, clearing `w:dirty` (a computed result is no longer stale:
 /// Word's F9 clears it too).
 fn apply_results(doc: &mut wordcraft_doc::Document, results: Vec<FieldResult>) -> Result<(), CmdError> {

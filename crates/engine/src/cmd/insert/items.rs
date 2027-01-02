@@ -435,6 +435,42 @@ pub(super) fn symbol(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
+/// Quick Parts can name a plain text property without escaping or truncating its field code.
+pub fn can_insert_property(prop: &wordcraft_doc::CustomProp) -> bool {
+    let name = &prop.name;
+    prop.kind == "lpwstr"
+        && prop.link_target.is_none()
+        && !name.trim().is_empty()
+        && name.chars().count() <= crate::cmd::file::MAX_CUSTOM_NAME
+        && !name.contains(['"', '\\', wordcraft_doc::para::OBJ])
+        && !name.contains(char::is_control)
+        && prop.value.len() <= crate::cmd::file::MAX_CUSTOM_VALUE
+}
+
+pub(in crate::cmd) fn custom_property(s: &mut Session, v: &Value) -> CmdResult {
+    let name = p::req_str(v, "custom")?;
+    if v.get("name").is_some() {
+        return Err(CmdError::Params("choose a built-in or a custom property".into()));
+    }
+    let prop = s
+        .doc
+        .custom_props
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(name))
+        .filter(|p| can_insert_property(p))
+        .ok_or_else(|| CmdError::Params("choose an existing text property with a valid field name".into()))?;
+    let field = InlineObject::Field {
+        instr: format!(r#"DOCPROPERTY "{}""#, prop.name),
+        result: prop.value.clone(),
+        locked: false,
+        dirty: false,
+        code: false,
+        form: String::new(),
+    };
+    insert_inline_field(s, field, s.typing_props())?;
+    sel_result(s)
+}
+
 pub(super) fn field(s: &mut Session, v: &Value) -> CmdResult {
     let instr = p::req_str(v, "instr")?.trim().to_string();
     if instr.is_empty() || instr.len() > 4096 {

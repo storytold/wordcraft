@@ -285,6 +285,46 @@ mod tests {
         s
     }
 
+    #[test]
+    fn quick_part_property_updates_unlocked_copies_across_stories_in_one_undo() {
+        use wordcraft_doc::{Document, StoryRef};
+        let mut s = Session::new(Document::new());
+        s.run("file.properties", &json!({"custom":{"Team name":"Cedar"}})).unwrap();
+        s.run("insert.docProperty", &json!({"custom":"team NAME"})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Cedar");
+        s.run("text.insert", &json!({"text":" / "})).unwrap();
+        s.run("insert.field", &json!({"instr":r#"DOCPROPERTY "Team name" \* Upper"#})).unwrap();
+        s.run("text.insert", &json!({"text":" / "})).unwrap();
+        s.run("insert.docProperty", &json!({"custom":"Team name"})).unwrap();
+        s.run("fields.previous", &json!({})).unwrap();
+        s.run("fields.lock", &json!({})).unwrap();
+        let id = s.run("insert.header", &json!({"text":"Group: "})).unwrap()["story"].as_u64().unwrap() as u32;
+        let header = StoryRef::Part(id);
+        s.sel = crate::Selection::caret(s.doc.end_of(header));
+        s.run("insert.docProperty", &json!({"custom":"Team name"})).unwrap();
+        s.run("file.properties", &json!({"custom":{"TEAM NAME":"Birch"}})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Birch / BIRCH / Cedar");
+        assert_eq!(s.doc.plain_text(header), "Group: Birch");
+        assert!(s.undo());
+        assert_eq!(s.doc.custom_prop("Team name"), Some("Cedar"));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Cedar / CEDAR / Cedar");
+        assert_eq!(s.doc.plain_text(header), "Group: Cedar");
+    }
+
+    #[test]
+    fn quick_part_property_reopens_live_and_rejects_stale_menu_choices() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("file.properties", &json!({"custom":{"Team name":"Cedar"}})).unwrap();
+        s.run("insert.docProperty", &json!({"custom":"Team name"})).unwrap();
+        let bytes = crate::io::save_bytes("team.docx", &s.doc).unwrap();
+        let mut s = Session::new(crate::io::open_bytes("team.docx", &bytes).unwrap());
+        s.run("file.properties", &json!({"custom":{"Team name":"Birch"}})).unwrap();
+        assert_eq!(s.doc.plain_text(wordcraft_doc::StoryRef::Body), "Birch");
+        s.run("file.properties", &json!({"custom":{"Team name":null}})).unwrap();
+        assert!(s.doc.plain_text(wordcraft_doc::StoryRef::Body).is_empty());
+        assert!(s.run("insert.docProperty", &json!({"custom":"Team name"})).is_err());
+    }
+
     /// #1798: Update Field evaluates `DOCPROPERTY` against custom and built-in document
     /// properties (with a `\* MERGEFORMAT` switch), instead of leaving the cached result.
     #[test]

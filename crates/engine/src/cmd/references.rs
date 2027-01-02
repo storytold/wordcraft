@@ -19,6 +19,7 @@ mod toc;
 use fields::caption;
 #[cfg(test)]
 use fields::output_fields_with;
+pub(super) use fields::refresh_custom_fields;
 pub use fields::{
     CHAPTER_SEPARATORS, REFERENCE_NOT_FOUND, caption_preview, output_fields, refresh_date_fields, seq_format, update_fields, update_fields_in,
     update_seq,
