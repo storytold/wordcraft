@@ -556,11 +556,15 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(result);
     }
     if saves_document {
-        s.path = Some(path.clone());
+        // Save stamps do not affect the pages. A new path can change FILENAME \p,
+        // even when Path equality ignores a spelling difference such as an extra "./".
+        if s.path.as_ref().is_none_or(|old| old.as_os_str() != path.as_os_str()) {
+            s.path = Some(path.clone());
+            s.relayout();
+        }
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
         s.dirty = false;
-        s.relayout();
         // What the file holds now.
         s.md_file = super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path)));
     }
