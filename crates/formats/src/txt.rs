@@ -201,10 +201,8 @@ fn mark_notes(blocks: &mut [FBlock], notes: &mut Vec<String>) {
 
 /// UTF-8 text, CRLF line ends; a page break is a form feed and a column break U+000E. The notes
 /// follow the text after an empty line.
-pub fn export(doc: &Document) -> Vec<u8> {
-    let Ok(shared) = wordcraft_docx::to_shared_model(doc) else {
-        return Vec::new();
-    };
+pub fn export(doc: &Document) -> Result<Vec<u8>, String> {
+    let shared = crate::to_shared(doc)?;
     let opts = FlowOpts { notes: true, ..Default::default() };
     let mut flow = from_doc_with(&shared, opts);
     // The flow splits a paragraph at each page break inside it, the same as two paragraphs with a
@@ -229,7 +227,7 @@ pub fn export(doc: &Document) -> Vec<u8> {
         lines.push(String::new());
         lines.extend(notes);
     }
-    lines.join("\r\n").into_bytes()
+    Ok(lines.join("\r\n").into_bytes())
 }
 
 #[cfg(test)]
@@ -303,7 +301,7 @@ mod tests {
     #[test]
     fn page_and_column_breaks_survive_a_plain_text_save_and_reopen() {
         let doc = import(b"A\x0CB\nC\x0ED\nE");
-        let reopened = import(&export(&doc));
+        let reopened = import(&export(&doc).unwrap());
         let texts = |d: &Document| d.body.iter().filter_map(|b| b.as_para().map(|p| p.text.clone())).collect::<Vec<_>>();
         assert_eq!(texts(&reopened), texts(&doc));
     }
@@ -313,7 +311,7 @@ mod tests {
     #[test]
     fn a_page_break_between_paragraphs_keeps_them_apart_on_save() {
         let doc = import(b"A\n\x0CB");
-        let reopened = import(&export(&doc));
+        let reopened = import(&export(&doc).unwrap());
         let texts = |d: &Document| d.body.iter().filter_map(|b| b.as_para().map(|p| p.text.clone())).collect::<Vec<_>>();
         assert_eq!(texts(&reopened), texts(&doc));
     }
@@ -328,7 +326,7 @@ mod tests {
         let mut doc = Document::new();
         doc.body = vec![std::sync::Arc::new(Block::Table(table))];
 
-        assert_eq!(export(&doc), "  A\u{00A0}B  C D E F G\u{2009}H  \tRight\r\n\tLast".as_bytes());
+        assert_eq!(export(&doc).unwrap(), "  A\u{00A0}B  C D E F G\u{2009}H  \tRight\r\n\tLast".as_bytes());
     }
 
     #[test]
@@ -346,7 +344,7 @@ mod tests {
         let mut doc = Document::new();
         doc.body = vec![std::sync::Arc::new(Block::Table(table))];
 
-        assert_eq!(export(&doc), "A B\tX p q\t  C\u{00A0}D  E F G H I J K  \r\n\tL    R\tEnd".as_bytes());
+        assert_eq!(export(&doc).unwrap(), "A B\tX p q\t  C\u{00A0}D  E F G H I J K  \r\n\tL    R\tEnd".as_bytes());
     }
 
     #[test]

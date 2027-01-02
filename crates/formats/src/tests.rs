@@ -352,6 +352,7 @@ fn shared_conversion_errors_propagate_through_all_formats_without_empty_fallback
     };
 
     crate::with_shared_conversion_error(msg, || {
+        assert_err(crate::txt::export(&doc).map(|_| String::new()), "txt::export");
         assert_err(crate::html::import("<p>hello</p>").map(|_| String::new()), "html::import");
         assert_err(crate::html::import_page("<p>hello</p>", &|_| None).map(|_| String::new()), "html::import_page");
         assert_err(crate::html::import_with("<p>hello</p>", &|_| None).map(|_| String::new()), "html::import_with");
@@ -379,7 +380,7 @@ fn shared_conversion_errors_propagate_through_all_formats_without_empty_fallback
             assert_err(import(ext, bytes).unwrap().map(|_| String::new()), &format!("import({ext})"));
             assert_err(crate::import_on(ext, bytes, &page).unwrap().map(|_| String::new()), &format!("import_on({ext})"));
         }
-        for ext in ["html", "md", "tex", "rtf"] {
+        for ext in ["txt", "html", "md", "tex", "rtf"] {
             assert_err(export(ext, &doc).unwrap().map(|_| String::new()), &format!("export({ext})"));
             assert_err(
                 crate::export_with(ext, &doc, &crate::ExportOptions { comments: true }).unwrap().map(|_| String::new()),
