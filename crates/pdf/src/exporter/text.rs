@@ -401,13 +401,11 @@ fn glyph_segments<'a>(
     let mut segs = Vec::new();
     let mut start = 0usize;
     let mut cur: Option<usize> = None;
-    // Spans are in document order and disjoint, so a forward pointer replaces the
-    // per-glyph scan for the containing span.
-    let mut span_ix = 0usize;
     for (pos, (_, _, _, r)) in placed.iter().enumerate() {
-        while span_ix < actual_spans.len() && actual_spans[span_ix].0.end <= r.start {
-            span_ix += 1;
-        }
+        // Spans are in document order and disjoint, but `placed` is in visual order (right-to-left
+        // runs go backwards through the text), so find the first span ending past the glyph's
+        // start by binary search rather than a forward pointer.
+        let span_ix = actual_spans.partition_point(|s| s.0.end <= r.start);
         let next =
             (span_ix < actual_spans.len() && !emitted[span_ix] && actual_spans[span_ix].0.start <= r.start && r.end <= actual_spans[span_ix].0.end)
                 .then_some(span_ix);
