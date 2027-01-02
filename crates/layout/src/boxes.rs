@@ -16,6 +16,8 @@ use wordcraft_doc::props::Rgb;
 /// Cell identity is independent of optional table-style formatting.
 pub(crate) enum BoxContext<'a> {
     Other,
+    /// The page is known for sizing, but the footer's origin still depends on its text height.
+    MeasureFooter(PageFrame<'a>),
     /// Outer cell edges relative to its text origin (not including wrap distances).
     Cell {
         text: Option<&'a para::CellText>,
@@ -24,6 +26,20 @@ pub(crate) enum BoxContext<'a> {
         /// False for a turned text frame: its x axis becomes page y after rotation.
         clamp: bool,
     },
+}
+
+impl BoxContext<'_> {
+    fn bottom_bar(&self, float: &Float) -> Option<&PageFrame<'_>> {
+        let Self::MeasureFooter(page) = self else { return None };
+        (float.v_rel == Anchor::Page && matches!(float.v_align, Some(FloatAlign::End | FloatAlign::Outside))).then_some(page)
+    }
+}
+
+pub(crate) fn measure_footer(ctx: &mut Ctx, id: u32, blocks: &Blocks, sect: &super::SectionProps, number: u32) -> BoxLayout {
+    let page = PageFrame { sect, margin_area: None, origin: (0.0, 0.0), number, mirror: ctx.mirror };
+    let mut input = BoxInput::other(StoryRef::Part(id), blocks, sect.text_width(), 0, None);
+    input.context = BoxContext::MeasureFooter(page);
+    layout_box(ctx, input)
 }
 
 pub(crate) struct BoxInput<'a> {
@@ -263,7 +279,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let outer_hide = std::mem::replace(&mut ctx.hide_deleted, ctx.opts.hides_deleted(story));
     let empty_cell = para::CellText::default();
     let (in_cell, table, cell_edges) = match context {
-        BoxContext::Other => (false, None, None),
+        BoxContext::Other | BoxContext::MeasureFooter(_) => (false, None, None),
         BoxContext::Cell { text, left, right, clamp } => (true, Some(text.unwrap_or(&empty_cell)), clamp.then_some((left, right))),
     };
     // Word 16.113.3: the override applies in modes 11/12/14, but not mode 15.
@@ -406,7 +422,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         pinned.insert(oi, float_rect(Some(page), (0.0, width), para_top, w, h, float));
                         continue;
                     }
-                    let (w, h) = drawn_size(ctx, frame.as_ref(), o, w, h, float);
+                    let bar = context.bottom_bar(float);
+                    let (w, h) = drawn_size(ctx, frame.as_ref().or(bar), o, w, h, float);
                     // Only paragraph-relative placement excludes space-before. Line anchors
                     // and frameless page/margin fallbacks retain the text-top origin.
                     let float_y = if float.v_rel == Anchor::Paragraph { para_top } else { y };
@@ -428,7 +445,10 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         reach_above = reach_above.max(place_legacy_footer_object(frame, float, &mut r));
                     } else {
                         let outline = ctx.wrap_outline(o, (r.w, r.h));
-                        excl.extend(wrap_area(r, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice)));
+                        let area = wrap_area(r, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice));
+                        // A bottom-aligned bar ends at the page edge. If its whole wrap area
+                        // fits below the text, don't wrap at the temporary anchor position.
+                        excl.extend(area.filter(|(bounds, ..)| bar.is_none_or(|page| r.bottom() - bounds.y > page.sect.footer)));
                     }
                     floats.insert(oi, AnchoredFloat::new(r));
                 }

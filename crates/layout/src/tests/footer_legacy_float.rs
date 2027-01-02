@@ -25,7 +25,7 @@
 
 use super::{lay, rect_shape, shapes};
 use crate::{DocLayout, Placed, StoryRef};
-use wordcraft_doc::para::{Anchor, Float, Wrap};
+use wordcraft_doc::para::{Anchor, Float, FloatAlign, Wrap};
 use wordcraft_doc::props::LineSpacing;
 use wordcraft_doc::{Document, ParaProps, Paragraph, PartKind, Path, para_block};
 
@@ -107,6 +107,33 @@ fn assert_same_lines(a: &DocLayout, b: &DocLayout, what: &str) {
     assert_eq!(a.len(), b.len(), "{what}: {a:?} against {b:?}");
     for (&(x, y), &(bx, by)) in a.iter().zip(&b) {
         assert!((x - bx).abs() < 0.5 && (y - by).abs() < 0.5, "{what}: line at ({x}, {y}), ({bx}, {by}) without the object");
+    }
+}
+
+#[test]
+fn bottom_bar_clear_of_footer_text_takes_no_room() {
+    crate::test_fonts();
+    let letterhead = |wrap: Option<Wrap>| {
+        let mut d = Document::from_text("Body");
+        d.settings.compat_mode = Some(15);
+        d.last_section.footer = 36.0;
+        d.last_section.margin_bottom = 20.0;
+        let mut last = Paragraph::with_text("Third", Default::default());
+        if let Some(wrap) = wrap {
+            let float = Float { wrap, h_rel: Anchor::Margin, v_rel: Anchor::Page, v_align: Some(FloatAlign::End), ..Default::default() };
+            last.insert_object(0, rect_shape(d.last_section.text_width(), 21.0, float), &Default::default()).unwrap();
+        }
+        let mut blocks: Vec<_> = ["First", "Second"].map(|s| para_block(Paragraph::with_text(s, Default::default()))).into();
+        blocks.push(para_block(last));
+        d.last_section.footers.default = Some(d.add_part(PartKind::Footer, blocks));
+        lay(&d)
+    };
+    let plain = letterhead(None);
+    for wrap in [Wrap::Square, Wrap::TopAndBottom] {
+        let with = letterhead(Some(wrap));
+        assert_same_lines(&with, &plain, &format!("{wrap:?}"));
+        assert!((with.pages[0].body.bottom() - plain.pages[0].body.bottom()).abs() < 0.5);
+        assert!((footer_shape(&with).bottom() - with.pages[0].h).abs() < 0.5);
     }
 }
 
