@@ -217,6 +217,9 @@ pub fn indent(s: &mut Session, _: &Value) -> CmdResult {
             let Some(p) = s.doc.para(a.story, &path) else { continue };
             (p.props.numbering.filter(|n| n.num != 0), s.doc.styles.resolve_para(&p.props).indent_left)
         };
+        if let Some(n) = num {
+            crate::cmd::lists::define_missing_level(s, n.num, n.level.saturating_add(1).min(8))?;
+        }
         let para = s.doc.para_mut(a.story, &path)?;
         match num {
             Some(n) => {

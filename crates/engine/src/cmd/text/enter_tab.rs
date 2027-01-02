@@ -237,8 +237,9 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
         && let Some(n) = s.doc.para_at(&f).and_then(|x| x.props.numbering)
         && n.num != 0
     {
-        let para = s.doc.para_mut(f.story, &f.path)?;
         let level = n.level.saturating_add(1).min(8);
+        crate::cmd::lists::define_missing_level(s, n.num, level)?;
+        let para = s.doc.para_mut(f.story, &f.path)?;
         para.props.numbering = Some(NumRef { num: n.num, level });
         if level != n.level {
             crate::cmd::para::drop_direct_indents(&mut para.props);
@@ -290,8 +291,9 @@ fn indent_by_tab(s: &mut Session, f: &Pos) -> CmdResult {
         && para.props.numbering.is_none()
         && let Some(n) = r.numbering.filter(|n| n.num != 0)
     {
-        let p = s.doc.para_mut(f.story, &f.path)?;
         let level = n.level.saturating_add(1).min(8);
+        crate::cmd::lists::define_missing_level(s, n.num, level)?;
+        let p = s.doc.para_mut(f.story, &f.path)?;
         p.props.numbering = Some(NumRef { num: n.num, level });
         if level != n.level {
             crate::cmd::para::drop_direct_indents(&mut p.props);
