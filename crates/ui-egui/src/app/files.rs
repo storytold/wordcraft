@@ -866,8 +866,8 @@ impl WordApp {
     /// recipient lists (CSV/TSV, spreadsheets, or a text file asked for as one) load as recipients,
     /// and a quit request goes through the close guard.
     pub(crate) fn drain_inbox(&mut self) {
-        let Some(intake) = self.services.intake.as_ref() else { return };
-        for item in intake.take() {
+        let items = self.services.intake.as_ref().map(craft::platform::open::FileIntake::take).unwrap_or_default();
+        for item in items {
             match item {
                 Intake::Dropped { files } => self.open_dropped(&files),
                 Intake::Open(paths) | Intake::OpenFor { paths, .. } => {
@@ -886,15 +886,27 @@ impl WordApp {
                 Intake::Quit => {
                     self.quit();
                 }
-                // An OS open request that arrived as bytes, with no path.
+                // A host or OS open request that arrived as bytes, with no path: wait while a
+                // modal dialog is open rather than opening behind it or dropping it (#12910).
                 Intake::Bytes { name, bytes } => {
-                    let data = wordcraft_engine::cmd::insert::base64_encode(bytes.as_ref());
-                    if let Err(e) = self.run("file.open", json!({"path": name, "data": data})) {
-                        self.report_open_failure(&name, &e);
-                    }
-                    self.ui.backstage = false;
+                    self.pending_byte_opens.push_back((name, bytes));
                 }
             }
+        }
+        self.drain_pending_byte_opens();
+    }
+
+    /// Open queued byte open requests in arrival order once no modal dialog or close operation is active (#12910).
+    pub(crate) fn drain_pending_byte_opens(&mut self) {
+        while !self.modal_open() && self.closing.is_none() {
+            let Some((name, bytes)) = self.pending_byte_opens.pop_front() else {
+                break;
+            };
+            let data = wordcraft_engine::cmd::insert::base64_encode(bytes.as_ref());
+            if let Err(e) = self.run("file.open", json!({"path": name, "data": data})) {
+                self.report_open_failure(&name, &e);
+            }
+            self.ui.backstage = false;
         }
     }
 

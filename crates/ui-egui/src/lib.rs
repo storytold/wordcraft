@@ -580,6 +580,8 @@ pub struct WordApp {
     read_from: Option<std::path::PathBuf>,
     /// Web: saves the browser's picker hasn't finished yet (#1315).
     saves_in_flight: Vec<SaveInFlight>,
+    /// Host or platform byte open requests waiting for a modal dialog or close prompt to finish (#12910).
+    pending_byte_opens: std::collections::VecDeque<(String, std::sync::Arc<[u8]>)>,
     /// The Save Changes prompt this window is running and the command it holds back.
     pub(crate) closing: Option<app::Closing>,
     /// The file dialog the host is showing, and what its answer is for ([`file_dialogs`]).

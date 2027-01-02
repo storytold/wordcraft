@@ -150,6 +150,7 @@ impl WordApp {
             autosave_choice: None,
             read_from: None,
             saves_in_flight: Vec::new(),
+            pending_byte_opens: std::collections::VecDeque::new(),
             file_panel_queue: None,
             fallback_chooser: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
@@ -411,6 +412,7 @@ impl WordApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_agents(ctx);
         self.control_logic(ctx);
+        self.drain_pending_byte_opens();
         self.watch_fonts(ctx);
         // A script, an agent or a later result may have made another document the active one.
         self.sync_document();
