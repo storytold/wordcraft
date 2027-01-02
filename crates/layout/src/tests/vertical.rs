@@ -271,8 +271,9 @@ fn tate_chu_yoko_stands_upright_across_a_top_to_bottom_line() {
 }
 
 /// Trailing line-end spaces in a `vert` run do not get a slot of their own: `"12 "` at the end
-/// of a top-to-bottom line places `"1"` and `"2"` at the same positions as `"12"`, matching how
-/// `decorated_end` skips trailing spaces.
+/// of a top-to-bottom line places `"1"` and `"2"` at the same positions as `"12"`. Unlike
+/// `decorated_end` (which strips at most one trailing cluster), `vert_line_end` walks back from
+/// `line.c1` across styles over blank line-end clusters.
 #[test]
 fn tate_chu_yoko_ignores_trailing_line_spaces() {
     let vert_doc = |text: &str| -> Document {
@@ -312,8 +313,9 @@ fn tate_chu_yoko_ignores_trailing_line_spaces() {
     assert!(om.is_empty(), "a space-only vert run allocates no upright slot: {om:?}");
 
     // A trailing `vert` space followed by differently formatted blank text (e.g. a non-`vert`
-    // space or manual line break) is still a trailing line space and must not allocate a slot.
-    for tail in [" ", "\n"] {
+    // space, manual line break, page break, or column break) is still a trailing line space and
+    // must not allocate a slot.
+    for tail in [" ", "\n", &wordcraft_doc::para::PAGE_BREAK.to_string(), &wordcraft_doc::para::COLUMN_BREAK.to_string()] {
         let mut d = Document::from_text("12 ");
         d.last_section.text_direction = TextDirection::Down;
         let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
@@ -352,6 +354,19 @@ fn tate_chu_yoko_ignores_trailing_line_spaces() {
     opts.revisions.delete_mark = display::DeleteMark::Hash;
     let hmarks = rotated_marks(&display::page_display(&hashed, &hl.pages[0], &opts));
     assert_eq!(hmarks.len(), 3, "deleted vert run with trailing space keeps all three '#' marks upright: {hmarks:?}");
+
+    // When only the final space is deleted under `DeleteMark::Hash`, that space renders as a
+    // visible `#` so the blank scan stops there and does not trim the ordinary space before it.
+    let mut tail_hashed = vert_doc("12  ");
+    tail_hashed.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Ana", ""));
+    tail_hashed.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(3, 4, &|c: &mut CharProps| c.del = Some(0)).unwrap();
+    let thl = lay(&tail_hashed);
+    let thmarks = rotated_marks(&display::page_display(&tail_hashed, &thl.pages[0], &opts));
+    assert_eq!(
+        thmarks.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
+        vec!["1", "2", " ", " "],
+        "ordinary space before a visible DeleteMark::Hash space keeps its upright slot: {thmarks:?}"
+    );
 }
 
 /// A `vert` run keeps its decorations and tracked-change marks: its underline, strikethrough and

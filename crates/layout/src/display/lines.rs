@@ -365,7 +365,7 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
             // line-end spaces do not get slots of their own, but remain emitted for PDF text.
             // Under `DeleteMark::Hash`, every glyph (including trailing spaces) was replaced
             // with a visible `#`, so keep it in `tate_chu_yoko` so it stays upright.
-            let vert_end = if marks.del_mark == Some(DeleteMark::Hash) { end } else { vert_line_end(ctx.pl, ctx.para, ctx.line, start, end) };
+            let vert_end = if marks.del_mark == Some(DeleteMark::Hash) { end } else { vert_line_end(ctx, start, end) };
             let keep_g: usize = (start..vert_end)
                 .filter_map(|k| ctx.pl.clusters.get(k))
                 .filter(|c| matches!(c.kind, ClKind::Text | ClKind::Space))
@@ -425,17 +425,20 @@ fn placement(ctx: &LineContext<'_, '_, '_>, run_start: usize, run_end: usize) ->
 }
 
 /// The cluster one past the `vert` run's last upright cluster: trailing blank clusters at the
-/// end of the line are left out regardless of style. A `ClKind::Space` cluster whose text is not
-/// all whitespace (for example a space followed by a combining mark) stays upright.
-fn vert_line_end(pl: &ParaLayout, para: Option<&Paragraph>, line: &crate::para::Line, start: usize, end: usize) -> usize {
-    let mut blank = line.c1;
-    while blank > line.c0 {
-        let Some(c) = pl.clusters.get(blank - 1) else { break };
+/// end of the line are left out regardless of style. A `ClKind::Space` cluster stays upright when
+/// it is a field result, when its text is not all whitespace (for example a space followed by a
+/// combining mark), or when it renders as a visible `#` under `DeleteMark::Hash`.
+fn vert_line_end(ctx: &LineContext<'_, '_, '_>, start: usize, end: usize) -> usize {
+    let mut blank = ctx.line.c1;
+    while blank > ctx.line.c0 {
+        let Some(c) = ctx.pl.clusters.get(blank - 1) else { break };
         let is_blank = match c.kind {
-            ClKind::Marker | ClKind::LineBreak => true,
+            ClKind::Marker | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak => true,
+            ClKind::Object(_) => c.adv == 0.0 && c.obj_h == 0.0,
             ClKind::Space => {
-                pl.shown.binary_search_by_key(&(blank - 1), |(i, _, _)| *i).is_err()
-                    && para.and_then(|p| p.text.get(c.start..c.end)).is_none_or(|t| t.chars().all(char::is_whitespace))
+                ctx.pl.shown.binary_search_by_key(&(blank - 1), |(i, _, _)| *i).is_err()
+                    && ctx.para.and_then(|p| p.text.get(c.start..c.end)).is_none_or(|t| t.chars().all(char::is_whitespace))
+                    && ctx.pl.styles.get(c.style as usize).is_none_or(|st| run_marks(ctx, st).del_mark != Some(DeleteMark::Hash))
             }
             _ => false,
         };
