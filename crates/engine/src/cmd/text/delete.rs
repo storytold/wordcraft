@@ -79,6 +79,16 @@ fn deleted_char_props(s: &Session, a: &Pos, f: &Pos) -> Option<wordcraft_doc::pr
     Some(props)
 }
 
+/// Remove an empty paragraph block adjacent to a table, absorbing any top-level body section break
+/// into the following section so linked headers and footers are preserved (`SectionProps::absorb`).
+fn remove_empty_para_beside_table(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<(), super::super::CmdError> {
+    if story == StoryRef::Body && path.0.len() == 1 {
+        s.doc.remove_section_break(path.last());
+    }
+    s.doc.remove_block(story, path)?;
+    Ok(())
+}
+
 fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
     s.goal_x = None;
     // Kept for a Backspace that changes nothing, which leaves Word's carried formatting alone.
@@ -196,10 +206,21 @@ fn backspace_inner(s: &mut Session, _: &Value) -> CmdResult {
             let last = s.doc.para_paths(f.story).into_iter().rfind(|q| q.0.len() > prev_path.0.len() && q.0.starts_with(&prev_path.0));
             if let Some(q) = last {
                 let off = s.doc.para(f.story, &q).map(|x| x.len()).unwrap_or(0);
-                if s.doc.para_at(&f).is_some_and(|x| x.is_empty()) && s.doc.container(f.story, &f.path).is_some_and(|c| c.len() > i + 1) {
-                    s.doc.remove_block(f.story, &f.path)?;
+                let story = f.story;
+                if s.doc.para_at(&f).is_some_and(|x| x.is_empty()) && s.doc.container(story, &f.path).is_some_and(|c| c.len() > i + 1) {
+                    if s.doc.settings.track_changes {
+                        if crate::cmd::has_next_para(s, story, &f.path) {
+                            let next = Pos { story, path: f.path.with_last(i + 1), off: 0 };
+                            s.sel = Selection { anchor: f, focus: next };
+                            delete_selection(s)?;
+                        } else if s.doc.para_at(&f).is_some_and(|x| crate::cmd::is_own_inserted_mark(s, &x.mark)) {
+                            remove_empty_para_beside_table(s, story, &f.path)?;
+                        }
+                    } else {
+                        remove_empty_para_beside_table(s, story, &f.path)?;
+                    }
                 }
-                s.sel = Selection::caret(Pos { story: f.story, path: q, off });
+                s.sel = Selection::caret(Pos { story, path: q, off });
             }
         }
         None => {}
@@ -273,9 +294,11 @@ fn delete_inner(s: &mut Session, _: &Value) -> CmdResult {
         let at = s.doc.delete_range(&f, &b)?;
         s.sel = Selection::caret(at);
     } else if let Some(Block::Table(_)) = s.doc.block(f.story, &next) {
-        // An empty paragraph before a table is removed; else nothing.
-        if para.is_empty() && f.path.last() > 0 {
-            s.doc.remove_block(f.story, &f.path)?;
+        // An empty paragraph before a table is removed; else nothing. Under Track Changes only
+        // remove an own-inserted paragraph outright (accepting a tracked deletion before a table
+        // is #8093).
+        if para.is_empty() && f.path.last() > 0 && (!s.doc.settings.track_changes || crate::cmd::is_own_inserted_mark(s, &para.mark)) {
+            remove_empty_para_beside_table(s, f.story, &f.path)?;
             let mut path = next.0.clone();
             if let Some(l) = path.last_mut() {
                 *l -= 1;

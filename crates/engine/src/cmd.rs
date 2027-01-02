@@ -356,6 +356,12 @@ pub(crate) fn track_delete(s: &mut Session, a: &Pos, b: &Pos) -> Result<Pos, Cmd
     track_delete_as(s, a, b, rid).map(|e| e.at)
 }
 
+/// Whether `mark` is an active (not yet deleted) insertion by the current session author — the
+/// rule `track_delete_as` uses to remove own-inserted paragraph marks outright.
+pub(crate) fn is_own_inserted_mark(s: &Session, mark: &CharProps) -> bool {
+    mark.del.is_none() && mark.ins.and_then(|i| s.doc.revisions.get(i as usize)).is_some_and(|rv| rv.author == s.author)
+}
+
 /// [`track_delete`] marking the deleted text with revision `rid`.
 pub(crate) fn track_delete_as(s: &mut Session, a: &Pos, b: &Pos, rid: u32) -> Result<TrackDeleteEffect, CmdError> {
     let author = s.author.clone();
@@ -389,9 +395,8 @@ pub(crate) fn track_delete_as(s: &mut Session, a: &Pos, b: &Pos, rid: u32) -> Re
         // marked deleted; one already deleted keeps its deletion. Done after the text so a join
         // can't pull the next paragraph's text into this one's range.
         if *path != b.path && has_next_para(s, a.story, path) {
-            let (ins, del) = s.doc.para(a.story, path).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
-            if del.is_none() {
-                let own = ins.and_then(|i| s.doc.revisions.get(i as usize)).is_some_and(|rv| rv.author == author);
+            let (del_none, own) = s.doc.para(a.story, path).map(|p| (p.mark.del.is_none(), is_own_inserted_mark(s, &p.mark))).unwrap_or_default();
+            if del_none {
                 if own {
                     join_next_para(s, a.story, path)?;
                 } else {
