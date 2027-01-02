@@ -88,7 +88,7 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("file.rename", "Rename Document", "File › Info", rename).params(r#"{"name": string (document name; its extension is kept, so the name may be given with or without it)}"#).pure(),
-        CommandSpec::new("file.new", "New", "File", new).key("Mod+N").params(r#"{"template"?: "blank|sample|letter|resume|report"}"#).pure(),
+        CommandSpec::new("file.new", "New", "File", new).key("Mod+N").params(r#"{"template"?: "blank|sample|letter|resume|report", "rtl"?: bool (blank only, use right-to-left defaults when the Normal template has no direction, defaults to the interface direction)}"#).pure(),
         CommandSpec::new("file.open", "Open", "File", open)
             .key("Mod+O / Mod+F12 / Mod+Alt+F2")
             .params(r#"{"path": string, "data"?: base64 (the file's bytes; `path` then only names it), "password"?: string (for a password-protected Word or OpenDocument text file)}"#)
@@ -223,12 +223,18 @@ fn privacy(s: &Session) -> Value {
 /// Open a new document beside the open ones and make it active: a blank one in the saved
 /// proofing language, or the requested template.
 fn new(s: &mut Session, v: &Value) -> CmdResult {
-    let doc = match p::str(v, "template").unwrap_or("blank") {
+    let template = p::str(v, "template").unwrap_or("blank");
+    let rtl = match v.get("rtl") {
+        None => s.interface_rtl,
+        Some(Value::Bool(rtl)) if template == "blank" => *rtl,
+        Some(_) => return Err(CmdError::Params("`rtl` must be a boolean for a blank document".into())),
+    };
+    let doc = match template {
         "sample" => crate::sample::sample_document(),
         "letter" => crate::sample::letter(),
         "resume" => crate::sample::resume(),
         "report" => crate::sample::report(),
-        _ => s.normal_document(),
+        _ => s.blank_with_direction(rtl),
     };
     s.add_document(doc);
     sel_result(s)
@@ -320,21 +326,25 @@ pub(crate) fn markdown_file_text(path: &str, v: &Value) -> super::md_source::Fil
 /// in the editing language.
 fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
     let password = p::str(v, "password");
+    let mut blank = false;
     let (mut doc, encrypted) = if let Some(data) = p::str(v, "data") {
         let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))?;
         if bytes.is_empty() {
+            blank = true;
             (s.normal_document(), false)
         } else {
             crate::io::open_bytes_in(path, &bytes, password, &s.region()).map_err(CmdError::Failed)?
         }
     } else if crate::io::is_empty_file(std::path::Path::new(path)) {
+        blank = true;
         (s.normal_document(), false)
     } else {
         crate::io::open_path_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
     };
     let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-    // They also take the Normal template's formatting (#4237).
-    if matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
+    // They also take the Normal template's formatting (#4237). An empty file's blank document
+    // already has it, with the interface direction; applying it again would clear that direction.
+    if !blank && matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
         s.apply_normal_to_import(&mut doc);
     }
     Ok((doc, encrypted))

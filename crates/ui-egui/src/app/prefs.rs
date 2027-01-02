@@ -31,6 +31,8 @@ impl WordApp {
     /// Restore preferences saved by [`WordApp::prefs`].
     pub fn apply_prefs(&mut self, ui: Prefs) {
         self.ui = ui;
+        // The host creates the first blank document before the first frame.
+        self.session.interface_rtl = crate::i18n::Lang::from_pref(&self.ui.language).rtl();
         self.ui.backstage = false;
         // Word opens on Home every launch, so the tab the settings hold is not restored. Going File
         // and back to the editor within the run still returns to the tab that was showing.
