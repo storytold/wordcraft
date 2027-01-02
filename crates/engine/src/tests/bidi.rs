@@ -91,6 +91,51 @@ fn shift_right_extends_across_the_visual_cell_edge() {
 }
 
 #[test]
+fn right_arrow_gets_past_a_merged_cell_with_a_hidden_rtl_continuation() {
+    use wordcraft_doc::props::VMerge;
+    use wordcraft_doc::{Block, CharProps, Document, Paragraph, Table};
+
+    let make = |bidi_visual: bool, row1_text: &str, row1_bidi: bool| {
+        let mut t = Table::new(3, 2, 420.0);
+        t.props.bidi_visual = bidi_visual;
+        let para = |text: &str, bidi: bool| {
+            let mut p = Paragraph::with_text(text, CharProps::default());
+            if bidi {
+                p.props.bidi = Some(true);
+            }
+            vec![Arc::new(Block::Para(p))]
+        };
+        t.rows[0].cells[0].blocks = para("top", false);
+        t.rows[0].cells[1].blocks = para("אבג", true);
+        t.rows[0].cells[1].props.vmerge = VMerge::Restart;
+        t.rows[1].cells[0].blocks = para(row1_text, row1_bidi);
+        t.rows[1].cells[1].blocks = para("", true);
+        t.rows[1].cells[1].props.vmerge = VMerge::Continue;
+        t.rows[2].cells[0].blocks = para("next", false);
+        t.rows[2].cells[1].blocks = para("end", false);
+        let mut d = Document::new();
+        d.body = vec![Arc::new(Block::Table(t))];
+        Session::new(d)
+    };
+
+    // LTR table: Right at the end of row 1 col 0 steps onto the requested side (the covered
+    // continuation in col 1) and the next Right reaches row 2 col 0 instead of sticking.
+    let mut s = make(false, "en", false);
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 1, 0, 0], "off": 2}}));
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!(s.sel.focus.path.0, [0, 1, 1, 0], "Right does not get held beside the covered continuation");
+    run(&mut s, "caret.right", json!({}));
+    assert_eq!((s.sel.focus.path.0.as_slice(), s.sel.focus.off), (&[0, 2, 0, 0][..], 0), "next Right reaches the next row");
+
+    // RTL table: Left at the logical end of RTL text in row 1 col 0 steps onto the requested side
+    // (the covered continuation in col 1) instead of being held as a wrong-side step.
+    let mut s = make(true, "אבג", true);
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 1, 0, 0], "off": "אבג".len()}}));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus.path.0, [0, 1, 1, 0], "Left does not get held beside the covered continuation");
+}
+
+#[test]
 fn arrows_follow_visual_order_in_a_right_to_left_table() {
     let mut s = session("مرحبا", true);
     run(&mut s, "caret.docStart", json!({}));
