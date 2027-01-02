@@ -265,6 +265,8 @@ pub const STRUCTURES: &[Gallery] = &[
                     t("brk.cases3", "Cases (Three Conditions)", "{█(⬚@⬚@⬚)┤"),
                     t("brk.stack2", "Stack Object", "█(⬚@⬚)"),
                     t("brk.stack3", "Stack Object (Three)", "█(⬚@⬚@⬚)"),
+                    // Invisible boxes give Tab a separate editable argument on each side of the alignment mark.
+                    t("array.aligned", "Aligned Equations", "█(□⬚&□⬚@□⬚&□⬚)"),
                     t("brk.binom", "Binomial Coefficient", "(⬚¦⬚)"),
                     t("brk.binomAngle", "Binomial Coefficient with Angle Brackets", "⟨⬚¦⬚⟩"),
                 ],

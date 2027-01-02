@@ -211,6 +211,11 @@ fn structure_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp, gallery_i
 
 /// The ready-made equations (Insert › Equation and Equation › Equation).
 fn builtin_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+    MenuItem::command(CommandRef::with_params("equation.insertStructure", json!({"id": "array.aligned"})))
+        .label(tl!("Insert Aligned Equations").to_string())
+        .tooltip(tl!("Press Tab to move between sides. Start each right side with the operator to align.").to_string())
+        .show(ui);
+    craft::ui::display::Divider::horizontal().show(ui);
     MenuItem::heading(tl!("Built-In").to_string()).show(ui);
     let ink = ink(ui);
     let sources: Vec<MathSource> = BUILT_INS.iter().map(|(_, _, lin)| MathSource::new(parse_linear(lin), true, 11.0, [175, 32], ink)).collect();

@@ -498,6 +498,51 @@ fn document_xml(s: &Session) -> String {
 }
 
 #[test]
+fn aligned_equations_keep_the_relation_column_and_editable_sides_after_docx() {
+    let mut s = session();
+    s.run("equation.insertStructure", &json!({"id": "array.aligned"})).unwrap();
+    for (i, text) in ["x", "=4", "abc", "=2"].into_iter().enumerate() {
+        if i > 0 {
+            s.run("equation.move", &json!({"dir": "next"})).unwrap();
+        }
+        s.run("equation.type", &json!({"text": text})).unwrap();
+    }
+    let expected = "█(□x&□(=4)@□abc&□(=2))";
+    assert_eq!(linear(&s), expected);
+    assert!(document_xml(&s).contains("<m:eqArr>"));
+    let mut back = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    back.run("equation.edit", &json!({"pos": s.math.as_ref().unwrap().pos})).unwrap();
+    assert_eq!(linear(&back), expected);
+
+    // Both right sides start at the same x on different lines, despite the unequal left sides.
+    let at = &back.math.as_ref().unwrap().at;
+    let Some(InlineObject::Equation { math, display, .. }) = back.doc.para_at(at).unwrap().object_at(at.off) else { panic!() };
+    let rc = back.doc.styles.resolve_char(None, &Default::default());
+    let layout = wordcraft_layout::math::layout_equation(math, expected, &rc, *display, 400.0, &Default::default(), &mut 0);
+    let start = |row| layout.slots.iter().find(|p| p.path == [(0, row), (2, 0)] && p.off == 0).unwrap();
+    assert!((start(0).x - start(1).x).abs() < 0.01);
+    assert!(start(0).y > start(1).y);
+
+    back.run("equation.structure", &json!({"action": "eqarr.rowBelow"})).unwrap();
+    back.run("equation.type", &json!({"text": "z"})).unwrap();
+    back.run("equation.move", &json!({"dir": "next"})).unwrap();
+    back.run("equation.type", &json!({"text": "+c"})).unwrap();
+    assert_eq!(linear(&back), "█(□x&□(=4)@□abc&□(=2)@□z&□(+c))");
+    back.run("equation.structure", &json!({"action": "eqarr.deleteRow"})).unwrap();
+    assert_eq!(linear(&back), expected);
+}
+
+#[test]
+fn aligned_equation_row_insert_preserves_plain_stacks() {
+    let mut s = session();
+    s.run("equation.insertStructure", &json!({"id": "brk.stack2"})).unwrap();
+    s.run("equation.type", &json!({"text": "a"})).unwrap();
+    s.run("equation.structure", &json!({"action": "eqarr.rowAbove"})).unwrap();
+    s.run("equation.type", &json!({"text": "b"})).unwrap();
+    assert_eq!(linear(&s), "█(b@a@)");
+}
+
+#[test]
 fn removing_numbers_keeps_every_row() {
     // #444: a numbered two-row array lost its second row when its numbers were removed.
     for numbered in ["█(a#(1)@b#(2))", "█(a@b#(2))"] {
