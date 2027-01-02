@@ -421,6 +421,20 @@ fn start_section_page<'p>(ctx: &mut Ctx, pb: &mut PageBuilder<'p>, hf: &HfLinks<
     pb.new_page(block, sec.tops.first);
 }
 
+/// Whether every body item on `page` past its page-border rules (`start`) is an empty
+/// section-closing paragraph mark (no text, objects, or list label).
+fn only_empty_section_marks(page: &Page, start: usize, doc: &Document) -> bool {
+    page.items.iter().skip(start).all(|it| match it {
+        Placed::Lines { story: StoryRef::Body, path, para, .. } if path.depth() == 0 && para.label.is_none() => path
+            .0
+            .first()
+            .and_then(|&b| doc.body.get(b as usize))
+            .and_then(|b| b.as_para())
+            .is_some_and(|p| p.text.is_empty() && p.objects.is_empty() && p.section.is_some()),
+        _ => false,
+    })
+}
+
 /// Continuous: new column layout below the current text (its tallest column).
 /// `noted`: the section before ended with its endnotes, so its last paragraph isn't right above.
 fn continue_page(pb: &mut PageBuilder, sect: &SectionProps, (block, noted): (usize, bool)) {
@@ -713,6 +727,13 @@ pub(crate) fn layout_pass(
             // one long page
         } else if pb.pages.is_empty() || start != SectionStart::Continuous || turn != prev_turn {
             start_section_page(&mut ctx, &mut pb, &hf, &sec, (mode, block), totals);
+        } else if !noted
+            && sect.title_page
+            && pb.notes.is_empty()
+            && pb.at_page_top()
+            && pb.pages.last().is_some_and(|p| only_empty_section_marks(p, pb.page_items_start, doc))
+        {
+            pb.adopt_empty_page(block, sec.tops.first, sec.tops.first_foot);
         } else {
             continue_page(&mut pb, sect, (block, noted));
         }
