@@ -6604,9 +6604,11 @@ fn coreprop_r11_f2_entry_prefix_excludes_part_past_20000() {
 #[test]
 fn coreprop_r11_f3_zip_order_changes_examined_inventory() {
     // Delta round 9 Finding 3 (Major, ZIP order): ZIP-order independence holds only over a fixed
-    // examined inventory with the same entry availability and delivered relationships; archive
-    // order can move a case-variant `_rels/.rels` across the 20,000-entry prefix or the 512 MiB
-    // aggregate byte limit and change profile, competing-root, or PKG-NO-MAIN decisions.
+    // examined inventory with the same entry availability and delivered relationships. In Part A,
+    // archive order still moves a case-variant `_rels/.rels` across the 20,000-entry prefix and
+    // changes profile or competing-root decisions. In Part B, S1 sorted read on colliding archives
+    // visits `_rels/.rels` and `_RELS/.RELS` ahead of `a.bin`/`b.bin`, so swapping `_RELS/.RELS`
+    // and `b.bin` no longer crosses the 512 MiB `total_bytes` limit and produces identical reports.
 
     // Part A: entry-prefix swap (position 20,001 vs 20,000).
     let base_entries = {
@@ -6702,15 +6704,12 @@ fn coreprop_r11_f3_zip_order_changes_examined_inventory() {
         w.finish().expect("finish agg zip").into_inner()
     };
 
-    let rels_skipped = validate_bytes(&build_agg_zip(false));
-    assert_eq!((rels_skipped.verdict, rels_skipped.checks_run.len()), (Verdict::Fail, 56), "{rels_skipped:?}");
-    assert_finding(&rels_skipped, "PKG-CASE-COLLISION", None);
-    assert!(!has(&rels_skipped, "PKG-NO-MAIN"), "R11-F3 agg rels-skipped must not emit PKG-NO-MAIN");
-
-    let bin_skipped = validate_bytes(&build_agg_zip(true));
-    assert_eq!((bin_skipped.verdict, bin_skipped.checks_run.len()), (Verdict::Fail, 58), "{bin_skipped:?}");
-    assert_finding(&bin_skipped, "PKG-CASE-COLLISION", None);
-    assert!(assert_finding(&bin_skipped, "PKG-NO-MAIN", None).message.contains("no officeDocument relationship"), "{:?}", bin_skipped.findings);
+    let b_before_rels = validate_bytes(&build_agg_zip(false));
+    let rels_before_b = validate_bytes(&build_agg_zip(true));
+    assert_eq!(b_before_rels, rels_before_b, "R11-F3 agg swap must produce identical reports under sorted read");
+    assert_eq!((rels_before_b.verdict, rels_before_b.checks_run.len()), (Verdict::Fail, 58), "{rels_before_b:?}");
+    assert_finding(&rels_before_b, "PKG-CASE-COLLISION", None);
+    assert!(assert_finding(&rels_before_b, "PKG-NO-MAIN", None).message.contains("no officeDocument relationship"), "{:?}", rels_before_b.findings);
 }
 
 #[test]

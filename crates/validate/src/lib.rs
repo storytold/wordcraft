@@ -215,9 +215,10 @@ pub(crate) fn validate_bytes_limited(bytes: &[u8], limits: Limits) -> Report {
         acc.set_incomplete();
         return acc.finish();
     }
-    let Some(pkg) = package::load(bytes, &mut acc) else {
+    let Some(read) = package::read(bytes, &mut acc) else {
         return acc.finish();
     };
+    let pkg = package::assemble(read, &mut acc);
     check_doctypes(&pkg, &mut acc);
     check_document(&pkg, &mut acc);
     acc.finish()

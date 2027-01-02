@@ -17,7 +17,7 @@
   "lib.rs::ownership_discovery_complete": [
     "! pkg . entries_truncated && ! pkg . identity_incomplete && ! pkg . directory_truncated && ! pkg . content_types . incomplete && ! (match package :: content_unavailable (pkg , \"[Content_Types].xml\") { Resolution :: One (unavailable) => unavailable , Resolution :: Absent => false , Resolution :: Unknown (_) => true , Resolution :: Ambiguous (_) => true , }) && ! pkg . rels . iter () . any (| rp | rp . incomplete)"
   ],
-  "package.rs::load": [
+  "package.rs::read": [
     "producer entries_truncated = zip . len () > limits . entries",
     "entries_truncated",
     "producer mut unknown_unreadable = false",
@@ -25,6 +25,14 @@
     "unknown_unreadable |= directory_disagreement",
     "unknown_unreadable |= unexplained",
     "unknown_unreadable",
+    "entries_truncated",
+    "unknown_unreadable"
+  ],
+  "package.rs::assemble": [
+    "producer entries_truncated = read . entries_truncated",
+    "read . entries_truncated",
+    "producer unknown_unreadable = read . unknown_unreadable",
+    "read . unknown_unreadable",
     "! content_types_present && ! entries_truncated",
     "! content_types_present && entries_truncated",
     "! entries_truncated && ! unknown_unreadable",
