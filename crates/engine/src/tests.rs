@@ -16394,6 +16394,71 @@ fn outline_move_refuses_hiding_visible_text_before_first_heading() {
     assert_eq!(text(&no_lead), "a\nb\nOne\nTwo\nc");
 }
 
+/// #12906 follow-up (CodeRabbit 5120997173): when changing a paragraph's outline level hides it
+/// (either under `hide_leading` or under a collapsed parent heading without `hide_leading`),
+/// `set_levels` returns the recovered visible caret matching `s.sel`, leaves `goal_x` and the
+/// single undo step intact, and a subsequent `after_command` is a no-op.
+#[test]
+fn outline_set_levels_returns_recovered_caret_selection() {
+    // Case 1: Lead / H1 / body / H2 / body, Show Level 1, expand H1, demoteToBody on H1.
+    let mut d = wordcraft_doc::Document::from_text("Lead\nH1\nbody1\nH2\nbody2");
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.style = Some("Heading1".into());
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(3)).unwrap().props.style = Some("Heading1".into());
+    let mut s = Session::new(d);
+    run(&mut s, "view.outline", json!({}));
+    run(&mut s, "outline.showLevel", json!({"level": 1}));
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut s, "outline.expand", json!({}));
+    assert!(s.view.outline.hide_leading);
+    assert_eq!(outline_shown(&mut s), vec![1, 2, 3]);
+
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    s.goal_x = Some(42.0);
+    let sel_before = s.sel.clone();
+    let depth_before = s.undo_depth();
+    let res = run(&mut s, "outline.demoteToBody", json!({}));
+    let expected = crate::Selection::caret(Pos::body(3, 0));
+    assert_eq!(s.sel, expected, "caret should recover to H2");
+    assert_eq!(res, serde_json::to_value(&s.sel).unwrap(), "returned selection must match recovered s.sel");
+    assert_eq!(s.undo_depth(), depth_before + 1, "exactly one undo step");
+    assert_eq!(s.goal_x, Some(42.0), "goal_x unchanged");
+    assert_eq!(outline_shown(&mut s), vec![3]);
+
+    // A follow-up after_command must be a no-op.
+    crate::cmd::outline::after_command(&mut s, &sel_before, true);
+    assert_eq!(s.sel, expected);
+    assert_eq!(s.goal_x, Some(42.0));
+    assert_eq!(s.undo_depth(), depth_before + 1);
+
+    // Undo restores H1 and the caret on H1.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.sel, sel_before);
+    assert_eq!(outline_shown(&mut s), vec![1, 2, 3]);
+
+    // Case 2 (without hide_leading, also present on main): demoting a heading under a collapsed
+    // preceding heading hides it immediately; outline.level must also return the recovered caret.
+    let mut d2 = wordcraft_doc::Document::from_text("H1\nbody1\nH2\nbody2\nH3");
+    d2.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading1".into());
+    d2.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(2)).unwrap().props.style = Some("Heading1".into());
+    d2.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(4)).unwrap().props.style = Some("Heading1".into());
+    let mut s2 = Session::new(d2);
+    run(&mut s2, "view.outline", json!({}));
+    s2.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s2, "outline.collapse", json!({}));
+    assert!(!s2.view.outline.hide_leading);
+    assert_eq!(outline_shown(&mut s2), vec![0, 2, 3, 4]);
+
+    s2.sel = crate::Selection::caret(Pos::body(2, 0));
+    s2.goal_x = Some(19.0);
+    let depth2 = s2.undo_depth();
+    let res2 = run(&mut s2, "outline.level", json!({"level": 2}));
+    let expected2 = crate::Selection::caret(Pos::body(4, 0));
+    assert_eq!(s2.sel, expected2, "caret should recover to H3");
+    assert_eq!(res2, serde_json::to_value(&s2.sel).unwrap(), "returned selection must match recovered s.sel without hide_leading");
+    assert_eq!(s2.undo_depth(), depth2 + 1);
+    assert_eq!(s2.goal_x, Some(19.0));
+}
+
 /// #3621: with thousands of collapsed headings, an Enter above them (which shifts every index)
 /// finds them again without scanning the document once per heading, and a caret move doesn't
 /// redo the matching.
