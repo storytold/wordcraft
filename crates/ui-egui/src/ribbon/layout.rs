@@ -39,7 +39,7 @@ pub(super) fn margins_items(ui: &mut Ui, app: &mut WordApp) {
     let current = wordcraft_engine::cmd::page::margins_preset_at(&app.session);
     let section = wordcraft_engine::cmd::page::sect(&app.session);
     let (w, h) = (section.page_w, section.page_h);
-    for (k, margins @ [top, _, left, right]) in wordcraft_engine::cmd::page::MARGIN_PRESETS {
+    for (k, [top, bottom, left, right]) in wordcraft_engine::cmd::page::MARGIN_PRESETS {
         let vertical = app.session.format_length(top);
         let label = match k {
             "normal" => crate::i18n::fmt(tl!("Normal  {size} all"), &[("size", &vertical)]),
@@ -55,7 +55,7 @@ pub(super) fn margins_items(ui: &mut Ui, app: &mut WordApp) {
         let mut row = MenuItem::command(CommandRef::with_params("layout.margins", json!({"preset": k})))
             .label(label)
             .radio_mark(on)
-            .sample(ThumbAspect::new(2, 1), page_sample(w, h, w.max(h), Some(margins)));
+            .sample(ThumbAspect::new(2, 1), page_sample(w, h, w.max(h), Some([top, bottom, left + section.gutter, right])));
         if !matches!(k, "normal" | "narrow") {
             let detail = if k == "mirrored" {
                 crate::i18n::fmt(
