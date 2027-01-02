@@ -554,7 +554,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     };
     // Measured in Word: an at-least row's minimum height is reserved, not split. Where less room
     // than that is left on a page that already holds something, the row starts the next page
-    // whole; a row taller than a page then splits from the top of that page.
+    // whole; a row taller than a page then splits from the top of that page
+    // (unless it is kept whole, see `splits_when_too_tall`).
     let short_of_min = |ri: usize, room: f32| {
         t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::AtLeast && r.props.height.is_some_and(|h| h > room + 0.01))
     };
@@ -628,9 +629,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         // Word never splits a row of an exact height: it moves on whole.
         let splittable = ri >= header_rows.len() && t.rows.get(ri).is_some_and(can_split_body_row);
         // A Can't Split row (not an exact one) that is taller than a page splits where the page
-        // ends, as in Word (measured with synthetic documents): it moves to a new page first
-        // when it fits there, and only on a page it still doesn't fit does it break.
-        let splits_when_too_tall = ri >= header_rows.len() && t.rows.get(ri).is_some_and(|r| r.props.cant_split && !is_exact_height(r));
+        // ends, as in Word 2013 layout (measured with synthetic documents): it moves to a new page
+        // first when it fits there, and only on a page it still doesn't fit does it break. Before
+        // Word 2013 layout Word never splits it: it starts a new page whole and runs off the page
+        // ([MS-OI29500] 2.1.120, Word-measured in modes 11 to 14).
+        let splits_when_too_tall = ri >= header_rows.len()
+            && ctx.doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT
+            && t.rows.get(ri).is_some_and(|r| r.props.cant_split && !is_exact_height(r));
         let mut rest: Option<table::RowLayout> = None;
         // The row adjusted for where it lands, when a merge starting in it runs past the
         // end of that page (its text is drawn with this row, so it can't be aligned below it).
