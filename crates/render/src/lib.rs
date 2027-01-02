@@ -773,38 +773,90 @@ fn draw_line(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         st = st.with_dashes(0.0, safe_dashes(d.iter().map(|k| f64::from(*k) * w), (x1 - x0).hypot(y1 - y0)));
     }
     let (dx, dy) = (x1 - x0, y1 - y0);
-    let len = (dx * dx + dy * dy).sqrt().max(1e-3);
-    match *stroke {
-        Stroke::Wave => {
-            let amp = (w * 1.2).max(0.8);
-            ctx.set_stroke(kurbo::Stroke::new(w * 0.8));
-            ctx.stroke_path(&wave_path(x0, y0, x1, y1, amp));
-        }
-        // Three thin lines, spaced as a double's, across the line's direction (so a vertical
-        // border's lines stand side by side).
-        Stroke::Triple => {
-            let (nx, ny) = (-dy / len * w * 1.8, dx / len * w * 1.8);
-            ctx.set_stroke(kurbo::Stroke::new(w * 0.6));
-            for k in [-1.0, 0.0, 1.0] {
-                stroke_segment(ctx, (x0, y0, x1, y1), (nx * k, ny * k));
+    if let Some(bands) = stroke.bands() {
+        let compound = !matches!(stroke, Stroke::Double | Stroke::Triple);
+        if compound && let Some(snapped) = snap_compound_bands(fr.view, (ctx.width(), ctx.height()), *fr.visible, (x0, y0, x1, y1), w, bands) {
+            for (band_w, off) in snapped {
+                ctx.set_stroke(kurbo::Stroke::new(band_w).with_caps(kurbo::Cap::Butt));
+                stroke_segment(ctx, (x0, y0, x1, y1), off);
+            }
+        } else {
+            let (ux, uy) = Stroke::band_normal(dx, dy);
+            for &(off, thick) in bands {
+                let d = w * f64::from(off);
+                ctx.set_stroke(kurbo::Stroke::new(w * f64::from(thick)).with_caps(kurbo::Cap::Butt));
+                stroke_segment(ctx, (x0, y0, x1, y1), (ux * d, uy * d));
             }
         }
-        Stroke::Double => {
-            let (nx, ny) = (-dy / len * w * 0.9, dx / len * w * 0.9);
-            ctx.set_stroke(kurbo::Stroke::new(w * 0.6).with_caps(kurbo::Cap::Butt));
-            stroke_segment(ctx, (x0, y0, x1, y1), (nx, ny));
-            stroke_segment(ctx, (x0, y0, x1, y1), (-nx, -ny));
+    } else if *stroke == Stroke::Wave {
+        let amp = (w * 1.2).max(0.8);
+        ctx.set_stroke(kurbo::Stroke::new(w * 0.8));
+        ctx.stroke_path(&wave_path(x0, y0, x1, y1, amp));
+    } else {
+        let (st, off) = match snap_rule(fr.view, (ctx.width(), ctx.height()), (x0, y0, x1, y1), w) {
+            // The width is across the rule: in points by the scale that way.
+            Some((w_px, off)) => (kurbo::Stroke { width: w_px / rule_scale(fr.view, y0 == y1), ..st }, off),
+            None => (st, (0.0, 0.0)),
+        };
+        ctx.set_stroke(st);
+        stroke_segment(ctx, (x0, y0, x1, y1), off);
+    }
+}
+
+/// Lay out a compound border's bands on the device pixel grid for an upright horizontal or
+/// vertical rule so thin bands and gaps stay at least one whole pixel wide and identical rules
+/// render the same regardless of sub-pixel position. Returns `(width_pt, (ox_pt, oy_pt))` for
+/// each band; `None` for slanted lines, rotated/skewed views, or when snapping would push a
+/// visible band out of the active clip or raster bounds.
+fn snap_compound_bands(
+    view: Affine,
+    raster: (u16, u16),
+    visible: kurbo::Rect,
+    (x0, y0, x1, y1): (f64, f64, f64, f64),
+    width: f64,
+    bands: &[(f32, f32)],
+) -> Option<Vec<(f64, (f64, f64))>> {
+    if !is_upright(view, raster) || bands.is_empty() {
+        return None;
+    }
+    let [_, _, _, _, tx, ty] = view.as_coeffs();
+    let (level, pos, t_axis, clip_min, clip_max, raster_max, k) = if y0 == y1 && x0 != x1 {
+        (true, y0, ty, visible.y0, visible.y1, f64::from(raster.1), rule_scale(view, true))
+    } else if x0 == x1 && y0 != y1 {
+        (false, x0, tx, visible.x0, visible.x1, f64::from(raster.0), rule_scale(view, false))
+    } else {
+        return None;
+    };
+    let centre_px = pos * k + t_axis;
+    let clip_min_px = (clip_min * k + t_axis).max(0.0);
+    let clip_max_px = (clip_max * k + t_axis).min(raster_max);
+    let widths_px: Vec<f64> = bands.iter().map(|&(_, thick)| (width * f64::from(thick) * k).round().max(1.0)).collect();
+    let gaps_px: Vec<f64> = bands
+        .windows(2)
+        .map(|pair| {
+            let gap_pt = width * ((f64::from(pair[1].0) - f64::from(pair[1].1) * 0.5) - (f64::from(pair[0].0) + f64::from(pair[0].1) * 0.5));
+            (gap_pt * k).round().max(1.0)
+        })
+        .collect();
+    let total_px: f64 = widths_px.iter().sum::<f64>() + gaps_px.iter().sum::<f64>();
+    let mut edge_px = (centre_px - total_px / 2.0).round();
+    let mut out = Vec::with_capacity(bands.len());
+    for (i, (&(band_off, band_thick), &w_px)) in bands.iter().zip(&widths_px).enumerate() {
+        let orig_min_px = (pos + width * (f64::from(band_off) - f64::from(band_thick) * 0.5)) * k + t_axis;
+        let orig_max_px = (pos + width * (f64::from(band_off) + f64::from(band_thick) * 0.5)) * k + t_axis;
+        if orig_max_px > clip_min_px && orig_min_px < clip_max_px && (edge_px + w_px <= clip_min_px || edge_px >= clip_max_px) {
+            return None;
         }
-        _ => {
-            let (st, off) = match snap_rule(fr.view, (ctx.width(), ctx.height()), (x0, y0, x1, y1), w) {
-                // The width is across the rule: in points by the scale that way.
-                Some((w_px, off)) => (kurbo::Stroke { width: w_px / rule_scale(fr.view, y0 == y1), ..st }, off),
-                None => (st, (0.0, 0.0)),
-            };
-            ctx.set_stroke(st);
-            stroke_segment(ctx, (x0, y0, x1, y1), off);
+        let band_centre_px = edge_px + w_px / 2.0;
+        let off_pt = (band_centre_px - centre_px) / k;
+        let off = if level { (0.0, off_pt) } else { (off_pt, 0.0) };
+        out.push((w_px / k, off));
+        edge_px += w_px;
+        if let Some(&g_px) = gaps_px.get(i) {
+            edge_px += g_px;
         }
     }
+    Some(out)
 }
 
 /// Snap a horizontal or vertical rule to the device pixel grid so every border of one nominal

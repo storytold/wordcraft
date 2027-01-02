@@ -477,7 +477,16 @@ fn border_stroke(s: BorderStyle) -> Stroke {
         BorderStyle::Double => Stroke::Double,
         BorderStyle::Triple => Stroke::Triple,
         BorderStyle::Wave => Stroke::Wave,
-        _ => Stroke::Solid,
+        BorderStyle::ThinThickSmallGap => Stroke::ThinThickSmallGap,
+        BorderStyle::ThickThinSmallGap => Stroke::ThickThinSmallGap,
+        BorderStyle::ThinThickThinSmallGap => Stroke::ThinThickThinSmallGap,
+        BorderStyle::ThinThickMediumGap => Stroke::ThinThickMediumGap,
+        BorderStyle::ThickThinMediumGap => Stroke::ThickThinMediumGap,
+        BorderStyle::ThinThickThinMediumGap => Stroke::ThinThickThinMediumGap,
+        BorderStyle::ThinThickLargeGap => Stroke::ThinThickLargeGap,
+        BorderStyle::ThickThinLargeGap => Stroke::ThickThinLargeGap,
+        BorderStyle::ThinThickThinLargeGap => Stroke::ThinThickThinLargeGap,
+        BorderStyle::None | BorderStyle::Single | BorderStyle::Thick => Stroke::Solid,
     }
 }
 
