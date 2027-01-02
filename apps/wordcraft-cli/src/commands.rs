@@ -302,6 +302,13 @@ fn render_validate_report(report: &wordcraft_validate::Report) -> String {
     for note in &report.coverage_notes {
         out.push_str(&format!("note: {}\n", escape_report_text(note)));
     }
+    // Preserve named header withholdings even when `coverage_notes` hit its truncation cap.
+    for withheld in &report.header_withholdings {
+        let line = wordcraft_validate::format_header_withholding(withheld);
+        if !report.coverage_notes.iter().any(|n| n == &line) {
+            out.push_str(&format!("note: {}\n", escape_report_text(&line)));
+        }
+    }
     out
 }
 
@@ -939,8 +946,16 @@ fn zotero(a: ZoteroArgs, io: &mut Io) -> Result<()> {
     Ok(())
 }
 
-/// `validate`: 0 for PASS, 1 for any other verdict or a file that can't be read (RFC-0018 rule 1.2 has no other code;
-/// the verdict is in the report).
+/// Map a validation verdict to its RFC-0018 rule 1.2 exit code: 0 for PASS, 1 for FAIL or
+/// INCOMPLETE (read/write errors are handled by [`validate`]).
+fn validate_exit_code(verdict: wordcraft_validate::Verdict) -> u8 {
+    match verdict {
+        wordcraft_validate::Verdict::Pass => 0,
+        wordcraft_validate::Verdict::Fail | wordcraft_validate::Verdict::Incomplete => 1,
+    }
+}
+
+/// `validate`: 0 for PASS, 1 for FAIL, INCOMPLETE or a read/write error (RFC-0018 rule 1.2).
 fn validate(a: ValidateArgs, io: &mut Io) -> Result<u8> {
     let report =
         wordcraft_validate::validate_path(&a.file).map_err(|e| CliError::Failed(escape_text(&format!("{}: {e}", a.file.display()), false)))?;
@@ -955,10 +970,7 @@ fn validate(a: ValidateArgs, io: &mut Io) -> Result<u8> {
         Ok(()) | Err(CliError::StdoutClosed) => {}
         Err(error) => return Err(error),
     }
-    Ok(match report.verdict {
-        wordcraft_validate::Verdict::Pass => 0,
-        wordcraft_validate::Verdict::Fail | wordcraft_validate::Verdict::Incomplete => 1,
-    })
+    Ok(validate_exit_code(report.verdict))
 }
 
 #[cfg(test)]

@@ -1739,6 +1739,7 @@ const REQUIRED_SOURCE_FILES: &[&str] = &[
     "reserved.rs",
     "resolution.rs",
     "scan.rs",
+    "sol_b.rs",
     "tiff_admission.rs",
     "xml.rs",
 ];
@@ -3411,6 +3412,7 @@ const PROVENANCE: &[ProvenanceEntry] = &[
         variant: "default",
         basis: pending_attestation(&["03-case-collision"], Isolation::OneFactor, None),
     },
+    ProvenanceEntry { rule: "PKG-ZIP-VERSION-NEEDED", variant: "default", basis: pending_attestation(&[], Isolation::OneFactor, None) },
     ProvenanceEntry {
         rule: "PKG-NO-CONTENT-TYPES",
         variant: "default",

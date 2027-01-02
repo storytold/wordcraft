@@ -579,7 +579,7 @@ fn report_not_zip(bytes: &[u8], acc: &mut Acc) {
 }
 
 /// Load a zip into the package model. Returns `None` only when the input is not a readable zip
-/// (after a `PKG-NOT-ZIP` finding, or a coverage note for an encrypted package): every
+/// (after a `PKG-NOT-ZIP` finding, or a coverage note for a password-protected package): every
 /// other problem becomes a finding or a coverage note.
 pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
     observation_contract! {

@@ -216,7 +216,7 @@ fn h6_negative_controls_p1n_p1o_p1u_p2d_p4_p5_p6_p11() {
             let pair = if reverse { [&b, &a] } else { [&a, &b] };
             base.extend(pair.map(|r| Record { name: r.name.clone(), flags: r.flags, extra: r.extra.clone(), body: r.body.clone() }));
             let report = validate_bytes(&zipit(&base));
-            assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+            crate::assert_header_withheld_pass_clean(&report);
             exact_rules(&report, &[]);
             assert!(report.checks_run.contains(&"PKG-DUP-ENTRY"));
         }
@@ -235,7 +235,7 @@ fn h6_negative_controls_p1n_p1o_p1u_p2d_p4_p5_p6_p11() {
             }
         }
         let report = validate_bytes(&bytes);
-        assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+        crate::assert_header_withheld_pass_clean(&report);
         exact_rules(&report, &[]);
         assert!(report.checks_run.contains(&"PKG-DUP-ENTRY"));
     }

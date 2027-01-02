@@ -374,9 +374,8 @@ fn retry_different_name_reverse() {
     retry_case(true, true, false);
 }
 fn assert_clean(r: &Report) {
-    assert_eq!(r.verdict, Verdict::Pass);
+    crate::assert_header_withheld_pass_clean(r);
     assert!(r.findings.is_empty());
-    assert!(r.coverage_notes.is_empty());
     assert!(r.checks_run.contains(&"PKG-DUP-ENTRY"));
 }
 #[test]

@@ -65,7 +65,8 @@ pub(crate) enum Command {
     /// Structural integrity check
     ///
     /// Exit 0 for PASS; 1 for FAIL, INCOMPLETE or a file that can't be read (the verdict is the first line of the report,
-    /// and `verdict` in `--json`).
+    /// and `verdict` in `--json`). Withheld ZIP-header rules appear as `note:` lines and in `header_withholdings`; callers
+    /// requiring ZIP-header assurance must check them (`PASS` covers executed structural checks only).
     #[command(after_help = EXIT_STATUS)]
     Validate(ValidateArgs),
     /// MCP server on stdio, through the open WordCraft window or a headless session

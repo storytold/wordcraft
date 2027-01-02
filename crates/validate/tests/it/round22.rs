@@ -258,9 +258,8 @@ fn eocd64_decoy(recs: &[Rec], decoy: &[usize]) -> Vec<u8> {
 // ------------------------------------------------------------------ reporting helpers
 
 fn assert_clean(r: &Report) {
-    assert_eq!(r.verdict, Verdict::Pass);
+    crate::assert_header_withheld_pass_clean(r);
     assert!(r.findings.is_empty());
-    assert!(r.coverage_notes.is_empty());
     assert!(r.checks_run.contains(&"PKG-DUP-ENTRY"));
 }
 fn rules(r: &Report) -> Vec<String> {
@@ -425,6 +424,7 @@ fn same_name_no_decoy_control() {
     assert_eq!(r.verdict, Verdict::Fail);
     assert_eq!(count(&r, "PKG-DUP-ENTRY"), 1);
     assert_eq!(r.findings.len(), 1);
+    assert!(r.coverage_notes.iter().any(|n| n.contains("duplicate records for word/footnotes.xml")));
 }
 
 #[test]
@@ -435,8 +435,7 @@ fn layout_comment() {
     z[end + 20..end + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
     z.extend(comment);
     let r = run("layout ordinary comment", &z);
-    assert_eq!(r.verdict, Verdict::Pass);
-    assert!(r.coverage_notes.is_empty());
+    assert_clean(&r);
 }
 
 #[test]
@@ -742,6 +741,7 @@ fn capped_extent_retains_prefix_duplicate_policy() {
     assert_eq!(r.findings.len(), 1);
     assert_eq!(count(&r, "PKG-DUP-ENTRY"), 1);
     assert!(r.checks_run.contains(&"PKG-DUP-ENTRY"));
+    assert!(r.coverage_notes.iter().any(|n| n.contains("duplicate records for word/footnotes.xml")));
     assert!(r.coverage_notes.iter().any(|n| n.contains("20001 records, more than the 20000 examined")));
 }
 

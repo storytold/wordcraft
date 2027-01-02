@@ -75,8 +75,11 @@ fn round9_settings_role_boundary() {
                                 .any(|f| f.rule == "NOTE-PR-LISTING" && f.severity == Severity::Error && f.part.as_deref() == Some("word/notes.xml")),
                             "{report:?}"
                         );
+                    } else if mode == "complete" {
+                        crate::assert_header_withheld_pass_clean(&report);
                     } else {
-                        assert_eq!(report.verdict, if mode == "complete" { Verdict::Pass } else { Verdict::Incomplete }, "{report:?}");
+                        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+                        assert!(!crate::non_header_notes(&report).is_empty(), "{report:?}");
                     }
                 }
             }
@@ -120,7 +123,12 @@ fn round9_notes_role_boundary_is_per_kind() {
                             "{report:?}"
                         );
                     }
-                    assert_eq!(report.verdict, if mode == "complete" { Verdict::Pass } else { Verdict::Incomplete }, "{report:?}");
+                    if mode == "complete" {
+                        crate::assert_header_withheld_pass_clean(&report);
+                    } else {
+                        assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+                        assert!(!crate::non_header_notes(&report).is_empty(), "{report:?}");
+                    }
                 }
             }
         }
@@ -150,7 +158,12 @@ fn round9_comments_role_boundary() {
                     1,
                     "{report:?}"
                 );
-                assert_eq!(report.verdict, if mode == "complete" { Verdict::Pass } else { Verdict::Incomplete }, "{report:?}");
+                if mode == "complete" {
+                    crate::assert_header_withheld_pass_clean(&report);
+                } else {
+                    assert_eq!(report.verdict, Verdict::Incomplete, "{report:?}");
+                    assert!(!crate::non_header_notes(&report).is_empty(), "{report:?}");
+                }
             }
         }
     }

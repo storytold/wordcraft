@@ -111,7 +111,7 @@ fn assert_clean(report: &Report) {
 #[test]
 fn minimal_document_passes_with_every_check_run() {
     let report = validate(&Doc::minimal());
-    assert_eq!(report.verdict, Verdict::Pass);
+    crate::assert_header_withheld_pass_clean(&report);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
     assert_eq!(report.checks_run, ALL_CHECKS);
 }
@@ -151,7 +151,7 @@ fn rich_document_passes() {
         r#"<w:sectPr><w:headerReference w:type="default" r:id="rIdH"/></w:sectPr>"#,
     ));
     let report = validate(&d);
-    assert_eq!(report.verdict, Verdict::Pass);
+    crate::assert_header_withheld_pass_clean(&report);
     assert_clean(&report);
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
@@ -409,6 +409,7 @@ fn pkg_case_collision() {
     let report = validate(&d);
     assert_eq!(report.verdict, Verdict::Fail);
     assert_finding(&report, "PKG-CASE-COLLISION", None);
+    assert_finding(&report, "CT-UNDECLARED", Some("word/media/Image.png"));
 }
 
 #[test]
@@ -682,6 +683,11 @@ fn xml_doctype_in_footnotes_relationships_warns() {
         doc.set(part, with_doctype(rels_xml(rel), declaration));
         let report = validate(&doc);
         assert_eq!(report.verdict, verdict, "{report:?}");
+        if verdict == Verdict::Pass {
+            crate::assert_header_withheld_pass_clean(&report);
+        } else {
+            assert!(!crate::non_header_notes(&report).is_empty(), "{report:?}");
+        }
         let finding = assert_finding(&report, "XML-DOCTYPE", Some(part));
         assert_eq!((finding.severity, finding.evidence), (Severity::Warning, Evidence::ByConstruction));
         assert_eq!(report.findings.len(), 1, "{report:?}");
@@ -1541,8 +1547,9 @@ fn utf8_bytes_declaring_utf16_make_the_report_incomplete() {
             let report = validate(&d);
             assert_eq!(report.verdict, Verdict::Incomplete, "{encoding}, {count} BOMs: {report:?}");
             assert!(report.findings.is_empty(), "{report:?}");
-            assert_eq!(report.coverage_notes.len(), 1, "{report:?}");
-            let note = &report.coverage_notes[0];
+            let non_header = crate::non_header_notes(&report);
+            assert_eq!(non_header.len(), 1, "{report:?}");
+            let note = non_header[0];
             assert!(note.contains("word/document.xml") && note.contains("UTF-8") && note.contains("UTF-16"), "{note}");
             assert_eq!(&report.coverage_notes, baseline.get_or_insert_with(|| report.coverage_notes.clone()));
         }
@@ -1947,7 +1954,7 @@ fn ct_dup_main_unreferenced_extra_part() {
     assert_eq!(report.verdict, Verdict::Pass);
     assert!(!has(&report, "CT-DUP-MAIN"));
     assert_eq!(
-        report.coverage_notes,
+        crate::non_header_notes(&report),
         [
             "CT-DUP-MAIN: word/extra.xml also carries the main document content type; the package officeDocument relationship selects word/document.xml"
         ]
@@ -2167,14 +2174,15 @@ fn ct_dup_main_default_counts_parts_but_excludes_the_manifest() {
     let types = String::from_utf8(content_types_xml(&[], &[])).unwrap().replace("application/xml", CT_MAIN);
     d.set("[Content_Types].xml", types);
     let single = validate(&d);
-    assert_eq!(single.verdict, Verdict::Pass);
-    assert!(single.findings.is_empty() && single.coverage_notes.is_empty());
+    crate::assert_header_withheld_pass_clean(&single);
+    assert!(single.findings.is_empty());
     d.set("word/extra.xml", document_xml("<w:p/>"));
     let extra = validate(&d);
-    assert_eq!(extra.verdict, Verdict::Pass);
+    crate::assert_header_withheld_pass(&extra);
     assert!(extra.findings.is_empty());
-    assert_eq!(extra.coverage_notes.len(), 1);
-    assert!(extra.coverage_notes[0].starts_with("CT-DUP-MAIN: word/extra.xml "));
+    let extra_notes = crate::non_header_notes(&extra);
+    assert_eq!(extra_notes.len(), 1);
+    assert!(extra_notes[0].starts_with("CT-DUP-MAIN: word/extra.xml "));
     assert_eq!(single.checks_run, ALL_CHECKS);
     assert_eq!(extra.checks_run, ALL_CHECKS);
 }
@@ -3667,14 +3675,14 @@ fn struct_tc_ordinary_cells_and_plain_entity_unchanged() {
         let report = validate(&d);
         assert_eq!(report.verdict, Verdict::Fail, "{cell}: {report:?}");
         assert_finding(&report, "STRUCT-TC-NO-P", Some("word/document.xml"));
-        assert!(report.coverage_notes.is_empty(), "{cell}: {report:?}");
+        assert!(crate::non_header_notes(&report).is_empty(), "{cell}: {report:?}");
     }
 
     let mut clean = Doc::minimal();
     clean.set_document("<w:tbl><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>");
     let report = validate(&clean);
     assert_clean(&report);
-    assert!(report.coverage_notes.is_empty(), "{report:?}");
+    assert!(crate::non_header_notes(&report).is_empty(), "{report:?}");
 
     // Plain-text entity expansion (GeneralRefOutcome::Ok) cannot supply a block element,
     // so STRUCT-TC-NO-P still fires and is not withheld.
@@ -8449,7 +8457,7 @@ fn doctype_overlapping_header_at_diagram_layout_path_preserves_form_precedence()
         let report = validate(&d);
         assert_eq!(report.verdict, want_verdict, "{doctype}: {report:?}");
         assert_eq!(report.findings.len(), 1, "{doctype}: {report:?}");
-        assert!(report.coverage_notes.is_empty(), "{doctype}: {report:?}");
+        assert!(crate::non_header_notes(&report).is_empty(), "{doctype}: {report:?}");
         let f = assert_finding(&report, "XML-DOCTYPE", Some("word/diagrams/layout1.xml"));
         assert_eq!((f.severity, f.evidence), (want_sev, want_ev), "{doctype}: {f:?}");
         assert_eq!(f.message.ends_with("; see corpus/EVIDENCE.md for measured outcomes"), want_suffix, "{doctype}: {}", f.message);
@@ -10153,7 +10161,7 @@ fn rels_expand_content_entities_bom_multiplicity_matches_counted_slicing() {
         let plain = make_footnotes_report(xml.as_bytes().to_vec());
         assert_eq!(plain.verdict, *expect_verdict, "{label} plain: {plain:?}");
         assert_eq!(plain.findings.iter().any(|f| f.rule == "REL-DANGLING"), *expect_dangling, "{label} plain: {plain:?}");
-        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        assert!(crate::non_header_notes(&plain).is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
         let dt = assert_finding(&plain, "XML-DOCTYPE", Some(footnotes_rels_part));
         assert_eq!((dt.severity, dt.evidence), (Severity::Warning, Evidence::ByConstruction));
 
@@ -10232,7 +10240,7 @@ fn rels_expand_content_entities_bom_multiplicity_matches_counted_slicing() {
         let plain = make_core_report(xml.as_bytes().to_vec(), modified);
         assert!(plain.checks_run.contains(&"COREPROP-TIMESTAMP"), "{label} plain: {plain:?}");
         assert_eq!(plain.findings.iter().any(|f| f.rule == "COREPROP-TIMESTAMP"), expect_ts_finding, "{label} plain: {plain:?}");
-        assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+        assert!(crate::non_header_notes(&plain).is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
 
         for bom_count in 0..=2 {
             for (enc, bytes) in encode_variants(&xml, bom_count) {
@@ -10335,7 +10343,7 @@ fn rels_expand_content_entities_bom_multiplicity_matches_work_budget_boundary() 
                 plain.coverage_notes
             );
         } else {
-            assert!(plain.coverage_notes.is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
+            assert!(crate::non_header_notes(&plain).is_empty(), "{label} plain notes: {:?}", plain.coverage_notes);
         }
 
         for bom_count in 0..=2 {

@@ -260,9 +260,8 @@ fn zip64_sentinel_cd_size_must_not_invent_a_decoy_duplicate() {
             decoy.reverse();
         }
         let report = validate_bytes(&build_decoy(&real, &decoy));
-        assert_eq!(report.verdict, Verdict::Pass, "reverse={reverse}: {}", show(&report));
+        crate::assert_header_withheld_pass_clean(&report);
         assert!(report.findings.is_empty(), "{}", show(&report));
-        assert!(report.coverage_notes.is_empty(), "{}", show(&report));
     }
 }
 
@@ -292,6 +291,7 @@ fn zip64_sentinel_cd_size_must_not_read_a_different_directory() {
         assert_eq!(count(&report, "XML-MALFORMED"), usize::from(reverse), "{}", show(&report));
         assert_eq!(report.findings.len(), 1 + usize::from(reverse), "{}", show(&report));
         assert!(!ran(&report, "REF-NOTE"), "{}", show(&report));
+        assert!(report.coverage_notes.iter().any(|n| n.contains("duplicate records for word/dü.xml")), "{}", show(&report));
         seen.push((messages(&report, "PKG-DUP-ENTRY"), report.checks_run));
     }
     assert_eq!(seen[0], seen[1]);
@@ -318,6 +318,7 @@ fn zip64_sentinel_cd_size_also_hides_footnotes_collapse_in_both_orders() {
         assert_eq!(report.verdict, Verdict::Fail, "reverse={reverse}: {}", show(&report));
         assert_eq!(rules(&report), ["PKG-DUP-ENTRY"], "{}", show(&report));
         assert!(!ran(&report, "REF-NOTE"), "{}", show(&report));
+        assert!(report.coverage_notes.iter().any(|n| n.contains("duplicate records for word/fü.xml")), "{}", show(&report));
         seen.push((messages(&report, "PKG-DUP-ENTRY"), report.checks_run));
     }
     assert_eq!(seen[0], seen[1]);
@@ -355,9 +356,8 @@ fn zip64_wellformed_directory_counts_agree() {
     zip.extend(0xFFFFu16.to_le_bytes());
     zip.extend(&eocd[12..]);
     let report = validate_bytes(&zip);
-    assert_eq!(report.verdict, Verdict::Pass, "{}", show(&report));
+    crate::assert_header_withheld_pass_clean(&report);
     assert!(report.findings.is_empty());
-    assert!(report.coverage_notes.is_empty());
 }
 
 // The reader accepts trailing data after an EOCD, while the bounded parser requires
