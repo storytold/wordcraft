@@ -596,6 +596,8 @@ impl<'e> Breaker<'e> {
         let rp = &self.rp;
         let mut ex = Extents { asc: 0.0, desc: 0.0, obj_asc: 0.0, obj_desc: 0.0, text: false, underlined: false, single: 0.0 };
         let mut any = false;
+        // The line's tallest font without a character border.
+        let mut font = (0.0f32, 0.0f32);
         let dropped = pl.drop_cap.map_or(0, |d| d.0);
         for (k, c) in pl.clusters.get(c0..c1).into_iter().flatten().enumerate() {
             // Spaces and tabs never make a line taller, whatever their size: Word sizes a line by
@@ -617,6 +619,7 @@ impl<'e> Breaker<'e> {
             // pictures alone on their lines: 3.3 pt more with Tahoma 16 pt, 5.1 pt with Arial 24 pt).
             // That is no text: the line's spacing treats it as pictures only (`measure`).
             let underlined = object.is_some() && st.rc.underline != wordcraft_doc::props::Underline::None;
+            let ((up, down), border) = (st.cluster_extent(c), st.border_room());
             // A picture sits on the baseline of its run (raised or lowered by its position):
             // the line keeps that font's ascent and descent, and grows to fit it.
             let (a, d, single_h) = if check_box {
@@ -625,19 +628,19 @@ impl<'e> Breaker<'e> {
                 // The box is drawn on the unshifted baseline, so the line still holds all of it.
                 let (a, d) = st.line_extent();
                 let k = if st.ascent > 0.0 { c.obj_h / st.ascent } else { 1.0 };
-                let (ca, cd) = ((a * k).max(c.obj_h), (d * k).max(c.obj_d));
+                let (ca, cd) = ((a * k + border).max(up), (d * k + border).max(down));
                 (ca, cd, ca + cd)
             } else if object.is_some() && c.obj_h + c.obj_d > 0.0 {
                 if math {
                     // Exact spacing keeps the run's baseline; tall math may overflow the
                     // fixed line box without moving adjacent text up by its denominator.
-                    let (a, d) = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { (st.ascent, st.descent) } else { (c.obj_h, c.obj_d) };
+                    let (a, d) = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { (st.ascent, st.descent) } else { (up, down) };
                     (a, d, a + d)
                 } else {
-                    ex.obj_asc = ex.obj_asc.max(c.obj_h);
+                    ex.obj_asc = ex.obj_asc.max(up);
                     // A lowered picture reaches below the baseline, with exact spacing no further
                     // than its height (the line's box is fixed; its baseline stays where it was).
-                    let reach = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { c.obj_d.min(c.obj_h + c.obj_d) } else { c.obj_d };
+                    let reach = if matches!(rp.line_spacing, LineSpacing::Exactly(_)) { down } else { c.obj_d + border };
                     ex.obj_desc = ex.obj_desc.max(reach);
                     (st.ascent, st.descent, st.ascent + st.descent)
                 }
@@ -646,16 +649,14 @@ impl<'e> Breaker<'e> {
                 // clusters whose components vary in height, which the line grows to fit; `run_h`
                 // keeps the tallest individual component height so multiple spacing does not sum
                 // independently maximised ascent and descent extents.
-                let (a, d) = st.line_extent();
-                let a = a.max(c.obj_h + st.shift);
-                let d = d.max(c.obj_d);
-                let h = if c.run_h > 0.0 { c.run_h } else { a + d };
-                (a, d, h)
+                (up, down, if c.run_h > 0.0 { c.run_h + 2.0 * border } else { up + down })
             };
             ex.asc = ex.asc.max(a);
             ex.desc = ex.desc.max(d);
             ex.single = ex.single.max(single_h);
             any = true;
+            let (a, d) = st.line_extent();
+            font = (font.0.max(a), font.1.max(d));
             // Text needs its descent below the line; so do inline math (an object with its own
             // descent) and a check box. A line break ending the line is no text.
             ex.text |=
@@ -667,6 +668,15 @@ impl<'e> Breaker<'e> {
         {
             // A raised or lowered mark moves its line's box like raised text.
             (ex.asc, ex.desc) = st.shifted(st.ascent, st.descent);
+            font = (ex.asc, ex.desc);
+        }
+        // A border around spaces has room above and below them, as far as they are within the text.
+        for c in pl.clusters.get(c0.max(dropped)..c1).into_iter().flatten().filter(|c| matches!(c.kind, ClKind::Space | ClKind::Tab)) {
+            if let Some(st) = pl.styles.get(c.style as usize).filter(|st| st.rc.border.is_some()) {
+                let ((a, d), border) = (st.line_extent(), st.border_room());
+                ex.asc = ex.asc.max(a.min(font.0) + border);
+                ex.desc = ex.desc.max(d.min(font.1) + border);
+            }
         }
         ex
     }

@@ -1,7 +1,7 @@
 use super::bidi::{Dir, bidi_levels, visual_order};
 use super::builder::{Builder, left_out, overstrike};
 use super::chars::caps_char;
-use super::grid::{auto_space, snap_chars};
+use super::grid::{auto_space, border_room, snap_chars};
 use super::justify::hyphenation_points;
 use super::lines::break_lines;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, ParaEnv, RubyLayout, StyleRun, undrawable_bullet};
@@ -242,7 +242,7 @@ impl<'a> Shaped<'a> {
             Some(last) if last.end == range.start => last.end = range.end,
             _ => self.left.push(range.clone()),
         }
-        let si = self.b.style(rc, None, false, false);
+        let si = self.b.style(rc, None, false, false, false);
         let g = self.b.glyphs.len() as u32;
         // Word still prints the note of a hidden reference mark (and numbers it); a deleted
         // reference is gone from the final text, note and all.
@@ -287,7 +287,7 @@ impl<'a> Shaped<'a> {
             }
             before = "";
             seg = i + c.len_utf8();
-            let style = self.b.style(rc, None, false, false);
+            let style = self.b.style(rc, None, false, false, false);
             let slot = Slot { start: range.start + i, end: range.start + i + c.len_utf8(), style, g: self.b.glyphs.len() as u32 };
             self.special(cx, c, slot, (rc, props));
         }
@@ -766,7 +766,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
     cx.shown = shown_text(&cx);
     let mut sh = Shaped::new(b, env.eq_number);
     let mark_rc = cx.res.char(&p.mark);
-    let mark_style = sh.b.style(&mark_rc, None, false, false);
+    let mark_style = sh.b.style(&mark_rc, None, false, false, false);
     for (range, props) in p.run_ranges() {
         sh.run(&cx, range, props);
     }
@@ -785,6 +785,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         };
         auto_space(&mut sh.b, &p.text, rp.auto_space_de, rp.auto_space_dn, ea_lacks)
     };
+    let border_room = border_room(&mut sh.b, sh.drop_cap.map_or(0, |d| d.0));
     let mut skip = sh.left.clone();
     skip.extend(sh.bare.iter().cloned());
     let bt = BreakText::new(&p.text, skip);
@@ -837,6 +838,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         left_out: Vec::new(),
         enclosures,
         auto_space,
+        border_room,
         joined: env.joined,
         row_est: 0.0,
     };

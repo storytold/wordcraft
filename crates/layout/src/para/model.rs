@@ -108,6 +108,24 @@ impl StyleRun {
         (a, d)
     }
 
+    /// The room its character border takes above and below what it is around, as beside it.
+    pub(crate) fn border_room(&self) -> f32 {
+        self.rc.border.as_ref().map_or(0.0, super::grid::char_border_room)
+    }
+
+    /// How far its cluster `c`, as drawn, reaches above and below the line's baseline: an object by
+    /// its own height (one lowered clear of the baseline is drawn right below it), text by the run's
+    /// extent and the ruby text over it, and around either the room for a character border.
+    pub(crate) fn cluster_extent(&self, c: &Cluster) -> (f32, f32) {
+        let (a, d) = if matches!(c.kind, ClKind::Object(_)) && c.obj_h + c.obj_d > 0.0 {
+            (c.obj_h.max(0.0), c.obj_d.min(c.obj_h + c.obj_d))
+        } else {
+            let (a, d) = self.line_extent();
+            (a.max(c.obj_h + self.shift), d.max(c.obj_d))
+        };
+        (a + self.border_room(), d + self.border_room())
+    }
+
     /// `asc` and `desc` moved by the run's `w:position` raise (negative: lowering).
     pub fn shifted(&self, asc: f32, desc: f32) -> (f32, f32) {
         let raise = self.rc.position;

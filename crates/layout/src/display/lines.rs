@@ -377,7 +377,8 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
     draw_emphasis_marks(ctx, (start, end_k), st, &marks, out);
 }
 
-/// The run's extent along the line and its baseline, in page coordinates of the unturned frame.
+/// The run's extent along the line, without the room of its character border, and its baseline, in
+/// page coordinates of the unturned frame.
 fn placement(ctx: &LineContext<'_, '_, '_>, run_start: usize, run_end: usize) -> Placement {
     let (line, x, base) = (ctx.line, ctx.x, ctx.base);
     let start = x + line.cl_left(run_start).unwrap_or(0.0);
@@ -387,7 +388,8 @@ fn placement(ctx: &LineContext<'_, '_, '_>, run_start: usize, run_end: usize) ->
         Some(last) if run_end == line.c1 => last.trailing(),
         _ => line.cl_left(run_end).unwrap_or(0.0),
     };
-    Placement { start, end, base }
+    let (left, right) = (ctx.pl.border_sides(run_start).0, ctx.pl.border_sides(run_end.saturating_sub(1)).1);
+    Placement { start: start + left, end: end - right, base }
 }
 
 /// The cluster one past the run's last that its decorations span: the trailing spaces, markers and
@@ -497,9 +499,8 @@ fn draw_emphasis_marks(
         if pl.clusters.get(kk).is_none_or(|c| c.kind != ClKind::Text) {
             continue;
         }
-        let a = x + line.cl_left(kk).unwrap_or(0.0);
-        let b = x + line.cl_right(kk).unwrap_or(a - x);
-        out.push(emphasis_mark(rc.emphasis, (a + b) / 2.0, base - st.shift, st.size, marks.color));
+        let (left, width) = pl.content_span(line, kk);
+        out.push(emphasis_mark(rc.emphasis, x + left + width / 2.0, base - st.shift, st.size, marks.color));
     }
 }
 
@@ -690,28 +691,72 @@ fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 /// Paint highlights and shading before glyphs, grouping adjacent equal character borders.
 fn character_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     character_fills(ctx, out);
-    let mut open: Option<(Border, f32, f32)> = None;
-    for k in ctx.line.c0..ctx.line.c1 {
+    let mut open: Option<CharBox> = None;
+    // A dropped letter hangs beside the text, outside its boxes.
+    for k in ctx.line.c0.max(dropped(ctx.pl))..ctx.line.c1 {
         let (Some(cluster), Some(left), Some(right)) = (ctx.pl.clusters.get(k), ctx.line.cl_left(k), ctx.line.cl_right(k)) else { continue };
         let Some(style) = ctx.pl.styles.get(cluster.style as usize) else { continue };
-        if cluster.kind == ClKind::Marker {
+        if !crate::para::takes_room(cluster) {
             continue;
         }
-        let border = style.rc.border;
-        if let Some((open_border, x0, x1)) = open.as_mut()
-            && Some(*open_border) == border
+        if let Some(b) = open.as_mut()
+            && Some(b.border) == style.rc.border
         {
-            *x0 = x0.min(ctx.x + left);
-            *x1 = x1.max(ctx.x + right);
+            (b.last, b.x0, b.x1) = (k, b.x0.min(ctx.x + left), b.x1.max(ctx.x + right));
             continue;
         }
-        if let Some((previous, x0, x1)) = open.take() {
-            char_box(&previous, x0, x1, ctx.top, ctx.bottom, ctx.alpha, out);
+        if let Some(b) = open.take() {
+            b.draw(ctx, out);
         }
-        open = border.map(|border| (border, ctx.x + left, ctx.x + right));
+        open = style.rc.border.map(|border| CharBox { border, first: k, last: k, x0: ctx.x + left, x1: ctx.x + right });
     }
-    if let Some((border, x0, x1)) = open {
-        char_box(&border, x0, x1, ctx.top, ctx.bottom, ctx.alpha, out);
+    if let Some(b) = open {
+        b.draw(ctx, out);
+    }
+}
+
+/// How many of the paragraph's first clusters are a drop cap.
+fn dropped(pl: &ParaLayout) -> usize {
+    pl.drop_cap.map_or(0, |d| d.0)
+}
+
+/// The part of a character border's box on one line: its clusters and its left and right edges.
+struct CharBox {
+    border: Border,
+    first: usize,
+    last: usize,
+    x0: f32,
+    x1: f32,
+}
+
+impl CharBox {
+    fn draw(&self, ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
+        let half = crate::table::border_axis_outset(&self.border, 1.0);
+        // The runs sharing the border have its room at their ends; where they go on from or to another
+        // line the side is drawn outside the text.
+        let side = |closed: bool| if closed { half } else { -self.border.space - half };
+        let (mut left, mut right) = (false, false);
+        for k in self.first..=self.last {
+            let room = ctx.pl.border_sides(k);
+            left |= room.0 > 0.0 && ctx.line.cl_left(k).is_some_and(|x| ctx.x + x <= self.x0);
+            right |= room.1 > 0.0 && ctx.line.cl_right(k).is_some_and(|x| ctx.x + x >= self.x1);
+        }
+        // The box is as tall as its text, or as its spaces around nothing else, and never leaves the
+        // line: spaces make no line taller, and one of exact height may be lower than its text.
+        let reach = |spaces: bool| {
+            ctx.pl
+                .clusters
+                .get(self.first..=self.last)
+                .into_iter()
+                .flatten()
+                .filter(|c| crate::para::takes_room(c) && matches!(c.kind, ClKind::Space | ClKind::Tab) == spaces)
+                .filter_map(|c| Some(ctx.pl.styles.get(c.style as usize)?.cluster_extent(c)))
+                .reduce(|(up, down), (u, d)| (up.max(u), down.max(d)))
+        };
+        let (up, down) = reach(false).or_else(|| reach(true)).unwrap_or_default();
+        let within = |y: f32| y.min(ctx.bottom - half).max(ctx.top + half);
+        let (top, bottom) = (within(ctx.base - up + half), within(ctx.base + down - half));
+        char_box(&self.border, self.x0 + side(left), self.x1 - side(right), top, bottom, ctx.alpha, out);
     }
 }
 
@@ -944,7 +989,7 @@ fn draw_rubies(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         if bst.rc.del.is_some() && !opts.markup {
             continue;
         }
-        let cx = x + line.cl_left(r.cluster).unwrap_or(0.0);
+        let cx = x + pl.content_span(line, r.cluster).0;
         let y = base - bst.shift - r.raise;
         let mut i = 0;
         while let Some(&(style, _)) = r.glyphs.get(i) {
@@ -984,11 +1029,12 @@ fn inline_objects(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         if opts.hide_object.as_ref().is_some_and(|p| p.story == story && p.path == *path && p.off == c.start) {
             continue;
         }
-        let cx = x + line.cl_left(k).unwrap_or(0.0);
+        let (left, width) = pl.content_span(line, k);
+        let cx = x + left;
         let obj = para.and_then(|p| p.objects.get(oi));
         let link = pl.styles.get(c.style as usize).and_then(|style| style.rc.link.as_deref());
         let modern = doc.settings.effective_compat_mode() >= wordcraft_doc::COMPAT_MODE_CURRENT;
-        let rect = inline_rect(obj, cx, base, c.adv, (c.obj_h, c.obj_d), pl.rule_room(line, k), modern);
+        let rect = inline_rect(obj, cx, base, width, (c.obj_h, c.obj_d), pl.rule_room(line, k), modern);
         let spin = obj.and_then(InlineObject::frame).map(|(_, _, f)| f.spin()).unwrap_or_default();
         match obj {
             // A turn its line keeps no room for overhangs the line; Word cuts it at the line's top
@@ -1017,7 +1063,7 @@ fn inline_objects(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             Some(o @ InlineObject::Field { .. }) => {
                 if let Some(wordcraft_doc::legacy_form::LegacyForm::CheckBox { checked, .. }) = o.legacy_form() {
                     let color = pl.styles.get(c.style as usize).map_or(Rgb::BLACK, |st| text_color(&st.rc.color, None));
-                    let frame = Rect::new(cx, base - c.obj_h.max(0.0), c.adv, c.obj_h + c.obj_d);
+                    let frame = Rect::new(cx, base - c.obj_h.max(0.0), width, c.obj_h + c.obj_d);
                     check_box(frame, checked, color, alpha, out);
                 }
             }
@@ -1122,7 +1168,8 @@ fn enclosures(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         if *k < ctx.line.c0 || *k >= ctx.line.c1 {
             continue;
         }
-        let (Some(cluster), Some(left)) = (ctx.pl.clusters.get(*k), ctx.line.cl_left(*k)) else { continue };
+        let Some(cluster) = ctx.pl.clusters.get(*k) else { continue };
+        let left = ctx.pl.content_span(ctx.line, *k).0;
         let Some(style) = ctx.pl.styles.get(cluster.style as usize) else { continue };
         let rect = Rect::new(ctx.x + left + enclosure.x, ctx.base - style.shift - enclosure.top, enclosure.w, enclosure.h);
         out.push(Draw::Shape {
