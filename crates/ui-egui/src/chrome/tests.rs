@@ -1559,6 +1559,40 @@ fn ribbon_view_tab_and_context_menu_rerun_without_closing() {
 }
 
 #[test]
+fn hosted_status_bar_gives_the_page_room_between_messages_and_keeps_typing_focus() {
+    use egui::accesskit::Role;
+    let height = |h: &egui_kittest::Harness<'static, WordApp>| h.state().canvas.view_rect().unwrap().height();
+    let mut hosted = new_app();
+    hosted.ui.language = "en".into();
+    hosted.services.status_messages_only = true;
+    let mut h = harness(hosted);
+    let room = height(&h);
+    assert!(h.query_by_role_and_label(Role::Button, "Page 1 of 1").is_none());
+    assert!(h.query_by_role_and_label(Role::Button, "Focus").is_none());
+
+    let error = h.state_mut().report_open_failure("example.docx", "missing");
+    crate::test_harness::frames(&mut h, 3);
+    assert!(height(&h) < room);
+    let status = h.get_by_role_and_label(Role::Status, "Status Bar");
+    assert_eq!(status.accesskit_node().live(), egui::accesskit::Live::Polite);
+    assert!(h.query_all_by_label(&error).next().is_some(), "the failure reaches the accessibility tree");
+    assert!(h.query_by_role_and_label(Role::Button, "Page 1 of 1").is_none());
+    h.event(egui::Event::Text("x".into()));
+    crate::test_harness::frames(&mut h, 2);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "x");
+
+    h.state_mut().status.as_mut().unwrap().until = 0.0;
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.query_all_by_label(&error).next().is_none());
+    assert!((height(&h) - room).abs() < 0.01);
+    let mut ordinary = new_app();
+    ordinary.ui.language = "en".into();
+    let normal = harness(ordinary);
+    assert!(normal.query_by_role_and_label(Role::Button, "Page 1 of 1").is_some());
+    assert!(height(&normal) < room);
+}
+
+#[test]
 fn status_bar_version_tracks_layout_inputs_outside_rev_and_ignores_expired_messages() {
     let mut app = new_app();
     app.ui.language = "en".into();

@@ -128,6 +128,7 @@ pub fn start() {
                     let mut services = services(&host, ctx.clone(), dirty, messages.clone(), intake);
                     if let Some(bridge) = &app_bridge {
                         bridge.connect(&mut services, sender.clone());
+                        services.status_messages_only = query_param("statusBar").as_deref() == Some("messages");
                     }
                     let requests = crate::api::install(ctx.clone());
                     let mut app =

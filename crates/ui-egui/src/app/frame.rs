@@ -101,6 +101,7 @@ impl WordApp {
         let dropped = self.ribbon_dropped;
         let key = self.windows.window_key();
         let ribbon_out = std::cell::RefCell::new(None);
+        let show_status = !self.services.status_messages_only || (self.has_document() && chrome::status_bar::status_bar_message(self).is_some());
         let shell = AppShell::new(key)
             .mode_set(ScreenModeSet::Document)
             .screen_mode(Bind::given(mode))
@@ -133,7 +134,7 @@ impl WordApp {
             // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
             // the default size (one options bar high) clips it, so a press on it reached nothing.
             .top(Slot::new("languagePack").size(SlotSize::Content).visible(language_packs::bar_offer(self)), |_| None, language_packs::pack_bar)
-            .status(true, WordApp::status_bar_slot_version, chrome::status_bar::show)
+            .status(show_status, WordApp::status_bar_slot_version, chrome::status_bar::show)
             .body(|ui, cx, app: &mut WordApp| {
                 // The main window isn't moved or sized with the keyboard, so Alt+F7 and Alt+F8 pass on to Spelling and
                 // Macros. A dialog is a window of its own and keeps them.

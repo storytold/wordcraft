@@ -30,6 +30,18 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     if !app.has_document() {
         return;
     }
+    let bar = Bar::new(tl!("Status Bar").to_string(), BarKind::Status);
+    if app.services.status_messages_only {
+        // Release the slot again when the notice expires, even in an idle editor.
+        if let Some(status) = &app.status {
+            let left = status.until - craft::platform::clock::monotonic_ms();
+            if left > 0.0 {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(left.ceil() as u64));
+            }
+        }
+        bar.show(ui, |ui, _| message(app, ui));
+        return;
+    }
     // The controls give way in a narrow window (#5886): the step that fits the room the page left them in the last
     // pass.
     let step = app.chrome.status_fit.step();
@@ -37,7 +49,7 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     // borrow below succeeds.
     let app = RefCell::new(app);
     let (page, group) = (std::cell::Cell::new(None), std::cell::Cell::new(None));
-    let bar = Bar::new(tl!("Status Bar").to_string(), BarKind::Status)
+    let bar = bar
         .trailing(|ui, _| {
             if let Ok(mut a) = app.try_borrow_mut() {
                 group.set(controls(&mut a, ui, step));
@@ -124,12 +136,16 @@ fn readouts(app: &mut WordApp, ui: &mut Ui) -> (egui::Rect, f32) {
     if app.session.prefs.overtype && item(ui, tl!("Overtype").to_string(), Some(tl!("Click to switch back to inserting").to_string())).clicked() {
         let _ = app.run("text.overtype", json!({"value": false}));
     }
+    message(app, ui);
+    (page.response.rect, whole)
+}
+
+fn message(app: &WordApp, ui: &mut Ui) {
     if let Some(message) = status_bar_message(app) {
         // The whole message is in the tooltip; the bar has room for the beginning of it (#2402).
         let text = message.text.clone();
         message.tooltip(text).show(ui);
     }
-    (page.response.rect, whole)
 }
 
 /// The transient status message, or the kept comment-draft notice shown in its place.
