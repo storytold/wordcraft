@@ -153,21 +153,20 @@ pub fn compile(query: &str, o: &Opts) -> Result<Compiled, String> {
     } else {
         special(query, o)
     };
-    let wrap = |p: String| format!("(?:{p})");
-    let pat = if o.wildcards && !o.regex {
-        pat
-    } else if o.whole_word {
-        format!(r"\b{}\b", wrap(pat))
+    let use_options = !o.wildcards || o.regex;
+    let pat = if use_options && (o.whole_word || o.prefix || o.suffix) {
+        // For plain text, check only the characters outside the match.
+        // A full \b after the last '+' would find "C++" in "C++17" but miss it on its own.
+        let plain = !o.regex && !o.ignore_punct && !o.ignore_space && (o.literal || !query.contains('^'));
+        let (start, end) = if plain { (r"\b{start-half}", r"\b{end-half}") } else { (r"\b", r"\b") };
+        let before = if o.whole_word || o.prefix { start } else { "" };
+        let after = if o.whole_word || o.suffix { end } else { "" };
+        format!("{before}(?:{pat}){after}")
     } else {
-        match (o.prefix, o.suffix) {
-            (true, true) => format!(r"\b{}\b", wrap(pat)),
-            (true, false) => format!(r"\b{}", wrap(pat)),
-            (false, true) => format!(r"{}\b", wrap(pat)),
-            (false, false) => pat,
-        }
+        pat
     };
     // Word's wildcard search always matches case.
-    let case_insensitive = !o.match_case && (!o.wildcards || o.regex);
+    let case_insensitive = !o.match_case && use_options;
     Ok(Compiled { pattern: pat, case_insensitive, spans_paras: spans })
 }
 

@@ -1730,6 +1730,53 @@ fn find_replace_special_codes() {
 }
 
 #[test]
+fn whole_word_edges_allow_leading_punctuation() {
+    let doc = "#tag x#tag #tagged";
+    assert_eq!(rep_mode(doc, "#tag", "X", json!({"wholeWord": true})), "X x#tag #tagged");
+    assert_eq!(rep_mode(doc, "#tag", "X", json!({"matchPrefix": true})), "X x#tag Xged");
+}
+
+#[test]
+fn whole_word_edges_allow_trailing_punctuation() {
+    let doc = "C++ C++17 AC++";
+    assert_eq!(rep_mode(doc, "C++", "X", json!({"wholeWord": true})), "X C++17 AC++");
+    assert_eq!(rep_mode(doc, "C++", "X", json!({"matchSuffix": true})), "X C++17 AX");
+    // A regular expression can still ask for the transition from the last '+' to a digit.
+    assert_eq!(rep_mode(doc, r"C\+\+\b", "X", json!({"regex": true, "wholeWord": true})), "C++ X17 AC++");
+}
+
+#[test]
+fn whole_word_edges_are_checked_outside_spaces_in_the_query() {
+    for (doc, find, range, after) in [
+        ("foo bar", json!({"text": "foo ", "wholeWord": true}), None, "foo bar"),
+        ("foo bar", json!({"text": "foo ", "matchSuffix": true}), None, "foo bar"),
+        ("foo bar", json!({"text": "foo ", "matchPrefix": true}), Some(0..4), "Xbar"),
+        ("foo bar", json!({"text": "foo "}), Some(0..4), "Xbar"),
+        ("foo  bar", json!({"text": "foo ", "wholeWord": true}), Some(0..4), "X bar"),
+        ("foo  bar", json!({"text": "foo ", "matchSuffix": true}), Some(0..4), "X bar"),
+        ("foo ", json!({"text": "foo ", "wholeWord": true}), Some(0..4), "X"),
+        ("foo ", json!({"text": "foo ", "matchSuffix": true}), Some(0..4), "X"),
+        ("a foo", json!({"text": " foo", "wholeWord": true}), None, "a foo"),
+        ("a foo", json!({"text": " foo", "matchPrefix": true}), None, "a foo"),
+        ("a foo", json!({"text": " foo", "matchSuffix": true}), Some(1..5), "aX"),
+        ("a foo", json!({"text": " foo"}), Some(1..5), "aX"),
+        ("a  foo", json!({"text": " foo", "wholeWord": true}), Some(2..6), "a X"),
+        ("a  foo", json!({"text": " foo", "matchPrefix": true}), Some(2..6), "a X"),
+        (" foo", json!({"text": " foo", "wholeWord": true}), Some(0..4), "X"),
+        (" foo", json!({"text": " foo", "matchPrefix": true}), Some(0..4), "X"),
+    ] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": doc}));
+        let case = format!("{find} in {doc:?}");
+        run(&mut s, "edit.find", find);
+        let (start, end) = s.sel.ordered();
+        let selected = (!s.sel.is_collapsed()).then_some(start.off..end.off);
+        run(&mut s, "edit.replaceAll", json!({"with": "X"}));
+        assert_eq!((selected, text(&s).as_str()), (range, after), "{case}");
+    }
+}
+
+#[test]
 fn find_replace_wildcards() {
     let mut s = s();
     // Groups and back-references swap words; Use wildcards matches case.
