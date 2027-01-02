@@ -970,6 +970,14 @@ impl WireEncoding {
             WireEncoding::Utf16Be => Encoding::Utf16Be,
         }
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            WireEncoding::Utf8 => "UTF-8",
+            WireEncoding::Utf16Le => "UTF-16LE",
+            WireEncoding::Utf16Be => "UTF-16BE",
+        }
+    }
 }
 
 /// The encoding a part declares (or its shape when it has no declaration).
@@ -1032,16 +1040,33 @@ fn wire_encoding(bytes: &[u8]) -> (WireEncoding, &[u8]) {
     }
 }
 
-/// A supported declaration can still contradict the bytes. Use the same BOM accounting
-/// and bounded declaration reader as decoding, without treating the disagreement as a
-/// decode failure or skipping the other checks.
-pub(crate) fn utf8_declares_utf16(bytes: &[u8]) -> bool {
-    let (wire, rest) = wire_encoding(bytes);
-    if !matches!(wire, WireEncoding::Utf8) {
-        return false;
+fn supported_declared_label(enc: &str) -> Option<&'static str> {
+    match enc.trim().to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" => Some("UTF-8"),
+        "utf-16" => Some("UTF-16"),
+        "utf-16le" => Some("UTF-16LE"),
+        "utf-16be" => Some("UTF-16BE"),
+        _ => None,
     }
-    let Declared::Encoding(enc) = declared_encoding(wire, strip_residual_bom(wire, rest)) else { return false };
-    matches!(enc.trim().to_ascii_lowercase().as_str(), "utf-16" | "utf-16le" | "utf-16be")
+}
+
+/// A supported declaration can still contradict the wire encoding (UTF-8 bytes declaring
+/// UTF-16, UTF-16 bytes declaring UTF-8, or UTF-16LE/BE bytes declaring the opposite byte
+/// order). Use the same BOM accounting and bounded declaration reader as decoding, without
+/// treating the disagreement as a decode failure or skipping the other checks. Returns
+/// `(declared, wire)` when they contradict.
+pub(crate) fn encoding_disagreement(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    let (wire, rest) = wire_encoding(bytes);
+    let Declared::Encoding(enc) = declared_encoding(wire, strip_residual_bom(wire, rest)) else {
+        return None;
+    };
+    let declared = supported_declared_label(&enc)?;
+    let agrees = match wire {
+        WireEncoding::Utf8 => declared == "UTF-8",
+        WireEncoding::Utf16Le => matches!(declared, "UTF-16" | "UTF-16LE"),
+        WireEncoding::Utf16Be => matches!(declared, "UTF-16" | "UTF-16BE"),
+    };
+    (!agrees).then_some((declared, wire.label()))
 }
 
 fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
@@ -1050,10 +1075,13 @@ fn xml_encoding(bytes: &[u8]) -> Result<(Encoding, &[u8]), DecodeError> {
     let encoding = match declared_encoding(wire, counted) {
         Declared::Unterminated => return Err(DecodeError::IncompleteDeclaration),
         Declared::None => wire.into_encoding(),
-        Declared::Encoding(enc) => match enc.trim().to_ascii_lowercase().as_str() {
-            "utf-8" | "utf8" | "utf-16le" | "utf-16be" | "utf-16" => wire.into_encoding(),
-            other => Encoding::Other(other.to_string()),
-        },
+        Declared::Encoding(enc) => {
+            if supported_declared_label(&enc).is_some() {
+                wire.into_encoding()
+            } else {
+                Encoding::Other(enc.trim().to_ascii_lowercase())
+            }
+        }
     };
     Ok((encoding, rest))
 }
@@ -8358,6 +8386,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn encoding_disagreement_matches_supported_wire_vs_declaration_matrix() {
+        let encode_variants = |xml: &str, bom_count: usize| -> [(&'static str, Vec<u8>); 3] {
+            let utf8 = [0xEFu8, 0xBB, 0xBF].repeat(bom_count).into_iter().chain(xml.bytes()).collect();
+            let utf16_le = [0xFFu8, 0xFE].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+            let utf16_be = [0xFEu8, 0xFF].repeat(bom_count).into_iter().chain(xml.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+            [("utf8", utf8), ("utf16le", utf16_le), ("utf16be", utf16_be)]
+        };
+
+        // (xml, expected_utf8, expected_utf16le, expected_utf16be) across 0, 1, and 2 BOMs.
+        let cases: &[(&str, Option<(&str, &str)>, Option<(&str, &str)>, Option<(&str, &str)>)] = &[
+            (r#"<r/>"#, None, None, None),
+            (r#"<?xml version="1.0"?><r/>"#, None, None, None),
+            (r#"<?xml version="1.0" encoding="UTF-8"?><r/>"#, None, Some(("UTF-8", "UTF-16LE")), Some(("UTF-8", "UTF-16BE"))),
+            (r#"<?xml version="1.0" encoding=" utf8 "?><r/>"#, None, Some(("UTF-8", "UTF-16LE")), Some(("UTF-8", "UTF-16BE"))),
+            (r#"<?xml version="1.0" encoding="UTF-16"?><r/>"#, Some(("UTF-16", "UTF-8")), None, None),
+            (r#"<?xml version="1.0" encoding="utf-16le"?><r/>"#, Some(("UTF-16LE", "UTF-8")), None, Some(("UTF-16LE", "UTF-16BE"))),
+            (r#"<?xml version="1.0" encoding="Utf-16BE"?><r/>"#, Some(("UTF-16BE", "UTF-8")), Some(("UTF-16BE", "UTF-16LE")), None),
+            (r#"<?xml version="1.0" encoding="windows-1252"?><r/>"#, None, None, None),
+            (r#"<?xml-model href="a.rng" encoding="UTF-8"?><r/>"#, None, None, None),
+        ];
+
+        for &(xml, exp_utf8, exp_le, exp_be) in cases {
+            for bom_count in 0..=2 {
+                let [utf8, utf16_le, utf16_be] = encode_variants(xml, bom_count);
+                for ((enc, bytes), expected) in [(utf8, exp_utf8), (utf16_le, exp_le), (utf16_be, exp_be)] {
+                    assert_eq!(encoding_disagreement(&bytes), expected, "{xml} ({enc}, bom={bom_count})");
+                }
+            }
+            // Three BOMs leave a 3rd U+FEFF before `<?xml`, so no declaration is recognized.
+            for (enc, bytes) in encode_variants(xml, 3) {
+                assert_eq!(encoding_disagreement(&bytes), None, "{xml} ({enc}, bom=3)");
+            }
+        }
+    }
+
+    #[test]
+    fn encoding_disagreement_applies_to_strict_decode_malformed_parts_only() {
+        let encode_utf16 = |xml: &str, le: bool, bom_count: usize, suffix: &[u8]| -> Vec<u8> {
+            let bom: [u8; 2] = if le { [0xFF, 0xFE] } else { [0xFE, 0xFF] };
+            bom.repeat(bom_count)
+                .into_iter()
+                .chain(xml.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }))
+                .chain(suffix.iter().copied())
+                .collect()
+        };
+
+        // Invalid UTF-8 bytes after a supported UTF-16 declaration fail strict decode and still report disagreement.
+        for (decl, expected_decl) in [("UTF-16", "UTF-16"), ("utf-16le", "UTF-16LE"), ("Utf-16BE", "UTF-16BE")] {
+            let xml = format!(r#"<?xml version="1.0" encoding="{decl}"?><r>"#);
+            for bom_count in 0..=2 {
+                let mut bytes = [0xEFu8, 0xBB, 0xBF].repeat(bom_count);
+                bytes.extend_from_slice(xml.as_bytes());
+                bytes.push(0xFF);
+                assert!(matches!(decode_strict(&bytes), Err(DecodeError::Malformed(_))), "{decl} bom={bom_count}");
+                assert_eq!(encoding_disagreement(&bytes), Some((expected_decl, "UTF-8")), "{decl} bom={bom_count}");
+            }
+            let mut bom3 = [0xEFu8, 0xBB, 0xBF].repeat(3);
+            bom3.extend_from_slice(xml.as_bytes());
+            bom3.push(0xFF);
+            assert!(matches!(decode_strict(&bom3), Err(DecodeError::Malformed(_))), "{decl} bom=3");
+            assert_eq!(encoding_disagreement(&bom3), None, "{decl} bom=3");
+        }
+
+        // UTF-16LE/BE with truncated unit or unpaired surrogate still report supported disagreements across 0..=2 BOMs.
+        for (wire_label, le, decls) in
+            [("UTF-16LE", true, [("UTF-8", "UTF-8"), ("UTF-16BE", "UTF-16BE")]), ("UTF-16BE", false, [("UTF-8", "UTF-8"), ("UTF-16LE", "UTF-16LE")])]
+        {
+            let surrogate = if le { [0x00u8, 0xD8] } else { [0xD8u8, 0x00] };
+            for (decl, expected_decl) in decls {
+                let xml = format!(r#"<?xml version="1.0" encoding="{decl}"?><r/>"#);
+                for (kind, suffix) in [("truncated", [0x00u8].as_slice()), ("unpaired surrogate", surrogate.as_slice())] {
+                    for bom_count in 0..=2 {
+                        let bytes = encode_utf16(&xml, le, bom_count, suffix);
+                        assert!(matches!(decode_strict(&bytes), Err(DecodeError::Malformed(_))), "{wire_label} {decl} {kind} bom={bom_count}");
+                        assert_eq!(encoding_disagreement(&bytes), Some((expected_decl, wire_label)), "{wire_label} {decl} {kind} bom={bom_count}");
+                    }
+                    let bom3 = encode_utf16(&xml, le, 3, suffix);
+                    assert!(matches!(decode_strict(&bom3), Err(DecodeError::Malformed(_))), "{wire_label} {decl} {kind} bom=3");
+                    assert_eq!(encoding_disagreement(&bom3), None, "{wire_label} {decl} {kind} bom=3");
+                }
+            }
+        }
+
+        // Unsupported and IncompleteDeclaration decode errors never produce an encoding disagreement.
+        let unsupported_malformed = encode_utf16(r#"<?xml version="1.0" encoding="windows-1252"?><r/>"#, true, 1, &[0x00]);
+        assert_eq!(decode_strict(&unsupported_malformed), Err(DecodeError::Unsupported("windows-1252".to_string())));
+        assert_eq!(encoding_disagreement(&unsupported_malformed), None);
+
+        let unterminated = format!(r#"<?xml version="1.0" encoding="UTF-8" {}?><r/>"#, " ".repeat(DECLARATION_SCAN_BOUND));
+        let unterminated_malformed = encode_utf16(&unterminated, true, 1, &[0x00]);
+        assert_eq!(decode_strict(&unterminated_malformed), Err(DecodeError::IncompleteDeclaration));
+        assert_eq!(encoding_disagreement(&unterminated_malformed), None);
     }
 
     #[test]

@@ -2410,6 +2410,20 @@ fn assert_reports_grade_identically(label: &str, actual: &Report, expected: &Rep
     );
 }
 
+fn assert_utf16_utf8_disagreement_notes(label: &str, part: &str, enc_label: &str, actual: &[String], plain: &[String]) {
+    let expected_decl = format!("{part} declares UTF-8");
+    let expected_decoded = format!("decoded as {enc_label}");
+    let mut remaining = actual.to_vec();
+    let matches: Vec<usize> = remaining
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| (n.contains(&expected_decl) && n.contains(&expected_decoded) && n.contains("encoding disagreement")).then_some(i))
+        .collect();
+    assert_eq!(matches.len(), 1, "{label} ({enc_label}) expected exactly one encoding disagreement note for {part}: {actual:?}");
+    remaining.remove(matches[0]);
+    assert_eq!(remaining, plain, "{label} ({enc_label}) non-disagreement coverage_notes mismatch");
+}
+
 #[test]
 fn coreprop_timestamp_literal_crlf_grades_as_lf() {
     // Prefix, suffix, wrapped, and interior literal CRLF placements across Text and CDATA on both
@@ -2898,8 +2912,11 @@ fn coreprop_double_bom_with_doctype_matches_plain_and_single_bom() {
         prefix.into_iter().chain(xml.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() })).collect()
     };
 
-    // Bare DOCTYPE (with and without XML declaration), clean and refused timestamps:
-    // double UTF-8 BOM and double UTF-16LE/BE BOMs must match plain and single-BOM reports identically.
+    // Bare and subset DOCTYPE (with and without XML declaration), clean and refused timestamps:
+    // UTF-8 single/double BOMs (and UTF-16LE/BE without `encoding="UTF-8"`) match plain reports
+    // identically. When UTF-16LE/BE carries `encoding="UTF-8"`, double BOM matches single BOM
+    // identically and differs from plain only by the intentional encoding-disagreement note (and
+    // `Pass` -> `Incomplete`, preserving `Fail`).
     let decl = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
     let bare_clean_decl = format!("{decl}<!DOCTYPE cp:coreProperties>{}", core_body("2026-12-02T15:04:05Z"));
     let bare_clean_nodecl = format!("<!DOCTYPE cp:coreProperties>{}", core_body("2026-12-02T15:04:05Z"));
@@ -2919,12 +2936,36 @@ fn coreprop_double_bom_with_doctype_matches_plain_and_single_bom() {
 
         let bom1 = make_report([UTF8_BOM, xml.as_bytes()].concat());
         let bom2 = make_report([UTF8_BOM, UTF8_BOM, xml.as_bytes()].concat());
+        let utf16_bom1 = |s: &str, le: bool| -> Vec<u8> {
+            let prefix: [u8; 2] = if le { [0xFF, 0xFE] } else { [0xFE, 0xFF] };
+            prefix.into_iter().chain(s.encode_utf16().flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() })).collect()
+        };
+        let utf16_le_1 = make_report(utf16_bom1(xml, true));
+        let utf16_be_1 = make_report(utf16_bom1(xml, false));
         let utf16_le = make_report(utf16_bom2(xml, true));
         let utf16_be = make_report(utf16_bom2(xml, false));
 
-        for (variant, rep) in [("bom1", &bom1), ("bom2", &bom2), ("utf16le-bom2", &utf16_le), ("utf16be-bom2", &utf16_be)] {
+        for (variant, rep) in [("bom1", &bom1), ("bom2", &bom2)] {
             assert_reports_grade_identically(&format!("{label} ({variant})"), rep, &plain);
             assert_eq!(rep.checks_run, plain.checks_run, "{label} ({variant}) checks_run mismatch");
+        }
+        if xml.contains(r#"encoding="UTF-8""#) {
+            for (enc_label, rep1, rep2) in [("UTF-16LE", &utf16_le_1, &utf16_le), ("UTF-16BE", &utf16_be_1, &utf16_be)] {
+                assert_reports_grade_identically(&format!("{label} ({enc_label}-bom2 vs bom1)"), rep2, rep1);
+                assert_eq!(rep2.findings, plain.findings, "{label} ({enc_label}) findings mismatch");
+                assert_eq!(rep2.checks_run, plain.checks_run, "{label} ({enc_label}) checks_run mismatch");
+                let expected_verdict = if plain.verdict == Verdict::Fail { Verdict::Fail } else { Verdict::Incomplete };
+                assert_eq!(rep2.verdict, expected_verdict, "{label} ({enc_label}): {rep2:?}");
+                assert_eq!(rep2.coverage_notes.len(), plain.coverage_notes.len() + 1, "{label} ({enc_label}) notes: {:?}", rep2.coverage_notes);
+                assert_utf16_utf8_disagreement_notes(label, "docProps/core.xml", enc_label, &rep2.coverage_notes, &plain.coverage_notes);
+            }
+        } else {
+            for (variant, rep) in
+                [("utf16le-bom1", &utf16_le_1), ("utf16be-bom1", &utf16_be_1), ("utf16le-bom2", &utf16_le), ("utf16be-bom2", &utf16_be)]
+            {
+                assert_reports_grade_identically(&format!("{label} ({variant})"), rep, &plain);
+                assert_eq!(rep.checks_run, plain.checks_run, "{label} ({variant}) checks_run mismatch");
+            }
         }
     }
 
@@ -3241,6 +3282,22 @@ fn coreprop_rels_bom_multiplicity_preserves_selection_at_namespace_budget_bounda
             );
         }
 
+        let declares_utf8 = rels.contains(r#"encoding="UTF-8""#);
+        let utf16_baselines = declares_utf8.then(|| {
+            let variants = encode_variants(rels, 0);
+            let le = make_report(variants[1].1.clone(), core_value);
+            let be = make_report(variants[2].1.clone(), core_value);
+            for (enc_label, rep) in [("UTF-16LE", &le), ("UTF-16BE", &be)] {
+                let expected_verdict = if plain.verdict == Verdict::Fail { Verdict::Fail } else { Verdict::Incomplete };
+                assert_eq!(rep.verdict, expected_verdict, "{label} ({enc_label}): {rep:?}");
+                assert_eq!(rep.findings, plain.findings, "{label} ({enc_label}) findings mismatch");
+                assert_eq!(rep.checks_run, plain.checks_run, "{label} ({enc_label}) checks_run mismatch");
+                assert_eq!(rep.coverage_notes.len(), plain.coverage_notes.len() + 1, "{label} ({enc_label}) notes: {:?}", rep.coverage_notes);
+                assert_utf16_utf8_disagreement_notes(label, "_rels/.rels", enc_label, &rep.coverage_notes, &plain.coverage_notes);
+            }
+            (le, be)
+        });
+
         for bom_count in 0..=2 {
             for (enc, bytes) in encode_variants(rels, bom_count) {
                 let rep = make_report(bytes.clone(), core_value);
@@ -3248,7 +3305,12 @@ fn coreprop_rels_bom_multiplicity_preserves_selection_at_namespace_budget_bounda
                 if bom_count == 0 && enc != "utf8" && !rels.starts_with('<') {
                     assert_bomless_non_at_zero_fallback(&tag, &bytes, &rep, &|b| make_report(b, core_value));
                 } else {
-                    assert_reports_grade_identically(&tag, &rep, &plain);
+                    let expected = match (enc, &utf16_baselines) {
+                        ("utf16le", Some((le, _))) => le,
+                        ("utf16be", Some((_, be))) => be,
+                        _ => &plain,
+                    };
+                    assert_reports_grade_identically(&tag, &rep, expected);
                     assert_eq!(rep.checks_run, plain.checks_run, "{tag} checks_run mismatch");
                 }
             }
