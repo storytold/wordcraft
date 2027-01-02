@@ -3693,6 +3693,95 @@ fn moving_an_inline_object_into_empty_paragraph_keeps_destination_props() {
     );
     s.run("review.rejectAll", &json!({})).unwrap();
     assert_eq!(s.doc.body[1].as_para().unwrap().props, wordcraft_doc::ParaProps::default(), "destination stays unshaded after Reject All");
+
+    // 2. Normal style is shaded, while the empty destination uses an unshaded standalone style
+    // (based_on: None): destination must not pick up Normal's shading either.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Normal shaded.\n"));
+    let normal_shade = wordcraft_doc::Rgb(220, 235, 255);
+    let mut plain = s.doc.styles.get("Normal").unwrap().clone();
+    plain.id = "PlainUnshaded".into();
+    plain.name = "PlainUnshaded".into();
+    plain.based_on = None;
+    plain.para = wordcraft_doc::ParaProps::default();
+    plain.default = false;
+    let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+    styles.get_mut("Normal").unwrap().para.shading = Some(normal_shade);
+    styles.styles.push(plain);
+    s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path(vec![1])).unwrap().props.style = Some("PlainUnshaded".into());
+    s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    s.run("insert.picture", &json!({"data": data, "width": 60})).unwrap();
+    let expected_dest = s.doc.body[1].as_para().unwrap().props.clone();
+    assert_eq!(s.doc.styles.resolve_para(&expected_dest).shading, None);
+
+    select_object(&mut s, &Pos::body(0, 0));
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("arrange.bounds", &json!({"to": Pos::body(1, 0)})).unwrap();
+    assert_eq!(
+        s.doc.body[1].as_para().unwrap().props,
+        expected_dest,
+        "empty destination with unshaded standalone style must not inherit Normal shading"
+    );
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body[1].as_para().unwrap().props, expected_dest, "destination keeps its unshaded standalone style after Reject All");
+}
+
+/// Moving an inline group containing two text boxes under Track Changes clones both stories
+/// and resolves cleanly under Accept All and Reject All.
+#[test]
+fn moving_an_inline_group_with_two_text_boxes_tracks_changes_cleanly() {
+    let setup = || {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("First.\nSecond."));
+        s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+        s.run("insert.textBox", &json!({"text": "Box one"})).unwrap();
+        let id1 = text_box_target(&s).unwrap().1;
+        let shape1 = s.doc.body[0].as_para().unwrap().objects[0].clone();
+        let id2 = s.doc.add_part(
+            wordcraft_doc::PartKind::TextBox,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Box two", Default::default()))],
+        );
+        let mut shape2 = shape1.clone();
+        *shape2.text_box_slots()[0] = Some(id2);
+        let group = InlineObject::Group {
+            w: 140.0,
+            h: 40.0,
+            float: Default::default(),
+            ch_w: 140.0,
+            ch_h: 40.0,
+            children: vec![
+                wordcraft_doc::para::GroupChild { x: 0.0, y: 0.0, obj: shape1 },
+                wordcraft_doc::para::GroupChild { x: 70.0, y: 0.0, obj: shape2 },
+            ],
+            canvas: None,
+        };
+        let len = wordcraft_doc::para::OBJ.len_utf8();
+        s.doc.delete_range(&Pos::body(0, 0), &Pos::body(0, len)).unwrap();
+        s.doc.insert_object(&Pos::body(0, 0), group, &Default::default()).unwrap();
+        select_object(&mut s, &Pos::body(0, 0));
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("arrange.bounds", &json!({"to": Pos::body(1, 0)})).unwrap();
+        (s, id1, id2)
+    };
+
+    let (s, id1, id2) = setup();
+    assert_eq!(s.doc.parts.len(), 4, "both group text-box stories cloned");
+    let (_, moved) = selected(&s).expect("moved group selected");
+    let moved_ids = moved.text_boxes();
+    assert_eq!(moved_ids.len(), 2);
+    assert!(!moved_ids.contains(&id1) && !moved_ids.contains(&id2));
+    assert_eq!(s.doc.plain_text(StoryRef::Part(moved_ids[0])), "Box one");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(moved_ids[1])), "Box two");
+
+    let (mut s, id1, id2) = setup();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.parts.len(), 2);
+    assert!(!s.doc.parts.contains_key(&id1) && !s.doc.parts.contains_key(&id2));
+    assert_eq!(body_text(&s), "First.\n▣Second.");
+
+    let (mut s, id1, id2) = setup();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.parts.len(), 2);
+    assert!(s.doc.parts.contains_key(&id1) && s.doc.parts.contains_key(&id2));
+    assert_eq!(body_text(&s), "▣First.\nSecond.");
 }
 
 /// Moving a text box whose story exceeds the paste copy budget under Track Changes refuses
