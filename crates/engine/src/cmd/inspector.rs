@@ -77,6 +77,21 @@ fn style_name(s: &Session, id: &str) -> String {
     s.doc.styles.get(id).map(|st| st.name.clone()).unwrap_or_else(|| id.to_string())
 }
 
+/// Named bases of the applied style, nearest parent first. Use the same bounded
+/// chain and style kinds as paragraph and character property resolution.
+fn base_styles(s: &Session, id: &str, character: bool) -> Vec<Value> {
+    use wordcraft_doc::StyleKind;
+    s.doc
+        .styles
+        .chain(id)
+        .into_iter()
+        .rev()
+        .skip(1)
+        .filter(|st| st.kind == StyleKind::Paragraph || (character && st.kind == StyleKind::Character))
+        .map(|st| json!({"id": st.id, "name": st.name}))
+        .collect()
+}
+
 /// What the Style Inspector shows, as JSON.
 pub fn inspect(s: &Session) -> Value {
     let pp = para_props(s);
@@ -102,11 +117,13 @@ pub fn inspect(s: &Session) -> Value {
         "paragraph": {
             "style": pstyle,
             "styleName": style_name(s, &pstyle),
+            "baseStyles": base_styles(s, &pstyle, false),
             "direct": pdiff,
         },
         "character": {
             "style": cstyle,
             "styleName": cstyle.as_deref().map(|c| style_name(s, c)),
+            "baseStyles": cstyle.as_deref().map(|id| base_styles(s, id, true)).unwrap_or_default(),
             "direct": cdiff,
         },
     })
