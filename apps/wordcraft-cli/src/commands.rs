@@ -617,7 +617,13 @@ fn text(a: TextArgs, io: &mut Io) -> Result<()> {
 
 fn inspect(a: FileArgs, io: &mut Io) -> Result<()> {
     let mut s = open_file(&a)?;
-    let tree = serde_json::to_string_pretty(&s.run("document.inspect", &json!({})).map_err(engine_error)?).unwrap_or_default();
+    let value = s.run("document.inspect", &json!({})).map_err(engine_error)?;
+    if value.get("blocksTruncated").and_then(Value::as_bool) == Some(true) {
+        let shown = value.get("blocks").and_then(Value::as_array).map_or(0, Vec::len);
+        let total = value.get("totalBlocks").and_then(Value::as_u64).unwrap_or(shown as u64);
+        errln!(io, "wordcraft-cli: warning: blocks truncated to {shown} of {total}");
+    }
+    let tree = serde_json::to_string_pretty(&value).unwrap_or_default();
     write_stdout(io, |o| writeln!(o, "{tree}"))
 }
 
