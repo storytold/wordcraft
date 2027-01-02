@@ -10,6 +10,8 @@
 
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
+> **Large pictures update** · 2026-12-30 · Pictures too large to show: a picture memory limit in File › Options › Advanced, and Picture Format › Size › Reduce Size.
+
 > **Pointer update:** 2026-12-11 · Off the paper, a held Format Painter drag keeps the copy pointer and a selection-bar drag keeps the arrow (#8434).
 
 ## Select Similar safety (#4834)
@@ -199,6 +201,7 @@ View › Macros and the tools.macros command report the failing step by its posi
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-07 | trivial | Pictures too large to show: File › Options › Advanced › Picture memory limit (512 MiB up to a 30,000-pixel square; `file.options pictureMemoryMiB`), read by the screen, PDF export and picture edits alike. Picture Format › Size › Reduce Size, the Size dialog's Picture resolution section and the picture's right-click menu bring a picture down by a ratio, to a resolution (220 ppi to start) or to the size that shows, a band at a time (`picture.reduce`, `picture.tooLarge`); a bar under the ribbon offers it for a document's pictures too large to show. Not a Word feature: Word shows such pictures. Word's Compress Pictures stays `picture.compress` |
 | 2026-11-22 | trivial | On desktop, Ctrl/⌘+click on a hyperlink opens only http/https links with a host and mailto links that parse as URLs, and hands the parsed URL to the system with any `\|` percent-encoded, so the desktop opener can't read a malformed link as a local file path, and a literal `\|` can't pipe it into a command (the opener's other shell escaping, such as `%VAR%` under WSL and its PowerShell fallback, is `webbrowser`'s to fix); the web build checks only the scheme and leaves the rest to the browser (#3732) |
 | 2026-12-19 | trivial | Newly requested page rasters use greyscale until their exact settled device-pixel size is available for subpixel text (#9441). |
 | 2026-12-12 | minor | Hovering Increase Font Size keeps the page and its selection toolbar in place when larger text would spill onto a second sheet (#10591). |

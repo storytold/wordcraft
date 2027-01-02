@@ -228,10 +228,10 @@ fn path_from(b: &kurbo::BezPath) -> Option<Path> {
 /// fails here only because it has corrections.
 pub(crate) fn load_image(data: &Arc<Vec<u8>>, fx: PicFx) -> Option<Image> {
     // The shared probe also charges what the decoder holds beside its output (#3644).
-    if !wordcraft_geom::picture::probe(data).is_ok_and(|p| p.fits(wordcraft_geom::MAX_DECODED_BYTES)) {
+    if !wordcraft_geom::picture::probe(data).is_ok_and(|p| p.fits(wordcraft_geom::decode_budget())) {
         return None;
     }
-    load_image_within(data, fx, wordcraft_geom::MAX_DECODED_BYTES)
+    load_image_within(data, fx, wordcraft_geom::decode_budget())
 }
 
 /// [`load_image`] with an explicit RGBA byte budget (a small one in tests).

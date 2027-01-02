@@ -9129,6 +9129,7 @@ name = "wordcraft-geom"
 version = "0.22.0"
 dependencies = [
  "craft-image-codecs",
+ "craft-jpeg",
  "craft-tiff",
  "image",
  "serde",

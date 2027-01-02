@@ -22,3 +22,11 @@ and its command locations. It does not ban public Rust types, command IDs, docum
 content or the external-format parity catalog. The companion catalog regression
 checks all renamed translations and pins the 17 shared GridCraft language/script
 variants. Missing translations continue to fall back to English.
+
+## Reduce Picture Size
+
+Checked 2026-12-07 for the labels Reduce Picture Size, Reduce Size, Reduce Size to Show, Picture resolution, Picture memory limit and Reduce them to show (`picture.reduce`, `picture.tooLarge`, `file.options pictureMemoryMiB`).
+
+- Own words: none is on the craft-contrib names list. Word's feature for this is Compress Pictures; WordCraft's `picture.compress` keeps its own label.
+- Descriptive use: "reduce picture size" and "reduce image size" describe this operation in unrelated products and help pages (Sony PictureGear, MAGIX, Watermarkly, ReducePhotoSize). A web search found no trademark record for the phrase.
+- Not yet run: the USPTO, EUIPO/TMview and WIPO Global Brand Database searches. Until they are, the pull request asks a Craft owner to confirm, as rule 5 says.
