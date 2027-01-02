@@ -763,6 +763,7 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 | 2026-10-10 | major | First version, from the full re-measure: 29 ranked gaps with evidence, impact and hours |
 | 2026-10-10 | trivial | #307: Draw tab pens, eraser and Hide Ink landed; ink gap narrowed |
 | 2026-10-19 | trivial | #16 narrowed: Latin text with digits, spaces and punctuation after a Persian or Arabic word keeps its order (#2150) |
+| 2026-11-16 | trivial | #24: Ctrl+Alt+K runs AutoFormat Now (Linux/Windows; no default key on macOS), #5893. Readiness unchanged |
 | 2026-11-15 | trivial | Normal template: Set As Default for new documents and Reset (#4237); applying a saved Normal template to a new or imported document falls back to the plain document if it panics; readiness estimates unchanged |
 
 ## Layout validation fonts
