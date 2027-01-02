@@ -823,8 +823,7 @@ fn is_title(t: &str) -> bool {
     t.split_whitespace().all(|w| w.chars().next().is_some_and(char::is_uppercase))
 }
 
-#[cfg(test)]
-fn convert(src: &str, mode: &str, para_start: bool) -> String {
+pub(super) fn convert(src: &str, mode: &str, para_start: bool) -> String {
     let turkic = vec![false; src.chars().count()];
     convert_chars(src, mode, para_start, &turkic).concat()
 }
