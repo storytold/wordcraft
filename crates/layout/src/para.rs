@@ -361,7 +361,7 @@ impl ParaLayout {
         let Some(clusters) = self.clusters.get(line.c0..line.c1) else { return bounds };
         let index = clusters.partition_point(|c| c.start < off).saturating_sub(1);
         if let Some(c) = clusters.get(index)
-            && matches!(c.kind, ClKind::Text | ClKind::Space)
+            && matches!(c.kind, ClKind::Text | ClKind::Space | ClKind::Tab)
             && let Some(run) = self.styles.get(c.style as usize)
         {
             // The font is measured from its own baseline. Clip both ends to the line box (not the

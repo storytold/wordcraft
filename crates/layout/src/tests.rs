@@ -21677,6 +21677,22 @@ fn caret_height_follows_the_typing_run_on_a_mixed_line() {
 }
 
 #[test]
+fn caret_height_after_a_tab_follows_the_tabs_run() {
+    crate::test_fonts();
+    let font = |size| wordcraft_doc::CharProps { font: Some("Source Sans 3".into()), size: Some(size), ..Default::default() };
+    let mut p = wordcraft_doc::Paragraph::with_text("LARGE", font(32.0));
+    p.insert_text(p.len(), "\tsmall", &font(11.0)).unwrap();
+    let mut d = Document::new();
+    d.body = vec![wordcraft_doc::para_block(p)];
+    let layout = lay(&d);
+    let large = layout.caret(&Pos::body(0, 5)).unwrap();
+    let after_tab = layout.caret(&Pos::body(0, 6)).unwrap();
+    assert!(after_tab.height < large.height && after_tab.top > large.top, "{after_tab:?} vs {large:?}");
+    let (run, baseline) = layout.typing_style(&Pos::body(0, 6), 0).unwrap();
+    assert!((after_tab.top + run.ascent - baseline).abs() < 0.01, "{after_tab:?}");
+}
+
+#[test]
 fn caret_height_ignores_line_spacing() {
     crate::test_fonts();
     // #2920: extra line spacing is leading below the text; the caret stays the height of the font.
