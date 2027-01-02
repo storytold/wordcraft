@@ -1,5 +1,6 @@
 //! Bounded, non-materializing admission for the validator's TIFF pixel check.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry};
 
 use craft_image_codecs::CodecError;
@@ -24,15 +25,26 @@ pub(crate) enum Admission<'a> {
     Limited(String),
 }
 
-/// Outcome of starting a bounded TIFF directory-graph admission walk.
+/// Outcome of resuming a paused bounded TIFF directory-graph admission walk.
+pub(crate) enum OwnedAdmission {
+    /// Complete acyclic directory graph within all bounds (unreachable for a paused walk).
+    Admitted,
+    /// A decisive defect (cycle or malformed directory/pointer) was established within the examined subgraph.
+    MalformedOrCyclic(Option<String>),
+    /// No decisive defect was established within the examined subgraph, and a traversal bound stopped further exploration.
+    Limited(String),
+}
+
+/// Outcome of starting a bounded TIFF directory-graph admission walk on a borrowed slice.
+/// Only walks that actually pause at a continuation point copy the live payload slice into an
+/// owned `'static` buffer so callers can keep reusing a single scratch buffer across candidates.
 pub(crate) enum AdmissionStep<'a> {
-    /// Admission completed within its initial pass.
+    /// Admission completed within its initial pass (borrowing the input slice).
     Done(Admission<'a>),
     /// The walk reached a continuation point (a malformed directory/pointer or per-branch bound)
-    /// while more queued directories remain. Callers assessing a multi-part package can defer
-    /// continuation until neighbouring parts finish their initial assessments so extra walk work
-    /// cannot starve unaffected parts of the package-wide decode budget.
-    Paused(Box<PausedWalk<'a>>),
+    /// while more queued directories remain. Owns a compact copy of the live TIFF slice so
+    /// deferring continuation never retains excess capacity from a caller's reusable scratch buffer.
+    Paused(Box<PausedWalk<'static>>),
 }
 
 /// Resumable state of a TIFF directory-graph walk paused at a continuation point.
@@ -80,15 +92,23 @@ pub(crate) fn payload(bytes: &[u8], mut reserve: impl FnMut(u64) -> Result<(), C
     Ok(state.finish_phase2())
 }
 
-/// Begin bounded TIFF directory-graph admission, pausing at the first continuation point if other
-/// queued branches remain so multi-part callers can finish initial assessments of neighbouring
-/// parts before spending shared budget on continuation work.
+/// Begin bounded TIFF directory-graph admission on a borrowed slice, pausing at the first
+/// continuation point if other queued branches remain. Only when the walk actually pauses is the
+/// live slice copied into a compact owned buffer, leaving the caller's scratch buffer reusable.
 pub(crate) fn start<'a>(bytes: &'a [u8], reserve: &mut impl FnMut(u64) -> Result<(), CodecError>) -> Result<AdmissionStep<'a>, CodecError> {
     let mut state = init_walk(bytes, ParseOptions::default())?;
-    if state.run_phase1(reserve, true)? { Ok(AdmissionStep::Paused(Box::new(state))) } else { Ok(AdmissionStep::Done(state.finish_phase2())) }
+    if state.run_phase1(reserve, true)? {
+        Ok(AdmissionStep::Paused(Box::new(state.into_owned())))
+    } else {
+        Ok(AdmissionStep::Done(state.finish_phase2()))
+    }
 }
 
 fn init_walk(bytes: &[u8], limits: ParseOptions) -> Result<PausedWalk<'_>, CodecError> {
+    init_walk_cow(Cow::Borrowed(bytes), limits)
+}
+
+fn init_walk_cow<'a>(bytes: Cow<'a, [u8]>, limits: ParseOptions) -> Result<PausedWalk<'a>, CodecError> {
     observation_contract! {
         rules: "-";
         collections: "type.HashMap*6,type.HashSet*3";
@@ -98,7 +118,7 @@ fn init_walk(bytes: &[u8], limits: ParseOptions) -> Result<PausedWalk<'_>, Codec
         package_loss: "independent";
     }
 
-    let Some((order, big)) = Tiff::sniff(bytes) else {
+    let Some((order, big)) = Tiff::sniff(&bytes) else {
         return Err(CodecError::Malformed { format: craft_image_codecs::Format::Tiff, message: "not a TIFF or BigTIFF header".into() });
     };
     let walk = DirectoryWalk {
@@ -116,7 +136,7 @@ fn init_walk(bytes: &[u8], limits: ParseOptions) -> Result<PausedWalk<'_>, Codec
     let malformed_root =
         || CodecError::Malformed { format: craft_image_codecs::Format::Tiff, message: "the first TIFF directory is missing or cut off".into() };
     let root_offset = walk.offset(if big { 8 } else { 4 }).filter(|&offset| offset != 0).ok_or_else(malformed_root)?;
-    directory_entries(bytes, root_offset, order, big, walk.limits.max_entries).map_err(|_| malformed_root())?;
+    directory_entries(&walk.bytes, root_offset, order, big, walk.limits.max_entries).map_err(|_| malformed_root())?;
     Ok(PausedWalk {
         walk,
         root_offset,
@@ -131,16 +151,55 @@ fn init_walk(bytes: &[u8], limits: ParseOptions) -> Result<PausedWalk<'_>, Codec
     })
 }
 
+impl PausedWalk<'static> {
+    /// Resume a paused walk to completion using the caller's remaining reservation budget.
+    pub(crate) fn resume(mut self, reserve: &mut impl FnMut(u64) -> Result<(), CodecError>) -> Result<OwnedAdmission, CodecError> {
+        self.run_phase1(reserve, false)?;
+        Ok(self.finish_phase2_owned())
+    }
+}
+
 impl<'a> PausedWalk<'a> {
+    /// Detach a paused walk from its borrowed slice by copying the whole slice it was given.
+    /// A resumed walk may still read any range of it, so the copy cannot be cut at the current
+    /// high-water mark; it is held until the deferred media checks finish.
+    fn into_owned(self) -> PausedWalk<'static> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.chain_next*1,field.children_of*1,field.entries*1,field.examined_dirs*1,field.failed_dirs*1,field.nearest*1,field.parsed*1,field.pending_chain_members*1,field.queue*1,field.value_spans*1,field.visited*1";
+            scope: "detach a paused TIFF directory walk from a borrowed scratch slice by copying the whole slice";
+            loss: "none";
+            fallback: "none";
+            package_loss: "independent";
+        }
+        PausedWalk {
+            walk: DirectoryWalk {
+                bytes: Cow::Owned(self.walk.bytes.into_owned()),
+                order: self.walk.order,
+                big: self.walk.big,
+                limits: self.walk.limits,
+                parsed: self.walk.parsed,
+                examined_dirs: self.walk.examined_dirs,
+                failed_dirs: self.walk.failed_dirs,
+                value_spans: self.walk.value_spans,
+                entries: self.walk.entries,
+                end: self.walk.end,
+            },
+            root_offset: self.root_offset,
+            queue: self.queue,
+            visited: self.visited,
+            nearest: self.nearest,
+            children_of: self.children_of,
+            pending_chain_members: self.pending_chain_members,
+            chain_next: self.chain_next,
+            malformed: self.malformed,
+            bound_hit: self.bound_hit,
+        }
+    }
+
     /// Whether this paused walk has already established a malformed defect before pausing.
     pub(crate) fn has_established_defect(&self) -> bool {
         self.malformed
-    }
-
-    /// Resume a paused walk to completion using the caller's remaining reservation budget.
-    pub(crate) fn resume(mut self, reserve: &mut impl FnMut(u64) -> Result<(), CodecError>) -> Result<Admission<'a>, CodecError> {
-        self.run_phase1(reserve, false)?;
-        Ok(self.finish_phase2())
     }
 
     /// Record that a decoded pointer has established `offset` as a chain member, and immediately
@@ -269,10 +328,10 @@ impl<'a> PausedWalk<'a> {
     /// directory, a `next` target or a SubIFD target; Exif, GPS and Interop directories are single
     /// directories whose `next` nothing follows). Reaching a directory again is free whatever route
     /// it took, deeper routes included; only a directory that reaches itself rejects.
-    fn finish_phase2(self) -> Admission<'a> {
+    fn finish_phase2_result(&self) -> Result<(usize, Vec<u64>), Result<Option<String>, String>> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*2,field.chain_next*2,field.children_of*1,field.parsed*1,type.HashMap*2,type.Vec*1";
+            collections: "field.chain_next*2,field.children_of*1,field.parsed*1,type.HashMap*2,type.Vec*2";
             scope: "the examined TIFF directory subgraph and its main chain";
             loss: "directory cycle, malformed directory or metadata budget";
             fallback: "leave the image unassessed";
@@ -305,10 +364,10 @@ impl<'a> PausedWalk<'a> {
             }
         }
         if self.malformed || cyclic {
-            return Admission::MalformedOrCyclic(self.bound_hit);
+            return Err(Ok(self.bound_hit.clone()));
         }
-        if let Some(reason) = self.bound_hit {
-            return Admission::Limited(reason);
+        if let Some(reason) = &self.bound_hit {
+            return Err(Err(reason.clone()));
         }
         // The main chain: the first directory and each `next` target. The graph is acyclic here.
         let mut main_chain = vec![self.root_offset];
@@ -320,15 +379,34 @@ impl<'a> PausedWalk<'a> {
         }
         // Every range the codec reads is named by the walk, so what follows its end is padding of any content.
         let end = usize::try_from(self.walk.end).unwrap_or(usize::MAX).min(self.walk.bytes.len());
-        match self.walk.bytes.get(..end) {
-            Some(payload) => Admission::Admitted(payload, main_chain),
-            None => Admission::MalformedOrCyclic(None),
+        Ok((end, main_chain))
+    }
+
+    fn finish_phase2(self) -> Admission<'a> {
+        match self.finish_phase2_result() {
+            Ok((end, main_chain)) => match self.walk.bytes {
+                Cow::Borrowed(bytes) => match bytes.get(..end) {
+                    Some(payload) => Admission::Admitted(payload, main_chain),
+                    None => Admission::MalformedOrCyclic(None),
+                },
+                Cow::Owned(_) => Admission::MalformedOrCyclic(None),
+            },
+            Err(Ok(bound)) => Admission::MalformedOrCyclic(bound),
+            Err(Err(reason)) => Admission::Limited(reason),
+        }
+    }
+
+    fn finish_phase2_owned(self) -> OwnedAdmission {
+        match self.finish_phase2_result() {
+            Ok(_) => OwnedAdmission::Admitted,
+            Err(Ok(bound)) => OwnedAdmission::MalformedOrCyclic(bound),
+            Err(Err(reason)) => OwnedAdmission::Limited(reason),
         }
     }
 }
 
 struct DirectoryWalk<'a> {
-    bytes: &'a [u8],
+    bytes: Cow<'a, [u8]>,
     order: ByteOrder,
     big: bool,
     limits: ParseOptions,
@@ -347,14 +425,14 @@ impl DirectoryWalk<'_> {
     fn offset(&self, at: usize) -> Option<u64> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*2";
+            collections: "-";
             scope: "one classic TIFF or BigTIFF offset field";
             loss: "offset bytes outside the payload";
             fallback: "return no offset";
             package_loss: "independent";
         }
 
-        if self.big { self.order.read_u64(self.bytes, at) } else { self.order.read_u32(self.bytes, at).map(u64::from) }
+        if self.big { self.order.read_u64(&self.bytes, at) } else { self.order.read_u32(&self.bytes, at).map(u64::from) }
     }
 
     fn directory(
@@ -364,7 +442,7 @@ impl DirectoryWalk<'_> {
     ) -> Result<DirOutcome<(BTreeMap<u16, EntrySpan>, u64)>, CodecError> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*2,field.declared*5,field.entries*3,field.examined_dirs*2,field.failed_dirs*8,field.parsed*2,field.value_spans*1,type.BTreeMap*2";
+            collections: "field.declared*5,field.entries*3,field.examined_dirs*2,field.failed_dirs*8,field.parsed*2,field.value_spans*1,type.BTreeMap*2";
             scope: "TIFF directory table and physical value spans, bounded before directory or decoder allocations";
             loss: "malformed directory, incomplete value or pointer, directory cycle, work/byte budget";
             fallback: "do not assess pixels from an incomplete preflight";
@@ -389,7 +467,7 @@ impl DirectoryWalk<'_> {
             Err(CodecError::LimitExceeded(reason)) => return Ok(DirOutcome::GlobalBound(reason)),
             Err(err) => return Err(err),
         }
-        let Ok(dir) = directory_entries(self.bytes, offset, self.order, self.big, self.limits.max_entries) else {
+        let Ok(dir) = directory_entries(&self.bytes, offset, self.order, self.big, self.limits.max_entries) else {
             self.failed_dirs.insert(offset, FailedDir::Malformed);
             return Ok(DirOutcome::Malformed);
         };
@@ -415,7 +493,7 @@ impl DirectoryWalk<'_> {
         }
         let mut tags = BTreeMap::new();
         for pos in dir.positions() {
-            let Some(value) = entry_span(self.bytes, pos, self.order, self.big, 0) else {
+            let Some(value) = entry_span(&self.bytes, pos, self.order, self.big, 0) else {
                 self.failed_dirs.insert(offset, FailedDir::Malformed);
                 return Ok(DirOutcome::Malformed);
             };
@@ -537,14 +615,14 @@ impl DirectoryWalk<'_> {
     fn uint(&self, span: EntrySpan, index: u64) -> Option<u64> {
         observation_contract! {
             rules: "-";
-            collections: "field.bytes*1";
+            collections: "-";
             scope: "one checked unsigned value from a TIFF tag span";
             loss: "unreadable value or incompatible TIFF field type";
             fallback: "return no value";
             package_loss: "independent";
         }
 
-        span_uint(self.bytes, self.order, span, index)
+        span_uint(&self.bytes, self.order, span, index)
     }
 }
 
@@ -925,5 +1003,56 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// M3 regression: pausing a small TIFF read into a large reusable scratch buffer must copy
+    /// only the live TIFF slice into the `PausedWalk` and leave the scratch buffer intact for reuse.
+    #[test]
+    fn paused_walk_copies_only_live_slice_without_retaining_scratch_capacity() {
+        let mut scratch = Vec::with_capacity(4 * 1024 * 1024);
+        scratch.resize(4 * 1024 * 1024, b'?');
+        let orig_cap = scratch.capacity();
+        scratch.clear();
+
+        // 74-byte classic LE TIFF with D0 -> SubIFD=[D1 (truncated/malformed), D2 (valid)].
+        let d0_off = 8u32;
+        let d1_off = d0_off + 2 + 2 * 12 + 4;
+        let d2_off = d1_off + 10;
+        let sub_arr_off = d2_off + 2 + 12 + 4;
+        scratch.extend_from_slice(b"II*\0\x08\0\0\0");
+        scratch.extend(2u16.to_le_bytes());
+        scratch.extend(330u16.to_le_bytes());
+        scratch.extend(4u16.to_le_bytes());
+        scratch.extend(2u32.to_le_bytes());
+        scratch.extend(sub_arr_off.to_le_bytes());
+        scratch.extend(40001u16.to_le_bytes());
+        scratch.extend(4u16.to_le_bytes());
+        scratch.extend(1u32.to_le_bytes());
+        scratch.extend(0u32.to_le_bytes());
+        scratch.extend(0u32.to_le_bytes());
+        scratch.extend(5u16.to_le_bytes());
+        scratch.extend([0u8; 8]);
+        scratch.extend(1u16.to_le_bytes());
+        scratch.extend(40002u16.to_le_bytes());
+        scratch.extend(4u16.to_le_bytes());
+        scratch.extend(1u32.to_le_bytes());
+        scratch.extend(0u32.to_le_bytes());
+        scratch.extend(0u32.to_le_bytes());
+        scratch.extend(d1_off.to_le_bytes());
+        scratch.extend(d2_off.to_le_bytes());
+        assert_eq!(scratch.len(), 74);
+
+        let mut reserve = |_: u64| Ok(());
+        let step = start(&scratch, &mut reserve).unwrap();
+        let AdmissionStep::Paused(paused) = step else {
+            panic!("expected paused TIFF walk");
+        };
+        assert_eq!(scratch.capacity(), orig_cap, "scratch buffer must remain reusable");
+        let Cow::Owned(ref owned) = paused.walk.bytes else {
+            panic!("paused walk must own its compact slice");
+        };
+        assert_eq!(owned.len(), 74);
+        assert!(owned.capacity() <= 256, "paused walk retained oversized capacity: {}", owned.capacity());
+        assert!(matches!(paused.resume(&mut reserve).unwrap(), OwnedAdmission::MalformedOrCyclic(None)));
     }
 }
