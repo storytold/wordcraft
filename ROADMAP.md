@@ -8,6 +8,8 @@
 > **2026-12-06 progress update:** Pasting tables keeps the author of a tracked cell merge held in earlier formatting (#9867).
 
 > **Validation status:** 2026-11-18 · trivial · DOCX validation warns once per duplicated folded font name, including case variants. Independent endpoint review remains open.
+> **Hosted DOCX saves** · 2026-12-30 · The hosted save test now reopens an edited DOCX and checks that saving a copy preserves a newer original (#7718).
+
 > **Security hardening update:** 2026-11-11 · The merged hardening PRs (#5332-#5471) are recorded in the gap #3 note and the parity revision histories; open ones add their entries when they merge. Readiness unchanged.
 > **Floating anchor row segments:** 2026-11-07 · A floating anchor after a manual page/column break counts visible content on the far side of the same wrapped row. Marker-only cover anchors retain their previous-page rule. Synthetic picture spacing, placement and history controls; no new native Word measurement. Readiness estimates unchanged.
 
@@ -169,6 +171,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 - 2026-12-21: Layout: text in Apple's Helvetica takes 1.2 em lines, as in Word for Mac, instead of its own one em: a form whose empty paragraphs are set in Helvetica no longer starts its pages higher than Word does (#9320).
 - 2026-11-22: On desktop, Ctrl/⌘+click on a hyperlink opens only web links with a host and email links that parse as URLs, and hands the parsed URL to the system, with any `|` percent-encoded. A link such as `https://example.com:99999/` used to pass the scheme check, and the desktop opener then read it as a local file path. The web build checks only the scheme; the browser's `window.open` never opens a local file. (#3732)
 - 2026-12-20: AutoFit tables no longer squeeze neighbouring text columns because of paragraph indents in empty unnumbered cells (part of #11535).
+- 2026-12-30 · Added a DOCX round-trip test and [Nextcloud Files verification steps](packaging/web/README.md#checking-an-existing-docx-in-nextcloud-files) (#7718).
 - 2026-12-20: Newly opened document windows inherit the most recently active window’s maximized state along with its cascade placement (#11593).
 
 - 2026-12-08: Charts from Word: bubble charts are drawn instead of a placeholder, sized as Word sizes them and kept inside the plot area: automatic axes leave room for them, a fixed axis end cuts them (#5941). A one-series bar, line, scatter or radar chart (not a filled radar) varies colours by point as Word does, when `c:varyColors` is on or absent, unless the series has its own colour (#5955); line, scatter and radar points (not a filled radar) take their own `c:dPt` line and marker colours (#5960); from six automatic colours on, charts use Word's shaded and tinted groups of the six accents, not the accents again (#5961); a one-series bar, line, scatter or radar chart lists its categories in the legend, not the series, whenever `c:varyColors` is on or absent (even when a series colour keeps its points one colour) or one of its points is coloured on its own; area, filled radar and bubble charts keep their series entry (#5978). The chart reader is craft-docx's: these landed in storytold/craft-libs#2736, which WordCraft reads at craft-libs `4d175476`. Readiness estimates unchanged.
@@ -1079,6 +1082,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 > 2026-12-25 · CREATEDATE and SAVEDATE without a picture now show the date and time with seconds in US English (#11983).
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).
 > 2026-12-25 · Joined paragraphs keep the full height of a shared line through consecutive hidden marks (#7834).
+> 2026-12-30 · Added hosted DOCX save and copy checks (#7718).
 > 2026-12-25 · PDF and plain-text exports preserve the active document’s last save time and revision (#12013).
 > 2026-12-25 · Updating a contents table or page cross-reference uses page numbers with hidden text and field codes out of view (#9899).
 > 2026-12-25 · Track Changes records inserted inline fields, including page numbers at the caret and updating dates (#11824).

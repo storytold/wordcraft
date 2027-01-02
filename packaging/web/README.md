@@ -94,7 +94,7 @@ downloading them. The two sides talk `postMessage` with plain window messages th
 |---|---|---|
 | `wordcraft:ready` | app → page | `version`, `appVersion`: the app is running and listening; send a file now |
 | `wordcraft:open` | page → app | `name`, `bytes` (an `ArrayBuffer` or `Uint8Array`): open like File › Open |
-| `wordcraft:save` | app → page | `name`, `saveAs`, `bytes` (a transferred `ArrayBuffer`): every file the app would otherwise download (Save, Save As, Export as PDF, Export Page as PNG). The page stores it and reports failures itself. `saveAs` says whether the file becomes the document's file: `false` after Save (the page's own file, written under its name) and for exports that are only copies (PDF, Markdown, plain text); `true` after Save As and for exports to a format that keeps everything (.docx, .odt, .rtf), after which the next Save carries that name with `false` |
+| `wordcraft:save` | app → page | `name`, `saveAs`, `bytes` (a transferred `ArrayBuffer`): every file the app would otherwise download (Save, Save As, Export as PDF, Export Page as PNG). The page stores it and reports failures itself. `saveAs` says whether the file becomes the document's file: `false` for Save to an opened DOCX and for copies made through Export or Print, including DOCX copies. A first Save or Save As that gives the document a new file sends `true`. The next Save to that file sends `false` |
 | `wordcraft:dirty` | app → page | `dirty`: unsaved changes appeared or went away |
 | `wordcraft:failed` | app → page | `error`: the app couldn't start (no WebGPU or WebGL2, for example) |
 
@@ -102,6 +102,28 @@ In host mode the app opens no sample document, so the framing page should send t
 and guard leaving the page while changes are unsaved. `&author=` on the iframe's URL names the
 user for the comments and tracked changes the app creates. Opening `?host=parent` outside an
 iframe gives the normal app with downloads.
+
+### Checking an existing DOCX in Nextcloud Files
+
+Run `cargo test -p wordcraft-ui-egui hosted_docx_reopens` to check WordCraft's side
+with an in-memory host. It opens a synthetic DOCX through file intake, saves an edit
+under the same name and reads the saved bytes back. A separate copy preserves a
+newer version of the original byte for byte.
+
+The host handles server writes and conflict prompts. To check the integration
+with a test account, use a temporary folder in Files and two browser sessions.
+
+1. Upload a DOCX containing only `Agenda` as `Meeting notes.docx`. Open it in
+   WordCraft from Files, append ` for Friday`, save and close it. Reopen it from
+   Files and check for `Agenda for Friday` in the same file with no extra copy.
+2. Keep that document open in session A. In session B, replace its text with
+   `Moved to Monday` and save. Wait for Files to show the new version and
+   download it as a reference.
+3. In session A, append ` at noon` to the older text and save. Check that the host
+   reports a conflict. Choose the option to save a copy and reopen both files
+   from Files. The copy should contain `Agenda for Friday at noon`. Download the
+   original and compare it with the reference from session B. They should match
+   byte for byte.
 
 ## Same-document host mode (no iframe)
 
