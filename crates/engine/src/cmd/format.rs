@@ -444,7 +444,10 @@ fn font(s: &mut Session, v: &Value) -> CmdResult {
     apply(s, &|c| {
         if let Some(n) = &name {
             c.font = Some(n.clone());
+            c.font_ascii_theme = None;
+            c.font_hansi_theme = None;
             c.font_cs = Some(n.clone());
+            c.font_cs_theme = None;
         }
         if let Some(n) = &ea {
             c.font_ea = Some(n.clone());

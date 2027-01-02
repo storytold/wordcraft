@@ -2438,6 +2438,36 @@ fn theme_font_wins_over_the_fixed_font() {
     assert_eq!(p[1].props_of_char(2).font.as_deref(), Some("Arial"));
 }
 
+#[test]
+fn theme_font_refs_round_trip() {
+    let styles = r#"<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="majorHAnsi" w:cstheme="majorBidi"/></w:rPr></w:style>"#;
+    let body = r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>H</w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:rFonts w:asciiTheme="minorAscii" w:hAnsiTheme="minorHAnsi" w:cstheme="minorBidi"/></w:rPr><w:t>a</w:t></w:r><w:r><w:rPr><w:rFonts w:asciiTheme="majorHAnsi" w:hAnsiTheme="majorHAnsi"/></w:rPr><w:t>b</w:t></w:r></w:p>"#;
+    let mut d = themed_docx(body, styles, None);
+    let saved = wordcraft_docx::write(&d).unwrap();
+    let parts = unzip(&saved);
+    let doc_xml = std::str::from_utf8(&parts["word/document.xml"]).unwrap();
+    let styles_xml = std::str::from_utf8(&parts["word/styles.xml"]).unwrap();
+
+    assert!(styles_xml.contains(r#"w:asciiTheme="majorHAnsi""#), "style asciiTheme lost:\n{styles_xml}");
+    assert!(styles_xml.contains(r#"w:hAnsiTheme="majorHAnsi""#), "style hAnsiTheme lost:\n{styles_xml}");
+    assert!(styles_xml.contains(r#"w:cstheme="majorBidi""#), "style cstheme lost:\n{styles_xml}");
+    assert!(doc_xml.contains(r#"w:asciiTheme="minorAscii""#), "run asciiTheme lost:\n{doc_xml}");
+    assert!(doc_xml.contains(r#"w:hAnsiTheme="minorHAnsi""#), "run hAnsiTheme lost:\n{doc_xml}");
+    assert!(doc_xml.contains(r#"w:cstheme="minorBidi""#), "run cstheme lost:\n{doc_xml}");
+    assert!(doc_xml.contains(r#"w:asciiTheme="majorHAnsi""#), "run majorHAnsi asciiTheme lost:\n{doc_xml}");
+    assert!(doc_xml.contains(r#"w:hAnsiTheme="majorHAnsi""#), "run majorHAnsi hAnsiTheme lost:\n{doc_xml}");
+
+    // Changing a run's font to a non-theme font drops its Latin theme slots on save.
+    let Block::Para(p) = Arc::make_mut(&mut d.body[1]) else { panic!() };
+    p.runs[1].props.font = Some("Georgia".into());
+    let saved = wordcraft_docx::write(&d).unwrap();
+    let parts = unzip(&saved);
+    let doc_xml = std::str::from_utf8(&parts["word/document.xml"]).unwrap();
+    assert!(!doc_xml.contains(r#"w:asciiTheme="majorHAnsi""#), "stale asciiTheme kept:\n{doc_xml}");
+    assert!(!doc_xml.contains(r#"w:hAnsiTheme="majorHAnsi""#), "stale hAnsiTheme kept:\n{doc_xml}");
+}
+
 /// Issue #400: moved text (ECMA-376 §17.13.5.21–28). `w:moveFrom` / `w:moveTo` inside named
 /// move ranges are the two ends of one move, paragraph marks included; the ranges are written
 /// back around them. A move missing an end, or whose range never ends, is a plain deletion and
