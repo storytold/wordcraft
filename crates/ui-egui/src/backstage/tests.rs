@@ -1156,6 +1156,83 @@ fn the_side_menu_rows_are_production_s_rail_rows() {
     assert!(about.height() <= info.height() + 1.0, "the footer link is no taller than a page row: {info:?} {about:?}");
 }
 
+/// Only the current, saved document can be attached. A script cannot launch a mail client.
+#[cfg(target_os = "linux")]
+#[test]
+fn email_attachment_requires_a_saved_document_and_a_user_action() {
+    use egui_kittest::kittest::NodeT;
+    let dir = personal_dir("email");
+    let path = dir.join("Notes & plans.docx");
+    let mut h = file_page(new_app(), "export");
+    let disabled = |h: &egui_kittest::Harness<'_, WordApp>| h.get_by_label("Email as attachment…").accesskit_node().is_disabled();
+    assert!(disabled(&h));
+    assert!(h.state_mut().run("ui.emailAttachment", json!({})).is_err());
+
+    h.state_mut().run("file.saveAs", json!({"path": path})).unwrap();
+    h.run_steps(4);
+    assert!(!disabled(&h));
+    assert!(page_text_exists(&h, "Check that Notes & plans.docx is attached before sending."));
+    assert!(h.state_mut().execute("ui.emailAttachment", json!({})).is_err());
+
+    h.state_mut().run("text.insert", json!({"text": "Draft"})).unwrap();
+    h.run_steps(4);
+    assert!(disabled(&h));
+    assert!(h.state_mut().run("ui.emailAttachment", json!({})).is_err());
+    assert!(h.state().session.dirty);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn email_attachment_failure_shows_on_export_and_allows_retry() {
+    let dir = personal_dir("email-failure");
+    let path = dir.join("Notes.docx");
+    let mut a = new_app();
+    a.run("file.saveAs", json!({"path": path})).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.backstage_state.email = Some(rx);
+    assert!(a.run("ui.emailAttachment", json!({})).is_err(), "only one request at a time");
+    let mut h = file_page(a, "export");
+    assert!(page_text_exists(&h, "Opening an email draft…"));
+    tx.send(Err("no portal".into())).unwrap();
+    h.run_steps(4);
+    assert!(h.state().backstage_state.email.is_none());
+    assert!(h.state().export_error.contains("no portal"));
+    assert!(page_text_exists(&h, &h.state().export_error));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn email_attachment_uses_the_saved_file_and_refuses_a_replacement() {
+    use wordcraft_engine::io::open_saved_file;
+    let dir = personal_dir("email-replaced");
+    let path = dir.join("Memo & notes.docx");
+    let mut a = new_app();
+    a.run("file.saveAs", json!({"path": path})).unwrap();
+    let (saved, stamp) = a.saved_attachment().unwrap();
+    let mut file = open_saved_file(saved, stamp).unwrap();
+    let mut bytes = vec![];
+    std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+    assert_eq!(bytes, std::fs::read(&path).unwrap());
+    let other = dir.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let roots = wordcraft_engine::file_access::AutomationRoots::new(Some(&other), None).unwrap();
+    assert!(wordcraft_engine::file_access::confine(roots.as_ref(), || open_saved_file(saved, stamp)).is_err());
+    std::fs::write(&path, "replaced").unwrap();
+    assert!(open_saved_file(saved, stamp).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn email_attachment_is_only_on_desktop_export() {
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    for h in [file_page(app_with_files(&files), "export"), file_page(new_app(), "print")] {
+        assert!(h.query_by_label("Email as attachment…").is_none());
+    }
+}
+
 /// A refused Word XML export (the typed name's `.xml` twin already exists) is said on the Export
 /// page itself: Backstage hides the status bar, so the person would otherwise see nothing.
 #[test]

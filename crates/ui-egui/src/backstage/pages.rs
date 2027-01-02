@@ -218,6 +218,27 @@ pub(super) fn export(ui: &mut Ui, app: &mut WordApp) {
         return;
     }
     heading(ui, "Export");
+    #[cfg(target_os = "linux")]
+    if !app.browser_saves() {
+        let saved = app.saved_attachment().and_then(|(path, _)| path.file_name());
+        let pending = app.backstage_state.email.is_some();
+        let button = Button::new(label("Email as attachment…")).id_salt("email-attachment").enabled(saved.is_some() && !pending);
+        let hint = if pending {
+            tl!("Opening an email draft…").to_owned()
+        } else if let Some(name) = saved {
+            let direction = if crate::i18n::current().rtl() { Direction::Rtl } else { Direction::Ltr };
+            let shown = craft::i18n::path(&name.to_string_lossy(), direction);
+            tl!("Check that {name} is attached before sending.").replace("{name}", &shown)
+        } else {
+            tl!("Save the document before attaching it to an email.").to_owned()
+        };
+        if clicked(&button.show(ui))
+            && let Err(error) = app.run("ui.emailAttachment", json!({}))
+        {
+            app.export_error = error;
+        }
+        let _ = Text::new(hint).show(ui);
+    }
     let _ = Text::new(label("Save a copy in another format. Printing goes through a PDF you can print from any viewer.")).show(ui);
     // The Print page's settings column: the format buttons fill it, not the page (as production's 320 pt rows).
     // The row keeps the page's width from reaching the column, so the column is as wide as its least width.

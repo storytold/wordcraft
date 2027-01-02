@@ -22,6 +22,8 @@ Recovery discovery no longer interrupts an explicitly created or opened document
 
 > **Window placement update** · 2026-12-11 · New windows keep the previous window’s client size and include its frame when checking whether the next step fits on the monitor (#8943).
 
+> **Email attachments** · 2026-12-30 · On Linux, save the document and choose **File › Export › Email as attachment…**. Check the attachment in the draft before sending it. WordCraft leaves recipients and sending to the email app and reports a failed request on the Export page (#6052).
+
 > **Export folder update:** 2026-12-11 · Both File › Export choosers start PDF and other exports in the saved document’s folder (#7855).
 
 How WordCraft looks and feels next to Word: ribbon, dialogs, panes, keyboard, mouse and touch.
@@ -185,6 +187,7 @@ View › Macros and the tools.macros command report the failing step by its posi
 
 > 2026-12-25 · The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
 
+> 2026-12-30 · Added the Linux email attachment action to File › Export (#6052).
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).
 
 > 2026-12-24 · Text from File keeps the source pictures behind table cells when the destination already uses their media keys (#11861, #11862).

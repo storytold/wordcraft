@@ -109,6 +109,9 @@ pub(crate) struct BackstageState {
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
     /// status bar, so a failed write (no permission, disk full, a bad path) says why here.
     pub(crate) save_as_error: Option<String>,
+    /// One outstanding request to open the desktop email composer per window.
+    #[cfg(target_os = "linux")]
+    pub(crate) email: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     /// Why the last attempt to open a personal template failed.
     pub(crate) personal_error: Option<String>,
     /// The personal templates as last read (when New was shown, the folder setting changed, or

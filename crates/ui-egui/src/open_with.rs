@@ -176,12 +176,13 @@ fn mark_from_internet(path: &Path) -> std::io::Result<()> {
     std::fs::write(stream, FROM_THE_INTERNET)
 }
 
-/// Shows the system's app chooser for `path` off the UI thread (it waits for the user, and a
-/// D-Bus call can wait seconds for a portal that never answers); the receiver gets how it went.
-/// `parent` names the window to open the chooser over ([`WordApp::set_chooser_parents`]). When
+/// Ask the desktop off the UI thread. A D-Bus call can wait for the user or a slow portal. When
 /// the answer comes, `wake` (the window that asked) is redrawn, so a failure shows at once rather
 /// than when the user next touches the window.
-fn start(path: PathBuf, parent: String, wake: Option<(egui::Context, egui::ViewportId)>) -> Receiver<Result<(), String>> {
+fn start(
+    wake: Option<(egui::Context, egui::ViewportId)>,
+    work: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Receiver<Result<(), String>> {
     let (tx, rx) = channel();
     let answer = move |tx: &Sender<Result<(), String>>, result: Result<(), String>| {
         let _ = tx.send(result);
@@ -191,7 +192,7 @@ fn start(path: PathBuf, parent: String, wake: Option<(egui::Context, egui::Viewp
     };
     let spawned = std::thread::Builder::new().name("open-with".into()).spawn({
         let (tx, answer) = (tx.clone(), answer.clone());
-        move || answer(&tx, show_chooser(&path, &parent))
+        move || answer(&tx, work())
     });
     if let Err(e) = spawned {
         answer(&tx, Err(e.to_string()));
@@ -199,9 +200,20 @@ fn start(path: PathBuf, parent: String, wake: Option<(egui::Context, egui::Viewp
     rx
 }
 
-/// Linux: the desktop portal's OpenURI.OpenFile with `ask`, which always shows the chooser
-/// instead of opening the file in the default app. Returns when the user has picked an app or
-/// closed the chooser, or with an error when the portal stops before answering.
+#[cfg(target_os = "linux")]
+enum Request {
+    ChooseApp,
+    Email,
+}
+
+#[cfg(target_os = "linux")]
+fn show_chooser(path: &Path, parent: &str) -> Result<(), String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    portal(&file, parent, Request::ChooseApp)
+}
+
+/// Linux: ask the desktop to show an app chooser or open an email draft (#6052).
+/// Both calls return a request handle and complete via the same Response signal.
 ///
 /// The portal answers with a `Response` signal on the request object it returns, under this
 /// connection's own request path. Everything the connection receives is read from one stream
@@ -211,7 +223,7 @@ fn start(path: PathBuf, parent: String, wake: Option<(egui::Context, egui::Viewp
 /// the wait never outlives the portal. `parent` (`x11:<id>`, or empty) makes the chooser a
 /// dialog of that window, so the window manager puts it in front.
 #[cfg(target_os = "linux")]
-fn show_chooser(path: &Path, parent: &str) -> Result<(), String> {
+fn portal(file: &std::fs::File, parent: &str, action: Request) -> Result<(), String> {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
     use zbus::MatchRule;
@@ -220,7 +232,6 @@ fn show_chooser(path: &Path, parent: &str) -> Result<(), String> {
     const PORTAL: &str = "org.freedesktop.portal.Desktop";
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let error = |e: zbus::Error| e.to_string();
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let connection = zbus::blocking::Connection::session().map_err(error)?;
     let sender = connection.unique_name().map(|n| n.as_str().trim_start_matches(':').replace('.', "_")).ok_or("no name on the session bus")?;
     let token = format!("wordcraft{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -245,16 +256,20 @@ fn show_chooser(path: &Path, parent: &str) -> Result<(), String> {
         .build();
     bus.add_match_rule(response).map_err(|e| e.to_string())?;
     bus.add_match_rule(portal_left).map_err(|e| e.to_string())?;
-    let options: HashMap<&str, Value> = HashMap::from([("ask", Value::from(true)), ("handle_token", Value::from(token.as_str()))]);
-    let reply = connection
-        .call_method(
-            Some(PORTAL),
-            "/org/freedesktop/portal/desktop",
-            Some("org.freedesktop.portal.OpenURI"),
-            "OpenFile",
-            &(parent, Fd::from(&file), options),
-        )
-        .map_err(error)?;
+    const DESKTOP: &str = "/org/freedesktop/portal/desktop";
+    let mut options = HashMap::from([("handle_token", Value::from(token.as_str()))]);
+    let reply = match action {
+        Request::ChooseApp => {
+            options.insert("ask", Value::from(true));
+            connection.call_method(Some(PORTAL), DESKTOP, Some("org.freedesktop.portal.OpenURI"), "OpenFile", &(parent, Fd::from(file), options))
+        }
+        Request::Email => {
+            // ComposeEmail takes an array of file descriptors. No recipient or message comes from the document.
+            options.insert("attachment_fds", Value::from(vec![Fd::from(file)]));
+            connection.call_method(Some(PORTAL), DESKTOP, Some("org.freedesktop.portal.Email"), "ComposeEmail", &(parent, options))
+        }
+    }
+    .map_err(error)?;
     // The request the portal made: where its answer comes from (an older portal may not follow
     // the token, but still makes it under this connection's request path).
     let request: OwnedObjectPath = reply.body().deserialize().map_err(error)?;
@@ -267,16 +282,16 @@ fn show_chooser(path: &Path, parent: &str) -> Result<(), String> {
         match header.member().map(|m| m.as_str()) {
             Some("Response") if header.path().is_some_and(|p| p.as_str() == request.as_str()) => {
                 let (code, _): (u32, HashMap<String, OwnedValue>) = message.body().deserialize().map_err(error)?;
-                // 0: an app was picked; 1: the user closed the chooser; anything else: it failed.
+                // 0: success, 1: cancelled by the user, anything else: failure.
                 return match code {
                     0 | 1 => Ok(()),
-                    _ => Err("the app chooser reported an error".into()),
+                    _ => Err("the desktop portal reported an error".into()),
                 };
             }
             Some("NameOwnerChanged") => {
                 let (name, _, owner): (String, String, String) = message.body().deserialize().map_err(error)?;
                 if name == PORTAL && owner.is_empty() {
-                    return Err("the app chooser's service stopped".into());
+                    return Err("the desktop portal stopped".into());
                 }
             }
             _ => {}
@@ -315,9 +330,52 @@ impl WordApp {
             Err(e) => return refuse(self, crate::i18n::fmt(tl!("Couldn't make a copy to open: {error}"), &[("error", &e.to_string())])),
         };
         let wake = self.ctx.clone().map(|ctx| (ctx, self.window_viewport(self.windows.shown()).unwrap_or(egui::ViewportId::ROOT)));
-        self.open_with.push(start(path, self.chooser_parent(), wake));
+        let parent = self.chooser_parent();
+        self.open_with.push(start(wake, move || show_chooser(&path, &parent)));
         self.status(tl!("Choose an app to open the file with."));
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn saved_attachment(&self) -> Option<(&Path, wordcraft_engine::io::FileStamp)> {
+        if !self.has_document() || self.browser_saves() || self.document_unsaved() || self.document_has_comment_drafts(self.session.document_id()) {
+            return None;
+        }
+        Some((self.session.path.as_deref()?, self.session.disk_stamp?))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn email_attachment(&mut self) -> Result<(), String> {
+        if self.backstage_state.email.is_some() {
+            return Err(tl!("Opening an email draft…").to_owned());
+        }
+        let (path, stamp) = self.saved_attachment().ok_or_else(|| tl!("Save the document before attaching it to an email.").to_owned())?;
+        let path = path.to_owned();
+        let parent = self.chooser_parent();
+        let roots = wordcraft_engine::file_access::current();
+        let wake = self.ctx.clone().map(|ctx| (ctx, self.window_viewport(self.windows.shown()).unwrap_or(egui::ViewportId::ROOT)));
+        self.export_error.clear();
+        self.backstage_state.email = Some(start(wake, move || {
+            let file = wordcraft_engine::file_access::confine(roots.as_ref(), || wordcraft_engine::io::open_saved_file(&path, stamp))?;
+            portal(&file, &parent, Request::Email)
+        }));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_email(&mut self) {
+        let Some(rx) = &self.backstage_state.email else { return };
+        let result = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(tl!("No response").to_string()),
+            Ok(result) => result,
+        };
+        self.backstage_state.email = None;
+        if let Err(error) = result {
+            let message = crate::i18n::fmt(tl!("Couldn’t open an email draft ({error})."), &[("error", &error)]);
+            self.export_error = message.clone();
+            self.status(message);
+        }
     }
 
     /// The desktop host's name for each window, by viewport, for the app chooser to open over
@@ -336,6 +394,8 @@ impl WordApp {
     /// Per frame, in each window: report the choosers it started that couldn't be shown, and
     /// forget the ones that are done.
     pub(crate) fn poll_open_with(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.poll_email();
         let mut failed = Vec::new();
         self.open_with.retain(|rx| match rx.try_recv() {
             Err(TryRecvError::Empty) => true,

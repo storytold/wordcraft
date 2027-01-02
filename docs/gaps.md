@@ -4,6 +4,8 @@
 
 > **Last updated:** 2026-12-15 · Gap 5 narrowed. Resolving a tracked paragraph break preserves the following mark's pending formatting (#10893). Terminal marks without a following paragraph remain a separate case (#8113).
 
+> **Email attachments** · 2026-12-30 · Linux can ask the desktop portal to compose an email with the saved file. This requires an email client that supports attachments through the portal. Other platforms still need an attachment action (#6052).
+
 > **Input method update** · 2026-12-19 · Word-final IME commits run sentence capitalization and other existing word-level AutoCorrect checks (#11595).
 
 > **Syllable justification update** · 2026-12-15 · Gap 4 narrowed for justified Balinese, Javanese and Kawi text (#7869). The layout tests cover cluster positions. Visual comparison with native fonts remains open.
@@ -288,6 +290,7 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 > 2026-12-25 · Document the separate AutoFit and wrap gap thresholds (#9142).
 > 2026-12-25 · The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
 > 2026-12-25 · CREATEDATE and SAVEDATE without a picture now show the date and time with seconds in US English (#11983).
+> 2026-12-30 · Added the Linux email attachment action to File › Export (#6052).
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).
 > 2026-12-25 · Joined paragraphs keep the full height of a shared line through consecutive hidden marks (#7834).
 > 2026-12-25 · PDF and plain-text exports preserve the active document’s last save time and revision (#12013).
