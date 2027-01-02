@@ -56,7 +56,8 @@ pub fn specs() -> Vec<CommandSpec> {
             s.undo();
             sel_result(s)
         })
-        .key("Mod+Z")
+        // Option+Backspace deletes the previous word on macOS (#6750).
+        .key(if cfg!(target_os = "macos") { "Mod+Z" } else { "Mod+Z / Alt+Backspace" })
         .pure(),
         CommandSpec::new("edit.undoTo", "Undo Actions", "Quick Access Toolbar", undo_to)
             .params(r#"{"count": n (1 = the newest step, like edit.undo; n undoes the newest n steps at once; at most the undo depth)}"#)

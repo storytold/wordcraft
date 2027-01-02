@@ -2040,6 +2040,26 @@ fn a_column_selection_in_one_paragraph_is_not_one_line() {
 }
 
 #[test]
+fn alt_backspace_keeps_mac_word_deletion_and_shares_undo_elsewhere() {
+    let mut s = typed("one two");
+    let press = |s: &mut Session, shortcut| {
+        let id = s.registry.by_shortcut(shortcut).unwrap().id;
+        run(s, id, json!({}));
+    };
+    if cfg!(target_os = "macos") {
+        press(&mut s, "Alt+Backspace");
+    } else {
+        press(&mut s, "Mod+Backspace");
+        press(&mut s, "Alt+Backspace");
+        assert_eq!(texts(&s), ["one two"]);
+        run(&mut s, "edit.redo", json!({}));
+    }
+    assert_eq!(texts(&s), ["one "]);
+    press(&mut s, "Mod+Z");
+    assert_eq!(texts(&s), ["one two"]);
+}
+
+#[test]
 fn typing_then_selecting_then_typing_are_two_undo_steps() {
     // #419: a selection that moves the insertion point ends the typing group, like a caret move.
     let mut s = typed("alpha");
