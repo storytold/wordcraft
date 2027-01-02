@@ -633,9 +633,9 @@ fn comment_ranges(para: &Paragraph) -> Vec<(usize, usize)> {
     // Ends with no start before them, by comment, as their places in `ranges`.
     let mut lone_ends: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut ranges: Vec<Option<(usize, usize)>> = Vec::new();
-    for off in para.object_offsets() {
-        match para.object_at(off) {
-            Some(InlineObject::CommentStart { id }) => {
+    for (off, object) in para.objects_with_offsets() {
+        match object {
+            InlineObject::CommentStart { id } => {
                 let broken = lone_ends.remove(id);
                 for at in broken.iter().flatten() {
                     if let Some(range) = ranges.get_mut(*at) {
@@ -644,7 +644,7 @@ fn comment_ranges(para: &Paragraph) -> Vec<(usize, usize)> {
                 }
                 open.entry(*id).or_insert((off, broken.is_some()));
             }
-            Some(InlineObject::CommentEnd { id }) => match open.remove(id) {
+            InlineObject::CommentEnd { id } => match open.remove(id) {
                 Some((start, _)) => ranges.push(Some((start, off))),
                 None => {
                     lone_ends.entry(*id).or_default().push(ranges.len());
@@ -1304,3 +1304,7 @@ fn equation(items: &[MItem], x: f32, base: f32, alpha: f32, screen: bool, out: &
         }
     }
 }
+
+#[cfg(test)]
+#[path = "comment_tests.rs"]
+mod comment_tests;
