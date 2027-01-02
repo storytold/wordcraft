@@ -366,6 +366,11 @@ Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename u
 RISC-V (riscv64): `wordcraft-<ver>-linux-riscv64.tar.gz`, a tarball cross-compiled for glibc 2.39+
 (Ubuntu 24.04, Debian 13 and newer).
 
+LoongArch (loong64): build locally on a LoongArch host with
+`packaging/linux/package.sh --formats "deb rpm tar"` (no AppImage/Flatpak runtime is available
+for this architecture). The `.deb` ships `Architecture: loong64`. The build uses the medium
+code model for this architecture; see [docs/loongarch64-large-binary.md](docs/loongarch64-large-binary.md).
+
 **Read Aloud** (Review › Read Aloud) speaks through a speech program installed on the system: it
 tries `espeak-ng`, then `espeak`, and when neither is installed it talks to Speech Dispatcher.
 The `.rpm` package recommends `espeak-ng`; the `.deb` recommends `espeak-ng` or
