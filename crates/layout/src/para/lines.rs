@@ -82,6 +82,9 @@ struct Breaker<'e> {
     joined: bool,
     /// A left tab past the right indent that wrapped to start the next line.
     wrapped_tab: Option<usize>,
+    /// The stop such a tab wrapped towards: beside a floating object the line it starts on is
+    /// the span that can reach it (see [`Breaker::begin_line`]).
+    wrap_to: Option<f32>,
     /// Before Word 2013 mode, tabs keep counting their stops behind a float (see `Scan::tab`).
     tabs_behind_floats: bool,
     /// Where tabs that ran behind a float left the text: the next span's line starts there.
@@ -281,6 +284,7 @@ impl<'e> Breaker<'e> {
             skipped: 0,
             joined: env.joined,
             wrapped_tab: None,
+            wrap_to: None,
             tabs_behind_floats: settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT,
             carry: None,
         }
@@ -376,13 +380,17 @@ impl<'e> Breaker<'e> {
     /// The start of a line: its span, and the list label if it is the first.
     fn begin_line(&mut self, pl: &mut ParaLayout) -> Scan {
         let row_lo = if self.first { self.first_indent() } else { self.rp.indent_left };
-        // A span that ends before the carried place is passed over: the text goes to the row's next
-        // span. On the row's last one (spaces after the last tab can carry past its end) it starts at
-        // the span's left instead of past the margin; not compared with Word.
+        // A span that ends before the carried place (#3823) or before the stop a wrapped left tab
+        // wanted (#3409, compatibility mode 15) is passed over: the text goes to the row's next
+        // span. On the row's last span it is taken either way so wrapped tabs past the right
+        // indent keep their zero-width path and carried spaces stay inside the margin.
+        let want = self.wrap_to.take();
         let (beside, (left, right_edge, narrowed)) = loop {
             let beside = !self.row_rest.is_empty() && self.lines.len() > self.row_first;
             let span = self.next_span(pl);
-            if !(self.carry.is_some_and(|c| c >= span.1 - 0.01) && !self.row_rest.is_empty()) {
+            let skip_carry = self.carry.is_some_and(|c| c >= span.1 - 0.01);
+            let skip_wrap = want.is_some_and(|pos| pos > span.1 + 0.01);
+            if !((skip_carry || skip_wrap) && !self.row_rest.is_empty()) {
                 break (beside, span);
             }
         };
@@ -1157,6 +1165,7 @@ impl Scan {
                 self.xs.pop();
                 self.end = LineEnd::Wrap;
                 bk.wrapped_tab = Some(j);
+                bk.wrap_to = Some(stop.pos);
                 return true;
             }
             if bk.wrapped_tab == Some(j) && self.narrowed && stop.pos > bk.base_right + 0.01 && bk.skipped < 50 {
