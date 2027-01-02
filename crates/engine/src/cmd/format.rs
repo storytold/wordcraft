@@ -307,27 +307,44 @@ fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn
     sel_result(s)
 }
 
+/// Append the formatting of `a..b` as `apply` formats it: the runs in the range to `out`, and the
+/// marks `Document::format_paths` says are formatted too to `marks`. Stops at a paragraph boundary
+/// after 10,000 entries. Callers put the marks after the runs, so a toggle still follows the first
+/// selected character and a selection of only breaks follows the first break.
+fn push_resolved(s: &Session, a: &Pos, b: &Pos, out: &mut Vec<ResolvedChar>, marks: &mut Vec<ResolvedChar>) {
+    for (path, mark) in s.doc.format_paths(a, b) {
+        let Some(p) = s.doc.para(a.story, &path) else { continue };
+        let from = if path == a.path { a.off } else { 0 };
+        let to = if path == b.path { b.off } else { p.len() };
+        for (r, c) in p.run_ranges() {
+            if r.end > from && r.start < to {
+                out.push(s.doc.styles.resolve_char(p.props.style.as_deref(), c));
+            }
+        }
+        if mark {
+            marks.push(s.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark));
+        }
+        if out.len() + marks.len() > 10_000 {
+            break;
+        }
+    }
+}
+
 /// Resolved target formatting, sampled up to a paragraph/column-row boundary after 10,000 runs.
-/// A selection containing only paragraph breaks uses their marks. Empty targets use pending
-/// caret formatting or the selected text box paragraph mark.
+/// It covers the runs and the paragraph marks that formatting changes (a selection of only
+/// paragraph breaks is their marks). Empty targets use pending caret formatting or the selected
+/// text box paragraph mark.
 fn resolved(s: &Session) -> Vec<ResolvedChar> {
     let mut out = Vec::new();
+    let mut marks = Vec::new();
     if let Some(rows) = column_rows(s) {
         for (a, b) in rows {
-            let Some(p) = s.doc.para_at(&a) else { continue };
-            // An empty cell: its mark's formatting.
-            if a == b {
-                out.push(s.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark));
-            }
-            for (r, c) in p.run_ranges() {
-                if r.end > a.off && r.start < b.off {
-                    out.push(s.doc.styles.resolve_char(p.props.style.as_deref(), c));
-                }
-            }
-            if out.len() > 10_000 {
+            push_resolved(s, &a, &b, &mut out, &mut marks);
+            if out.len() + marks.len() > 10_000 {
                 break;
             }
         }
+        out.append(&mut marks);
         if !out.is_empty() {
             return out;
         }
@@ -341,28 +358,10 @@ fn resolved(s: &Session) -> Vec<ResolvedChar> {
         out.push(s.doc.styles.resolve_char(style.as_deref(), &s.typing_props()));
         return out;
     };
-    for path in s.doc.paths_between(&a, &b) {
-        let Some(p) = s.doc.para(a.story, &path) else { continue };
-        let from = if path == a.path { a.off } else { 0 };
-        let to = if path == b.path { b.off } else { p.len() };
-        for (r, c) in p.run_ranges() {
-            if r.end > from && r.start < to {
-                out.push(s.doc.styles.resolve_char(p.props.style.as_deref(), c));
-            }
-        }
-        if out.len() > 10_000 {
-            break;
-        }
-    }
-    if out.is_empty() && a.path != b.path && selected_text_box(s).is_none() {
-        // A break belongs to the paragraph it ends. The focus can be in the next paragraph,
-        // whose formatting would be unrelated, and several successive breaks can differ.
-        for path in s.doc.para_paths_in(&a, &b).into_iter().take(10_001) {
-            if let Some(p) = s.doc.para(a.story, &path) {
-                out.push(s.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark));
-            }
-        }
-    }
+    // A break belongs to the paragraph it ends. The focus can be in the next paragraph, whose
+    // formatting would be unrelated, and several successive breaks can differ.
+    push_resolved(s, &a, &b, &mut out, &mut marks);
+    out.append(&mut marks);
     if out.is_empty() {
         let p = s.doc.para_at(&a);
         let style = p.and_then(|p| p.props.style.clone());

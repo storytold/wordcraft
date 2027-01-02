@@ -358,3 +358,28 @@ fn formatting_a_table_row_from_above_includes_its_last_empty_cell() {
     assert_eq!(mark(&s, 0), Some(16.0));
     assert_eq!(mark(&s, 1), below);
 }
+
+#[test]
+fn the_size_state_includes_the_selected_paragraph_marks() {
+    let mut doc = Document::from_text("First\nSecond");
+    let at = Pos::body(0, 0);
+    doc.para_mut(at.story, &at.path).unwrap().mark.size = Some(20.0);
+    let mut s = Session::new(doc);
+    s.run("select.range", &json!({"anchor": Pos::body(0, 1), "focus": Pos::body(1, 0)})).unwrap();
+    assert!(s.run("format.state", &json!({})).unwrap()["size"].is_null(), "text 12 and break 20 are mixed");
+    s.run("format.growFont", &json!({})).unwrap();
+    assert!(s.run("format.state", &json!({})).unwrap()["size"].is_null(), "text 14 and break 22 are mixed");
+    assert_eq!(s.doc.para_at(&at).unwrap().mark.size, Some(22.0));
+}
+
+#[test]
+fn the_size_state_of_select_all_includes_the_final_empty_mark() {
+    let mut doc = Document::from_text("First\n");
+    let at = Pos::body(1, 0);
+    doc.para_mut(at.story, &at.path).unwrap().mark.size = Some(20.0);
+    let mut s = Session::new(doc);
+    s.run("select.all", &json!({})).unwrap();
+    assert!(s.run("format.state", &json!({})).unwrap()["size"].is_null());
+    s.run("format.size", &json!({"size": 16})).unwrap();
+    assert_eq!(s.run("format.state", &json!({})).unwrap()["size"], json!(16.0));
+}
