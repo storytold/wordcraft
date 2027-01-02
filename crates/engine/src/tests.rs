@@ -16297,6 +16297,102 @@ fn outline_leading_content_stays_hidden_across_expand_and_collapse() {
     assert!(!one_h.view.outline.hide_leading);
 }
 
+/// #12906 follow-up: while leading content before the first heading is hidden (`hide_leading`),
+/// Move Up / Move Down refuses moves that would push visible body paragraphs before the first
+/// heading (where they would vanish), without touching the document, selection or undo stack.
+#[test]
+fn outline_move_refuses_hiding_visible_text_before_first_heading() {
+    let make_doc = |with_lead: bool| {
+        let mut d = if with_lead {
+            wordcraft_doc::Document::from_text("Lead\nOne\na\nb\nTwo\nc")
+        } else {
+            wordcraft_doc::Document::from_text("One\na\nb\nTwo\nc")
+        };
+        let off = usize::from(with_lead);
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(off)).unwrap().props.style = Some("Heading1".into());
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(off + 3)).unwrap().props.style = Some("Heading1".into());
+        let mut s = Session::new(d);
+        run(&mut s, "view.outline", json!({}));
+        run(&mut s, "outline.showLevel", json!({"level": 1}));
+        s.sel = crate::Selection::caret(Pos::body(off, 0));
+        run(&mut s, "outline.expand", json!({}));
+        s
+    };
+
+    let mut s = make_doc(true);
+    assert!(s.view.outline.hide_leading);
+    assert_eq!(outline_shown(&mut s), vec![1, 2, 3, 4]);
+    let expected_err = "show all levels first: the text before the first heading is hidden";
+
+    // (a) Move Up on the first visible body paragraph under the first heading is refused.
+    for (sel, cmd) in [
+        (crate::Selection::caret(Pos::body(2, 0)), "outline.moveUp"),
+        // (b) Move Down on the expanded first heading is refused.
+        (crate::Selection::caret(Pos::body(1, 0)), "outline.moveDown"),
+        // Multiple selected body paragraphs moving up past the first heading are refused.
+        (crate::Selection { anchor: Pos::body(2, 0), focus: Pos::body(3, 1) }, "outline.moveUp"),
+        // First heading + first body paragraph moving down past the second body paragraph is refused.
+        (crate::Selection { anchor: Pos::body(1, 0), focus: Pos::body(2, 1) }, "outline.moveDown"),
+    ] {
+        s.sel = sel.clone();
+        let before_text = text(&s);
+        let before_undo = s.undo_labels();
+        let before_shown = outline_shown(&mut s);
+        let err = s.run(cmd, &json!({})).unwrap_err().to_string();
+        assert!(err.contains(expected_err), "{cmd} on {sel:?}: {err}");
+        assert_eq!(text(&s), before_text);
+        assert_eq!(s.sel, sel);
+        assert_eq!(s.undo_labels(), before_undo);
+        assert_eq!(outline_shown(&mut s), before_shown);
+        assert!(s.view.outline.hide_leading);
+    }
+
+    // Moving a second heading (even expanded with its body) above the first heading still works
+    // when no visible body paragraph ends up before the first heading.
+    let mut s2 = make_doc(true);
+    s2.sel = crate::Selection::caret(Pos::body(4, 0));
+    run(&mut s2, "outline.expand", json!({}));
+    assert_eq!(outline_shown(&mut s2), vec![1, 2, 3, 4, 5]);
+    s2.sel = crate::Selection { anchor: Pos::body(4, 0), focus: Pos::body(5, 1) };
+    run(&mut s2, "outline.moveUp", json!({}));
+    run(&mut s2, "outline.moveUp", json!({}));
+    run(&mut s2, "outline.moveUp", json!({}));
+    assert_eq!(text(&s2), "Lead\nTwo\nc\nOne\na\nb");
+    assert_eq!(outline_shown(&mut s2), vec![1, 2, 3, 4, 5]);
+    assert!(s2.view.outline.hide_leading);
+
+    // Moving a whole collapsed first heading down past the second heading still works.
+    let mut s3 = make_doc(true);
+    s3.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut s3, "outline.collapse", json!({}));
+    assert_eq!(outline_shown(&mut s3), vec![1, 4]);
+    run(&mut s3, "outline.moveDown", json!({}));
+    assert_eq!(text(&s3), "Lead\nTwo\nc\nOne\na\nb");
+    assert_eq!(outline_shown(&mut s3), vec![1, 3]);
+    assert!(s3.view.outline.hide_leading);
+
+    // Counter-check: after Show All Levels (`hide_leading` off), both moves work as before.
+    run(&mut s, "outline.showAll", json!({}));
+    assert!(!s.view.outline.hide_leading);
+    s.sel = crate::Selection::caret(Pos::body(2, 0));
+    run(&mut s, "outline.moveUp", json!({}));
+    assert_eq!(text(&s), "Lead\na\nOne\nb\nTwo\nc");
+    s.sel = crate::Selection::caret(Pos::body(2, 0));
+    run(&mut s, "outline.moveDown", json!({}));
+    assert_eq!(text(&s), "Lead\na\nb\nOne\nTwo\nc");
+
+    // Counter-check: without leading content before the first heading (`hide_leading` stays false),
+    // both moves work as before.
+    let mut no_lead = make_doc(false);
+    assert!(!no_lead.view.outline.hide_leading);
+    no_lead.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut no_lead, "outline.moveUp", json!({}));
+    assert_eq!(text(&no_lead), "a\nOne\nb\nTwo\nc");
+    no_lead.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut no_lead, "outline.moveDown", json!({}));
+    assert_eq!(text(&no_lead), "a\nb\nOne\nTwo\nc");
+}
+
 /// #3621: with thousands of collapsed headings, an Enter above them (which shifts every index)
 /// finds them again without scanning the document once per heading, and a caret move doesn't
 /// redo the matching.

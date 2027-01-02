@@ -437,6 +437,9 @@ pub(crate) fn move_shown(s: &mut Session, up: bool) -> Option<CmdResult> {
         }
         (i0, e, (e - r1) as isize)
     };
+    if s.view.outline.hide_leading && moves_shown_before_first_heading(&levels, &hidden, lo, hi, i0, r1, up) {
+        return Some(Err(CmdError::Failed("show all levels first: the text before the first heading is hidden".into())));
+    }
     let blocks = match s.doc.container_mut(StoryRef::Body, &a.path) {
         Ok(b) => b,
         Err(e) => return Some(Err(e.into())),
@@ -466,6 +469,22 @@ pub(crate) fn move_shown(s: &mut Session, up: bool) -> Option<CmdResult> {
     s.sel = Selection { anchor: s.doc.clamp(&anchor), focus: s.doc.clamp(&focus) };
     s.goal_x = None;
     Some(sel_result(s))
+}
+
+/// Whether rotating `lo..=hi` (moving `i0..=r1` up or down) would place any currently visible
+/// block before the first heading, where `hide_leading` would immediately hide it.
+fn moves_shown_before_first_heading(levels: &[u8], hidden: &[bool], lo: usize, hi: usize, i0: usize, r1: usize, up: bool) -> bool {
+    let (first, second) = if up { (i0..=hi, lo..i0) } else { (r1 + 1..=hi, lo..r1 + 1) };
+    let mut seen_shown = false;
+    for idx in (0..lo).chain(first).chain(second).chain(hi + 1..levels.len()) {
+        if levels.get(idx).is_some_and(|l| *l < BODY) {
+            return seen_shown;
+        }
+        if !hidden.get(idx).copied().unwrap_or(false) {
+            seen_shown = true;
+        }
+    }
+    false
 }
 
 /// Keeps collapsed headings collapsed after an edit: each one moves to the nearest heading with the
