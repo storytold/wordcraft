@@ -597,7 +597,9 @@ fn a_picture_caret_observes_table_row_and_cell_control_boundaries() {
 }
 
 impl Document {
-    fn control_stories(&self) -> Vec<StoryRef> {
+    /// The stories that hold content controls: the body and every part (headers, footers,
+    /// notes, comments and text boxes).
+    pub fn control_stories(&self) -> Vec<StoryRef> {
         std::iter::once(StoryRef::Body).chain(self.parts.keys().map(|k| StoryRef::Part(*k))).collect()
     }
 
