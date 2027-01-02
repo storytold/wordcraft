@@ -358,11 +358,46 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
         x_scale: rc.scale / 100.0,
         link: rc.link.clone(),
     };
+    let end_k = decorated_end(ctx.pl, ctx.line, start, end);
     if !run.glyphs.is_empty() {
         if ctx.down && rc.vert {
-            // 縦中横: the run across the line, upright (see [`tate_chu_yoko`]).
-            let at = placement(ctx, start, end);
-            out.extend(tate_chu_yoko(&paint, run, at));
+            // 縦中横: the run across the line, upright (see [`tate_chu_yoko`]). Trailing
+            // line-end spaces do not get slots of their own, but remain emitted for PDF text.
+            // Under `DeleteMark::Hash`, every glyph (including trailing spaces) was replaced
+            // with a visible `#`, so keep it in `tate_chu_yoko` so it stays upright.
+            let vert_end = if marks.del_mark == Some(DeleteMark::Hash) { end } else { vert_line_end(ctx, start, end) };
+            let keep_g: usize = (start..vert_end)
+                .filter_map(|k| ctx.pl.clusters.get(k))
+                .filter(|c| matches!(c.kind, ClKind::Text | ClKind::Space))
+                .map(|c| c.g1.saturating_sub(c.g0) as usize)
+                .sum();
+            let tail = if keep_g < run.glyphs.len() {
+                let tail_glyphs = run.glyphs.split_off(keep_g);
+                let mut tail_ranges = run.ranges.split_off(keep_g);
+                let split_b = tail_ranges.iter().map(|r| r.start).min().unwrap_or(run.text.len()).min(run.text.len());
+                let tail_text = if run.text.is_char_boundary(split_b) {
+                    for r in &mut tail_ranges {
+                        r.start = r.start.saturating_sub(split_b);
+                        r.end = r.end.saturating_sub(split_b);
+                    }
+                    run.text.split_off(split_b)
+                } else {
+                    for r in &mut tail_ranges {
+                        *r = 0..0;
+                    }
+                    String::new()
+                };
+                Some((tail_glyphs, tail_text, tail_ranges))
+            } else {
+                None
+            };
+            if !run.glyphs.is_empty() {
+                let at = placement(ctx, start, vert_end);
+                out.extend(tate_chu_yoko(&paint, run, at));
+            }
+            if let Some((tail_glyphs, tail_text, tail_ranges)) = tail {
+                out.push(paint.glyphs(tail_glyphs, tail_text, tail_ranges));
+            }
         } else {
             out.push(paint.glyphs(run.glyphs, run.text, run.ranges));
         }
@@ -372,7 +407,6 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
     // done, or the run loses its underline, strikethrough and tracked-change marks.
     // Decorations across the run (underline skips trailing spaces of the line). Right-to-left
     // text inside a run can split it into several visual spans.
-    let end_k = decorated_end(ctx.pl, ctx.line, start, end);
     draw_run_decorations(ctx, (start, end_k), st, &marks, out);
     draw_emphasis_marks(ctx, (start, end_k), st, &marks, out);
 }
@@ -388,6 +422,32 @@ fn placement(ctx: &LineContext<'_, '_, '_>, run_start: usize, run_end: usize) ->
         _ => line.cl_left(run_end).unwrap_or(0.0),
     };
     Placement { start, end, base }
+}
+
+/// The cluster one past the `vert` run's last upright cluster: trailing blank clusters at the
+/// end of the line are left out regardless of style. A `ClKind::Space` cluster stays upright when
+/// it is a field result, when its text is not all whitespace (for example a space followed by a
+/// combining mark), or when it renders as a visible `#` under `DeleteMark::Hash`.
+fn vert_line_end(ctx: &LineContext<'_, '_, '_>, start: usize, end: usize) -> usize {
+    let mut blank = ctx.line.c1;
+    while blank > ctx.line.c0 {
+        let Some(c) = ctx.pl.clusters.get(blank - 1) else { break };
+        let is_blank = match c.kind {
+            ClKind::Marker | ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak => true,
+            ClKind::Object(_) => c.adv == 0.0 && c.obj_h == 0.0,
+            ClKind::Space => {
+                ctx.pl.shown.binary_search_by_key(&(blank - 1), |(i, _, _)| *i).is_err()
+                    && ctx.para.and_then(|p| p.text.get(c.start..c.end)).is_none_or(|t| t.chars().all(char::is_whitespace))
+                    && ctx.pl.styles.get(c.style as usize).is_none_or(|st| run_marks(ctx, st).del_mark != Some(DeleteMark::Hash))
+            }
+            _ => false,
+        };
+        if !is_blank {
+            break;
+        }
+        blank -= 1;
+    }
+    end.min(blank).max(start)
 }
 
 /// The cluster one past the run's last that its decorations span: the trailing spaces, markers and

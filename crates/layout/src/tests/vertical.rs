@@ -270,6 +270,105 @@ fn tate_chu_yoko_stands_upright_across_a_top_to_bottom_line() {
     assert!(hdraws.iter().all(|d| !matches!(d, display::Draw::Rotated { .. })), "horizontal text draws no upright glyphs of its own");
 }
 
+/// Trailing line-end spaces in a `vert` run do not get a slot of their own: `"12 "` at the end
+/// of a top-to-bottom line places `"1"` and `"2"` at the same positions as `"12"`. Unlike
+/// `decorated_end` (which strips at most one trailing cluster), `vert_line_end` walks back from
+/// `line.c1` across styles over blank line-end clusters.
+#[test]
+fn tate_chu_yoko_ignores_trailing_line_spaces() {
+    let vert_doc = |text: &str| -> Document {
+        let mut d = Document::from_text(text);
+        d.last_section.text_direction = TextDirection::Down;
+        d.para_mut(StoryRef::Body, &Path::top(0))
+            .unwrap()
+            .format(0, text.len(), &|c: &mut CharProps| {
+                c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+            })
+            .unwrap();
+        d
+    };
+    let plain = vert_doc("12");
+    let pl = lay(&plain);
+    let pm = rotated_marks(&display::page_display(&plain, &pl.pages[0], &Default::default()));
+    for text in ["12 ", "12  "] {
+        let spaced = vert_doc(text);
+        let sl = lay(&spaced);
+        let draws = display::page_display(&spaced, &sl.pages[0], &Default::default());
+        let sm = rotated_marks(&draws);
+        assert_eq!(sm.len(), 2, "{text:?}: trailing space must not allocate an upright slot: {sm:?}");
+        for ch in ["1", "2"] {
+            let a = pm.iter().find(|m| m.0 == ch).expect("digit in plain");
+            let b = sm.iter().find(|m| m.0 == ch).expect("digit in spaced");
+            assert!((a.1 - b.1).abs() < 0.01 && (a.2 - b.2).abs() < 0.01, "{text:?} {ch}: {a:?} vs {b:?}");
+        }
+        let has_space_text = draws.iter().any(|d| match d {
+            display::Draw::Turned { items, .. } => items.iter().any(|i| matches!(i, display::Draw::Glyphs { text: t, .. } if t == &text[2..])),
+            _ => false,
+        });
+        assert!(has_space_text, "{text:?}: trailing spaces stay in the glyph stream for PDF text");
+    }
+    let only_space = vert_doc(" ");
+    let ol = lay(&only_space);
+    let om = rotated_marks(&display::page_display(&only_space, &ol.pages[0], &Default::default()));
+    assert!(om.is_empty(), "a space-only vert run allocates no upright slot: {om:?}");
+
+    // A trailing `vert` space followed by differently formatted blank text (e.g. a non-`vert`
+    // space, manual line break, page break, or column break) is still a trailing line space and
+    // must not allocate a slot.
+    for tail in [" ", "\n", &wordcraft_doc::para::PAGE_BREAK.to_string(), &wordcraft_doc::para::COLUMN_BREAK.to_string()] {
+        let mut d = Document::from_text("12 ");
+        d.last_section.text_direction = TextDirection::Down;
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.format(0, 3, &|c: &mut CharProps| {
+            c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+        })
+        .unwrap();
+        p.insert_text(3, tail, &CharProps::default()).unwrap();
+        let dl = lay(&d);
+        let dm = rotated_marks(&display::page_display(&d, &dl.pages[0], &Default::default()));
+        assert_eq!(dm.len(), 2, "tail {tail:?}: trailing vert space before non-vert blank must not allocate a slot: {dm:?}");
+        for ch in ["1", "2"] {
+            let a = pm.iter().find(|m| m.0 == ch).expect("digit in plain");
+            let b = dm.iter().find(|m| m.0 == ch).expect("digit in split-style");
+            assert!((a.1 - b.1).abs() < 0.01 && (a.2 - b.2).abs() < 0.01, "tail {tail:?} {ch}: {a:?} vs {b:?}");
+        }
+    }
+
+    // A trailing space carrying a combining mark forms a single `ClKind::Space` cluster whose
+    // text is not all whitespace; keep it upright in `tate_chu_yoko`.
+    let accented = vert_doc("12 \u{301}");
+    let al = lay(&accented);
+    let apl = para_of(&al, 0);
+    assert_eq!(apl.clusters.last().map(|c| c.kind), Some(crate::para::ClKind::Space), "expected trailing ' \\u{{301}}' to stay ClKind::Space");
+    let am = rotated_marks(&display::page_display(&accented, &al.pages[0], &Default::default()));
+    assert_eq!(am.len(), 3, "trailing space with combining mark stays upright: {am:?}");
+    assert!(am.iter().any(|m| m.0 == " \u{301}"), "the accented space cluster stays in Draw::Rotated: {am:?}");
+
+    // Under `DeleteMark::Hash`, the trailing space glyph becomes a visible `#`, so it stays
+    // upright in `tate_chu_yoko` with the rest of the run instead of being emitted lying down.
+    let mut hashed = vert_doc("12 ");
+    hashed.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Ana", ""));
+    hashed.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(0, 3, &|c: &mut CharProps| c.del = Some(0)).unwrap();
+    let hl = lay(&hashed);
+    let mut opts = display::DisplayOptions { markup: true, ..Default::default() };
+    opts.revisions.delete_mark = display::DeleteMark::Hash;
+    let hmarks = rotated_marks(&display::page_display(&hashed, &hl.pages[0], &opts));
+    assert_eq!(hmarks.len(), 3, "deleted vert run with trailing space keeps all three '#' marks upright: {hmarks:?}");
+
+    // When only the final space is deleted under `DeleteMark::Hash`, that space renders as a
+    // visible `#` so the blank scan stops there and does not trim the ordinary space before it.
+    let mut tail_hashed = vert_doc("12  ");
+    tail_hashed.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Ana", ""));
+    tail_hashed.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(3, 4, &|c: &mut CharProps| c.del = Some(0)).unwrap();
+    let thl = lay(&tail_hashed);
+    let thmarks = rotated_marks(&display::page_display(&tail_hashed, &thl.pages[0], &opts));
+    assert_eq!(
+        thmarks.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
+        vec!["1", "2", " ", " "],
+        "ordinary space before a visible DeleteMark::Hash space keeps its upright slot: {thmarks:?}"
+    );
+}
+
 /// A `vert` run keeps its decorations and tracked-change marks: its underline, strikethrough and
 /// double strike, a deleted run's strike and an inserted run's underline each still emit a
 /// [`display::Draw::Line`]. Drawn along the run's line span (Word draws them under each upright
