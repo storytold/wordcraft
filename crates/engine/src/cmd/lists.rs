@@ -808,4 +808,52 @@ mod tests {
             assert_eq!(s.doc.styles.get(&format!("Heading{n}")).and_then(|st| st.para.numbering), None, "Heading{n}");
         }
     }
+    /// Each numbered body paragraph's number as laid out: its text, font size and raise.
+    fn number_sizes(s: &mut Session) -> Vec<(String, f32, f32)> {
+        let l = s.layout();
+        l.pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter_map(|i| {
+                let Placed::Lines { para, l0: 0, .. } = i else { return None };
+                let label = para.label.as_ref()?;
+                let style = para.styles.get(label.style as usize)?;
+                Some((label.text.clone(), style.size, style.shift))
+            })
+            .collect()
+    }
+
+    /// #12838: a chapter heading added after a paragraph that ends in a footnote or endnote number
+    /// (with Enter or a Next Page section break) has its number as large as the other headings'
+    /// and on their baseline, not raised and shrunk like the note number, before and after a save
+    /// to .docx.
+    #[test]
+    fn a_heading_added_after_a_note_number_has_a_full_size_number() {
+        for note in ["references.footnote", "references.endnote"] {
+            for brk in [None, Some("nextPage")] {
+                let mut s = Session::new(Document::new());
+                s.run("text.insert", &json!({"text": "Chapter one"})).unwrap();
+                s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+                s.run("list.multilevelPreset", &json!({"preset": "headings"})).unwrap();
+                s.run("caret.docEnd", &json!({})).unwrap();
+                s.run("text.newParagraph", &json!({})).unwrap();
+                s.run("text.insert", &json!({"text": "Body text"})).unwrap();
+                s.run(note, &json!({"text": "Note"})).unwrap();
+                s.sel = crate::Selection::caret(s.doc.end_of(wordcraft_doc::StoryRef::Body));
+                match brk {
+                    Some(kind) => s.run("layout.break", &json!({"kind": kind})).unwrap(),
+                    None => s.run("text.newParagraph", &json!({})).unwrap(),
+                };
+                s.run("text.insert", &json!({"text": "Chapter two"})).unwrap();
+                s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+                let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+                for (when, mut s) in [("live", s), ("reopened", Session::new(back))] {
+                    let sizes = number_sizes(&mut s);
+                    let [(one, size, shift), (two, new_size, new_shift)] = sizes.as_slice() else { panic!("{note} {brk:?} {when}: {sizes:?}") };
+                    assert_eq!((one.as_str(), two.as_str()), ("1", "2"), "{note} {brk:?} {when}");
+                    assert_eq!((new_size, new_shift), (size, shift), "{note} {brk:?} {when}");
+                }
+            }
+        }
+    }
 }
