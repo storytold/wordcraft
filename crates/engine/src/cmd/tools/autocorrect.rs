@@ -82,6 +82,8 @@ pub struct AutoCorrectPrefs {
     /// *Bold* and _italic_ with real formatting: the marks are removed and the text between them
     /// is made bold or italic. Off unless the user turns it on.
     pub bold_italic: bool,
+    /// Apply Heading 1 through 6 after that many leading # marks and a space.
+    pub hash_headings: bool,
     /// Hyphens (--) with dashes.
     pub dashes: bool,
     /// Internet addresses with hyperlinks.
@@ -134,6 +136,7 @@ impl Default for AutoCorrectPrefs {
             fractions: true,
             ordinals: true,
             bold_italic: false,
+            hash_headings: false,
             dashes: true,
             links: true,
             bullets: true,
@@ -414,6 +417,7 @@ pub(super) fn autocorrect_options(s: &mut Session, v: &Value) -> CmdResult {
         ("fractions", &mut ac.fractions),
         ("ordinals", &mut ac.ordinals),
         ("boldItalic", &mut ac.bold_italic),
+        ("hashHeadings", &mut ac.hash_headings),
         ("dashes", &mut ac.dashes),
         ("links", &mut ac.links),
         ("bullets", &mut ac.bullets),
@@ -491,6 +495,7 @@ pub(super) fn autocorrect_options(s: &mut Session, v: &Value) -> CmdResult {
         "fractions": ac.fractions,
         "ordinals": ac.ordinals,
         "boldItalic": ac.bold_italic,
+        "hashHeadings": ac.hash_headings,
         "dashes": ac.dashes,
         "links": ac.links,
         "bullets": ac.bullets,
