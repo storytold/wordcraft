@@ -526,6 +526,18 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
             Some(open_form(app, parent, form))
         }
         "chartData" => {
+            // Opening the grid again would replace the open one and leave its Cancel for the new grid's hooks to take.
+            let open_id = app.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("chartData")).map(|d| d.id);
+            if let Some(id) = open_id
+                && let Some(host) = app.dialog_host.get_by_id::<FormHost<ChartDataForm>>(id)
+            {
+                if host.form().target.as_ref().is_some_and(|target| target.current(app)) {
+                    return Some(id);
+                }
+                // The open grid's chart is gone: close it as the next pass would. The next Edit Data opens a fresh one.
+                prepare_data(app, id);
+                return None;
+            }
             let form = ChartDataForm::new(app)?;
             Some(open_form_with(app, parent, form, DialogHooks::prepare_only(prepare_data)))
         }

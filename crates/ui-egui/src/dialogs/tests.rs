@@ -3958,3 +3958,25 @@ fn chart_data_is_modeless_and_ok_applies_to_the_unchanged_target() {
     assert!(!is_open(h.state(), "chartData"));
     assert_eq!(selected_chart(&h.state().session).unwrap().categories[0], "New");
 }
+
+#[test]
+fn chart_data_pressed_again_keeps_the_open_grid_and_its_ok_applies() {
+    use wordcraft_engine::cmd::chart::selected_chart;
+
+    let mut app = app_with("Text");
+    app.run("insert.chart", json!({"type":"line"})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(3);
+    h.state_mut().run("chart.editData", json!({})).unwrap();
+    h.run_steps(3);
+    let id = id_of(h.state(), "chartData");
+    let ctx = h.ctx.clone();
+    h.state_mut().dialog_host.set_json_field(&ctx, id, "categories", json!(["Again", "Two", "Three", "Four"])).unwrap();
+    h.state_mut().run("chart.editData", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(id_of(h.state(), "chartData"), id);
+    assert_eq!(fields_of(h.state(), "chartData")["categories"][0], "Again", "the typed edits survive");
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "chartData"));
+    assert_eq!(selected_chart(&h.state().session).unwrap().categories[0], "Again");
+}
