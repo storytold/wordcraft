@@ -1,0 +1,1 @@
+- 2026-12-31 · File › New, file.new, the CLI and MCP offer Academic CV and First job CV templates on local A4 or Letter paper (#2490).

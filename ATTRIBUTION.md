@@ -4,7 +4,7 @@ Every non-code asset in this repository (fonts, icons, images, example documents
 
 **Policy (mandatory):** WordCraft contains **no Microsoft, Adobe, Avid or Autodesk iconography, images, templates, themes, clip art, fonts or other assets**. Every asset is original work by WordCraft contributors or third-party material under an open licence (OSI open source, public domain / CC0, or a Creative Commons licence that allows redistribution). Screenshots of other vendors' software are never committed. New font files go to [storytold/craft-fonts](https://github.com/storytold/craft-fonts), not this repo. The one exception is the ArtCraft brand files in `docs/brand/`: ArtCraft trademarks, not open source, used under `docs/brand/LICENSE-brand.txt`.
 
-The UI icons are SVG files in `crates/ui-egui/icons/`, one row each below. Generated-in-code art is original and has no file to list: the sample documents and templates (`crates/engine/src/sample.rs`), the table and style previews, and theme colours (`crates/engine/src/cmd/design.rs`).
+The UI icons are SVG files in `crates/ui-egui/icons/`, one row each below. Generated-in-code art is original and has no file to list: the sample documents and templates, including the original fictional Academic CV and First job CV examples (`crates/engine/src/sample.rs`), the table and style previews, and theme colours (`crates/engine/src/cmd/design.rs`).
 
 | Asset | Author | Source | Licence | Notes |
 |---|---|---|---|---|

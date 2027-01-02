@@ -1533,3 +1533,17 @@ fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
         assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
     }
 }
+
+#[test]
+fn searching_new_for_cv_opens_the_chosen_example_as_an_untitled_document() {
+    let mut h = new_page_harness(None);
+    search_for(&mut h, "cv");
+    assert!(h.query_by_label("Academic CV").is_some());
+    assert!(h.query_by_label("Report").is_none());
+    h.get_by_label("First job CV").click();
+    h.run_steps(4);
+    let app = h.state();
+    assert!(!app.ui.backstage);
+    assert!(app.session.path.is_none());
+    assert!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Community experience"));
+}
