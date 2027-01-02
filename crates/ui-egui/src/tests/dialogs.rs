@@ -183,7 +183,7 @@ fn password_protected_documents_ask_for_the_password() {
 }
 
 /// #778: Edit Recipient List shows every record with the list's filter and sort, and its
-/// Filter and Sort section maps to `mailings.filterRecipients`.
+/// Filter and Sort dialog maps to `mailings.filterRecipients`.
 #[test]
 fn recipient_list_dialog_carries_the_filter() {
     let mut a = app();
@@ -199,7 +199,7 @@ fn recipient_list_dialog_carries_the_filter() {
         panic!("no recipient dialog")
     };
     assert_eq!(rows.len(), 3, "every record, not only the filtered ones");
-    assert!(filter.open);
+    assert!(!filter.open, "the current filter is loaded without opening a second dialog");
     let params = filter.params(fields);
     // A rule or sort key on a field renamed or removed in the table drops (#1287).
     assert_eq!(filter.params(&["Name".to_string()]), json!({"rules": [], "sort": [{"field": "Name", "descending": true}]}));
@@ -211,6 +211,54 @@ fn recipient_list_dialog_carries_the_filter() {
     let names: Vec<&str> = a.session.merge.rows.iter().map(|r| r[0].as_str()).collect();
     assert_eq!(names, ["Grace", "Ada"]);
     assert!(open_filters("recipients")[0].1.contains(&"xls"));
+}
+
+#[test]
+fn recipient_filter_and_sort_is_a_separate_draft_until_both_dialogs_are_accepted() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = app();
+    a.run("mailings.recipients", json!({"csv": "Name,City\nAda,London\nAlan,Wilmslow\nGrace,London"})).unwrap();
+    a.run(
+        "mailings.filterRecipients",
+        json!({"rules": [{"field": "City", "op": "equal", "value": "London"}], "sort": [{"field": "Name", "descending": true}]}),
+    )
+    .unwrap();
+    let parent = dialogs::open(&mut a, "recipientList", &json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+    h.run_steps(4);
+    let draft = |h: &egui_kittest::Harness<'_, WordApp>| h.state().dialog_host.get::<RecipientListDialog>().unwrap().draft.filter.clone();
+    let original = draft(&h);
+    assert!(h.query_all_by_label("Clear All").next().is_none(), "the list has no inline filter editor");
+    for apply in [false, true] {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Filter and Sort").click();
+        h.run_steps(4);
+        let host = &h.state().dialog_host;
+        let child = host.open_dialogs().last().unwrap().id;
+        assert_eq!(host.stack().parent(child), Some(parent));
+        assert!(draft(&h).open);
+        h.get_by_label("Clear All").click();
+        h.run_steps(3);
+        if apply {
+            h.get_all_by_role_and_label(egui::accesskit::Role::Button, "OK").last().expect("the child dialog's OK").click();
+        } else {
+            h.key_press(egui::Key::Escape);
+        }
+        h.run_steps(4);
+        assert_eq!(h.state().dialog_host.open_dialogs().len(), 1);
+        assert!(!draft(&h).open);
+        assert_eq!(h.state().session.merge.rows.len(), 2, "the merge is still filtered");
+        if !apply {
+            assert_eq!(draft(&h), original, "Escape discards the child's changes");
+            assert!(h.get_by_label("Filter and Sort").is_focused());
+        }
+    }
+    assert!(draft(&h).rules.is_empty());
+    assert!(draft(&h).sort.iter().all(|(field, _)| field.is_empty()));
+    h.get_by_label("OK").click();
+    h.run_steps(4);
+    assert!(h.state().dialog_host.open_dialogs().is_empty());
+    assert_eq!(h.state().session.merge.rows, h.state().session.merge.source, "the parent applies the cleared filter and sort");
 }
 
 /// #1576: Find in list and "only records that will be merged" hide rows from the grid

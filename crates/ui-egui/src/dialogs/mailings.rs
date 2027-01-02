@@ -4,17 +4,18 @@ use craft::behavior::{ColumnWidth, EditEvent, IconId, keyed};
 use craft::table::ui::{
     Condition, ConditionBuilder, ConditionFields, ConditionGroup, ConditionItem, ConditionKind, ConditionLayout, ConditionValue, Join, Match,
 };
-use craft::ui::buttons::{Button, ToggleButton};
+use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
     Bind, CollectionEvent, ColumnEvent, ColumnKey, ColumnSpec, EditResponse, Entry, Props as _, Show as _, ShowCollection as _, ShowContainer as _,
 };
-use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog};
+use craft::ui::dialog::{ChildDialog, DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::list::{ListRow, RowEvent, TrailingFace, TrailingPart};
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::pickers::Select;
 use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::focus::{self, FocusTarget};
 use craft::ui::sections::Section;
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
@@ -63,10 +64,10 @@ pub fn recipient_table(fields: &[String], rows: &[Vec<String>]) -> Result<Value,
     Ok(json!({"fields": fields, "rows": rows}))
 }
 
-/// The Recipient List dialog's Filter and Sort section (#778).
+/// The Recipient List dialog's filter, sort and view settings (#778).
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct RecipientFilter {
-    /// Whether the section is shown.
+    /// Whether the Filter and Sort child is open.
     pub open: bool,
     pub rules: Vec<FilterRow>,
     /// Sort by, then by, then by: a field (empty: none) and descending.
@@ -134,7 +135,7 @@ impl RecipientFilter {
         }
         let rules: Vec<FilterRow> =
             m.filter.iter().map(|r| FilterRow { field: r.field.clone(), op: r.op, value: r.value.clone(), or: r.or }).collect();
-        RecipientFilter { open: !rules.is_empty() || !m.sort.is_empty(), rules, sort, ..Default::default() }
+        RecipientFilter { rules, sort, ..Default::default() }
     }
 
     /// The rules and sort keys on `fields` (a rule on a field renamed or removed in the table
@@ -263,12 +264,14 @@ pub struct RecipientListDialog {
     editing: bool,
     /// "Use an Existing List…" was pressed; settle files the pick and closes.
     pick: bool,
+    /// The button that opened the child, to return keyboard focus to when it closes.
+    filter_button: Option<egui::Id>,
     held: HeldAnswer<RecipientDraft>,
 }
 
 impl RecipientListDialog {
     fn new(draft: RecipientDraft) -> Self {
-        RecipientListDialog { draft, editing: false, pick: false, held: HeldAnswer::new() }
+        RecipientListDialog { draft, editing: false, pick: false, filter_button: None, held: HeldAnswer::new() }
     }
 }
 
@@ -293,17 +296,30 @@ pub(crate) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
 /// Files the held draft: loads the table, then applies the filter; a refusal is the dialog's.
 /// "Use an Existing List…" hands over to the picker and closes.
 /// Returns `true` only once the dialog is gone and its result is taken: the hook files again after a refusal.
-fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
-    let Some((filed, pick)) = app.dialog_host.get_mut_by_id::<RecipientListDialog>(id).map(|d| (d.held.take(), std::mem::take(&mut d.pick))) else {
+fn settle(app: &mut WordApp, ctx: &egui::Context, id: DialogId) -> Settle {
+    let child = app.dialog_host.take::<FilterSortDialog>();
+    let Some(d) = app.dialog_host.get_mut_by_id::<RecipientListDialog>(id) else {
         let _ = app.dialog_host.take_by_id::<RecipientListDialog>(id);
         return Settle::Done;
     };
-    if pick {
+    if let Some(result) = child {
+        d.draft.filter.open = false;
+        if let Some(button) = d.filter_button.take() {
+            focus::request(ctx, FocusTarget::Id(button));
+        }
+        if let DialogResult::Ok(filter) = result {
+            d.draft.filter.rules = filter.rules;
+            d.draft.filter.sort = filter.sort;
+            d.draft.filter.held = None;
+            d.editing = false;
+        }
+    }
+    if std::mem::take(&mut d.pick) {
         let _ = app.run("ui.openRecipientList", json!({}));
         app.dialog_host.close_by_id(id);
         return Settle::Keep;
     }
-    let Some(draft) = filed else { return Settle::Keep };
+    let Some(draft) = d.held.take() else { return Settle::Keep };
     let result = recipient_table(&draft.fields, &draft.rows)
         .map_err(|e| tl!(e).to_string())
         .and_then(|params| app.load_recipients(params))
@@ -363,11 +379,15 @@ impl ConditionFields for RecipientFields {
 }
 
 /// A recipient grid cell's edit and the rows it must hold, in one place.
-fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool, pick: &mut bool) -> bool {
+fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool, pick: &mut bool, filter_button: &mut Option<egui::Id>) -> bool {
     let RecipientDraft { fields, rows, filter } = d;
     Text::new(tl!("Type the recipients, or load them from a file.")).show(ui);
     if Button::new(tl!("Use an Existing List…")).show(ui).clicked() {
         *pick = true;
+    }
+    let button = Button::new(tl!("Filter and Sort")).show(ui);
+    if button.clicked() {
+        *filter_button = Some(button.response.id);
     }
     // Each record's place in the merge (None: filtered out), when there is a filter or sort.
     let order = merge_order(fields, rows, filter);
@@ -500,10 +520,6 @@ fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool,
         *editing = false;
         filter.held = None;
     }
-    ToggleButton::new(tl!("Filter and Sort"), Bind::bound(&mut filter.open)).show(ui);
-    if filter.open {
-        Section::fixed(tl!("Filter and Sort")).id_salt("filter").show(ui, |ui, _| filter_section(ui, fields, filter));
-    }
     if let Some(order) = &order {
         let count = order.iter().flatten().count().to_string();
         let total = rows.len().to_string();
@@ -512,8 +528,41 @@ fn recipient_body(ui: &mut egui::Ui, d: &mut RecipientDraft, editing: &mut bool,
     true
 }
 
-/// Filter and Sort: the joined condition rules and three sort keys.
-fn filter_section(ui: &mut egui::Ui, fields: &[String], filter: &mut RecipientFilter) {
+/// A separate draft for the conditions and sort keys, without copying the recipient rows.
+struct FilterSortDialog {
+    fields: Vec<String>,
+    filter: RecipientFilter,
+}
+
+impl StackDialog for FilterSortDialog {
+    type Result = RecipientFilter;
+
+    fn id(&self) -> DialogId {
+        dialog_id("recipientFilterSort")
+    }
+
+    fn key(&self) -> Option<&str> {
+        Some("recipientFilterSort")
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, _stack: &DialogStack) -> Option<DialogResult<RecipientFilter>> {
+        let out = FormDialog::new(tl!("Filter and Sort"), Bind::bound(&mut self.filter)).show(ui, |ui, _, filter| {
+            filter_body(ui, &self.fields, filter);
+            true
+        });
+        if let Some(filter) = out.accepted { Some(DialogResult::Ok(filter)) } else { out.closed.map(|_| DialogResult::Cancel) }
+    }
+
+    fn confirm(&mut self, _ctx: &egui::Context) -> Option<RecipientFilter> {
+        Some(self.filter.clone())
+    }
+
+    fn json_fields(&self) -> Option<Value> {
+        Some(self.filter.params(&self.fields))
+    }
+}
+
+fn filter_body(ui: &mut egui::Ui, fields: &[String], filter: &mut RecipientFilter) {
     let names: Vec<String> = fields.iter().map(|f| f.trim().to_string()).filter(|f| !f.is_empty()).collect();
     let offered = RecipientFields { names: names.clone() };
     let mut group = filter.conditions();
@@ -521,14 +570,18 @@ fn filter_section(ui: &mut egui::Ui, fields: &[String], filter: &mut RecipientFi
     if built.changed {
         filter.set_conditions(&group, fields);
     }
+    Section::fixed(tl!("Sort")).show(ui, |ui, _| sort_keys(ui, &names, &mut filter.sort));
     if Button::new(tl!("Clear All")).show(ui).clicked() {
         filter.rules.clear();
         filter.sort = Default::default();
     }
+}
+
+fn sort_keys(ui: &mut egui::Ui, names: &[String], sort: &mut [(String, bool); 3]) {
     let mut keys = vec![Entry::new(String::new(), tl!("(none)"))];
     keys.extend(names.iter().map(|n| Entry::new(n.clone(), n.clone())));
     let directions = [Entry::new(false, tl!("Ascending")), Entry::new(true, tl!("Descending"))];
-    for (i, (field, desc)) in filter.sort.iter_mut().enumerate() {
+    for (i, (field, desc)) in sort.iter_mut().enumerate() {
         let label = tl!(if i == 0 { "Sort by" } else { "Then by" });
         if let Some(f) = labelled(ui, label, |name, ui| Select::new(name, Bind::given(field.clone()), &keys).id_salt(("sort", i)).show(ui))
             .and_then(|out| out.value().cloned())
@@ -557,9 +610,21 @@ impl StackDialog for RecipientListDialog {
     }
 
     fn show(&mut self, ui: &mut egui::Ui, _stack: &DialogStack) -> Option<DialogResult<()>> {
-        let RecipientListDialog { draft, editing, pick, held } = self;
-        let out = FormDialog::new(tl!("Recipient List"), Bind::bound(draft)).held(held).show(ui, |ui, _cx, d| recipient_body(ui, d, editing, pick));
+        let RecipientListDialog { draft, editing, pick, filter_button, held } = self;
+        let out = FormDialog::new(tl!("Recipient List"), Bind::bound(draft))
+            .held(held)
+            .show(ui, |ui, _cx, d| recipient_body(ui, d, editing, pick, filter_button));
         if out.accepted.is_some() { Some(DialogResult::Ok(())) } else { out.closed.map(|_| DialogResult::Cancel) }
+    }
+
+    fn take_child(&mut self) -> Option<ChildDialog> {
+        if self.filter_button.is_none() || self.draft.filter.open {
+            return None;
+        }
+        let filter = &mut self.draft.filter;
+        filter.open = true;
+        let draft = RecipientFilter { rules: filter.rules.clone(), sort: filter.sort.clone(), ..Default::default() };
+        Some(ChildDialog::new(FilterSortDialog { fields: self.draft.fields.clone(), filter: draft }))
     }
 
     fn held_state(&self) -> Option<HeldOk> {
