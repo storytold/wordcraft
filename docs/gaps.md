@@ -4,6 +4,8 @@
 
 > **Last updated:** 2026-12-15 · Gap 5 narrowed. Resolving a tracked paragraph break preserves the following mark's pending formatting (#10893). Terminal marks without a following paragraph remain a separate case (#8113).
 
+> **Gap 5** · 2026-12-30 · [Deleting an adjacent check box](typing-parity.md#deleting-a-check-box-12629) now takes both boundaries and the mark together. Boxes containing extra material still require a selection (#12629).
+
 > **Input method update** · 2026-12-19 · Word-final IME commits run sentence capitalization and other existing word-level AutoCorrect checks (#11595).
 
 > **Syllable justification update** · 2026-12-15 · Gap 4 narrowed for justified Balinese, Javanese and Kawi text (#7869). The layout tests cover cluster positions. Visual comparison with native fonts remains open.
@@ -292,6 +294,7 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 > 2026-12-25 · Joined paragraphs keep the full height of a shared line through consecutive hidden marks (#7834).
 > 2026-12-25 · PDF and plain-text exports preserve the active document’s last save time and revision (#12013).
 > 2026-12-25 · Updating a contents table or page cross-reference uses page numbers with hidden text and field codes out of view (#9899).
+> 2026-12-30 · Documented keyboard deletion of a check box from outside the control (#12629).
 > 2026-12-25 · Track Changes records inserted inline fields, including page numbers at the caret and updating dates (#11824).
 > 2026-12-24 · Text from File keeps the source pictures behind table cells when the destination already uses their media keys (#11861, #11862).
 > 2026-12-24 · A failed macro reports the step that stopped it and how many commands completed (#11777).
