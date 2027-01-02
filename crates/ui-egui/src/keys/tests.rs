@@ -1833,3 +1833,298 @@ fn typing_right_after_ctrl_enter_goes_on_the_new_page() {
         assert_eq!(h.state_mut().session.layout().page_of(&focus), Some(1), "{at:?}");
     }
 }
+
+/// Control alone as egui reports it: the Mod key too everywhere but macOS.
+fn control_held() -> Modifiers {
+    Modifiers { ctrl: true, command: !cfg!(target_os = "macos"), ..Default::default() }
+}
+
+/// Presses Control and then `shift`, runs `between` while both are held, and lets go of both, Shift first.
+fn control_shift(h: &mut H, shift: Key, between: impl FnOnce(&mut H, Modifiers)) {
+    let ctrl = control_held();
+    let both = Modifiers { shift: true, ..ctrl };
+    mods_frame(h, ctrl, vec![key_event(Key::ControlLeft, true, ctrl)]);
+    mods_frame(h, both, vec![key_event(shift, true, both)]);
+    between(h, both);
+    mods_frame(h, ctrl, vec![key_event(shift, false, ctrl)]);
+    mods_frame(h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
+}
+
+/// Whether the paragraph at the caret reads right to left.
+fn reads_rtl(h: &H) -> bool {
+    let s = &h.state().session;
+    s.doc.para_at(&s.sel.focus).is_some_and(|p| s.doc.styles.resolve_para(&p.props).bidi)
+}
+
+/// An app with a typed paragraph and the keyboard on the page.
+fn direction_app() -> H {
+    let mut h = alt_frame_app();
+    run(&mut h, "text.insert", json!({"text": "word"}));
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    crate::test_harness::frames(&mut h, 2);
+    h
+}
+
+/// #4553: Ctrl with the right Shift key, let go with nothing in between, makes the paragraph right to left, and
+/// Ctrl with the left Shift key makes it left to right again; each is one Undo step.
+#[test]
+fn control_with_one_shift_key_sets_the_paragraph_direction() {
+    let mut h = direction_app();
+    assert!(!reads_rtl(&h));
+    control_shift(&mut h, Key::ShiftRight, |_, _| {});
+    assert!(reads_rtl(&h), "Ctrl+right Shift");
+    control_shift(&mut h, Key::ShiftLeft, |_, _| {});
+    assert!(!reads_rtl(&h), "Ctrl+left Shift");
+    run(&mut h, "edit.undo", json!({}));
+    assert!(reads_rtl(&h), "one Undo step takes back one direction change");
+    assert_eq!(body(h.state()), "word");
+}
+
+/// #4553: the pair is the start of every Ctrl+Shift shortcut, so a key, typed text or a pointer press while it is
+/// held leaves the direction alone, and so does Alt (AltGr arrives as Ctrl+Alt).
+#[test]
+fn control_shift_with_anything_in_between_leaves_the_direction_alone() {
+    let mut h = direction_app();
+    control_shift(&mut h, Key::ShiftRight, |h, both| {
+        mods_frame(h, both, vec![key_event(Key::ArrowLeft, true, both), key_event(Key::ArrowLeft, false, both)]);
+    });
+    assert!(!reads_rtl(&h), "a shortcut's key");
+    control_shift(&mut h, Key::ShiftRight, |h, both| {
+        let press =
+            |pressed| egui::Event::PointerButton { pos: egui::pos2(5.0, 5.0), button: egui::PointerButton::Primary, pressed, modifiers: both };
+        mods_frame(h, both, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0)), press(true), press(false)]);
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        crate::test_harness::frames(h, 2);
+    });
+    assert!(!reads_rtl(&h), "a pointer press");
+    control_shift(&mut h, Key::ShiftRight, |h, both| {
+        let alt = Modifiers { alt: true, ..both };
+        mods_frame(h, alt, vec![key_event(Key::AltRight, true, alt)]);
+        mods_frame(h, both, vec![key_event(Key::AltRight, false, both)]);
+    });
+    assert!(!reads_rtl(&h), "Alt");
+    // The same hold with nothing in between does set it: the cases above were not refused for another reason.
+    control_shift(&mut h, Key::ShiftRight, |_, _| {});
+    assert!(reads_rtl(&h));
+}
+
+/// #4553: a pair let go in a paragraph that already reads that way is no edit: nothing to undo, nothing to save.
+#[test]
+fn control_shift_toward_the_direction_already_set_changes_nothing() {
+    let mut h = direction_app();
+    let steps = h.state().session.undo_depth();
+    h.state_mut().session.dirty = false;
+    control_shift(&mut h, Key::ShiftLeft, |_, _| {});
+    assert_eq!(h.state().session.undo_depth(), steps);
+    assert!(!h.state().session.dirty);
+    control_shift(&mut h, Key::ShiftRight, |_, _| {});
+    assert!(h.state().session.undo_depth() > steps, "the other side is an edit");
+}
+
+/// #4553: a paragraph in a table reads as its table's style has it, where neither it nor its own style says. The
+/// pair toward the other direction is an edit there, not a pair toward the direction already set.
+#[test]
+fn control_shift_sees_the_direction_a_table_style_gives() {
+    let mut h = direction_app();
+    run(&mut h, "insert.table", json!({"rows": 1, "cols": 1}));
+    let app = h.state_mut();
+    std::sync::Arc::make_mut(&mut app.session.doc.styles).get_mut("TableGrid").unwrap().para.bidi = Some(true);
+    app.session.touch();
+    crate::test_harness::frames(&mut h, 2);
+    let own = |h: &H| h.state().session.doc.para_at(&h.state().session.sel.focus).and_then(|p| p.props.bidi);
+    assert_eq!(own(&h), None, "the cell's paragraph says nothing of its own");
+    let steps = h.state().session.undo_depth();
+    control_shift(&mut h, Key::ShiftLeft, |_, _| {});
+    assert_eq!(own(&h), Some(false), "Ctrl+left Shift in a paragraph its table style makes right to left");
+    assert!(h.state().session.undo_depth() > steps);
+}
+
+/// #4553: a Ctrl or Shift key whose release never arrived is no half of a pair. For one frame it is still taken as
+/// held (its event and its modifier may come a frame apart); the other key pressed and let go within the next
+/// frame, with nothing in that frame knowing of the first, sets no direction.
+#[test]
+fn a_key_whose_release_was_lost_makes_no_pair_with_a_tap_of_the_other() {
+    let ctrl = control_held();
+    let shift = Modifiers { shift: true, ..Default::default() };
+    for (lost, held, tap, tapped) in [(Key::ControlLeft, ctrl, Key::ShiftRight, shift), (Key::ShiftRight, shift, Key::ControlLeft, ctrl)] {
+        // Each step is one frame with all its events.
+        let mut h = direction_app();
+        batch_frame(&mut h, vec![egui::Event::ModifiersChanged(held), key_event(lost, true, held)]);
+        batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        batch_frame(&mut h, vec![key_event(tap, true, tapped), key_event(tap, false, Modifiers::NONE)]);
+        crate::test_harness::frames(&mut h, 2);
+        assert!(!reads_rtl(&h), "{lost:?} lost, {tap:?} tapped");
+        // The same keys with the first still held do set it: the tap was not refused for another reason.
+        let mut h = direction_app();
+        let both = Modifiers { shift: true, ..ctrl };
+        batch_frame(&mut h, vec![egui::Event::ModifiersChanged(held), key_event(lost, true, held)]);
+        batch_frame(&mut h, vec![]);
+        batch_frame(
+            &mut h,
+            vec![egui::Event::ModifiersChanged(both), key_event(tap, true, both), egui::Event::ModifiersChanged(held), key_event(tap, false, held)],
+        );
+        crate::test_harness::frames(&mut h, 2);
+        assert!(reads_rtl(&h), "{lost:?} held, {tap:?} tapped");
+    }
+}
+
+/// #4553: while a dialog has the window, the pair does not reach the document behind it.
+#[test]
+fn control_shift_under_a_dialog_leaves_the_document_alone() {
+    let mut h = direction_app();
+    run(&mut h, "ui.dialog", json!({"name": "font"}));
+    crate::test_harness::frames(&mut h, 2);
+    assert!(h.state().modal_open());
+    control_shift(&mut h, Key::ShiftRight, |_, _| {});
+    assert!(!reads_rtl(&h));
+}
+
+/// Control alone as egui reports it on Windows and Linux, where it is the Mod key.
+fn control_mod() -> Modifiers {
+    Modifiers { ctrl: true, command: true, ..Default::default() }
+}
+
+/// An app on `os`'s shell with the keyboard on the page and a typed word, right to left when `rtl`, with two
+/// undone steps to redo.
+fn redo_app(os: craft::host::target::Os, rtl: bool) -> H {
+    let mut h = alt_frame_app();
+    craft::ui::testing::windows::set_os(&h.ctx, os);
+    run(&mut h, "text.insert", json!({"text": "word"}));
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    crate::test_harness::frames(&mut h, 2);
+    if rtl {
+        run(&mut h, "para.rtl", json!({}));
+    }
+    run(&mut h, "format.bold", json!({}));
+    run(&mut h, "format.italic", json!({}));
+    run(&mut h, "edit.undo", json!({}));
+    run(&mut h, "edit.undo", json!({}));
+    assert!(h.state().session.can_redo());
+    h
+}
+
+/// #4553: off macOS Ctrl+Shift+Z is Redo, a press the key stage takes out of egui's input before the page reads it.
+/// The hold it was pressed in still sets no direction, whichever Shift key it is and whether the keys arrive a frame
+/// apart or in one batch: the paragraph keeps its direction, the press redoes one step and the rest can be redone.
+#[test]
+fn control_shift_z_redoes_and_leaves_the_direction_alone() {
+    use craft::host::target::Os;
+    let ctrl = control_mod();
+    let both = Modifiers { shift: true, ..ctrl };
+    for os in [Os::Windows, Os::Linux] {
+        for (shift, rtl) in [(Key::ShiftRight, false), (Key::ShiftLeft, true)] {
+            for batched in [false, true] {
+                let at = format!("{os:?} {shift:?} batched {batched}");
+                let mut h = redo_app(os, rtl);
+                let steps = h.state().session.undo_depth();
+                let events = vec![
+                    (ctrl, key_event(Key::ControlLeft, true, ctrl)),
+                    (both, key_event(shift, true, both)),
+                    (both, key_event(Key::Z, true, both)),
+                    (both, key_event(Key::Z, false, both)),
+                    (ctrl, key_event(shift, false, ctrl)),
+                    (Modifiers::NONE, key_event(Key::ControlLeft, false, Modifiers::NONE)),
+                ];
+                if batched {
+                    batch_frame(&mut h, events.into_iter().flat_map(|(m, e)| [egui::Event::ModifiersChanged(m), e]).collect());
+                } else {
+                    for (m, e) in events {
+                        mods_frame(&mut h, m, vec![e]);
+                    }
+                }
+                crate::test_harness::frames(&mut h, 2);
+                assert_eq!(reads_rtl(&h), rtl, "{at}: the direction");
+                assert_eq!(h.state().session.undo_depth(), steps + 1, "{at}: one step redone, none added");
+                assert!(h.state().session.can_redo(), "{at}: the rest can still be redone");
+            }
+        }
+    }
+}
+
+/// #4553: a key held from before the pair makes the hold that key's business, also when it is let go first.
+#[test]
+fn control_shift_over_a_held_key_leaves_the_direction_alone() {
+    let mut h = direction_app();
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ArrowLeft, true, Modifiers::NONE)]);
+    control_shift(&mut h, Key::ShiftRight, |h, both| mods_frame(h, both, vec![key_event(Key::ArrowLeft, false, both)]));
+    assert!(!reads_rtl(&h));
+    control_shift(&mut h, Key::ShiftRight, |_, _| {});
+    assert!(reads_rtl(&h), "the next hold, on its own, sets it");
+}
+
+/// #4553: the same when that key is let go in the very frame the pair goes down, whichever event comes first in the
+/// frame: the frame before still had the key down, so the hold began over it.
+#[test]
+fn control_shift_pressed_as_a_held_key_is_let_go_leaves_the_direction_alone() {
+    let ctrl = control_held();
+    let both = Modifiers { shift: true, ..ctrl };
+    for release_first in [false, true] {
+        let mut h = direction_app();
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ArrowLeft, true, Modifiers::NONE)]);
+        let mut events = vec![key_event(Key::ControlLeft, true, ctrl), key_event(Key::ShiftRight, true, both)];
+        let release = key_event(Key::ArrowLeft, false, if release_first { Modifiers::NONE } else { both });
+        events.insert(if release_first { 0 } else { events.len() }, release);
+        batch_frame(&mut h, events);
+        mods_frame(&mut h, both, vec![]);
+        mods_frame(&mut h, ctrl, vec![key_event(Key::ShiftRight, false, ctrl)]);
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
+        assert!(!reads_rtl(&h), "the arrow key let go {} the pair went down", if release_first { "just before" } else { "just after" });
+        control_shift(&mut h, Key::ShiftRight, |_, _| {});
+        assert!(reads_rtl(&h), "the next hold, on its own, sets it");
+    }
+    // The whole pair pressed and let go in the frame the key is let go.
+    let mut h = direction_app();
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ArrowLeft, true, Modifiers::NONE)]);
+    batch_frame(
+        &mut h,
+        vec![
+            key_event(Key::ControlLeft, true, ctrl),
+            key_event(Key::ShiftRight, true, both),
+            key_event(Key::ArrowLeft, false, both),
+            key_event(Key::ShiftRight, false, ctrl),
+            key_event(Key::ControlLeft, false, Modifiers::NONE),
+        ],
+    );
+    crate::test_harness::frames(&mut h, 2);
+    assert!(!reads_rtl(&h), "the pair tapped as the arrow key is let go");
+}
+
+/// #4553: the keys are followed while the window draws no page (Reading Mode) too. A Shift key let go there is let
+/// go for the page: the Ctrl key let go back on the page ends no pair. And a key pressed there makes the hold that
+/// key's, as on the page.
+#[test]
+fn control_shift_is_followed_off_the_page() {
+    let ctrl = control_held();
+    let both = Modifiers { shift: true, ..ctrl };
+    // Holds the pair on the page, runs `off_page` in Reading Mode and comes back to the page with the keyboard on it.
+    let hold_and_leave = |off_page: &dyn Fn(&mut H)| {
+        let mut h = direction_app();
+        mods_frame(&mut h, ctrl, vec![key_event(Key::ControlLeft, true, ctrl)]);
+        mods_frame(&mut h, both, vec![key_event(Key::ShiftRight, true, both)]);
+        run(&mut h, "view.readMode", json!({}));
+        crate::test_harness::frames(&mut h, 2);
+        assert!(h.state().session.view.read_mode);
+        off_page(&mut h);
+        run(&mut h, "view.printLayout", json!({}));
+        crate::test_harness::frames(&mut h, 2);
+        let ctx = h.ctx.clone();
+        h.state_mut().canvas.focus_page(&ctx);
+        crate::test_harness::frames(&mut h, 2);
+        assert!(h.state().canvas.focused(&ctx), "the page has the keyboard again");
+        h
+    };
+    let mut h = hold_and_leave(&|h| mods_frame(h, ctrl, vec![key_event(Key::ShiftRight, false, ctrl)]));
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
+    assert!(!reads_rtl(&h), "Shift let go off the page");
+    let mut h = hold_and_leave(&|h| mods_frame(h, both, vec![key_event(Key::F9, true, both), key_event(Key::F9, false, both)]));
+    mods_frame(&mut h, ctrl, vec![key_event(Key::ShiftRight, false, ctrl)]);
+    mods_frame(&mut h, Modifiers::NONE, vec![key_event(Key::ControlLeft, false, Modifiers::NONE)]);
+    assert!(!reads_rtl(&h), "a key pressed off the page");
+    // The same hold with nothing off the page does set it: the cases above were not refused for another reason.
+    let mut h = hold_and_leave(&|_| {});
+    mods_frame(&mut h, ctrl, vec![key_event(Key::ShiftRight, false, ctrl)]);
+    assert!(reads_rtl(&h));
+}
