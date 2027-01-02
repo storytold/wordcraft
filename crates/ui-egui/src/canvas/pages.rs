@@ -80,7 +80,8 @@ pub(super) fn page_content_key(page: &Page) -> u64 {
                     (rect.x.to_bits(), rect.y.to_bits(), rect.w.to_bits(), rect.h.to_bits()).hash(&mut h);
                     let _ = write!(HashFmt(&mut h), "{spin:?}|{items:?}");
                 }
-                Placed::Cell { .. } | Placed::Object { .. } => {}
+                // drawn by nothing: a marker of text cut off doesn't change the page's look
+                Placed::Cell { .. } | Placed::Object { .. } | Placed::Overflow { .. } => {}
             }
         }
     }
