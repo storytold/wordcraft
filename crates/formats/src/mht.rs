@@ -119,4 +119,18 @@ mod tests {
         assert!(pictures.load("a.png").is_none(), "6 more bytes do not fit in the 4 left");
         drop(first);
     }
+
+    /// #7248: `Pictures::load` of a percent-encoded `cid:` reference loads its part
+    /// (craft-mime decodes the reference before the Content-ID lookup).
+    #[test]
+    fn percent_encoded_content_id_loads_its_picture() {
+        const CID_PAGE: &[u8] = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/html\r\n\r\n<p><img src=\"cid:part%2Bid@fixture.invalid\" alt=\"Attachment\"></p>\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <part+id@fixture.invalid>\r\n\r\nabcdef\r\n--b--\r\n";
+        let msg = craft_mime::parse(CID_PAGE, &craft_mime::Limits::DEFAULT);
+        let pictures = Pictures::new(&msg.root, "", PICTURE_BUDGET);
+        let pic = pictures.load("cid:part%2Bid@fixture.invalid");
+        assert_eq!(pic.as_deref().map(|b| b.as_slice()), Some(b"abcdef".as_slice()));
+        // The plain spelling of the same id still resolves.
+        let plain = pictures.load("cid:part+id@fixture.invalid");
+        assert_eq!(plain.as_deref().map(|b| b.as_slice()), Some(b"abcdef".as_slice()));
+    }
 }
