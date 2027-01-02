@@ -145,7 +145,19 @@ pub fn add_member(s: &mut Session, obj: InlineObject) -> Result<Option<usize>, C
     let mut obj = obj;
     let (ow, oh, _) = obj.frame().ok_or_else(|| CmdError::Params("not a picture or shape".into()))?;
     let k = (cw / ow.max(1.0)).min(ch / oh.max(1.0)).min(1.0);
-    let (ow, oh) = ((ow * k).max(1.0), (oh * k).max(1.0));
+    let (ow, oh) = if matches!(obj, InlineObject::Image { .. }) {
+        // A picture keeps its proportions: a side under the 1 pt minimum raises both sides
+        // together, and a picture too narrow to do that inside the canvas is refused rather
+        // than stretched.
+        let (sw, sh) = (ow * k, oh * k);
+        let up = (1.0 / sw.min(sh).max(f32::MIN_POSITIVE)).max(1.0);
+        if sw * up > cw + 0.01 || sh * up > ch + 0.01 {
+            return Err(CmdError::Failed("the picture is too narrow to keep its proportions inside the drawing canvas".into()));
+        }
+        (sw * up, sh * up)
+    } else {
+        ((ow * k).max(1.0), (oh * k).max(1.0))
+    };
     obj.set_size(ow, oh);
     if let Some(f) = obj.float_mut() {
         *f = Float::default();

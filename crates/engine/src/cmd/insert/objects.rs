@@ -170,7 +170,8 @@ pub(crate) fn picture(s: &mut Session, v: &Value) -> CmdResult {
         s.push_ui_request(json!({"open": "insertPicture"}));
         return sel_result(s);
     };
-    place_picture(s, bytes, p::f32(v, "width"), p::str(v, "alt").unwrap_or(""))
+    let height = v.get("height").filter(|h| !h.is_null()).map(|_| p::req_f32(v, "height")).transpose()?;
+    place_picture(s, bytes, p::f32(v, "width"), height, p::str(v, "alt").unwrap_or(""))
 }
 
 /// The media extension of an encoded image by its magic bytes, as the picture probe accepted it
@@ -187,11 +188,12 @@ pub(crate) fn image_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Insert an encoded image at the selection as an inline picture, `width` points wide (default:
-/// its natural size at 96 ppi), never wider than the text column. The caret ends after it, so a
+/// Insert an encoded image at the selection as an inline picture, scaled proportionally to
+/// the requested bounds (default: natural size at 96 ppi), never wider than the text column.
+/// The caret ends after it, so a
 /// script's next typing doesn't replace it (#965); Picture Format commands still act on it. The
 /// app selects a picture the person inserts (`WordApp::run`).
-fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, alt: &str) -> CmdResult {
+fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, height: Option<f32>, alt: &str) -> CmdResult {
     if bytes.len() > 200 << 20 {
         return Err(CmdError::Failed("image is larger than 200 MB".into()));
     }
@@ -209,18 +211,22 @@ fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, alt: &str)
     crate::cmd::controls::check_insert(s)?;
     // Fitted to the room where it goes: the table cell, the column, its own section (#5428).
     let max_w = s.room_at(&s.sel.ordered().0);
-    let key = s.doc.add_media(bytes, ext);
-    let (mut w, mut h) = (natural_w, natural_h);
-    if let Some(want) = width {
-        // At most 22 inches, as for icons: a huge width made the height of a tall picture infinite.
-        let k = want.clamp(4.0, 1584.0) / w.max(1.0);
-        w *= k;
-        h *= k;
-    }
+    // Limit the request before scaling (#3619). The tighter side wins when both
+    // are supplied. A single pixel is 0.75 pt, including a one-pixel-high rule.
+    let by_width = width.map(|w| w.clamp(4.0, 1584.0) / natural_w.max(1.0));
+    let by_height = height.map(|h| h.clamp(4.0, 1584.0) / natural_h.max(0.75));
+    let scale = by_width.into_iter().chain(by_height).reduce(f32::min).unwrap_or(1.0);
+    let (mut w, mut h) = (natural_w * scale, natural_h * scale);
     if w > max_w {
         h *= max_w / w;
         w = max_w;
     }
+    // A Drawing Canvas keeps each side at 1 pt or more. A requested size whose proportions need
+    // a thinner side is refused there, not stretched or enlarged past the request.
+    if (width.is_some() || height.is_some()) && w.min(h) < 1.0 && crate::cmd::canvas::selected_canvas(s).is_some() {
+        return Err(CmdError::Failed("the requested size leaves the picture under 1 pt wide or high, too narrow for a drawing canvas".into()));
+    }
+    let key = s.doc.add_media(bytes, ext);
     let obj = InlineObject::Image {
         media: key.clone(),
         w,
@@ -269,7 +275,7 @@ pub(super) fn icon(s: &mut Session, v: &Value) -> CmdResult {
     if png.is_empty() {
         return Err(CmdError::Failed("couldn't draw the icon".into()));
     }
-    let mut r = place_picture(s, png, Some(size), icon.name)?;
+    let mut r = place_picture(s, png, Some(size), None, icon.name)?;
     r["icon"] = json!(icon.id);
     Ok(r)
 }
