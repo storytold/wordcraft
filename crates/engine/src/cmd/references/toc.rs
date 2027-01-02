@@ -122,6 +122,10 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
     let mut counters = Counters::default();
     // The paragraph before ended a section: the lists that start over there do (#7382).
     let mut section_ended = false;
+    // What a generated list shows is no heading, whatever style its entries are in (a list read
+    // as a field around its entries keeps theirs, which `\t` can name): an entry listed here
+    // would get a `_Toc` bookmark before the field's start, and the list not be found as one.
+    let results = crate::cmd::citations::list_results(s);
     // Entries are taken as the body reads with its tracked changes accepted (#4535). Accepting a
     // deleted paragraph mark removes a paragraph left with nothing at all, so the next one keeps
     // its own properties; anything else left (text, a picture, a bookmark) takes the next paragraph
@@ -184,7 +188,7 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
                 LevelSuffix::Nothing => label,
             });
         let style = p.props.style.as_deref().unwrap_or("Normal");
-        if style.starts_with("TOC") {
+        if style.starts_with("TOC") || crate::cmd::citations::in_list_result(&results, &path) {
             continue;
         }
         let by_style =
