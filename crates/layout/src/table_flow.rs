@@ -1,5 +1,5 @@
 use super::boxes::{BoxInput, clear_of_float_tables, layout_box};
-use super::ctx::{Ctx, with_pct_base};
+use super::ctx::{Ctx, with_pct_base, with_pin};
 use super::floats::{AreaKind, WrapArea, align_in, body_wraps, rel_exclusions};
 use super::flow::again;
 use super::headers::{begins_section, header_items_cap, header_table_areas, placed_cost};
@@ -99,10 +99,14 @@ pub(crate) fn footer_wraps(ctx: &mut Ctx, pb: &PageBuilder) -> Vec<WrapArea> {
     let areas = again(ctx, 0, |ctx| {
         with_pct_base(ctx, base, |ctx| {
             let story = StoryRef::Part(id);
-            let h = layout_box(ctx, BoxInput::other(story, &blocks, sect.text_width(), 0, None)).height;
+            // Pinned as `headers_footers` draws the footer, so both passes see the same height.
+            let (h, ..) =
+                with_pin(ctx, id, sect, page.number, None, |ctx| layout_box(ctx, BoxInput::other(story, &blocks, sect.text_width(), 0, None)).height);
             let y = sect.page_h - sect.footer - h;
             let frame = PageFrame { sect, margin_area: None, origin: (x, y), number: page.number, mirror: ctx.mirror };
-            let mut areas = layout_box(ctx, BoxInput::other(story, &blocks, sect.text_width(), 0, Some(frame))).page_wraps;
+            let (mut areas, ..) = with_pin(ctx, id, sect, page.number, None, |ctx| {
+                layout_box(ctx, BoxInput::other(story, &blocks, sect.text_width(), 0, Some(frame))).page_wraps
+            });
             for (rect, ..) in &mut areas {
                 rect.x += x;
                 rect.y += y;
