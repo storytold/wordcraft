@@ -3243,6 +3243,43 @@ fn manage_styles_opens_on_caret_style() {
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
 
+#[test]
+fn modify_style_can_override_an_inherited_underline_or_leave_it_inherited() {
+    use egui::accesskit::Role;
+    use wordcraft_doc::props::Underline;
+
+    let mut app = app_with("Body text.");
+    app.run("styles.modify", json!({"style": "Normal", "chr": {"underline": "double"}})).unwrap();
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    let paragraph = json!({"style": "FootnoteText"});
+    open_named(&mut h, "modifyStyle", paragraph.clone());
+    assert_eq!(fields_of(h.state(), "modifyStyle")["underline"], "double");
+    set_field(&mut h, "modifyStyle", "italic", json!(true));
+    press(&mut h, "OK");
+    let style = h.state().session.doc.styles.get("FootnoteText").unwrap();
+    assert_eq!(style.chr.italic, Some(true));
+    assert_eq!(style.chr.underline, None, "a different edit keeps the underline inherited");
+
+    open_named(&mut h, "modifyStyle", paragraph);
+    let picker = h.get_by_role_and_label(Role::ComboBox, "Underline style:");
+    assert_eq!(picker.accesskit_node().value().as_deref(), Some("Double"));
+    picker.focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Home);
+    h.run_steps(2);
+    assert_eq!(fields_of(h.state(), "modifyStyle")["underline"], "none");
+    press(&mut h, "OK");
+    assert_eq!(h.state().session.doc.styles.get("FootnoteText").unwrap().chr.underline, Some(Underline::None));
+
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "Strong"}));
+    set_field(&mut h, "modifyStyle", "underline", json!("doubleWave"));
+    let ctx = h.ctx.clone();
+    assert!(h.state_mut().dialog_host.set_json_field(&ctx, id, "underline", json!("unknown")).is_err());
+    press(&mut h, "OK");
+    assert_eq!(h.state().session.doc.styles.get("Strong").unwrap().chr.underline, Some(Underline::DoubleWave));
+}
+
 /// #5833: Modify Style rejects a tab it does not draw and keeps the previous selection.
 #[test]
 fn modify_style_rejects_unsupported_tab() {

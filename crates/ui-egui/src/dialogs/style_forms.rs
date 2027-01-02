@@ -19,6 +19,7 @@ use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::{NumberField, TextField};
 use egui::{Context, Ui};
 use serde_json::{Value, json};
+use wordcraft_doc::props::Underline;
 use wordcraft_geom::Unit;
 
 use super::host::{DialogHooks, Settle, open_with, run_as_one_step};
@@ -37,6 +38,7 @@ pub(crate) struct ModifyStyleForm {
     size: f64,
     bold: bool,
     italic: bool,
+    underline: Underline,
     /// `RRGGBB`, or "auto".
     color: String,
     before: f64,
@@ -85,6 +87,7 @@ impl ModifyStyleForm {
             size: f64::from(rc.size),
             bold: rc.bold,
             italic: rc.italic,
+            underline: rc.underline,
             color: match rc.color {
                 wordcraft_doc::TextColor::Rgb(c) => c.hex(),
                 wordcraft_doc::TextColor::Auto => "auto".into(),
@@ -121,6 +124,9 @@ impl ModifyStyleForm {
         }
         if w.is_none_or(|w| w.italic != self.italic) {
             chr.insert("italic".into(), json!(self.italic));
+        }
+        if w.is_none_or(|w| w.underline != self.underline) {
+            chr.insert("underline".into(), json!(self.underline));
         }
         // Automatic too, as the Font dialog sends it; an unparsable colour sends none.
         if w.is_none_or(|w| w.color != self.color)
@@ -275,6 +281,23 @@ pub(super) fn alignment_entries(current: &str) -> Vec<Entry<String>> {
     entries
 }
 
+fn underline_entry(kind: Underline) -> Entry<Underline> {
+    let name = match kind {
+        Underline::None => tl!("None"),
+        Underline::Single => tl!("Single"),
+        Underline::Words => tl!("Words only"),
+        Underline::Double => tl!("Double"),
+        Underline::Thick => tl!("Thick"),
+        Underline::Dotted => tl!("Dotted"),
+        Underline::Dash => tl!("Dashed"),
+        Underline::DotDash => tl!("Dot-dash"),
+        Underline::DotDotDash => tl!("Dot-dot-dash"),
+        Underline::Wave => tl!("Wave"),
+        Underline::DoubleWave => tl!("Double wave"),
+    };
+    Entry::new(kind, label(name))
+}
+
 /// Draws the Modify Style dialog body: Name, Font/Paragraph tabs for paragraph styles, and formatting fields.
 fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, settings: &mut FontPickerSettings, requests: &mut Vec<Request>) {
     Field::new(label(tl!("Name:"))).show(ui, |ui, _| TextField::new(label(tl!("Name:")), Bind::bound(&mut form.name)).show(ui));
@@ -310,6 +333,10 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
             Field::new(label(tl!("Size:")))
                 .show(ui, |ui, _| NumberField::new(label(tl!("Size:")), Bind::bound(&mut size)).range(1.0..=1638.0).step(0.5).show(ui));
             Field::new(label(tl!("Color:"))).show(ui, |ui, _| TextField::new(label(tl!("Color:")), Bind::bound(&mut form.color)).show(ui));
+            Field::new(label(tl!("Underline style:"))).show(ui, |ui, _| {
+                let entries = Underline::ALL.map(underline_entry);
+                Select::new(label(tl!("Underline style:")), Bind::bound(&mut form.underline), &entries).show(ui);
+            });
             form.size = size.unwrap_or(form.size);
             Row::new().show(ui, |ui, _| {
                 Checkbox::new(Bind::bound(&mut form.bold)).label(label(tl!("Bold"))).id_salt("bold").show(ui);
@@ -410,6 +437,12 @@ impl StackDialog for ModifyStyleDialog {
             "after" => f.after = value.as_f64().ok_or_else(wrong)?,
             "bold" => f.bold = value.as_bool().ok_or_else(wrong)?,
             "italic" => f.italic = value.as_bool().ok_or_else(wrong)?,
+            "underline" => {
+                if !value.is_string() {
+                    return Err(wrong());
+                }
+                f.underline = serde_json::from_value(value).map_err(|_| wrong())?;
+            }
             "align" => f.align = value.as_str().ok_or_else(wrong)?.to_string(),
             "left" => f.left = value.as_f64().ok_or_else(wrong)?,
             "right" => f.right = value.as_f64().ok_or_else(wrong)?,
@@ -434,6 +467,7 @@ impl StackDialog for ModifyStyleDialog {
             "color": f.color,
             "bold": f.bold,
             "italic": f.italic,
+            "underline": f.underline,
             "before": f.before,
             "after": f.after,
             "align": f.align,
