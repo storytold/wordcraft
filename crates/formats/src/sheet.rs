@@ -115,22 +115,15 @@ fn check_complete(bytes: &[u8], pkg: &mut craft_xlsx::Package<'_>, sheet: &craft
         return Ok(());
     }
     let rels = pkg.workbook_rels().map_err(|e| e.to_string())?;
-    let declared = rels.first("sharedStrings").filter(|r| !r.external);
-    let strings = declared.map_or("xl/sharedStrings.xml", |r| r.target.as_str());
+    let strings = rels.first("sharedStrings").filter(|r| !r.external).map_or("xl/sharedStrings.xml", |r| r.target.as_str());
     let mut options = pkg.xml_options();
     options.strict_end_tags = true;
     // Opened again: a part read twice from one package counts twice toward its size limit.
     let mut parts = craft_xlsx::Package::open(bytes, &craft_xlsx::Limits::default()).map_err(|e| e.to_string())?;
     let mut bad_index = false;
     for part in sheet.part.as_deref().into_iter().chain([strings]) {
-        let Some(xml) = parts.opc().read(part).map_err(|e| e.to_string())? else {
-            // A workbook without the relationship may have no shared strings; one that names the part
-            // has lost it, and every cell's text with it.
-            if declared.is_some() && part == strings {
-                return Err(incomplete(&sheet.name, &format!("the shared strings part {strings} is missing from the file")));
-            }
-            continue;
-        };
+        // Missing shared strings lose a recipient only when a cell refers to them, which `read_rows` refuses.
+        let Some(xml) = parts.opc().read(part).map_err(|e| e.to_string())? else { continue };
         options
             .parse_streaming(&xml, &["row", "si"], |el| {
                 bad_index |= el.children("c").any(|c| {
@@ -530,7 +523,7 @@ mod tests {
         for index in ["-1", "4294967296", "x"] {
             refused(&format!("{}{sheet_end}", rows.replace("<v>2</v>", &format!("<v>{index}</v>"))), &format!("{strings}{strings_end}"));
         }
-        // The shared strings part the workbook names is not in the file.
+        // The shared strings are not in the file.
         refused(&format!("{rows}{sheet_end}"), "");
         // The shared strings are whole but hold fewer names than the sheet refers to.
         refused(&format!("{rows}{sheet_end}"), &format!("<si><t>Name</t></si>{strings_end}"));
@@ -538,6 +531,14 @@ mod tests {
         let ods =
             spreadsheet(r#"<table:table table:name="Guests"><table:table-row><table:table-cell office:value-type="string"><text:p>Ada</text:p>"#);
         assert!(read_rows(&ods.unwrap(), Pick::Index(0)).is_err());
+    }
+
+    /// Nothing is lost from a sheet of numbers when the shared strings its workbook names are missing.
+    #[test]
+    fn a_sheet_of_numbers_loads_without_its_shared_strings() {
+        let sheet = r#"<sheetData><row r="1"><c r="A1"><v>7</v></c></row><row r="2"><c r="A2"><v>8</v></c></row></sheetData></worksheet>"#;
+        let (_, rows) = read_rows(&workbook(sheet, ""), Pick::Index(0)).unwrap();
+        assert_eq!(rows, [["7"], ["8"]]);
     }
 
     #[test]
