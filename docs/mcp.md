@@ -111,6 +111,52 @@ open window by itself. Until then it prints a note on standard error and is othe
 `wordcraft --control PORT` still starts a control channel for scripts and tests ([control
 protocol](control-protocol.md)); `mcp` doesn't use it, and it is not confined.
 
+### Check the connection before editing
+
+Run the exact executable or wrapper from your configuration with `--version`, then with
+`mcp --help`. If either fails, check the absolute path, execute permission and CLI version.
+In a client configuration, keep the executable and each argument separate, including paths
+with spaces.
+
+To check the open window, bring the intended document forward. Start a temporary stdio
+session with the [open-window arguments](#in-the-open-window) and add `--when-closed error`
+to avoid launching WordCraft. Leave out `--headless`. Use a client with a timeout or, in a
+terminal with GNU `timeout`, prefix the command with `timeout -k 2s 60s`. Have the requests
+below ready. Send one JSON object per line to the same process.
+
+1. Initialize and wait for a result with `serverInfo` and a compatible `protocolVersion`.
+
+   ```json
+   {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"setup-check","version":"1"}}}
+   ```
+
+2. Send both lines. Only the second gets a reply. Look for `ui_inspect` in `result.tools`.
+   Even a headless server lists it.
+
+   ```jsonl
+   {"jsonrpc":"2.0","method":"notifications/initialized"}
+   {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+   ```
+
+3. Ask the window for its current state. Keep the reply private as it includes file paths.
+
+   ```json
+   {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ui_inspect","arguments":{}}}
+   ```
+
+   On success, read the JSON in `result.content[0].text`. Match `document` to the active
+   entry's `id` in `documents` and check its title and saved path against the intended file.
+   If they differ or the title is ambiguous, stop and check the active document in WordCraft.
+   Repeat the check if the active document changes.
+
+A tool error saying `ui.inspect` needs the open window indicates a headless session. Check
+agent permission and both folders, then restart the server. If the window is unavailable
+or the check times out, check the link status in Options › Agents and the server's standard
+error before retrying. End the temporary process by closing its input or interrupting it.
+
+This checks the local command. To verify client registration, start the configured server
+from the actual client and repeat the read-only inspection there before sending edits.
+
 ## Delivery failures
 
 The window client retries a request once if no write was attempted (for example, a failed
