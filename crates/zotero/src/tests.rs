@@ -123,6 +123,71 @@ fn citations_survive_docx_and_zotero_finds_them_again() {
 }
 
 #[test]
+fn zotero_finds_a_one_character_result_selected_with_its_field_markers() {
+    let mut z = Z::new("x", 0);
+    z.begin();
+    z.cite(0, r"{\rtf 7}");
+    z.ok("Document_complete", json!([1]));
+    let bytes = wordcraft_docx::write(&z.s.doc).unwrap();
+    let mut z = Z { b: Bridge::new(), s: Session::new(wordcraft_docx::read(&bytes).unwrap()), h: Headless::default() };
+    z.begin();
+    let id = z.ok("Document_getFields", json!([1, "ReferenceMark"]))[0][0].as_u64().unwrap();
+    let field = z.s.doc.field_ranges(StoryRef::Body)[0].clone();
+    let content_start = Pos { off: field.start.off + OBJ.len_utf8(), ..field.start.clone() };
+    let after = Pos { off: field.end.off + OBJ.len_utf8(), ..field.end.clone() };
+
+    // Layout may make the zero-width FieldStart the earlier caret stop at the digit's left edge.
+    z.s.sel = Selection { anchor: field.start.clone(), focus: field.end.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([id, CITE, 0]));
+    z.s.sel = Selection { anchor: field.end.clone(), focus: field.start.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([id, CITE, 0]));
+
+    // Canonical visible-result selection remains supported, while marker-only and partial ranges do not.
+    z.s.sel = Selection { anchor: content_start.clone(), focus: field.end.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([id, CITE, 0]));
+    z.s.sel = Selection { anchor: field.start.clone(), focus: content_start.clone() };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
+    z.s.sel = Selection { anchor: field.start.clone(), focus: Pos { off: after.off + 1, ..after.clone() } };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
+    z.s.sel = Selection::caret(after);
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), Value::Null);
+}
+
+#[test]
+fn zotero_finds_a_nested_field_selected_with_its_field_markers() {
+    let mut z = Z::new("x", 0);
+    z.begin();
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 0]));
+    let outer_id = r[0].as_u64().unwrap();
+    z.ok("Field_setCode", json!([1, outer_id, BIBL]));
+    z.ok("Field_setText", json!([1, outer_id, r"{\rtf abcd}", true]));
+    let outer = z.s.doc.field_ranges(StoryRef::Body)[0].clone();
+    // A one-character citation in the middle of the bibliography's result.
+    z.s.sel = Selection::caret(Pos { off: outer.start.off + OBJ.len_utf8() + 2, ..outer.start.clone() });
+    let inner_id = z.cite(0, r"{\rtf 7}");
+    z.ok("Document_complete", json!([1]));
+
+    let ranges = z.s.doc.field_ranges(StoryRef::Body);
+    let inner = ranges.iter().find(|r| r.instr.ends_with(CITE)).unwrap().clone();
+    let outer = ranges.iter().find(|r| r.instr.ends_with(BIBL)).unwrap().clone();
+    assert!(outer.start < inner.start && inner.end < outer.end);
+    let after = |p: &Pos| Pos { off: p.off + OBJ.len_utf8(), ..p.clone() };
+
+    for (field, want) in [(&inner, json!([inner_id, CITE, 0])), (&outer, json!([outer_id, BIBL, 0]))] {
+        for to in [field.end.clone(), after(&field.end)] {
+            z.s.sel = Selection { anchor: field.start.clone(), focus: to.clone() };
+            assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), want);
+            z.s.sel = Selection { anchor: to, focus: field.start.clone() };
+            assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), want);
+        }
+    }
+    // A selection that only starts at the inner marker belongs to the enclosing field.
+    let past = after(&inner.end);
+    z.s.sel = Selection { anchor: inner.start.clone(), focus: Pos { off: past.off + 1, ..past } };
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"])), json!([outer_id, BIBL, 0]));
+}
+
+#[test]
 fn bibliography_spans_paragraphs_with_its_style() {
     let mut z = Z::new("Text.", 5);
     z.begin();

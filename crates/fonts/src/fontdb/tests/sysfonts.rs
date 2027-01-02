@@ -408,22 +408,40 @@ fn a_collection_whose_faces_only_together_map_a_run_does_not_end_the_search() {
 
 #[test]
 fn a_family_partly_loaded_by_a_character_fallback_is_loaded_whole_for_a_run() {
-    // A character's fallback loads one file of a family (its Italic); a run that the family maps
-    // must still get the Regular, not the Bold file the search reaches first.
+    // A character's fallback loads one file of a family (its Italic, the only one that maps the
+    // character); a run that the family maps must still get the Regular, not the Bold file the
+    // search reaches first.
     let dir = font_dir("run-partly-loaded");
-    std::fs::write(dir.join("1-fam-it.ttf"), mapping("SourceSans3-It.ttf", "Sysfont Famly", 0xF_0005, 0xF_0005)).unwrap();
+    std::fs::write(dir.join("1-fam-it.ttf"), mapping("SourceSans3-It.ttf", "Sysfont Famly", 0xF_0004, 0xF_0005)).unwrap();
     std::fs::write(dir.join("1b-other.ttf"), mapping("SourceSans3-Regular.ttf", "Sysfont Other", 0xF_0006, 0xF_0006)).unwrap();
     std::fs::write(dir.join("2-fam-bold.ttf"), mapping("SourceSans3-Bold.ttf", "Sysfont Famly", 0xF_0005, 0xF_0006)).unwrap();
     std::fs::write(dir.join("3-fam.ttf"), mapping("SourceSans3-Regular.ttf", "Sysfont Famly", 0xF_0005, 0xF_0006)).unwrap();
     let db = FontDb::with_font_dirs(vec![dir]);
     let latin = db.face(FALLBACK_FAMILY, "Regular");
     // The character fallback loads the family's Italic file only.
-    let it = db.fallback_for('\u{F0005}', latin.id()).expect("the Italic file maps it");
+    let it = db.fallback_for('\u{F0004}', latin.id()).expect("the Italic file maps it");
     assert_eq!((it.family.as_str(), it.style.as_str()), ("Sysfont Famly", "Italic"));
     let f = db.fallback_for_run(&['\u{F0005}', '\u{F0006}'], latin.id(), false, false).expect("the family maps the run");
     assert_eq!((f.family.as_str(), f.style.as_str()), ("Sysfont Famly", "Regular"));
     // Each of its files loaded once.
     assert_eq!(db.read_faces().iter().filter(|f| f.family == "Sysfont Famly").count(), 3);
+}
+
+#[test]
+fn a_character_falls_back_to_the_regular_file_of_a_family_whose_heavier_files_sort_first() {
+    // #7065: Noto Sans Sinhala's Black file sorts before its Regular, and a character no listed
+    // family maps took the first file that mapped it, so Sinhala was drawn in Black.
+    let dir = font_dir("char-regular");
+    std::fs::write(dir.join("1-heavy-bold.ttf"), mapping("SourceSans3-Bold.ttf", "Sysfont Heavy", 0xF_0008, 0xF_0008)).unwrap();
+    std::fs::write(dir.join("2-heavy-it.ttf"), mapping("SourceSans3-It.ttf", "Sysfont Heavy", 0xF_0008, 0xF_0008)).unwrap();
+    std::fs::write(dir.join("3-heavy-semibold.ttf"), mapping("SourceSans3-Semibold.ttf", "Sysfont Heavy", 0xF_0008, 0xF_0008)).unwrap();
+    std::fs::write(dir.join("4-heavy.ttf"), mapping("SourceSans3-Regular.ttf", "Sysfont Heavy", 0xF_0008, 0xF_0008)).unwrap();
+    let db = FontDb::with_font_dirs(vec![dir]);
+    let latin = db.face(FALLBACK_FAMILY, "Regular");
+    let f = db.fallback_for('\u{F0008}', latin.id()).expect("the family maps it");
+    assert_eq!((f.family.as_str(), f.style.as_str()), ("Sysfont Heavy", "Regular"));
+    // One file of the family is loaded for the character, not all four.
+    assert_eq!(db.read_faces().iter().filter(|f| f.family == "Sysfont Heavy").count(), 1);
 }
 
 #[test]

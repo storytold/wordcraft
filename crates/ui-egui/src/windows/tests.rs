@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use craft::automation::control::{ControlRequest, Reply};
+use craft::host::target::{Caps, Os, ShellInfo};
 use craft::host::{Files, Picked, ScriptedFiles};
 use craft_ui_test_kit::windows::Windows as Kit;
 use egui::{ViewportCommand, ViewportEvent, ViewportId, ViewportInfo};
@@ -25,24 +26,47 @@ struct Rig {
     drawn: Vec<ViewportId>,
     /// How the viewports asked to open their windows in every frame so far.
     builders: Vec<egui::ViewportBuilder>,
+    /// The system cursor each viewport asked for in the last frame.
+    cursors: Vec<(ViewportId, egui::CursorIcon)>,
+    /// The access tree of each viewport in the last frame.
+    trees: Vec<(ViewportId, craft::ui::testing::access::AccessTree)>,
 }
 
 impl Rig {
+    fn of(kit: Kit) -> Rig {
+        Rig {
+            kit,
+            focused: None,
+            closing: Vec::new(),
+            commands: Vec::new(),
+            drawn: Vec::new(),
+            builders: Vec::new(),
+            cursors: Vec::new(),
+            trees: Vec::new(),
+        }
+    }
+
     fn new() -> Rig {
-        Rig { kit: Kit::new(), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
+        Rig::of(Kit::new())
     }
 
     fn with_clipboard() -> Rig {
         let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::ui::testing::windows::FakeSystem::new()))
             .clipboard(craft::platform::clipboard::Clipboard::new(craft::platform::clipboard::MemoryClipboard::default()));
-        Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
+        Rig::of(Kit::with(spec))
     }
 
     /// A rig whose root is a windowless logical root: every document window is a child.
     fn windowless() -> Rig {
-        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::ui::testing::windows::FakeSystem::new()))
+        Self::windowless_on(Os::current())
+    }
+
+    fn windowless_on(os: Os) -> Rig {
+        let shell = ShellInfo::default().os(os).caps(Caps::native(os));
+        let spec = craft::ui::InstallSpec::new(shell, Arc::new(craft::ui::testing::windows::FakeSystem::new()))
+            // Use the desktop window model even when the test runs on another platform.
             .windowless_root();
-        Rig { kit: Kit::with(spec), focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() }
+        Rig::of(Kit::with(spec))
     }
 
     fn ctx(&self) -> egui::Context {
@@ -89,6 +113,8 @@ impl Rig {
         self.builders.extend(out.builders.into_iter().map(|(_, b)| b));
         self.commands = out.commands;
         self.drawn = out.trees.iter().map(|(v, _)| *v).collect();
+        self.cursors = out.cursors;
+        self.trees = out.trees;
         self.closing.clear();
         // A native Close command asks the OS for a close event; the kit records commands
         // without echoing them. Deliver each actual target on the following frame.
@@ -939,6 +965,90 @@ fn new_window_shows_the_document_twice_each_with_its_own_caret_and_zoom() {
     assert_eq!(a.session.documents().len(), 1);
 }
 
+/// With two more windows open, one on the same document and one on another, every frame draws all three. A shape clicked in
+/// a drawing canvas stays picked through that: a drag moves the shape in its canvas, and Delete takes it and not the whole
+/// canvas (#11742).
+#[test]
+fn other_windows_leave_the_shape_clicked_in_a_canvas_picked() {
+    use wordcraft_engine::cmd::canvas::{selected_canvas, selected_member};
+    let mut rig = Rig::new();
+    let mut a = app("Drawing");
+    a.run("insert.canvas", json!({"width": 300, "height": 200})).unwrap();
+    for kind in ["rectangle", "ellipse"] {
+        a.run("insert.shape", json!({"kind": kind})).unwrap();
+    }
+    a.run("canvas.member", json!({"index": 0, "x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+    rig.frames(&mut a, 2);
+    for open in ["view.newWindow", "file.new"] {
+        a.run(open, json!({})).unwrap();
+    }
+    rig.frames(&mut a, 2);
+    rig.focus(ViewportId::ROOT);
+    rig.frames(&mut a, 2);
+    assert_eq!((a.window_count(), a.active_viewport()), (3, ViewportId::ROOT));
+
+    // Where the canvas is on its page, and the shapes in it.
+    let drawing = |a: &mut WordApp| {
+        let pos = selected_canvas(&a.session).map(|(pos, _)| pos).expect("the canvas is selected");
+        let shapes = a.session.run("canvas.member", &json!({})).unwrap()["members"].as_array().unwrap().clone();
+        (a.session.layout().object(&pos, 0).expect("the canvas is laid out").rect, shapes)
+    };
+    let (canvas, shapes) = drawing(&mut a);
+    let on_rectangle = crate::canvas::page_to_screen(&mut a, 0, canvas.x + 50.0, canvas.y + 40.0).expect("the page is on the screen");
+    let move_to = egui::Event::PointerMoved;
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    for events in [vec![move_to(on_rectangle), button(on_rectangle, true)], vec![button(on_rectangle, false)], vec![], vec![]] {
+        rig.frame_events(&mut a, events, Vec::new());
+    }
+    assert_eq!(selected_member(&a.session).map(|(_, i, _)| i), Some(0), "the shape is still picked");
+
+    let (halfway, to) = (on_rectangle + egui::vec2(20.0, 15.0), on_rectangle + egui::vec2(40.0, 30.0));
+    for events in [vec![button(on_rectangle, true)], vec![move_to(halfway)], vec![move_to(to)], vec![button(to, false)], vec![]] {
+        rig.frame_events(&mut a, events, Vec::new());
+    }
+    let (after, moved) = drawing(&mut a);
+    assert_eq!(after, canvas, "the canvas stays where it is");
+    assert!(moved[0]["x"].as_f64() > shapes[0]["x"].as_f64(), "the shape moved in it: {moved:?}");
+
+    a.run("text.delete", json!({})).unwrap();
+    assert_eq!(drawing(&mut a).1.len(), 1, "Delete took the shape alone");
+}
+
+/// #8983: a text field in a second document window on Windows also asks for the painted I-beam, so that window's system
+/// cursor is off over it. Other shells keep the system text cursor.
+#[test]
+fn a_second_windows_text_field_hides_the_windows_system_ibeam() {
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    let cursor_over_field = |os: Os| {
+        let shell = ShellInfo::default().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+        let mut rig = Rig::of(Kit::with(craft::ui::InstallSpec::new(shell, Arc::new(craft::ui::testing::windows::FakeSystem::new()))));
+        let mut a = app("Hello");
+        rig.frames(&mut a, 2);
+        a.run("view.newWindow", json!({})).unwrap();
+        rig.frames(&mut a, 3);
+        let child = a.active_viewport();
+        assert_ne!(child, ViewportId::ROOT);
+        rig.focus(child);
+        // Wide enough that the dialog's field keeps its width.
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        rig.kit.child_info(ViewportInfo { focused: Some(true), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() });
+        a.run("ui.dialog", json!({"name": "link"})).unwrap();
+        for _ in 0..4 {
+            rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+        }
+        let (_, tree) = rig.trees.iter().find(|(v, _)| *v == child).expect("the second window draws");
+        let address = |k: &_| tree.role_of(*k) == Some(craft::ui::contract::Role::TEXT_INPUT) && tree.name_of(*k) == Some("Address:");
+        let field = tree.keys().into_iter().find(address).and_then(|k| tree.bounds_of(k)).expect("the dialog's field is in the second window");
+        for _ in 0..2 {
+            rig.kit.send(child, vec![egui::Event::PointerMoved(field.center())]);
+            rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+        }
+        rig.cursors.iter().find(|(v, _)| *v == child).map(|(_, icon)| *icon)
+    };
+    assert_eq!(cursor_over_field(Os::Windows), Some(egui::CursorIcon::None), "the painted I-beam replaces the system one");
+    assert_eq!(cursor_over_field(Os::Linux), Some(egui::CursorIcon::Text), "other shells keep the system text cursor");
+}
+
 /// Closing one of two windows on a document asks nothing, even with unsaved changes, and the
 /// other window goes back to the plain name; closing the last one asks. Quitting with a
 /// document in two windows asks once.
@@ -1161,7 +1271,7 @@ fn new_document_builder(inner_rect: Option<egui::Rect>, outer_rect: Option<egui:
     let pixels = [1800, 1350];
     system.set_monitors(vec![Monitor::new(MonitorKey::new("Display", pixels), [0, 0], pixels, 1.5)]);
     let kit = Kit::with(craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), system));
-    let mut rig = Rig { kit, focused: None, closing: Vec::new(), commands: Vec::new(), drawn: Vec::new(), builders: Vec::new() };
+    let mut rig = Rig::of(kit);
     let mut a = app("First draft");
     rig.kit.root_info(ViewportInfo { inner_rect, outer_rect, native_pixels_per_point: Some(1.5), focused: Some(true), ..Default::default() });
     rig.kit.child_info(rig.info(true));
@@ -1188,6 +1298,45 @@ fn new_document_cascade_keeps_the_predecessors_client_size_and_outer_origin() {
         assert_eq!(builder.inner_size, Some(client), "client size with frame {frame:?}");
         assert_eq!(builder.position, Some(origin + egui::Vec2::splat(step)), "cascade uses the outer origin");
     }
+}
+
+/// #11593: new document windows inherit maximization once from the most recent window,
+/// and opening another from a restored window leaves it in the normal state.
+#[test]
+fn new_document_window_inherits_the_last_active_maximized_state() {
+    let mut rig = Rig::new();
+    let mut a = app("First draft");
+    let mut root = rig.info(false);
+    root.maximized = Some(true);
+    root.focused = Some(true);
+    rig.kit.root_info(root.clone());
+    rig.kit.child_info(rig.info(true));
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+
+    a.run("file.new", json!({})).unwrap();
+    let second = a.windows.shown();
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+    let second_viewport = a.window_viewport(second).expect("new native window");
+    assert!(rig.sent(second_viewport, &ViewportCommand::Maximized(true)), "the new window is maximized");
+    assert!(!rig.sent(ViewportId::ROOT, &ViewportCommand::Maximized(true)), "the existing window is untouched");
+
+    // The second window was restored by the user. The first is still maximized.
+    root.focused = Some(false);
+    rig.kit.root_info(root);
+    let mut child = rig.info(true);
+    child.maximized = Some(false);
+    child.focused = Some(true);
+    rig.kit.child_info(child);
+    rig.focus(second_viewport);
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+    assert!(!rig.sent(second_viewport, &ViewportCommand::Maximized(true)), "restoring the new window is respected");
+    assert_eq!(a.windows.active(), Some(second));
+
+    a.run("file.new", json!({})).unwrap();
+    let third = a.windows.shown();
+    rig.frame_with_reported_info(&mut a, Vec::new(), Vec::new());
+    let third_viewport = a.window_viewport(third).expect("third native window");
+    assert!(!rig.sent(third_viewport, &ViewportCommand::Maximized(true)), "opening from a normal window stays normal");
 }
 
 #[test]
@@ -1555,6 +1704,64 @@ fn windowless_root_draws_every_document_in_a_child_and_closes_exactly_the_reques
     assert_eq!(a.window_count(), 1);
 }
 
+/// With the windowless root (macOS, Windows, Wayland) a document's page is in a child viewport, and focus is kept per
+/// viewport. A click on a ribbon tab gives the page the keyboard back there too, so typing goes on in the document: in
+/// the body, then in the footnote the tab's button makes.
+#[test]
+fn typing_after_a_ribbon_tab_click_goes_into_a_child_windows_document() {
+    let mut rig = Rig::windowless();
+    let mut a = app("Body");
+    // The size the first window opens at has room for the tab's buttons.
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 920.0));
+    rig.kit.child_info(ViewportInfo { focused: Some(true), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() });
+    let mut frame = |a: &mut WordApp, events| rig.frame_with_reported_info(a, Vec::new(), events);
+    frame(&mut a, vec![]);
+    frame(&mut a, vec![]);
+    assert_ne!(a.active_viewport(), ViewportId::ROOT);
+    let mut click_and_type = |a: &mut WordApp, name: &str, typed: &str| {
+        let controls = a.chrome.last_ribbon.as_ref().and_then(|ribbon| ribbon.controls.clone()).expect("the window shows a ribbon");
+        let called = |said: &str| said.split_whitespace().eq(name.split_whitespace());
+        let shown = controls.elements.iter().find(|e| e.facts.as_ref().and_then(|f| f.name.as_deref()).is_some_and(called));
+        let pos = shown.unwrap_or_else(|| panic!("the ribbon shows {name}")).rect.center();
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(pos), button(true)], vec![button(false)], vec![], vec![egui::Event::Text(typed.into())]] {
+            frame(a, events);
+        }
+    };
+    click_and_type(&mut a, "References", " text");
+    assert_eq!(text(&a), "Body text", "the typing after the tab click goes on in the body");
+    click_and_type(&mut a, "Insert Footnote", "A note");
+    let note = a.session.sel.focus.story;
+    assert_ne!(note, StoryRef::Body, "the caret is in the new note");
+    assert!(a.session.doc.plain_text(note).contains("A note"), "and the typing goes there");
+}
+
+/// A ribbon tab opened with the keys keeps the focus, in a child window too: the next keys go on through the ribbon and
+/// not into the document.
+#[test]
+fn a_ribbon_tab_opened_with_the_keys_keeps_the_focus_in_a_child_window() {
+    let mut rig = Rig::windowless();
+    let mut a = app("Body");
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 920.0));
+    rig.kit.child_info(ViewportInfo { focused: Some(true), inner_rect: Some(rect), outer_rect: Some(rect), ..Default::default() });
+    // The name of the node with the focus after `key`.
+    let mut press = |a: &mut WordApp, key| {
+        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        for events in [vec![event(true)], vec![event(false)], vec![]] {
+            rig.frame_with_reported_info(a, Vec::new(), events);
+        }
+        assert_ne!(a.active_viewport(), ViewportId::ROOT);
+        let (_, tree) = rig.trees.iter().find(|(v, _)| *v == a.active_viewport()).expect("the document's window draws");
+        tree.name_of(craft::ui::testing::access::focused_key(tree)).map(str::to_owned)
+    };
+    let on_tabs = (0..4).any(|_| press(&mut a, egui::Key::F6).as_deref() == Some("Home"));
+    assert!(on_tabs, "F6 goes through the window's regions, the ribbon's tabs among them");
+    press(&mut a, egui::Key::ArrowRight);
+    let focused = press(&mut a, egui::Key::Enter);
+    assert_eq!(a.ui.tab, "Insert", "Enter opens the tab beside Home");
+    assert_eq!(focused.as_deref(), Some("Insert"), "the focus stays on the tab");
+}
+
 /// #10142: releases from separate ribbon passes can share a single app command drain.
 #[test]
 fn queued_format_painter_clicks_keep_their_originating_windows() {
@@ -1609,6 +1816,287 @@ fn queued_format_painter_clicks_keep_their_originating_windows() {
     }
 }
 
+#[test]
+fn macos_last_document_close_keeps_new_open_and_quit_available() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let files = Arc::new(ScriptedFiles::held());
+    let host = Arc::new(craft::host::Host::builder(crate::APP).files(files.clone()).build());
+    let mut a = app("Unsaved draft").with_host(host);
+    a.ui.start_screen = true;
+    a.ui.backstage_page = "print".into();
+    rig.frames(&mut a, 2);
+    let viewport = a.active_viewport();
+    assert_ne!(viewport, ViewportId::ROOT);
+
+    rig.close(viewport);
+    rig.frames(&mut a, 2);
+    assert_eq!(prompt(&a).as_deref(), Some("saveChanges"));
+    a.run("ui.saveChanges", json!({"answer": "cancel"})).unwrap();
+    assert_eq!(text(&a), "Unsaved draft");
+    assert!(!a.ui.backstage);
+
+    rig.close(a.active_viewport());
+    rig.frame(&mut a);
+    a.run("ui.saveChanges", json!({"answer": "dontSave"})).unwrap();
+    rig.frames(&mut a, 2);
+    assert!(!a.has_document() && !a.quit_requested);
+    assert!(a.ui.backstage && a.ui.backstage_page == "home", "the red close button returns to File › Home");
+    assert_eq!(a.active_viewport(), viewport, "the document window now shows Home");
+
+    a.run("file.new", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(a.has_document() && !a.ui.backstage, "New opens the editor from File › Home");
+    a.run("file.close", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(!a.has_document() && !a.quit_requested);
+    assert!(a.ui.backstage && a.ui.backstage_page == "home", "File › Close also returns to Home");
+
+    let path = docx_on_disk("macos-reopen", "Reopened");
+    a.run("file.open", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(files.answer(Picked::Paths(vec![path.clone()])).is_some(), "Open asks for a file from Start");
+    rig.frames(&mut a, 2);
+    assert_eq!(text(&a), "Reopened");
+    assert!(!a.ui.backstage);
+
+    a.run("text.insert", json!({"text": "Saved edit"})).unwrap();
+    let edited = text(&a);
+    rig.close(a.active_viewport());
+    rig.frame(&mut a);
+    assert_eq!(prompt(&a).as_deref(), Some("saveChanges"));
+    a.run("ui.saveChanges", json!({"answer": "save"})).unwrap();
+    rig.frames(&mut a, 2);
+    assert!(!a.has_document() && !a.quit_requested);
+    assert!(a.ui.backstage && a.ui.backstage_page == "home", "Save also returns to Home after closing");
+    a.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!(text(&a), edited, "Save wrote the edits before closing");
+    assert!(!a.ui.backstage, "a named Open from Home reveals the editor");
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+
+    assert!(a.quit(), "explicit Quit still ends the app");
+    assert!(a.quit_requested);
+    assert!(matches!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close));
+}
+
+#[test]
+fn macos_can_close_home_and_use_new_open_and_quit_without_a_window() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let files = Arc::new(ScriptedFiles::held());
+    let host = Arc::new(craft::host::Host::builder(crate::APP).files(files.clone()).build());
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(host).with_window_file_panels();
+    a.ui.start_screen = true;
+    assert!(a.start_screen());
+    rig.frames(&mut a, 2);
+
+    let home = a.active_viewport();
+    assert_ne!(home, ViewportId::ROOT);
+    rig.close(home);
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 0);
+    assert!(!rig.drawn.contains(&home));
+    assert!(!a.quit_requested);
+    // The windowless runtime asks the logical root to close after the last window goes.
+    assert!(rig.sent(ViewportId::ROOT, &ViewportCommand::Close));
+    rig.frame(&mut a);
+    assert!(rig.sent(ViewportId::ROOT, &ViewportCommand::CancelClose), "closing Home keeps the app alive");
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close, "a later system quit is allowed");
+
+    a.run("file.new", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(a.has_document() && !a.ui.backstage);
+    assert_ne!(a.active_viewport(), ViewportId::ROOT);
+
+    a.run("file.close", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(a.ui.backstage && a.ui.backstage_page == "home");
+    assert!(a.can_close_empty_window(), "File › Close is available when Home is the only window");
+    assert_eq!(a.run("file.close", json!({})).unwrap()["closed"], true);
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 0);
+    assert!(!a.can_close_empty_window(), "File › Close is unavailable with no window");
+    assert!(rig.sent(ViewportId::ROOT, &ViewportCommand::CancelClose), "File › Close keeps the app alive too");
+
+    let path = docx_on_disk("macos-windowless-open", "Opened without Home");
+    a.run("file.open", json!({})).unwrap();
+    let owner = a.file_panel_owner().expect("Open was queued from the windowless app");
+    assert!(a.window_viewport(owner).is_none(), "the Open dialog has no document window to attach to");
+    a.submit_file_panel(owner);
+    assert!(files.answer(Picked::Paths(vec![path.clone()])).is_some());
+    rig.frames(&mut a, 2);
+    assert_eq!(text(&a), "Opened without Home");
+    assert_ne!(a.active_viewport(), ViewportId::ROOT);
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+
+    a.run("file.close", json!({})).unwrap();
+    rig.frame(&mut a);
+    rig.close(a.active_viewport());
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 0);
+    assert!(a.quit());
+    assert!(a.quit_requested);
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close, "explicit Quit can still close the logical root");
+}
+
+#[test]
+fn macos_reopening_home_preserves_only_the_queued_root_close() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.ui.start_screen = true;
+    assert!(a.start_screen());
+    rig.frames(&mut a, 2);
+    // Reopening in the same pass never removes the child, so the runtime queues nothing.
+    a.run("file.close", json!({})).unwrap();
+    a.run("ui.backstage", json!({"page": "home", "value": true})).unwrap();
+    rig.frame(&mut a);
+    assert!(!rig.sent(ViewportId::ROOT, &ViewportCommand::Close));
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close);
+
+    a.run("file.close", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert!(rig.sent(ViewportId::ROOT, &ViewportCommand::Close));
+    a.run("ui.backstage", json!({"page": "home", "value": true})).unwrap();
+    // On macOS both Hold and a platform Quit can send CancelClose. Check the decision itself.
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Hold);
+    assert!(a.ui.backstage && !a.quit_requested);
+    assert_eq!(a.window_count(), 1);
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close, "a subsequent system quit must go through");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn macos_dismissing_home_stops_queued_agent_commands_but_not_launch_control() {
+    for agent in [true, false] {
+        let mut rig = Rig::windowless_on(Os::Mac);
+        let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+        a.ui.start_screen = true;
+        assert!(a.start_screen());
+        rig.frames(&mut a, 2);
+        if agent {
+            a = a.with_agents(crate::agents::Agents::confined_for_test());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        a = a.with_control(craft::automation::control::ControlChannel::new(rx));
+        let (close, closed) = ControlRequest::new("file.close", json!({}));
+        let (new, _created) = ControlRequest::new("file.new", json!({}));
+        tx.send(close).unwrap();
+        tx.send(new).unwrap();
+        a.control_logic(&rig.ctx());
+        assert_eq!(closed.try_recv().unwrap()["ok"], true);
+        assert_eq!(a.has_document(), !agent, "only explicit launch control can create a document after dismissing Home");
+    }
+}
+
+#[test]
+fn macos_reopening_home_cancels_a_modal_deferred_close_before_quit() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.ui.start_screen = true;
+    assert!(a.start_screen());
+    rig.frames(&mut a, 2);
+    a.run("file.close", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+
+    a.run("ui.dialog", json!({"name": "about"})).unwrap();
+    rig.frames(&mut a, 2);
+    a.run("ui.closeDialog", json!({})).unwrap();
+    rig.frame(&mut a);
+    assert_eq!(a.window_count(), 0);
+    assert!(!rig.sent(ViewportId::ROOT, &ViewportCommand::Close), "the modal still blocks the automatic close");
+
+    a.run("ui.backstage", json!({"page": "home", "value": true})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 1);
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close, "the first system Quit must go through");
+}
+
+#[test]
+fn macos_about_only_borrows_the_dismissed_window() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.ui.start_screen = true;
+    assert!(a.start_screen());
+    rig.frames(&mut a, 2);
+    a.run("file.close", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 0);
+
+    a.run("ui.dialog", json!({"name": "about"})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_ne!(a.active_viewport(), ViewportId::ROOT);
+    assert!(!a.dialog_host.is_empty());
+    assert!(!a.can_close_empty_window());
+    a.run("ui.closeDialog", json!({})).unwrap();
+    // The last modal can defer the automatic close until its viewport leaves the stack.
+    let mut cancelled = false;
+    for _ in 0..4 {
+        rig.frame(&mut a);
+        cancelled |= rig.sent(ViewportId::ROOT, &ViewportCommand::CancelClose);
+    }
+    assert!(cancelled, "dismissing About holds the automatic root close");
+    assert_eq!(a.window_count(), 0);
+    assert_eq!(a.close_decision(), craft::ui::shell::embed::CloseDecision::Close, "the next Quit still works");
+}
+
+#[test]
+fn macos_windowless_open_reports_failures_and_stays_hidden_on_cancel() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let files = Arc::new(ScriptedFiles::held());
+    let host = Arc::new(craft::host::Host::builder(crate::APP).files(files.clone()).build());
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default()).with_host(host);
+    rig.frames(&mut a, 2);
+    a.run("file.close", json!({})).unwrap();
+    a.run("file.close", json!({})).unwrap();
+    rig.frames(&mut a, 2);
+    assert_eq!(a.window_count(), 0);
+    a.run("file.open", json!({})).unwrap();
+    assert!(files.answer(Picked::Cancelled).is_some());
+    rig.frames(&mut a, 2);
+    assert!(a.dialog_host.is_empty() && a.window_count() == 0);
+
+    let missing = std::env::temp_dir().join(format!("missing-{}.docx", std::process::id()));
+    for (answer, cause) in [
+        (Picked::Paths(vec![missing]), "missing-"),
+        (Picked::Failed("Picker failed".into()), "Picker failed"),
+        (Picked::Unavailable("No picker".into()), "No picker"),
+    ] {
+        a.run("file.open", json!({})).unwrap();
+        assert!(files.answer(answer).is_some());
+        rig.frames(&mut a, 2);
+        let alert = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("alert")).expect("a visible Open error");
+        assert!(alert.fields.unwrap()["message"].as_str().unwrap().contains(cause));
+        assert_ne!(a.active_viewport(), ViewportId::ROOT);
+        assert!(!a.has_document());
+        a.run("ui.closeDialog", json!({})).unwrap();
+        rig.frames(&mut a, 2);
+        assert_eq!(a.window_count(), 0);
+        assert!(!a.quit_requested);
+    }
+}
+
+#[test]
+fn macos_last_document_close_respects_the_start_screen_preference() {
+    let mut rig = Rig::windowless_on(Os::Mac);
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    a.ui.start_screen = false;
+    rig.frames(&mut a, 2);
+
+    rig.close(a.active_viewport());
+    rig.frames(&mut a, 2);
+
+    assert!(!a.has_document() && !a.quit_requested);
+    assert!(!a.ui.backstage, "closing the last document keeps the empty editor when Start is disabled");
+}
+
+#[test]
+fn windows_last_window_still_requests_quit() {
+    let mut rig = Rig::windowless_on(Os::Windows);
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    rig.frames(&mut a, 2);
+    rig.close(a.active_viewport());
+    rig.frame(&mut a);
+    assert!(rig.sent(ViewportId::ROOT, &ViewportCommand::Close));
+}
+
 /// `ui.closeWindow` says so when nothing was asked: a Save prompt is already up (spec rule 4).
 #[test]
 fn ui_closewindow_reports_not_requested_while_a_prompt_is_up() {
@@ -1653,4 +2141,20 @@ fn a_click_in_a_window_that_kept_focus_runs_its_command_there() {
     rig.frames(&mut a, 2);
     assert_eq!(a.window_count(), 3);
     assert_eq!(text(&a), "Typed", "the new window shows the clicked window's document");
+}
+
+/// #8823: Open With's app chooser opens over the window it was asked from, not behind another
+/// window: each window passes the portal its own name.
+#[test]
+fn the_app_chooser_opens_over_the_window_that_asked() {
+    let (_rig, mut a, _files, second) = blank_beside_a_document();
+    let first = a.windows.root_key();
+    let second_viewport = a.window_viewport(second).unwrap();
+    a.set_chooser_parents(vec![(ViewportId::ROOT, "x11:1".into()), (second_viewport, "x11:2".into())]);
+    assert!(a.enter_window(first));
+    assert_eq!(a.chooser_parent(), "x11:1");
+    assert!(a.enter_window(second));
+    assert_eq!(a.chooser_parent(), "x11:2");
+    a.set_chooser_parents(Vec::new());
+    assert_eq!(a.chooser_parent(), "", "no name (Wayland, the web): the system places the chooser");
 }

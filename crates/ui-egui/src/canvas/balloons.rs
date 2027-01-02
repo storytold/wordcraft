@@ -6,6 +6,7 @@ use craft::behavior::{Input, Metrics, Sense};
 use craft::pages::ui::PlacedPage;
 use craft::review::ui::{BalloonItem, BalloonPlace, CommentBalloons, CommentEdit};
 use craft::review::{CommentAnchor, CommentMessage, CommentThread, Revision, RevisionKind, ThreadId};
+use craft::ui::canvas::{CanvasScrollbars, ShownBars};
 use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Role, Show};
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::style::{ComponentStyle, StyleColor, StyleCx};
@@ -42,7 +43,12 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     app.canvas.balloon_rects.clear();
     let mw = markup_width(app);
     let float = floating_comments(app);
-    if app.canvas.selected_balloon().is_some_and(|id| (mw <= 0.0 && !float) || !app.session.doc.comments.contains_key(&id)) {
+    // With no balloon on screen the selected one is left, writing back what was typed in it, unless a reply field of
+    // the open Comments pane in that thread has the keyboard: the reply typed there is the pane's to post (#7907).
+    let gone = |app: &WordApp, id: u32| {
+        ((mw <= 0.0 && !float) && !crate::panes::replying_in_pane(app, ui.ctx(), id)) || !app.session.doc.comments.contains_key(&id)
+    };
+    if app.canvas.selected_balloon().is_some_and(|id| gone(app, id)) {
         deselect_balloon(app);
     }
     if mw <= 0.0 && !float {
@@ -76,6 +82,12 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     let blocked_edit = if crate::panes::resolved_comment_draft(app).is_some() { app.canvas.comments.editing.take() } else { None };
     // `PageView` already consumed `ui`'s vertical flow; scope the balloons to the canvas viewport so
     // `CommentBalloons` sizes its `Leaders` clip to `view` instead of a 0-height strip at the bottom.
+    // The viewport's scroll bars are painted by now, so the column and the cards end before them (#11865). The horizontal
+    // bar shows only while the pages and their columns are wider than the viewport.
+    let bars = if out.layout.size.width > f64::from(view.width()) { ShownBars::Both } else { ShownBars::Vertical };
+    let view = CanvasScrollbars::clear_of(ui, view, false, bars);
+    // A card is never wider than the cleared view, or its right edge would lie under the clip.
+    let width = width.min(view.width());
     let shown = ui
         .scope_builder(egui::UiBuilder::new().max_rect(view), |ui| {
             ui.set_clip_rect(view.intersect(ui.clip_rect()));
@@ -174,9 +186,9 @@ fn apply(app: &mut WordApp, cards: &[Card], edit: CommentEdit, addressed_message
                 let _ = app.run("review.reply", json!({"id": id, "text": text.trim_end()}));
             }
         }
-        CommentEdit::Resolve { thread, .. } => {
+        CommentEdit::Mark { thread, marked: resolved, .. } | CommentEdit::Resolve { thread, resolved, .. } => {
             if let Some(id) = app_id(thread) {
-                let _ = app.run("review.resolveComment", json!({"id": id}));
+                let _ = app.run("review.resolveComment", json!({"id": id, "value": resolved}));
             }
         }
         CommentEdit::Delete { index, .. } => {
@@ -315,7 +327,8 @@ fn thread_of(app: &WordApp, id: u32, page: usize, anchor: Pos2, color: Color32) 
         messages,
         statuses: Vec::new(),
         reply_statuses: Vec::new(),
-        marked: false,
+        // The checkmark and Resolve/Reopen show the same saved discussion state.
+        marked: root.resolved,
         locked: false,
         resolved: root.resolved,
     })
@@ -357,8 +370,9 @@ fn collect_items(app: &WordApp, layout: &DocLayout, only_shown: bool, shown: Opt
         }
     };
     if markup.formatting {
-        for (pos, author, props) in wordcraft_engine::cmd::review::format_changes(&app.session).into_iter().take(MAX_REVISIONS) {
-            let what = crate::panes::describe_props(&props).join(", ");
+        for (pos, author, props, style_id) in wordcraft_engine::cmd::review::format_changes(&app.session).into_iter().take(MAX_REVISIONS) {
+            let style = style_id.as_deref().and_then(|id| app.session.doc.styles.get(id)).map(crate::i18n::style_name);
+            let what = crate::panes::describe_format_change(&props, style.as_deref()).join(", ");
             let text = if what.is_empty() { tl!("Formatted").to_string() } else { format!("{}: {what}", tl!("Formatted")) };
             revision(&mut cards, pos, RevisionKind::Changed, author, text);
         }
@@ -474,5 +488,24 @@ mod tests {
                 assert!(labels.contains(label), "missing {label} in {details}");
             }
         }
+    }
+
+    #[test]
+    fn tracked_style_formatting_balloon_names_style_and_expands_both_property_groups() {
+        let session = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("A sentence."));
+        let mut app = WordApp::new(session, Default::default());
+        app.run("review.trackingOptions", json!({"formatting": true, "trackFormatting": true})).unwrap();
+        app.run("review.trackChanges", json!({"value": true})).unwrap();
+        app.run("styles.modify", json!({"style": "Normal", "chr": {"font": "Georgia"}, "para": {"align": "center"}})).unwrap();
+
+        let changes = wordcraft_engine::cmd::review::format_changes(&app.session);
+        assert_eq!(changes.len(), 1, "both property groups share the style revision");
+        assert_eq!(changes[0].3.as_deref(), Some("Normal"));
+
+        let layout = app.session.layout();
+        let items = collect_items(&app, &layout, false, None, &[]);
+        assert_eq!(items.cards.len(), 1, "one style formatting revision produces one balloon");
+        let What::Revision(revision) = &items.cards[0].what else { panic!("expected a revision card") };
+        assert_eq!(revision.details, ["Formatted: Normal — Paragraph: Alignment: Centered, Normal — Character: Font: Georgia"]);
     }
 }

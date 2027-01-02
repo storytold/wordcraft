@@ -9,7 +9,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::overlay::close_popups;
 
-use super::arrange::{align_menu, rotate_menu, rotation_field, wrap_menu};
+use super::arrange::{align_menu, group_menu, rotate_menu, rotation_field, wrap_menu};
 use wordcraft_engine::cmd::objects::drawn_frame_size;
 
 use super::common::{menu_button, size_field, two_rows, weight_menu};
@@ -141,6 +141,7 @@ pub(super) fn shape_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             rotate_menu(ui);
             align_menu(ui);
+            group_menu(ui, app);
         });
     });
     row.group(RibbonGroup::new("shape.size", tl!("Size"), IconId::new("wordcraft.more").into()), |ui| {

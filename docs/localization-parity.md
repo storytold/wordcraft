@@ -1,6 +1,8 @@
 # Localization parity with Microsoft Word
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-09 · **Change:** trivial (craft-i18n.rev at 02f5956: Hindi shared catalog, 889 rows such as File, Home, Bold and Undo, craft-i18n#678; 233 more Hindi WordCraft rows, craft-i18n#668); previously trivial (RFC-0011 cutover confirmation (#7861): documented release `CRAFT_I18N_DIR`/`CRAFT_I18N_REQUIRED=1` enforcement and recorded the measured binary and web sizes for English and the carry-over packs); previously minor (Hindi interface: `hi` in the language list, `hi-IN` system locales, Devanagari interface face, catalog in storytold/craft-i18n); previously minor (Bosnian interface: `bs` in the language list, `bs-BA` system locales, catalog in storytold/craft-i18n); previously trivial (Arabic: the Home tab's Styles gallery reads from the right, its arrows at the left (#5566); readiness unchanged); previously trivial (table sort and formulas read the Panamanian balboa's `B/.` around a number (`B/. 1,250.50`, `1,250.50 B/.`), as Word does, matched only at the ends of the text so `1/.5` stays a fraction); previously trivial (Arabic: the dialogs of the mirrored Arabic interface read right to left: label-and-field rows, tables (list columns, the Models table), tile galleries and the Add/Remove arrows follow the reading direction, through one `rtl::Table` helper that draws exactly as before in English; no ranked gap closed, readiness estimates unchanged); previously minor (Options › Language redesign: Your languages, Add a language…, Set as default; the Dictionaries folder moved from Proofing); previously trivial (Language packs: the missing-pack bar works on a fresh install and counts the caret's language); previously trivial (Language lists: every installed and available Language pack's language can be chosen in Set Proofing Language, installed ones in Review › Language and the status bar; craft-i18n.rev at 9d6d54d: region names and the Language (Region) template in 35 locales, craft-i18n#145); previously trivial (craft-i18n.rev at cde4900: rows for Options › Language, the missing-pack bar and 28 Language pack language names in 35 locales, craft-i18n#136); previously trivial (craft-proof pin: French elision suggestions first, ca-ES-valencia reads the ca-valencia pack); previously minor (Arabic `ar` interface: craft-i18n catalog, mirrored shell, font fallback, #1195; 28 languages); previously trivial (Language packs: language-packs-2 is published and pinned: 75 packs, adding Danish, German (Germany, Austria, Switzerland), Esperanto, Estonian, Persian, Croatian, Hungarian, Norwegian (Bokmål, Nynorsk), Dutch and Swedish (Sweden, Finland)); previously trivial (Language packs: language-packs-1 is published and pinned, 61 packs; the language requests it covers); previously minor (Language packs: languages beyond English install their spelling dictionary and hyphenation as a pack from File › Options › Language or the missing-pack bar; the default build embeds English Language data only) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
+> **Empty Recent list** · 2026-12-16 · File › Home and File › Open share the WordCraft catalog entry for “Documents you open will show up here.” Both pages expose the translated message to assistive technology (#10815).
+
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-27 · **Change:** minor (Bengali, Marathi, Telugu, Malayalam and Odia interfaces: `bn`, `mr`, `te`, `ml` and `or` in the language list, their system locales and interface faces, catalogs in storytold/craft-i18n); previously minor (Gujarati interface: `gu` in the language list, `gu-IN` system locales, Gujarati interface face, catalog in storytold/craft-i18n); previously trivial (craft-i18n.rev at 02f5956: Hindi shared catalog, 889 rows such as File, Home, Bold and Undo, craft-i18n#678; 233 more Hindi WordCraft rows, craft-i18n#668); previously trivial (RFC-0011 cutover confirmation (#7861): documented release `CRAFT_I18N_DIR`/`CRAFT_I18N_REQUIRED=1` enforcement and recorded the measured binary and web sizes for English and the carry-over packs); previously minor (Hindi interface: `hi` in the language list, `hi-IN` system locales, Devanagari interface face, catalog in storytold/craft-i18n); previously minor (checker findings use translated presentation templates; spelling headings, original values and engine reports are preserved); previously minor (Bosnian interface: `bs` in the language list, `bs-BA` system locales, catalog in storytold/craft-i18n); previously trivial (Arabic: the Home tab's Styles gallery reads from the right, its arrows at the left (#5566); readiness unchanged); previously trivial (table sort and formulas read the Panamanian balboa's `B/.` around a number (`B/. 1,250.50`, `1,250.50 B/.`), as Word does, matched only at the ends of the text so `1/.5` stays a fraction); previously trivial (Arabic: the dialogs of the mirrored Arabic interface read right to left: label-and-field rows, tables (list columns, the Models table), tile galleries and the Add/Remove arrows follow the reading direction, through one `rtl::Table` helper that draws exactly as before in English; no ranked gap closed, readiness estimates unchanged); previously minor (Options › Language redesign: Your languages, Add a language…, Set as default; the Dictionaries folder moved from Proofing); previously trivial (Language packs: the missing-pack bar works on a fresh install and counts the caret's language); previously trivial (Language lists: every installed and available Language pack's language can be chosen in Set Proofing Language, installed ones in Review › Language and the status bar; craft-i18n.rev at 9d6d54d: region names and the Language (Region) template in 35 locales, craft-i18n#145); previously trivial (craft-i18n.rev at cde4900: rows for Options › Language, the missing-pack bar and 28 Language pack language names in 35 locales, craft-i18n#136); previously trivial (craft-proof pin: French elision suggestions first, ca-ES-valencia reads the ca-valencia pack); previously minor (Arabic `ar` interface: craft-i18n catalog, mirrored shell, font fallback, #1195; 28 languages); previously trivial (Language packs: language-packs-2 is published and pinned: 75 packs, adding Danish, German (Germany, Austria, Switzerland), Esperanto, Estonian, Persian, Croatian, Hungarian, Norwegian (Bokmål, Nynorsk), Dutch and Swedish (Sweden, Finland)); previously trivial (Language packs: language-packs-1 is published and pinned, 61 packs; the language requests it covers); previously minor (Language packs: languages beyond English install their spelling dictionary and hyphenation as a pack from File › Options › Language or the missing-pack bar; the default build embeds English Language data only) · **Target:** Microsoft Word (Microsoft 365) for Mac 16.113.4
 
 Interface languages, script support and proofing per language. How translation works (adding a
 language, the embedded catalogs): `crates/ui-egui/src/i18n.rs`. The catalogs, their format and
@@ -21,10 +23,10 @@ native-speaker review (human).
 
 ## What WordCraft ships (measured)
 
-- **30 interface languages**: English plus `zh-hans`, `zh-hant`, `ja`, Korean `ko` (#1216), `uk`, `es`, `pt-br`,
-  Serbian `sr`/`sr-latn` (#250), Estonian `et`, Turkish `tr`, Russian `ru`, Italian `it` (#594), German `de` (#574), Polish `pl`, Czech `cs`, Hungarian `hu`, French `fr`, Bulgarian `bg`, Vietnamese `vi` (#1434), Swedish `sv` (#1219), Croatian `hr` (#1271), Romanian `ro`, Slovenian `sl`, Dutch `nl`, Danish `da` (#2722) Arabic `ar` (#1195), Bosnian `bs` and Hindi `hi`. Catalogs have 2,061–2,800 entries
-  each; Polish has every key of every other catalog, including the built-in style names and the equation gallery, except the citation style names only Hungarian, Bulgarian, Swedish, Romanian and Slovenian translate so far. A missing translation falls back to English and never fails a test or
-  build. `cargo xtask i18n-report`, part of `cargo xtask ci`, prints per language the interface
+- **36 interface languages**: English plus `zh-hans`, `zh-hant`, `ja`, Korean `ko` (#1216), `uk`, `es`, `pt-br`,
+  Serbian `sr`/`sr-latn` (#250), Estonian `et`, Turkish `tr`, Russian `ru`, Italian `it` (#594), German `de` (#574), Polish `pl`, Czech `cs`, Hungarian `hu`, French `fr`, Bulgarian `bg`, Vietnamese `vi` (#1434), Swedish `sv` (#1219), Croatian `hr` (#1271), Romanian `ro`, Slovenian `sl`, Dutch `nl`, Danish `da` (#2722) Arabic `ar` (#1195), Bosnian `bs`, Hindi `hi`, Gujarati `gu`, Bengali `bn`, Marathi `mr`, Telugu `te`, Malayalam `ml` and Odia `or`. Catalogs have 2,181–3,539 WordCraft entries
+  each; none is assumed to have every key of the others. A missing translation falls back to English and never fails a test or
+  build. `cargo xtask i18n-report` prints, as `cargo xtask ci` does, per language the interface
   strings its catalog lacks: everything the interface audit saw looked up, the ribbon tabs, command
   labels and ribbon locations, the File › Home greetings, disabled-control reasons and the equation
   gallery. The catalogs are embedded at build time from craft-i18n (`CRAFT_I18N_DIR`, the commit
@@ -50,6 +52,15 @@ native-speaker review (human).
 - Document scripts: shaping via HarfRust (HarfBuzz port) for every script; bidi (UAX #9) and Arabic
   shaping tested (#207); IME on all desktop platforms (winit fixes pending, #155–#164).
 
+## Checker message presentation
+
+The interface translates proofing's repeated-word explanation and accessibility findings while
+keeping the engine report, CLI/MCP output, quoted document words and numeric values unchanged.
+Unknown or changed message forms retain their original text. Regression tests use inline catalogs
+so a missing translation in an optional build input never fails a test. The remaining catalog
+additions from #1588 live in a separate craft-i18n follow-up; they appear in builds only after
+`craft-i18n.rev` reaches that upstream catalog commit. The shared-catalog cutover is preserved.
+
 ## The twelve key languages
 
 Status: `full` = every user-visible string translated and the script renders and edits correctly;
@@ -59,52 +70,53 @@ shared items below.
 | Language | Code | UI strings translated | Dialogs / tooltips / help | Script support | Native review | Status | Hours to full |
 |---|---|---|---|---|---|---|---|
 | English | en | source (100%) | ✅ | Latin ✅ | yes | **full** | 0 |
-| Simplified Chinese (Mandarin) | zh-hans | 929 entries; 98% of extracted, ~95% of visible | most; newer panes English | CJK ✅, IME ✅; Windows UI font fixed (#248); interface font chain covers every catalog character, installed CJK font after the embedded ones when it doesn't, PingFang found on macOS 12 (#486); font list by Chinese names (宋体, 微软雅黑, #505); word count counts each Han ideograph and kana as a word, not punctuation (#4547); no vertical text | no | partial | 3–5 |
-| Spanish | es | ~930; 98% / ~95% | most | Latin ✅ | no | partial | 1–2 |
-| Hindi | hi | 2,962 entries plus 889 shared (craft-i18n `locales/hi/wordcraft.tsv`, `common.tsv`) | most; newer panes English | Devanagari interface face (craft-fonts Noto Sans Devanagari); document shaping via HarfRust; no hyphenation; no proofing | yes | partial | 2–4 (proofing, hyphenation) |
-| Arabic | ar | ~2,730 entries (craft-i18n `locales/ar/wordcraft.tsv`); 98% / ~95% | most; newer panes English | shaping, joining, lam-alef, bidi ✅ (#207); letters join across a change of formatting and past hidden or deleted text ✅ (#4093); mirrored UI ✅ (#1195; dialogs, tables and galleries read right to left); Arabic UI font fallback; no kashida; no proofing | no | partial | 2–4 (review + kashida/proofing elsewhere) |
-| French | fr | 2,615 entries (complete catalog) | all | Latin ✅ | no | partial (spelling and suggestions from the French Language pack, elided forms first: `Jadore` → `J'adore`; no grammar marks) | 1–2 (grammar) |
-| Portuguese | pt-br (pt-PT none) | ~930; 98% / ~95% (pt-BR) | most | Latin ✅ | no | partial | 2–4 (pt-BR finish + pt-PT) |
+| Simplified Chinese (Mandarin) | zh-hans | 2,274 entries; 98% of extracted, ~95% of visible | most; newer panes English | CJK ✅, IME ✅; Windows UI font fixed (#248); interface font chain covers every catalog character, installed CJK font after the embedded ones when it doesn't, PingFang found on macOS 12 (#486); font list by Chinese names (宋体, 微软雅黑, #505); word count counts each Han ideograph and kana as a word, not punctuation (#4547); no vertical text | no | partial | 3–5 |
+| Spanish | es | 2,526 entries; 98% / ~95% | most | Latin ✅ | no | partial | 1–2 |
+| Hindi | hi | 2,924 entries plus 1,237 shared (craft-i18n `locales/hi/wordcraft.tsv`, `common.tsv`) | most; newer panes English | Devanagari interface face (craft-fonts Noto Sans Devanagari); document shaping via HarfRust; no hyphenation; no proofing | yes | partial | 2–4 (proofing, hyphenation) |
+| Arabic | ar | 2,765 entries (craft-i18n `locales/ar/wordcraft.tsv`); 98% / ~95% | most; newer panes English | shaping, joining, lam-alef, bidi ✅ (#207); letters join across a change of formatting and past hidden or deleted text ✅ (#4093); mirrored UI ✅ (#1195; dialogs, tables and galleries read right to left); Arabic UI font fallback; no kashida; no proofing | no | partial | 2–4 (review + kashida/proofing elsewhere) |
+| French | fr | 2,852 entries | most; newer strings English | Latin ✅ | no | partial (spelling and suggestions from the French Language pack, elided forms first: `Jadore` → `J'adore`; no grammar marks) | 1–2 (grammar) |
+| Portuguese | pt-br (pt-PT none) | 3,539 entries; 98% / ~95% (pt-BR) | most | Latin ✅ | no | partial | 2–4 (pt-BR finish + pt-PT) |
 | Indonesian | id | 0 | ❌ | Latin ✅ | no | none | 3–4 |
-| Japanese | ja | ~930; 98% / ~95% | most | CJK ✅, IME ✅; ruby (Phonetic Guide) over its base text, kept by HTML export/import (#1681); word count counts each Han ideograph and kana as a word, not punctuation (#4547); no vertical text or document grid | no | partial | 3–5 |
-| German | de | 2,021 entries; same key set as zh-hans (#574); 98% of extracted, ~95% of visible | most | Latin ✅ | no | partial | 1–2 |
-| Korean | ko | 2,463 entries (all catalog keys and preview context) | most; newer panes English | Hangul ✅ (Korean-first embedded/system UI font fallback); macOS Korean IME fixes pending (#163, #164) | no | partial | 3–5 |
-| Vietnamese | vi | 2,448 entries; every key of the reference catalogs (#1434); 98% of extracted, ~95% of visible | most | Latin ✅ | no | partial | 0–1 (review) |
-| Romanian | ro | 2,674 entries; every key of the other catalogs; AI-assisted draft | most | Latin ✅ (ă â î ș ț in the bundled faces) | no | partial | 0–1 (review) |
+| Japanese | ja | 2,308 entries; 98% / ~95% | most | CJK ✅, IME ✅; ruby (Phonetic Guide) over its base text, kept by HTML export/import (#1681); word count counts each Han ideograph and kana as a word, not punctuation (#4547); no vertical text or document grid | no | partial | 3–5 |
+| German | de | 2,276 entries (#574); 98% of extracted, ~95% of visible | most | Latin ✅ | no | partial | 1–2 |
+| Korean | ko | 2,651 entries | most; newer panes English | Hangul ✅ (Korean-first embedded/system UI font fallback); macOS Korean IME fixes pending (#163, #164) | no | partial | 3–5 |
+| Vietnamese | vi | 2,663 entries (#1434); 98% of extracted, ~95% of visible | most | Latin ✅ | no | partial | 0–1 (review) |
+| Romanian | ro | 3,017 entries; AI-assisted draft | most | Latin ✅ (ă â î ș ț in the bundled faces) | no | partial | 0–1 (review) |
 
-Other shipped languages: **21** — Traditional Chinese (`zh-hant`), Ukrainian (`uk`), Serbian
-Cyrillic and Latin (`sr`, `sr-latn`, #250), Estonian (`et`), Turkish (`tr`), Russian (`ru`), Italian (`it`, #594), Polish (`pl`), Czech (`cs`), Hungarian (`hu`), French (`fr`), Bulgarian (`bg`), Vietnamese (`vi`, #1434), Swedish (`sv`, #1219), Croatian (`hr`, #1271), Romanian (`ro`), Slovenian (`sl`), Dutch (`nl`), Danish (`da`, #2722) and Bosnian (`bs`), all partial.
-Swedish (`sv-SE` and `sv-FI` system locales, `{"value":"sv"}`) has 2,504 entries. Counts use
+Other shipped languages: **27** — Traditional Chinese (`zh-hant`), Ukrainian (`uk`), Serbian
+Cyrillic and Latin (`sr`, `sr-latn`, #250), Estonian (`et`), Turkish (`tr`), Russian (`ru`), Italian (`it`, #594), Polish (`pl`), Czech (`cs`), Hungarian (`hu`), French (`fr`), Bulgarian (`bg`), Vietnamese (`vi`, #1434), Swedish (`sv`, #1219), Croatian (`hr`, #1271), Romanian (`ro`), Slovenian (`sl`), Dutch (`nl`), Danish (`da`, #2722), Bosnian (`bs`), Gujarati (`gu`), Bengali (`bn`), Marathi (`mr`), Telugu (`te`), Malayalam (`ml`) and Odia (`or`), all partial.
+Swedish (`sv-SE` and `sv-FI` system locales, `{"value":"sv"}`) has 2,695 entries. Counts use
 count-neutral wording (`{words} ord`: the noun is the same in the singular and the plural). The
 catalog is an AI-assisted draft whose terminology and running app were reviewed by a native
 speaker. Swedish proofing is not included; terminology: [`localization-sv.md`](localization-sv.md).
-Romanian (`ro-RO` and `ro-MD` system locales, `{"value":"ro"}`) has 2,674 entries covering every key of the other catalogs. Commands use the noun form ("Salvare", "Deschidere…") and messages address the user formally. Counts keep the number and noun as the English does; Romanian proofing is a separate change. The catalog is an AI-assisted draft that a native speaker has not yet reviewed line by line.
+Romanian (`ro-RO` and `ro-MD` system locales, `{"value":"ro"}`) has 3,017 entries. Commands use the noun form ("Salvare", "Deschidere…") and messages address the user formally. Counts keep the number and noun as the English does; Romanian proofing is a separate change. The catalog is an AI-assisted draft that a native speaker has not yet reviewed line by line.
 Traditional Chinese draws its hanzi to the Taiwan standard on the desktop: the embedded Chinese face (Noto Sans CJK SC) has
 mainland glyph shapes (說, 這, 為, 戶), so an installed Traditional Chinese font comes before every CJK face — PingFang TC on
 macOS, Microsoft JhengHei on Windows, Noto Sans CJK TC (or Source Han Sans TW) on Linux; without one, and on the web, the
 Simplified Chinese order stays.
-Croatian (`hr-HR` system locales, `{"value":"hr"}`) has 2,507 entries: every key of the reference catalog, built-in style names and the equation gallery. Counts use count-neutral wording (`Riječi: 21`) because Croatian numerals take three noun forms. The catalog was written and checked by a native speaker; Croatian proofing is a separate change.
+Croatian (`hr-HR` system locales, `{"value":"hr"}`) has 2,571 entries, including built-in style names and the equation gallery. Counts use count-neutral wording (`Riječi: 21`) because Croatian numerals take three noun forms. The catalog was written and checked by a native speaker; Croatian proofing is a separate change.
 Estonian uses the existing fonts, follows `et-EE` system locales, and is available in Options or
-through `ui.language` with `{"value":"et"}`. Its 1,307 entries cover the existing interface catalog.
+through `ui.language` with `{"value":"et"}`. Its catalog has 2,201 entries.
 Estonian spelling, grammar, dates and document templates are not added by the interface catalog.
-Turkish works the same way (`tr-TR` and `tr-CY` system locales, `{"value":"tr"}`) with all 2,325
-entries, the same keys as the Russian catalog. Command search folds the Turkish dotted and dotless I (`italik` finds İtalik, `YAZI TİPİ`
+Turkish works the same way (`tr-TR` and `tr-CY` system locales, `{"value":"tr"}`) with 2,558
+entries. Command search folds the Turkish dotted and dotless I (`italik` finds İtalik, `YAZI TİPİ`
 finds Yazı Tipi) while English labels and ASCII command ids keep their usual matching. Turkish
 proofing is not included; terminology and checks: [`localization-tr.md`](localization-tr.md).
-Bulgarian (`bg-BG` system locales, `{"value":"bg"}`) has 2,419 entries: every key of the reference
-catalog, the equation gallery's labels and everything the interface audit finds. Counts use count-neutral wording (`Думи: 21`). Bulgarian text is
+Bulgarian (`bg-BG` system locales, `{"value":"bg"}`) has 2,586 entries, including
+the equation gallery's labels. Counts use count-neutral wording (`Думи: 21`). Bulgarian text is
 hyphenated by the Bulgarian syllable rules (#826); Bulgarian spelling and grammar are not included.
-Slovenian (`sl-SI` system locales, `{"value":"sl"}`) has 2,614 entries: every key of every other
-catalog. Counts use count-neutral wording (`Besede: 21`); terminology: [`localization-sl.md`](localization-sl.md).
+Slovenian (`sl-SI` system locales, `{"value":"sl"}`) has 2,844 entries.
+Counts use count-neutral wording (`Besede: 21`); terminology: [`localization-sl.md`](localization-sl.md).
 Slovenian proofing is not included.
-Bosnian (`bs-BA` system locales, `{"value":"bs"}`) is Latin script; Cyrillic Bosnian stays in English. Its craft-i18n catalog has 2,508 WordCraft entries plus the shared catalog, with `one|few|other` plural rows. The catalog is an AI-assisted draft not yet reviewed by a native speaker; Bosnian proofing is not included; terminology: [`localization-bs.md`](localization-bs.md).
-Hindi (`hi-IN` system locales, `{"value":"hi"}`) is Devanagari script, drawn by the craft-fonts Noto Sans Devanagari interface face. Its craft-i18n catalog has 2,962 WordCraft entries plus the 889-entry shared catalog (`common.tsv`), an AI-assisted draft reviewed by a native speaker. Hindi proofing is not included, so the Hindi interface doesn't set the language of new documents.
-Hungarian follows `hu-HU` system locales and `{"value":"hu"}`, with a complete catalog of 2,419 entries: every key of
-the Russian catalog, built-in style names shown translated, plus the citation style names. Hungarian proofing is not included; terminology and conventions:
+Bosnian (`bs-BA` system locales, `{"value":"bs"}`) is Latin script; Cyrillic Bosnian stays in English. Its craft-i18n catalog has 2,637 WordCraft entries plus the shared catalog, with `one|few|other` plural rows. The catalog is an AI-assisted draft not yet reviewed by a native speaker; Bosnian proofing is not included; terminology: [`localization-bs.md`](localization-bs.md).
+Hindi (`hi-IN` system locales, `{"value":"hi"}`) is Devanagari script, drawn by the craft-fonts Noto Sans Devanagari interface face. Its craft-i18n catalog has 2,924 WordCraft entries plus the 1,237-entry shared catalog (`common.tsv`), an AI-assisted draft reviewed by a native speaker except for 61 newer shared rows for the Fonts panel. Hindi proofing is not included, so the Hindi interface doesn't set the language of new documents.
+Gujarati (`gu-IN` system locales, `{"value":"gu"}`) is drawn by the craft-fonts Noto Sans Gujarati interface face. Its craft-i18n catalog has 2,724 WordCraft entries plus the 1,369-entry shared catalog (`common.tsv`), an AI-assisted draft reviewed by a native speaker except for 61 newer shared rows for the Fonts panel. Gujarati text is proofed by craft-proof: generic grammar checks and hyphenation between aksharas, and spelling when a Hunspell `gu_IN` dictionary is installed (not bundled). The Gujarati interface doesn't set the language of new documents. The web build embeds no Gujarati, Devanagari, Arabic or Korean face, so there a Gujarati, Hindi, Arabic or Korean browser language doesn't pick the interface by itself; each stays a choice in Options.
+Bengali (`bn`), Marathi (`mr`), Telugu (`te`), Malayalam (`ml`) and Odia (`or`) follow their `-IN` system locales (`bn-BD` too) and `{"value":"bn"}` and so on. The interface text is drawn by the craft-fonts Noto Sans faces for each script. WordCraft entries plus shared ones: Bengali 3,241 plus 1,325; Marathi 3,229 plus 1,308; Telugu 3,242 plus 1,307; Malayalam 3,237 plus 1,309; Odia 3,236 plus 1,309. All five are AI-assisted drafts no native speaker has reviewed. None of them sets the language of new documents. Known gap: HarfRust draws the Bengali ra-phala (`্র`, as in `ত্র`) unjoined, although the face has the joined forms. The web build embeds no face for these scripts (nor for Gujarati, Hindi, Arabic or Korean), so there it doesn't start in them by itself but in the next preferred language it offers, or in English. They can still be chosen in Options, where their text shows as boxes.
+Hungarian follows `hu-HU` system locales and `{"value":"hu"}`, with a catalog of 2,590 entries, including
+built-in style names shown translated and the citation style names. Hungarian proofing is not included; terminology and conventions:
 [`localization-hu.md`](localization-hu.md).
 
-Czech follows `cs-CZ` system locales and `{"value":"cs"}`, with 2,447 entries: every key of the
-Russian and Spanish catalogs, including built-in style names and numbered families, the equation
+Czech follows `cs-CZ` system locales and `{"value":"cs"}`, with 2,643 entries, including built-in style names and numbered families, the equation
 gallery, watermarks, paper sizes and preview tiles. Counts use count-neutral wording
 (`Počet slov: 21`). Czech proofing is not included.
 
@@ -114,8 +126,8 @@ A Spanish interface writes them in the region's Spanish: `es-` plus the system r
 region's language is Spanish (`es-UY` on a Uruguayan system, `es-MX` on a Mexican one), else
 Spain's `es-ES` (#3360).
 
-**Interface audit (runs in CI).** `cargo xtask i18n-report` runs `untranslated_interface_text`,
-which lays the app out in a pseudo-language (every tab, File page, dialog, pane, the right-click
+**Interface audit (runs in CI).** `untranslated_interface_text` runs with the other tests in
+`cargo xtask ci`, where it starts first, and alone with `cargo xtask i18n-report`. It lays the app out in a pseudo-language (every tab, File page, dialog, pane, the right-click
 menu, and a hover and a click on every ribbon control) and fails on visible text that skipped the
 catalog. It then prints the missing-translation report described above, which never fails. Proper names (citation styles such as APA or
 GOST, LaTeX, Unicode) and `bad parameters:` errors, which name a command's JSON parameters for
@@ -157,9 +169,9 @@ checked in ~0.6 s, and 1.63% of the words are marked, almost all of them names o
 and companies (2.96% before the supplement and the compound rules). Not yet: a Russian thesaurus,
 Russian AutoCorrect, agreement checks.
 
-Italian (`it`, #594) follows `it`, `it-IT` and `it-CH` system locales. Its catalog has every key of
-the others plus 51 strings that are wrapped in `tl!` but were in no catalog yet (File › Info
-properties, the File › Home greeting, list levels, Equation tab gallery and tooltips). Ribbon tabs,
+Italian (`it`, #594) follows `it`, `it-IT` and `it-CH` system locales. Its catalog has 2,811 entries, among
+them the File › Info properties, the File › Home greeting, list levels, and the Equation tab gallery and
+tooltips; strings it lacks show in English. Ribbon tabs,
 groups and command names use the names Italian Word users know (feature names, as `AGENTS.md`
 allows); all other text is written from the meaning of the English. Italian proofing: see the table above.
 
@@ -255,18 +267,19 @@ choice still wins; its Automatic entry follows the region again.
 Where the region comes from:
 - **File › Options › Advanced › Region** (saved; agents: `file.options {"region": "pl-PL"}`, `auto`
   returns to the system's);
-- else `WORDCRAFT_REGION` or `LC_ALL`;
-- else, on Unix, each convention from its own locale: numbers from `LC_NUMERIC` (else `LANG`),
-  paper from `LC_PAPER`, measurement from `LC_MEASUREMENT`;
-- else the platform's preferred locale: the macOS preferred locale (`en-PL`), the browser's
-  language on the web, and on Windows the home location (Settings › Time & language › Region)
-  with the display language. Word follows Windows' regional format instead, so an en-US format
-  set by someone living in Germany gives A4 and a decimal comma here; reading the regional format
-  needs Win32 calls that are `unsafe` in Rust, which WordCraft forbids.
+- else `WORDCRAFT_REGION`;
+- else, on Linux and the BSDs (and for the command line and headless agent sessions on every
+  platform), `LC_ALL`, then each convention from its own locale: numbers from `LC_NUMERIC` (else
+  `LANG`), paper from `LC_PAPER`, measurement from `LC_MEASUREMENT`;
+- else the platform's own region: in the window, on Windows the regional format (Settings › Time &
+  language › Region), on macOS the current locale (its Region setting), on the web the browser's
+  language; the command line and headless agent sessions take the platform's preferred locale.
 
-Runs without preferences (`WORDCRAFT_NO_PREFS`) stay `en-US` unless `WORDCRAFT_REGION` is set, so
-agents and screenshots give the same result on every machine. The decimal separator belongs to
-the language's own number format (CLDR): a decimal-comma language uses a comma everywhere except
+Window runs without preferences (`WORDCRAFT_NO_PREFS`) stay `en-US` unless `WORDCRAFT_REGION` is
+set, so screenshots give the same result on every machine. When the platform's region is used, the
+decimal mark of the Windows or macOS regional format (customised or not) is the one lengths are written
+with, in the window and in headless sessions alike (#11597, #11602). Otherwise the decimal separator
+belongs to the language's own number format (CLDR): a decimal-comma language uses a comma everywhere except
 where CLDR says otherwise (`de-CH`), and English, whose `en-XX` locales follow the territory, uses a
 comma in decimal-comma territories (`en-DE`, `en-PL`). Other decimal-point languages keep the point
 in any territory (`ja-PL` is `2.54 cm`), as CLDR's fallback to the language gives.
@@ -283,15 +296,19 @@ WordCraft keeps 2,54 cm).
 | Mirrored (right-to-left) interface for Arabic and Hebrew | 8–12 (Arabic done #1195; Hebrew remains) | Ribbon, panes, dialogs, rulers |
 | Vertical text, ruby, document grid (Chinese, Japanese, Korean) | counted in [layout-parity.md](layout-parity.md) | |
 | Proofing dictionaries, grammar and hyphenation for the 11 non-English key languages | 20–40 | Open dictionaries only (licence check per dictionary); issues #25, #40, #100. Per-run languages, the Hunspell-style affix engine and the TeX pattern reader landed with Polish, so a language with an open Hunspell dictionary and hyphenation patterns is mostly data plus grammar rules |
-| Native-speaker review of every catalog | human | Swedish: terminology and the running app reviewed (2026-10-13); Italian reviewed (2026-10-14); the others not yet |
+| Native-speaker review of every catalog | human | Swedish: terminology and the running app reviewed (2026-10-13); Italian (2026-10-14), French, Croatian, Hindi and Gujarati reviewed; the others, among them the Bengali, Marathi, Telugu, Malayalam and Odia drafts, not yet |
 
 ## Revision history
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-25 | minor | Gujarati interface (`gu`): listed in `LANGUAGES`, `gu-IN` system locales, saved preference and bundled-font tests; catalog in storytold/craft-i18n (`locales/gu/wordcraft.tsv`), `craft-i18n.rev` at 78b1108e; doesn't set the language of new documents |
+| 2026-12-24 | minor | Five Indian interface languages (Bengali `bn`, Marathi `mr`, Telugu `te`, Malayalam `ml` and Odia `or`): listed in `LANGUAGES`, system locales, saved preference and bundled-font tests, macOS bundle languages; `craft-i18n.rev` at 78b1108e for their catalogs (craft-i18n#901, #1011); the web build no longer starts by itself in these languages, Hindi, Arabic or Korean, whose scripts it has no face for |
+| 2026-12-16 | trivial | Added a Swedish regression for the empty Recent message on Home and Open. No catalog changes (#10815). |
 | 2026-12-09 | trivial | `craft-i18n.rev` at 02f5956: Hindi gets the shared catalog (`locales/hi/common.tsv`, 889 rows: File, Home, Bold, Undo and the other menu words shared across the apps, craft-i18n#678) and 233 more WordCraft rows (craft-i18n#668); 71 WordCraft rows moved to the shared catalog, leaving 2,962 |
 | 2026-12-05 | trivial | RFC-0011 cutover confirmation (#7861): confirmed releases (`release.yml`, `nightly-unsigned.yml`, `checkout-craft-i18n`, Flatpak manifest) set `CRAFT_I18N_DIR` and `CRAFT_I18N_REQUIRED=1`, and recorded the native release and `.wasm` size impact (raw, gzip-9, zstd) of English and the carry-over packs at `craft-i18n.rev` `217f413` |
 | 2026-12-01 | minor | Hindi interface (`hi`, Devanagari): listed in `LANGUAGES`, `hi-IN` system locales, saved preference and bundled-font tests; catalog in storytold/craft-i18n (`locales/hi/wordcraft.tsv`), `craft-i18n.rev` at 217f413; no Hindi proofing |
+| 2026-11-09 | minor | Checker findings use translated presentation templates; retain current-main spelling headings, original words and values, engine reports and catalog pins |
 | 2026-10-29 | minor | Bosnian interface (`bs`, Latin script): listed in `LANGUAGES`, `bs-BA` system locales, saved preference and bundled-font tests; catalog in storytold/craft-i18n (`locales/bs/wordcraft.tsv`); no Bosnian proofing |
 | 2026-11-06 | trivial | Arabic: the Home tab's Styles gallery reads from the right: Normal is the rightmost tile and the scroll arrows and More sit at the gallery's left end, as the rest of the mirrored ribbon (#5566); left to right is unchanged; regression test `the_styles_gallery_reads_from_the_right_in_a_right_to_left_interface` |
 | 2026-11-05 | trivial | Arabic letters join across a change of formatting and past hidden or deleted text (#4093) |
@@ -313,7 +330,7 @@ WordCraft keeps 2,54 cm).
 | 2026-10-24 | minor | Preserved “Delete Around Caret in Equation” in all 27 shared WordCraft catalogs; the native/release pin and Flatpak source advance together. |
 | 2026-10-23 | minor | Interface catalogs moved to storytold/craft-i18n (`locales/<locale>/wordcraft.tsv`), looked up through craft-libs' `craft-i18n` crate and embedded from the pinned commit (`craft-i18n.rev`); strings other Crafting Apps already translate in the shared catalog now show translated; the "Open" paragraph-spacing preset no longer shows the file verb |
 | 2026-10-23 | trivial | Lookup, context, template, style-name and command-search tests use inline fixture catalogs or the pseudo-language; tests that asserted one language's catalog wording removed |
-| 2026-10-23 | trivial | Interface-language tests: a missing translation falls back to English and never fails a test; `cargo xtask i18n-report` (part of `cargo xtask ci`) prints the strings each language lacks; single-language coverage tests removed |
+| 2026-10-23 | trivial | Interface-language tests: a missing translation falls back to English and never fails a test; `cargo xtask i18n-report` prints the strings each language lacks, as `cargo xtask ci` does; single-language coverage tests removed |
 | 2026-10-23 | trivial | Interface audit: strings a catalog lacks are printed per language, for every language, instead of failing for Russian, Hungarian, Turkish and Bulgarian |
 | 2026-10-22 | minor | Spanish proofing (#3360, #3553): es-ES, es-MX, es-419 and es-UY each read their installed Hunspell dictionary (RLA-ES, not bundled), Czech's dictionary-driven suggestions, Uruguayan `vos` forms (imperatives included), repeated-word, spacing and opening-mark checks with Spanish messages; Review › Language, the status bar, Set Proofing Language and File › Options › Proofing list the four varieties, and a Spanish interface writes new documents in the region's Spanish; estimates unchanged |
 | 2026-10-21 | trivial | Japanese row: ruby (Phonetic Guide) is supported over its base text and HTML export/import keeps it (#1681); the row had listed ruby as missing |

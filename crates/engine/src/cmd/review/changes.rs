@@ -398,8 +398,59 @@ fn remap_after_middle_paragraph(s: &mut Session, story: StoryRef, path: &wordcra
     }
 }
 
+/// Inserting a note takes the caret into it. If resolving revisions removes its last
+/// reference, put the caret at the anchor before remapping offsets and joining paragraphs.
+/// When that anchor lies in another note that loses its last reference too (a note inserted
+/// from inside a note), the caret goes on to that note's anchor, so it ends in a story that stays.
+fn removed_note_anchor(s: &Session, resolution: Resolution<'_>) -> Option<Pos> {
+    let mut note = s.sel.focus.story;
+    let mut seen = Vec::new();
+    let mut at = None;
+    while let StoryRef::Part(id) = note {
+        if seen.contains(&id) {
+            break;
+        }
+        seen.push(id);
+        let Some(anchor) = single_removed_note_anchor(s, id, resolution) else { break };
+        note = anchor.story;
+        at = Some(anchor);
+    }
+    at
+}
+
+/// The anchor of note `id` when resolving removes every reference to it from other shown stories.
+/// The note's own number is not a reference from another story.
+fn single_removed_note_anchor(s: &Session, id: u32, resolution: Resolution<'_>) -> Option<Pos> {
+    let note = StoryRef::Part(id);
+    if !matches!(s.doc.parts.get(&id)?.kind, super::PartKind::Footnote | super::PartKind::Endnote) {
+        return None;
+    }
+    let mut anchor = None;
+    for story in s.doc.shown_stories().into_iter().filter(|st| *st != note) {
+        for path in s.doc.para_paths(story) {
+            let para = s.doc.para(story, &path)?;
+            let mut runs = para.run_ranges().peekable();
+            for (off, obj) in para.objects_with_offsets() {
+                if !matches!(obj, InlineObject::NoteRef { id: target, .. } if *target == id) {
+                    continue;
+                }
+                while runs.next_if(|(range, _)| range.end <= off).is_some() {}
+                let (_, props) = runs.peek()?;
+                if !resolution.removes(props.ins.is_some(), props.del) {
+                    return None;
+                }
+                anchor.get_or_insert_with(|| Pos::new(story, path.clone(), off));
+            }
+        }
+    }
+    anchor
+}
+
 fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
     let resolution = if accept { Resolution::AcceptAll } else { Resolution::Reject };
+    if let Some(at) = removed_note_anchor(s, resolution) {
+        s.set_selection(Selection::caret(at));
+    }
     let mut offsets = [&s.sel.anchor, &s.sel.focus].map(|end| resolved_offset(s, end, resolution));
     s.sel.anchor.off = offsets[0];
     s.sel.focus.off = offsets[1];
@@ -1239,14 +1290,15 @@ fn changes(s: &Session) -> Vec<Change> {
     out
 }
 
-/// The formatting changes in the body, for balloons: (position, author, properties set).
-pub fn format_changes(s: &Session) -> Vec<(Pos, String, Vec<Value>)> {
+/// The formatting changes in the body, for balloons: (position, author, properties set, style id).
+/// Style identity is presentation metadata; the serialized revision properties remain unchanged.
+pub fn format_changes(s: &Session) -> Vec<(Pos, String, Vec<Value>, Option<String>)> {
     changes(s)
         .into_iter()
         .filter(|c| c.kind == "format")
         .map(|c| {
             let author = c.rev.and_then(|r| s.doc.revisions.get(r as usize)).map(|r| r.author.clone()).unwrap_or_default();
-            (c.a, author, c.props)
+            (c.a, author, c.props, c.style)
         })
         .collect()
 }

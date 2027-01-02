@@ -13,11 +13,11 @@ mod items;
 mod links;
 mod objects;
 
-pub(crate) use header_footer::saved_copy;
 use header_footer::{create_hf, edit_hf, header_footer, new_empty_headers, remove_first_hf, strip_headers};
+pub(crate) use header_footer::{remove_all_headers_footers, saved_copy};
 pub use items::{
     DropCapState, default_date_picture, default_time_picture, drop_cap_state, format_date, format_date_at, format_date_at_in, format_date_in,
-    format_date_parts, format_date_parts_in,
+    format_date_parts, format_date_parts_in, valid_date_picture,
 };
 use items::{cover_page, date_time, drop_cap, drop_cap_off, field, page_number, symbol};
 pub(crate) use links::bookmark_end_in_paragraph;
@@ -145,6 +145,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let doc = crate::io::open_path(std::path::Path::new(path)).map_err(CmdError::Failed)?;
             // The file's pictures, lists and styles come along (its own keys and ids mean nothing here).
             let mut frag = s.doc.adopt(doc);
+            // Its radio form ids are numbered per file too: give each form an id unused here, so a
+            // group of the same name stays a group of its own (#11442). No open document has id 0.
+            frag.record_radio_origin(0);
+            s.remap_pasted_radio_forms(&mut frag)?;
             super::paste::unlink_sections(&mut frag.blocks);
             let at = delete_selection(s)?;
             let end = s.doc.insert_fragment(&at, &frag)?;

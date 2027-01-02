@@ -593,6 +593,11 @@ impl FontDb {
             if !maps_all(file.ranges(reads)) {
                 continue;
             }
+            // A character loads one file of the family: its most regular style that maps them too,
+            // not the file path order reaches first (`NotoSansSinhala-Black.ttf` sorts before
+            // `NotoSansSinhala-Regular.ttf`, #7065).
+            let i = if whole_family { i } else { self.most_regular_sibling(files, reads, i, &maps_all) };
+            let Some(file) = files.get_mut(i) else { continue };
             // The file maps them: load it (once; its faces are loaded fonts from now on).
             file.used = true;
             if whole_family && let Some(name) = self.read_catalog().iter().find(|e| e.path == file.path).map(|e| e.family.clone()) {
@@ -620,6 +625,40 @@ impl FontDb {
         }
         false
     }
+
+    /// The index of the not yet loaded file of `files[i]`'s family that maps the characters
+    /// (`maps_all`) in the style nearest an upright regular of normal width; `i` when none is
+    /// nearer. Only the family's files' character maps are read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn most_regular_sibling(&self, files: &mut [IndexedFile], reads: &mut usize, i: usize, maps_all: &dyn Fn(&[(u32, u32)]) -> bool) -> usize {
+        let Some(path) = files.get(i).map(|f| f.path.clone()) else { return i };
+        // The family's files and their distance from Regular, read before any character map.
+        let styles: HashMap<std::path::PathBuf, f32> = {
+            let catalog = self.read_catalog();
+            let Some(family) = catalog.iter().find(|e| e.path == path).map(|e| e.family.clone()) else { return i };
+            catalog.iter().filter(|e| e.family.eq_ignore_ascii_case(&family)).map(|e| (e.path.clone(), distance_from_regular(&e.style))).collect()
+        };
+        let Some(&first) = styles.get(&path) else { return i };
+        let mut best = (i, first);
+        for (j, f) in files.iter_mut().enumerate() {
+            let Some(&d) = styles.get(&f.path).filter(|d| **d < best.1) else { continue };
+            if j != i && !f.used && maps_all(f.ranges(reads)) {
+                best = (j, d);
+            }
+        }
+        best.0
+    }
+}
+
+/// How far a style name is from an upright regular of normal width: weight first, a width
+/// (Condensed, Expanded…) and a slant further.
+#[cfg(not(target_arch = "wasm32"))]
+fn distance_from_regular(style: &str) -> f32 {
+    let s = super::names::norm(style);
+    let width = ["condensed", "narrow", "compressed", "expanded", "extended", "wide"].iter().any(|w| s.contains(w));
+    (super::names::style_weight(style) - 400.0).abs()
+        + if width { 1000.0 } else { 0.0 }
+        + if super::names::style_italic(style) { 2000.0 } else { 0.0 }
 }
 
 impl FontFace {

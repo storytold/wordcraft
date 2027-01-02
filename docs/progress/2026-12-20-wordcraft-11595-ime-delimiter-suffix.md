@@ -1,0 +1,1 @@
+- 2026-12-20 · Word-final IME commits with consecutive finishing delimiters (including punctuation followed by a space) run AutoCorrect at the first word boundary and keep the caret after the complete commit (#11595).

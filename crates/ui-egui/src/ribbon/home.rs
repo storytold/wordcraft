@@ -1,20 +1,22 @@
 use craft::behavior::{EditEvent, IconId, keyed};
 use craft::menu::{CommandRef, RibbonGroup, RibbonRow};
+use craft::theme::Mode;
 use craft::theme::variant::Tone;
 use craft::theme::{Emphasis, Variant};
 use craft::ui::buttons::{Arrangement, Button, IconButton, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::contract::{
-    ActivateOn, Bind, BodyCx, CollectionEvent, Entry, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    ActivateOn, Bind, BodyCx, CollectionEvent, Entry, Gap, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
 };
 use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::primitives::{HAlign, TextRun};
+use craft::ui::primitives::{FacePaint, HAlign, TextRun};
+use craft::ui::runtime::env::Env;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
 use wordcraft_doc::props::Align;
 
-use super::common::{centred_two_rows, icon_only, menu_button, painted_ibeam_over, two_rows};
+use super::common::{centred_two_rows, icon_only, menu_button, two_rows};
 use super::underline::underline_menu;
 use egui::vec2;
 use serde_json::Value;
@@ -22,6 +24,10 @@ use serde_json::Value;
 use super::insert::symbol_tip;
 use super::{Ui, WordApp, json};
 use crate::colors::{Remember, Target};
+use crate::theme::Tokens;
+use craft::ui::primitives::TextureCache;
+use egui::{Color32, Rect, Stroke, StrokeKind, pos2};
+use wordcraft_doc::numbering::{Counters, LevelSuffix};
 
 /// A wheel run in a ribbon combo box, kept between passes until the picker commits or cancels it.
 #[derive(Clone)]
@@ -58,7 +64,6 @@ fn wheel_run_box<R>(
     let run = ui.data(|d| d.get_temp::<WheelRun>(key)).filter(|run| run.from == current && pass <= run.pass.saturating_add(1));
     let mut value = run.as_ref().map_or(current, |run| run.to.as_str()).to_string();
     let (edit, extra) = show(ui, &mut value);
-    painted_ibeam_over(ui, &edit.response);
     // The wheel proposes with a gesture, which commits in a later pass, usually one with no wheel input.
     let (wheeled, enter) = ui.input(|i| {
         let mut wheeled = false;
@@ -108,7 +113,11 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
         key,
         current,
         |ui, family| {
-            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), family);
+            let out = crate::widgets::font_box(ui, app, tl!("Font").to_string(), Bind::bound(&mut *family));
+            // A pick names the face it picked (#8340); the box goes on showing it.
+            if let Some(picked) = &out.picked {
+                family.clone_from(picked);
+            }
             (out.edit, out.picked)
         },
         |picked: &Option<String>| picked.clone(),
@@ -129,19 +138,38 @@ fn font_family_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
 /// The Home tab's Font Size box over `current`, the selection's formatted font size.
 fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     let key = egui::Id::unique("home.fontSize.wheelRun");
-    let (edit, _, wheel_commit) = wheel_run_box(
+    let (edit, editing, wheel_commit) = wheel_run_box(
         ui,
         key,
         current,
         |ui, size| {
-            let out = craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
-                .tooltip(tl!("Font Size").to_string())
-                .show(ui);
-            (out.edit, ())
+            let (out, editing) = craft::ui::runtime::edit::watch_gestures(&ui.ctx().clone(), || {
+                craft::ui::pickers::ComboBox::new(tl!("Font Size").to_string(), Bind::given(size.clone()), font_size_entries())
+                    .tooltip(tl!("Font Size").to_string())
+                    .show(ui)
+            });
+            (out.edit, editing)
         },
-        |_: &()| None,
+        |_: &bool| None,
     );
-    if let Some(v) = edit.events.committed()
+    // Enter can reach the filtered list first. Its Set carries the field text just before the pick,
+    // including a row explicitly put there with an arrow key (#11066, #10631).
+    let committed = edit
+        .events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            EditEvent::Set { before, after, .. } => {
+                let enter = editing
+                    && craft::ui::runtime::keys::pass_events(ui.ctx())
+                        .iter()
+                        .any(|(_, event)| matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }));
+                Some(if enter { before.same().unwrap_or(after) } else { after })
+            }
+            _ => None,
+        })
+        .or_else(|| edit.events.committed());
+    if let Some(v) = committed
         && let Ok(x) = v.trim().parse::<f64>()
     {
         let _ = app.run("format.size", json!({"size": x}));
@@ -150,7 +178,7 @@ fn font_size_box(ui: &mut Ui, app: &mut WordApp, current: &str) {
     // Enter follows Up, Down or the wheel steps with nothing left to apply.
     // Up, Down and the wheel step the size while keeping focus in the box (#9351).
     let held = ui.ctx().memory(|m| m.focused());
-    let finished = edit.events.committed().is_some() || (edit.submitted && !edit.unparsed && current.trim().parse::<f64>().is_ok());
+    let finished = committed.is_some() || (edit.submitted && !edit.unparsed && current.trim().parse::<f64>().is_ok());
     if finished && !stepped_in_box(ui.ctx(), &edit, wheel_commit) && (held.is_none() || craft::ui::runtime::focus::has(ui.ctx(), edit.response.id)) {
         app.canvas.focus_page(ui.ctx());
     }
@@ -184,51 +212,297 @@ fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
     }
 }
 
-/// The bullets of the Bullet Library, in tile order.
-const BULLETS: [&str; 7] = ["•", "○", "▪", "◆", "➢", "✓", "–"];
-
 /// Change List Level › and Define New Bullet… at the foot of the Bullets drop-down (#2786).
 /// Change List Level is for a paragraph in a list of its own numbering, the one `para.listLevel`
-/// changes (a style's numbering it leaves alone).
-fn bullet_list_items(ui: &mut Ui, app: &mut WordApp) {
+/// changes (a style's numbering it leaves alone), whose list defines a level to move to.
+fn bullet_list_items(ui: &mut Ui, menu: &mut BodyCx<'_>, app: &mut WordApp) {
     Divider::horizontal().show(ui);
-    let in_list = app.session.doc.para_at(&app.session.sel.focus).and_then(|p| p.props.numbering).is_some_and(|n| n.num != 0);
-    Menu::submenu_row_enabled(ui, tl!("Change List Level").to_string(), in_list, |ui, _| {
-        for level in 0..9u8 {
-            let label = format!("{} {}", tl!("Level"), level + 1);
-            MenuItem::command(CommandRef::with_params("para.listLevel", json!({"level": level}))).label(label).show(ui);
-        }
-    });
+    let numbering = app.session.doc.para_at(&app.session.sel.focus).and_then(|p| p.props.numbering).filter(|n| n.num != 0);
+    // A damaged file can point at a list with no definition: nothing to show then.
+    let in_list = numbering.is_some_and(|n| (0..9u8).any(|k| app.session.doc.numbering.level(n.num, k).is_some()));
+    let mut picked = false;
+    Menu::submenu_row_enabled(ui, tl!("Change List Level").to_string(), in_list, |ui, _| picked |= list_level_tiles(ui, app));
+    // A submenu's own close leaves the Bullets menu open: a pick closes the menu, and the submenu with it.
+    if picked {
+        menu.request_close();
+        // The paragraph keeps the caret: the page takes the keyboard back, as after a Bullet Library pick.
+        app.canvas.focus_page(ui.ctx());
+    }
     MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "defineBullet"}))).label(tl!("Define New Bullet…").to_string()).show(ui);
+}
+
+/// One level of the caret's list, as its tile draws it.
+#[derive(Clone, Debug)]
+struct LevelTile {
+    /// The label, with the formatting it takes and its alignment.
+    label: Option<String>,
+    chr: wordcraft_doc::props::CharProps,
+    align: Align,
+    /// The aligned-at and text positions in points, then the suffix after the label.
+    at: f32,
+    text_at: f32,
+    suffix: LevelSuffix,
+}
+
+/// The colours of a level tile.
+#[derive(Clone, Copy)]
+pub(super) struct TileColors {
+    /// The page picture and its grey text line.
+    page: Color32,
+    pub(super) page_line: Color32,
+    /// The caret's level.
+    pub(super) accent: Color32,
+    edge: Color32,
+    edge_disabled: Color32,
+    text_disabled: Color32,
+}
+
+/// The tile colours of `env`'s theme: the page picture's for its light or dark mode, the rest its theme tokens.
+pub(super) fn tile_colors(env: &Env) -> TileColors {
+    let page = if env.view().mode() == Mode::Dark { Tokens::dark() } else { Tokens::light() };
+    let color = &env.tokens.color;
+    let rgb = |c: craft::theme::Rgba| Color32::from(craft::theme::Srgba::from(c));
+    TileColors {
+        page: page.page,
+        page_line: page.page_line,
+        accent: rgb(color.accent.solid),
+        edge: rgb(color.line.control_edge),
+        edge_disabled: rgb(color.line.border),
+        text_disabled: rgb(color.text.disabled),
+    }
+}
+
+/// The room, in points, a text line keeps at the tile's right end.
+const MIN_BAR: f32 = 8.0;
+/// The tile's margin to its left and right.
+const TILE_PAD: f32 = 6.0;
+
+/// The width a level's label gets in its tile: a bullet one character, a number room for its digits
+/// and punctuation.
+fn label_width(label: &str) -> f32 {
+    label.chars().count() as f32 * 7.5
+}
+
+/// How far each point of a level's indent moves it in a tile `width` wide: the deepest level's label
+/// and its text line, whichever level that is, still fit.
+fn level_scale(levels: &[LevelTile], width: f32) -> f32 {
+    let avail = (width - 2.0 * TILE_PAD).max(0.0);
+    let mut scale = 0.6f32;
+    for l in levels {
+        // The label's end, with the gap and the line after it, and a line from the text position.
+        let label_end = l.label.as_deref().map_or(0.0, |s| label_width(s).max(18.0) + 3.0);
+        for (at, room) in [(l.at, label_end + MIN_BAR), (l.text_at, MIN_BAR)] {
+            if at > 0.0 {
+                scale = scale.min(((avail - room) / at).max(0.0));
+            }
+        }
+    }
+    scale
+}
+
+/// Paints one level's tile into `r`: its bullet or number at its aligned-at position, then a grey
+/// line from its text position. The caret's level (`on`) has the accent border.
+fn paint_level_tile(
+    cx: &craft::ui::primitives::ContentPainterCx<'_>,
+    r: Rect,
+    level: &LevelTile,
+    scale: f32,
+    colors: &TileColors,
+    on: bool,
+    enabled: bool,
+) {
+    let ctx = cx.painter.ctx();
+    let dark = cx.mode() == Mode::Dark;
+    let ppp = ctx.pixels_per_point();
+    let line = if enabled { colors.page_line } else { colors.text_disabled };
+    let tile = r.shrink2(vec2(0.0, 1.0));
+    let border = if on { Stroke::new(1.5, colors.accent) } else { Stroke::new(1.0, if enabled { colors.edge } else { colors.edge_disabled }) };
+    cx.painter.rect(tile, 1.0, colors.page, border, StrokeKind::Inside);
+    let left = tile.left() + TILE_PAD;
+    let avail = (tile.width() - 2.0 * TILE_PAD).max(0.0);
+    let x_of = |v: f32| left + (v * scale).min(avail);
+    let y = tile.center().y;
+    let x = x_of(level.at);
+    // A level with no label still starts its text at its own indent.
+    let mut text_x = x_of(level.text_at);
+    if let Some(label) = &level.label {
+        let r = label_rect(label, level.align, x, tile);
+        let (gw, gh) = (r.width().max(1.0), r.height().max(1.0));
+        let sized = wordcraft_doc::props::CharProps { size: Some(gh * 0.7), ..level.chr.clone() };
+        let align = level.align;
+        let key = format!("list-level-glyph:{label}:{sized:?}:{align:?}:{gw}:{gh}:{ppp}:{dark}");
+        let tex = TextureCache::texture(ctx, key, || {
+            // The label sits at the edge of its box that its alignment names, so it is drawn at its aligned-at position.
+            let edge = match align {
+                Align::Center => Align::Center,
+                Align::Right => Align::Right,
+                _ => Align::Left,
+            };
+            let img = crate::previews::glyph_image_aligned(label, &sized, (gw, gh, ppp), false, edge);
+            let mut img = img.unwrap_or_else(|| egui::ColorImage::new([1, 1], vec![Color32::TRANSPARENT]));
+            // The page tint of the galleries, so the tile isn't the brightest thing on a dark interface.
+            if dark {
+                crate::previews::dim(&mut img);
+            }
+            img
+        });
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let tint = if enabled { Color32::WHITE } else { Color32::WHITE.gamma_multiply(0.45) };
+        cx.painter.image(tex, r, uv, tint);
+        text_x = match level.suffix {
+            LevelSuffix::Tab => text_x.max(r.right() + 2.0),
+            LevelSuffix::Space => r.right() + 3.0,
+            LevelSuffix::Nothing => r.right(),
+        };
+    }
+    let bar = Rect::from_min_max(pos2(text_x, y - 2.0), pos2(tile.right() - TILE_PAD, y + 2.0));
+    if bar.width() > 0.0 {
+        cx.painter.rect_filled(bar, 1.0, if on && enabled { colors.accent } else { line });
+    }
+}
+
+/// Change List Level ›: a menu row per level the caret's list defines, drawn as a tile with its
+/// bullet or number at its aligned-at position and a grey line from its text indent, each level
+/// further in; the caret's level is marked. A row runs `para.listLevel` and gives true, for the
+/// menu to close. Being rows, they take the menu's keys: Escape, Left, Home and End, and a
+/// level's number as its access key. A level the list doesn't define has no row: a paragraph
+/// moved there would lose its label.
+pub(super) fn list_level_tiles(ui: &mut Ui, app: &mut WordApp) -> bool {
+    let env = Env::of(ui);
+    let (colors, dark) = (tile_colors(&env), env.view().mode() == Mode::Dark);
+    let doc = &app.session.doc;
+    // The paragraph's own list, the one `para.listLevel` changes.
+    let Some(n) = doc.para_at(&app.session.sel.focus).and_then(|p| p.props.numbering).filter(|n| n.num != 0) else { return false };
+    let levels: Vec<(u8, LevelTile)> = (0..9u8)
+        .filter_map(|k| {
+            let def = doc.numbering.level(n.num, k)?.clone();
+            // Every level above at its start value, as the Define dialogs' previews show it.
+            let label = Counters::default().next_label(&doc.numbering, n.num, k).map(|(s, _)| s).filter(|s| !s.trim().is_empty());
+            // The label fits its tile whatever size the level gives it.
+            let chr = wordcraft_doc::props::CharProps { size: None, ..def.chr.clone() };
+            let tile =
+                LevelTile { label, chr, align: def.align, at: (def.indent - def.hanging).max(0.0), text_at: def.indent.max(0.0), suffix: def.suffix };
+            Some((k, tile))
+        })
+        .collect();
+    let enabled = app.session.why_disabled("para.listLevel").is_none();
+    // The tile's width in line heights: a whole list's deepest level still has room for its label and line.
+    let aspect = ThumbAspect::new(10, 1);
+    let tiles: std::sync::Arc<[LevelTile]> = levels.iter().map(|(_, l)| l.clone()).collect();
+    let mut picked = false;
+    // The number keys of the rows shown, and the row that has the keyboard.
+    let mut numbers = Vec::new();
+    let mut focused = None;
+    for (k, level) in levels {
+        let name = format!("{} {}", tl!("Level"), k + 1);
+        let on = k == n.level;
+        let scales = std::sync::Arc::clone(&tiles);
+        let mut hasher = std::hash::DefaultHasher::new();
+        let TileColors { page, page_line, accent, edge, edge_disabled, text_disabled } = colors;
+        let key = (k, on, enabled, dark, [page, accent, edge_disabled, edge, page_line, text_disabled]);
+        std::hash::Hash::hash(&key, &mut hasher);
+        std::hash::Hash::hash(&format!("{level:?}"), &mut hasher);
+        let face = FacePaint::new(std::hash::Hasher::finish(&hasher), move |cx, r| {
+            paint_level_tile(cx, r, &level, level_scale(&scales, r.width()), &colors, on, enabled);
+        });
+        let mut row = MenuItem::new(name.clone()).tooltip(name).sample(aspect, face).sample_only().check(on).enabled(enabled).hide_shortcut();
+        // The level's number runs its row, as the digit of a numbered menu does.
+        let digit = char::from_digit(u32::from(k) + 1, 10);
+        if let Some(digit) = digit {
+            row = row.mnemonic(digit);
+        }
+        let out = row.show(ui);
+        if enabled && let Some(key) = digit.and_then(craft::keymap::Key::from_char) {
+            numbers.push((craft::keymap::Chord::plain(key), k));
+        }
+        if craft::ui::runtime::focus::has(ui.ctx(), out.response.id) {
+            focused = Some(out.response.id);
+        }
+        if out.ran {
+            let _ = app.run("para.listLevel", json!({"level": k}));
+            picked = true;
+        }
+    }
+    // The menu claims a submenu's row letters for the submenu, which doesn't get them while one of its rows
+    // has the focus: the focused row claims the numbers itself.
+    if let Some(row) = focused {
+        for (chord, k) in numbers {
+            craft::ui::runtime::keys::claim(ui.ctx(), row, chord);
+            if craft::ui::runtime::keys::take_claimed(ui.ctx(), row, chord) {
+                let _ = app.run("para.listLevel", json!({"level": k}));
+                picked = true;
+            }
+        }
+    }
+    picked
+}
+
+/// Where a level tile draws its label, aligned at `x`. Bullets are one character; a number gets
+/// room for its digits and punctuation, a legal list's deep levels too ("1.1.1.1.1."), moved in
+/// from the tile's right edge so all of it shows.
+pub(super) fn label_rect(label: &str, align: wordcraft_doc::props::Align, x: f32, tile: Rect) -> Rect {
+    let glyph = (tile.height() - 4.0).max(8.0);
+    let (min, max) = (tile.left() + 1.0, tile.right() - TILE_PAD);
+    let gw = label_width(label).max(glyph).min(max - min);
+    let gx = match align {
+        wordcraft_doc::props::Align::Center => x - gw / 2.0,
+        wordcraft_doc::props::Align::Right => x - gw,
+        _ => x,
+    };
+    Rect::from_min_size(pos2(gx.min(max - gw).max(min), tile.center().y - glyph / 2.0), vec2(gw, glyph))
+}
+
+/// Whether applying Numbering or Bullets leaves blank paragraphs without a list label.
+fn skip_blank_list_paragraphs_option(ui: &mut Ui, app: &mut WordApp) {
+    let checked = app.session.prefs.skip_blank_list_paragraphs;
+    MenuItem::command(CommandRef::with_params("file.options", json!({"skipBlankListParagraphs": !checked})))
+        .label(tl!("Skip blank paragraphs").to_string())
+        .check(checked)
+        .show(ui);
 }
 
 /// The Bullets drop-down: the Bullet Library as tiles, None, and the list-level rows.
 fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
+    use crate::bullet_library as library;
     MenuItem::heading(tl!("Bullet Library").to_string()).show(ui);
-    let source = keyed(&BULLETS, |c| *c);
+    let dark = Env::of(ui).view().mode() == Mode::Dark;
+    let defs = library::shown(&app.ui.bullet_library);
+    let key = |d: &crate::dialogs_bullet::DefineBulletForm| d.params().to_string();
+    let source = keyed(&defs, key);
     let out = TileGrid::new(tl!("Bullet Library").to_string())
         .caption(CaptionPlace::None)
         .select(SelectMode::None)
         .activate(ActivateOn::Click)
-        .card_columns(BULLETS.len())
+        .card_columns(library::BUILTIN.len())
+        // No wider than its columns: the menu is, and a grid as wide would show more in a row than it has the height for.
+        .sizing(Sizing::Content)
         .thumb_size(ThumbSize::Small)
-        // One row, all shown; the menu's body is the one scroll.
+        // The rows, all shown; the menu's body is the one scroll.
         .natural_height(true)
-        .show_items(ui, &source, &mut |c, _| {
-            let c: &'static str = c;
-            Tile::new(c).thumb(ThumbAspect::SQUARE, move |cx, r| paint_bullet(cx, r, c)).tooltip(symbol_tip(c, ""))
+        .show_items(ui, &source, &mut |k, _| {
+            let Some(def) = defs.iter().find(|d| key(d) == *k).cloned() else { return Tile::new("") };
+            let (name, tip) = (library::describe(&def, def.ch.clone()), library::describe(&def, symbol_tip(&def.ch, "")));
+            let paint = move |cx: &craft::ui::primitives::ContentPainterCx<'_>, r| {
+                if library::is_builtin(&def) { paint_bullet(cx, r, &def.ch) } else { library::paint(cx, r, &def, dark) }
+            };
+            Tile::new(name).thumb(ThumbAspect::SQUARE, paint).tooltip(tip)
         });
     for event in &out.response.events {
-        if let CollectionEvent::Activate(c) = event {
-            let _ = app.run("para.bullets", json!({"kind": c}));
+        if let CollectionEvent::Activate(k) = event
+            && let Some(def) = defs.iter().find(|d| key(d) == *k)
+        {
+            let (id, params) = library::apply_command(def);
+            let _ = app.run(id, params);
             cx.request_close();
         }
     }
     MenuItem::command(CommandRef::with_params("para.bullets", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
-    bullet_list_items(ui, app);
+    bullet_list_items(ui, cx, app);
+    Divider::horizontal().show(ui);
+    skip_blank_list_paragraphs_option(ui, app);
 }
 
-/// One Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
+/// One built-in Bullet Library tile. The interface fonts have no ➢, so its tile draws the arrowhead, scaled from the tile.
 fn paint_bullet(cx: &craft::ui::primitives::ContentPainterCx<'_>, r: egui::Rect, c: &str) {
     let ink = cx.ink();
     if c == "➢" {
@@ -395,7 +669,7 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .icon(crate::icons::spec("effects"))
                         .tooltip(tl!("Text Effects and Typography").to_string());
                     menu_button(ui, face, tl!("Text Effects and Typography").to_string(), None, |ui, cx| text_effects_menu(ui, cx, app));
-                    crate::colors::highlight_split(ui, app, tl!("Text Highlight Color"));
+                    crate::colors::highlighter_split(ui, app, tl!("Text Highlight Color"));
                     crate::colors::font_color_split(ui, app, tl!("Font Color"), Target::cmd("format.color").remember(Remember::FontColor));
                 }
             });
@@ -437,6 +711,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             MenuItem::command(CommandRef::with_params("para.numbering", json!({"off": true})))
                                 .label(tl!("None").to_string())
                                 .show(ui);
+                            Divider::horizontal().show(ui);
+                            skip_blank_list_paragraphs_option(ui, app);
                         })),
                     )
                     .icon(crate::icons::spec("numbering"))
@@ -454,6 +730,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                             // reads as its first three levels, number then (translated) style name.
                             for (numbers, k) in [
                                 (["1", "1.1", "1.1.1"], "headings"),
+                                (["1", "1.01", "1.01.01"], "paddedHeadings"),
+                                (["1", "1(a)", "1(a)(1)"], "statute"),
                                 (["Article I.", "Section 1.01", "(a)"], "article"),
                                 (["I.", "A.", "1."], "outlineHeadings"),
                                 (["Chapter 1", "", ""], "chapter"),
@@ -495,14 +773,20 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .tooltip(tl!("Show/Hide ¶").to_string())
                         .show(ui);
                 } else {
-                    for (icon, tip, id, on) in [
+                    let mut align_entries = [
                         ("alignLeft", "Align Left", "para.alignLeft", align == Align::Left),
                         ("alignCenter", "Center", "para.alignCenter", align == Align::Center),
                         ("alignRight", "Align Right", "para.alignRight", align == Align::Right),
                         ("justify", "Justify", "para.justify", align == Align::Justify),
-                        ("textLtr", "Left-to-Right Text Direction", "para.ltr", !rtl),
-                        ("textRtl", "Right-to-Left Text Direction", "para.rtl", rtl),
-                    ] {
+                    ];
+                    let mut direction_entries =
+                        [("textLtr", "Left-to-Right Text Direction", "para.ltr", !rtl), ("textRtl", "Right-to-Left Text Direction", "para.rtl", rtl)];
+                    // The row mirrors in RTL. Keep the physical order within each directional group.
+                    if craft::ui::runtime::env::Env::of(ui).direction.is_rtl() {
+                        align_entries[..3].reverse();
+                        direction_entries.reverse();
+                    }
+                    for (icon, tip, id, on) in align_entries.into_iter().chain(direction_entries) {
                         ToggleButton::command(CommandRef::new(id))
                             .icon(crate::icons::spec(icon))
                             .icon_only()
@@ -660,6 +944,20 @@ mod tests {
                 "Borders",
             ],
         ];
+        const RTL_ROWS: [&[&str]; 2] = [
+            &["Show/Hide ¶", "Sort", "Increase Indent", "Decrease Indent", "Multilevel List", "Numbering", "Bullets"],
+            &[
+                "Borders",
+                "Shading",
+                "Line and Paragraph Spacing",
+                "Left-to-Right Text Direction",
+                "Right-to-Left Text Direction",
+                "Justify",
+                "Align Left",
+                "Center",
+                "Align Right",
+            ],
+        ];
         let mut original_sizes: Option<Vec<egui::Vec2>> = None;
         for (width, rtl, collapsed) in [(1440.0, false, false), (700.0, false, true), (1440.0, true, false), (700.0, true, true)] {
             let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
@@ -697,14 +995,25 @@ mod tests {
             } else {
                 original_sizes = Some(sizes);
             }
-            for (names, rects) in ROWS.iter().zip(&bounds) {
+            let expected = if rtl { RTL_ROWS } else { ROWS };
+            for (row_idx, (names, rects)) in ROWS.iter().zip(&bounds).enumerate() {
                 for (name, rect) in names.iter().zip(rects) {
                     assert!(rect.width() >= 23.5 && rect.height() >= 23.5, "{name}: the 24-point command target shrank: {rect:?}");
                 }
-                for pair in rects.windows(2) {
-                    assert!((pair[0].center().y - pair[1].center().y).abs() <= 0.5, "controls left their row: {pair:?}");
-                    let (left, right) = if rtl { (pair[1], pair[0]) } else { (pair[0], pair[1]) };
-                    assert!((left.right() - right.left()).abs() <= 0.5, "controls should remain adjacent, without overlaps or new gaps: {pair:?}");
+                let mut physical: Vec<(&str, egui::Rect)> = names.iter().copied().zip(rects.iter().copied()).collect();
+                physical.sort_by(|a, b| a.1.center().x.total_cmp(&b.1.center().x));
+                let actual: Vec<&str> = physical.iter().map(|(name, _)| *name).collect();
+                assert_eq!(
+                    actual.as_slice(),
+                    expected[row_idx],
+                    "width={width}, rtl={rtl}, collapsed={collapsed}, row={row_idx}: controls are in the wrong physical order"
+                );
+                for pair in physical.windows(2) {
+                    assert!((pair[0].1.center().y - pair[1].1.center().y).abs() <= 0.5, "controls left their row: {pair:?}");
+                    assert!(
+                        (pair[0].1.right() - pair[1].1.left()).abs() <= 0.5,
+                        "controls should remain adjacent, without overlaps or new gaps: {pair:?}"
+                    );
                 }
             }
             for name in ["Bullets", "Numbering", "Multilevel List", "Shading", "Borders"] {
@@ -712,6 +1021,11 @@ mod tests {
                 let arrow = h.get_by_role_and_label(Role::Button, &format!("{name} options")).rect();
                 assert!(whole.expand(0.5).contains_rect(arrow), "{name}'s menu target left the split button: {arrow:?}, {whole:?}");
             }
+            h.get_by_role_and_label(Role::Button, "Right-to-Left Text Direction").focus();
+            h.app_frame();
+            h.key_press(egui::Key::Enter);
+            crate::test_harness::frames(&mut h, 4);
+            assert!(wordcraft_engine::cmd::para::selection_para(&h.state().session).bidi, "width={width}, rtl={rtl}: Enter sets RTL");
         }
     }
 

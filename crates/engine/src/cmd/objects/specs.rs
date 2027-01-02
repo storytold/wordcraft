@@ -1,4 +1,5 @@
 use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, unalign};
+use super::embedded::{has_embedded_file, save_embedded};
 use super::group::{add_object, group, ungroup};
 use super::picture::{
     adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
@@ -59,6 +60,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("object.altText", "Alt Text", "Shape Format › Accessibility", alt_text)
             .params(r#"{"text"?: string, "title"?: string, "decorative"?: bool} (the selected picture, shape, text box, group or chart)"#)
             .when(has_object),
+        CommandSpec::new("object.saveEmbedded", "Save Embedded File As", "Picture right-click menu", save_embedded)
+            .pure()
+            .params(r#"{"path"?: string} → {saved, path?, name (the file's own name, as `oleObject1.xlsx`), part?, bytes?}  (the file the selected embedded object holds, as it is stored in the document; without a path the app asks where to save it; refused for a linked object, an object kept in OLE storage, an object in an OpenDocument file, or a picture that holds no file, and for a path that is an open document's file by any name)"#)
+            .when(has_embedded_file),
         CommandSpec::new("picture.corrections", "Corrections", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
                 let b = p::f32(v, "brightness").unwrap_or(0.0).clamp(-100.0, 100.0);
@@ -420,7 +425,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .when(has_shape_or_canvas),
         CommandSpec::new("shape.effects", "Shape Effects", "Shape Format › Shape Styles", shape_effects)
             .params(
-                r#"{"shadow"?: preset|{"preset"?, "color"?: "RRGGBB", "transparency"?: %, "blur"?: pt, "distance"?: pt, "angle"?: deg}|null, "glow"?: pt|{"color"?: "RRGGBB", "size"?: pt, "transparency"?: %}|null, "softEdge"?: pt|null}  (shadow presets: offsetBottomRight, offsetBottom, offsetBottomLeft, offsetRight, offsetCenter, offsetLeft, offsetTopRight, offsetTop, offsetTopLeft; an omitted key is left as it is; applies to every shape in the selection)"#,
+                r#"{"merge"?: bool, "shadow"?: preset|{"preset"?, "color"?: "RRGGBB", "transparency"?: %, "blur"?: pt, "distance"?: pt, "angle"?: deg}|null, "glow"?: pt|{"color"?: "RRGGBB", "size"?: pt, "transparency"?: %}|null, "softEdge"?: pt|null}  (merge true keeps each shape’s existing settings for keys omitted from shadow and glow objects unless a preset is chosen. shadow presets: offsetBottomRight, offsetBottom, offsetBottomLeft, offsetRight, offsetCenter, offsetLeft, offsetTopRight, offsetTop, offsetTopLeft; an omitted key is left as it is; applies to every shape in the selection)"#,
             )
             .when(has_any_shape),
         CommandSpec::new("shape.change", "Change Shape", "Shape Format › Insert Shapes", |s, v| {

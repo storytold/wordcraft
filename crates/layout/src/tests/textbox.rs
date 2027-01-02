@@ -798,6 +798,89 @@ fn a_linked_box_in_a_first_page_header_skips_a_continuous_section_that_does_not_
     assert_eq!(drawn, own, "the first box takes the text that fits the width it is drawn at in the section showing it");
 }
 
+/// A shared first-page part is first shown by a section that starts on a page despite its
+/// continuous/next-column break. Return the drawn width and the end of the first box's text.
+fn shared_first_part_box(start: SectionStart, footer: bool, relative: bool, fixed: f32) -> (f32, usize) {
+    use wordcraft_doc::para::{Float, RelSize, SizeFrom};
+    crate::test_fonts();
+    let mut d = Document::from_text("one\ntwo");
+    let text = "Words that run on well past the first little box. ".repeat(12);
+    let rel_w = relative.then_some(RelSize { from: SizeFrom::InsideMargin, pct: 100_000 });
+    let a = text_box_with(
+        &mut d,
+        0,
+        &text,
+        if relative { 72.0 } else { fixed },
+        60.0,
+        TextBody::default(),
+        Float { rel_w, ..super::page_float(0.0, 72.0) },
+    );
+    let b = text_box_with(&mut d, 1, "", 144.0, 400.0, TextBody::default(), super::page_float(200.0, 300.0));
+    d.parts.get_mut(&a).unwrap().body.next = Some(b);
+    let blocks = std::mem::replace(&mut d.body, Document::from_text("before\nmiddle\nafter").body);
+    let part = d.add_part(if footer { PartKind::Footer } else { PartKind::Header }, blocks);
+    let mut first = d.last_section.clone();
+    if footer {
+        first.footers.first = Some(part);
+    } else {
+        first.headers.first = Some(part);
+    }
+    let mut middle = d.last_section.clone();
+    middle.start = start;
+    middle.title_page = true;
+    middle.margin_left = 48.0;
+    middle.margin_right = 120.0;
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(first));
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = Some(Box::new(middle));
+    if start == SectionStart::Continuous {
+        d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+    }
+    d.last_section.start = SectionStart::NextPage;
+    d.last_section.title_page = true;
+    d.last_section.margin_left = 72.0;
+    d.last_section.margin_right = 180.0;
+    let l = lay(&d);
+    let page = l.pages.iter().find(|p| p.section == 1 && p.hf_slot == HfSlot::First).expect("middle section begins a page");
+    assert!(page.number.is_multiple_of(2), "the inside margin is on the left on this page");
+    assert_eq!(if footer { page.footer_story } else { page.header_story }, Some(part));
+    let later = l.pages.iter().find(|p| p.section == 2 && p.hf_slot == HfSlot::First).expect("last section begins a page");
+    assert!(!later.number.is_multiple_of(2), "the later inside margin is on the right");
+    assert_eq!(if footer { later.footer_story } else { later.header_story }, Some(part));
+    let items = if footer { &page.footer } else { &page.header };
+    let width = items
+        .iter()
+        .find_map(|it| match it {
+            Placed::Object { rect, text_box: Some(s), .. } if *s == a => Some(rect.w),
+            _ => None,
+        })
+        .expect("first linked box is drawn");
+    let end = items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Part(s), para, l1, .. } if *s == a => {
+                l1.checked_sub(1).and_then(|k| para.lines.get(k)).map(|line| line.stop)
+            }
+            _ => None,
+        })
+        .max()
+        .expect("first box shows text");
+    (width, end)
+}
+
+#[test]
+fn linked_boxes_in_shared_first_parts_split_at_the_first_rendered_sections_width() {
+    for start in [SectionStart::Continuous, SectionStart::NextColumn] {
+        for footer in [false, true] {
+            let (drawn_w, drawn) = shared_first_part_box(start, footer, true, 0.0);
+            let (own_w, own) = shared_first_part_box(start, footer, false, 48.0);
+            let (_, later) = shared_first_part_box(start, footer, false, 180.0);
+            assert!((drawn_w - own_w).abs() < 0.01 && (own_w - 48.0).abs() < 0.01, "{drawn_w} {own_w}");
+            assert_ne!(own, later, "the later section's width must split the text differently");
+            assert_eq!(drawn, own, "the first rendered part uses its page's section");
+        }
+    }
+}
+
 /// #6770 review: a text box that fits its text keeps the height of its text whatever share of a
 /// height it holds (Word for Windows: five lines 120.95 pt high where half the margin is 346.9 pt).
 #[test]

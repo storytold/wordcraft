@@ -44,12 +44,27 @@ impl Session {
         {
             self.recovery_slot = Default::default();
         }
+        if self.prefs.default_zoom.is_some() {
+            self.apply_document_zoom();
+        }
         self.reset_history();
         self.clear_versions();
         self.touch();
         self.dirty = false;
         self.made_rev = self.rev;
         self.relayout();
+    }
+
+    /// Restore a document's saved zoom, or the user's default. Hosts also call this after
+    /// loading preferences for the first document; it changes only presentation, not the file.
+    /// Returns whether an explicit saved or preferred zoom was applied.
+    pub fn apply_document_zoom(&mut self) -> bool {
+        let preferred = self.prefs.default_zoom.filter(|z| (10..=500).contains(&z.percent));
+        let saved = self.doc.settings.zoom;
+        let zoom = if self.prefs.override_document_zoom { preferred.or(saved) } else { saved.or(preferred) };
+        let Some(zoom) = zoom else { return false };
+        crate::cmd::view::restore_zoom(self, zoom);
+        true
     }
 
     /// A snapshot to put back with [`Session::restore`], for a caller that runs a command and
@@ -126,6 +141,8 @@ impl Session {
             rev: _,
             protect_facts: _,
             format_state: _,
+            text_box_anchor_reads: _,
+            text_box_anchor_epoch: _,
             cache: _,
             layout: _,
             // The word being typed, like `column`: valid only while `sel` is where typing left it.
@@ -316,6 +333,9 @@ impl Session {
             return;
         }
         self.rev = rev;
+        // A nested read scope can restore an older entry when it exits. Change the key
+        // so both active and suspended reads miss after rollback.
+        self.text_box_anchor_epoch = self.text_box_anchor_epoch.and_then(|epoch| epoch.checked_add(1));
         for slot in &mut self.layout {
             if slot.as_ref().is_some_and(|l| l.0.0 != rev) {
                 *slot = None;
@@ -323,6 +343,9 @@ impl Session {
         }
         if self.find.highlights.as_ref().is_some_and(|(r, _)| *r != rev) {
             self.find.highlights = None;
+        }
+        if self.findings.as_ref().is_some_and(|((_, r), _)| *r != rev) {
+            self.findings = None;
         }
         let facts = self.protect_facts.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         if facts.as_ref().is_some_and(|((_, r, _), _)| *r != rev) {

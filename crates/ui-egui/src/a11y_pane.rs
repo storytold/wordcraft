@@ -24,9 +24,13 @@ fn finding(id: usize, issue: &Value) -> Finding {
         Some("warning") => Severity::Warning,
         _ => Severity::Info,
     };
-    let finding = Finding::new(id as u64, severity, issue["issue"].as_str().unwrap_or(""));
+    // The id stays the checker's index, so a translated label does not change which finding a click opens.
+    let text = crate::i18n::accessibility_issue(issue["rule"].as_str().unwrap_or(""), issue["issue"].as_str().unwrap_or(""));
+    let finding = Finding::new(id as u64, severity, text);
     match issue["fix"].as_str() {
-        Some(fix) => finding.detail(fix),
+        // This command example remains literal; it is not interface wording.
+        Some(command @ "file.properties {title}") => finding.detail(command),
+        Some(fix) => finding.detail(tl!(fix)),
         None => finding,
     }
 }
@@ -90,7 +94,10 @@ pub fn accessibility(app: &mut WordApp, ui: &mut Ui) {
 /// Select the object an issue is about, or put the caret where it is, and give the document focus.
 fn go_to(app: &mut WordApp, ctx: &egui::Context, issue: &Value) {
     if let Some(sel) = issue.get("select").filter(|s| s.is_object()) {
-        let _ = app.run("select.range", sel.clone());
+        // Also when the text is selected already: the same issue picked again.
+        if app.run("select.range", sel.clone()).is_ok() {
+            crate::mini_toolbar::put_away(app);
+        }
     } else if let Some(pos) = issue.get("pos").filter(|p| p.is_object()) {
         let _ = app.run("caret.set", json!({"pos": pos}));
     }
@@ -162,6 +169,28 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn translated_findings_keep_distinct_targets_and_literal_commands() {
+        use crate::i18n::{apply_language, current, fixture_lang};
+
+        let previous = current();
+        apply_language(fixture_lang(
+            "fr",
+            "\tDocument has no title\tTitre absent\n\tTitle missing\tTitre absent\n\tAdd a title\tAjouter un titre\n\tfile.properties {title}\tChanger {title}\n\
+             \t{n} empty paragraphs in a row\t{n} paragraphes vides consécutifs\n",
+        ));
+        let first = finding(0, &json!({"issue": "Document has no title", "fix": "file.properties {title}"}));
+        let second = finding(1, &json!({"issue": "Title missing", "fix": "Add a title"}));
+        let numbered = finding(2, &json!({"rule": "blankParagraphs", "issue": "3 empty paragraphs in a row"}));
+        apply_language(previous);
+        assert_eq!(first.text, "Titre absent");
+        assert_eq!(first.text, second.text);
+        assert_ne!(first.id, second.id);
+        assert_eq!(first.detail.as_deref(), Some("file.properties {title}"));
+        assert_eq!(second.detail.as_deref(), Some("Ajouter un titre"));
+        assert_eq!(numbered.text, "3 paragraphes vides consécutifs");
+    }
+
     fn frame(ui: &mut Ui, app: &mut WordApp) {
         let ctx = ui.ctx().clone();
         app.logic(&ctx);
@@ -173,6 +202,18 @@ mod tests {
         let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(frame, app);
         h.run_steps(6);
         h
+    }
+
+    /// An issue's text is selected to show it: no mini toolbar covers it (#5017).
+    #[test]
+    fn going_to_an_issue_brings_up_no_mini_toolbar() {
+        let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Some text")), crate::Services::default());
+        let issue = json!({"select": {"anchor": Pos::body(0, 0), "focus": Pos::body(0, 4)}});
+        for pick in ["first", "again"] {
+            go_to(&mut app, &egui::Context::default(), &issue);
+            assert_eq!(app.session.selected_text(), "Some");
+            assert!(!crate::mini_toolbar::visible(&app), "picked {pick}");
+        }
     }
 
     #[test]

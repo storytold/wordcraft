@@ -1105,6 +1105,48 @@ fn dragging_a_selection_past_the_viewport_edge_auto_scrolls() {
     assert!(!a.session.sel.is_collapsed(), "the drag left a selection");
 }
 
+/// #12059: the balloon's checkmark and Resolve act on the same discussion, including its
+/// replies. The document carries that state even when the card is no longer selected.
+#[test]
+fn balloon_checkmark_resolves_and_reopens_a_discussion() {
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Draft proposal"})).unwrap();
+    a.run("select.text", json!({"text": "Draft"})).unwrap();
+    let root = a.run("review.newComment", json!({"text": "Check the title"})).unwrap()["id"].as_u64().unwrap() as u32;
+    let reply = a.run("review.reply", json!({"id": root, "text": "Checked"})).unwrap()["id"].as_u64().unwrap() as u32;
+    a.run("select.text", json!({"text": "proposal"})).unwrap();
+    let other = a.run("review.newComment", json!({"text": "Check the date"})).unwrap()["id"].as_u64().unwrap() as u32;
+    a.session.view.comments_pane = false;
+    canvas::select_balloon(&mut a, root);
+    let mut h = harness(a);
+    h.run_steps(5);
+    h.get_by_label("Mark with checkmark").click();
+    h.run_steps(3);
+    let doc = &h.state().session.doc;
+    assert!(doc.comments[&root].resolved && doc.comments[&reply].resolved, "the checkmark resolves the discussion");
+    assert!(!doc.comments[&other].resolved, "the other discussion stays open");
+    h.get_by_label("Remove checkmark");
+
+    let dir = scratch("balloon-checkmark");
+    let path = json!({"path": dir.join("review.docx")});
+    h.state_mut().run("file.save", path.clone()).unwrap();
+    let mut reopened = app();
+    reopened.session.run("file.open", &path).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let saved = &reopened.session.doc.comments;
+    assert!(saved[&root].resolved && saved[&reply].resolved && !saved[&other].resolved);
+
+    canvas::deselect_balloon(h.state_mut());
+    h.run_steps(3);
+    assert!(h.query_by_label("Remove checkmark").is_none(), "the collapsed card has no active button");
+    canvas::select_balloon(h.state_mut(), root);
+    h.run_steps(3);
+    h.get_by_label("Remove checkmark").click();
+    h.run_steps(3);
+    assert!(h.state().session.doc.comments.values().all(|c| !c.resolved));
+    h.get_by_label("Mark with checkmark");
+}
+
 /// #1013: a press inside the selected comment's balloon (to move the caret in its text) left
 /// the balloon, because the canvas under it also "contained" the pointer.
 #[test]
@@ -1750,7 +1792,8 @@ fn cut_and_paste_image_via_platform_events() {
     let ctx = h.ctx.clone();
     h.state_mut().canvas.focus_page(&ctx);
     h.state_mut().run("caret.set", json!({"pos": wordcraft_doc::Pos::body(0, 5)})).unwrap();
-    let data = wordcraft_engine::cmd::insert::base64_encode(&png_bytes([200, 30, 30, 255]));
+    let original_png = png_bytes([200, 30, 30, 255]);
+    let data = wordcraft_engine::cmd::insert::base64_encode(&original_png);
     h.state_mut().run("insert.picture", json!({"data": data})).unwrap();
     h.step();
     assert_eq!(object_count(h.state_mut()), 1);
@@ -1764,15 +1807,24 @@ fn cut_and_paste_image_via_platform_events() {
     assert!(h.state().clipboard_published, "Cut published the picture to the system clipboard");
 
     // Move caret to the second paragraph and paste via PasteImage (what egui-winit sends on Windows for Ctrl+V).
+    // Supply a distinct blue image in the event so the test proves the cut picture came from the internal clipboard.
     h.state_mut().run("caret.docEnd", json!({})).unwrap();
     h.step();
-    let img = std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::RED));
+    let img = std::sync::Arc::new(egui::ColorImage::filled([2, 2], egui::Color32::BLUE));
     h.event(egui::Event::PasteImage(img));
     h.step();
     h.step();
     assert_eq!(object_count(h.state_mut()), 1, "PasteImage pasted the cut picture back");
     let end_para = &h.state().session.doc.body[1].as_para().unwrap();
     assert_eq!(end_para.objects.len(), 1, "picture landed in the second paragraph");
+    let wordcraft_doc::InlineObject::Image { media, .. } = &end_para.objects[0] else {
+        panic!("expected pasted inline image, got {:?}", end_para.objects[0]);
+    };
+    assert_eq!(
+        h.state().session.doc.media[media].as_slice(),
+        original_png.as_slice(),
+        "pasted inline picture kept the cut image's bytes instead of the PasteImage event's pixels"
+    );
 
     // Floating picture: select it, Event::Cut + empty Event::Paste (when clipboard holds only non-text formats).
     h.state_mut().run("arrange.wrap", json!({"wrap": "square"})).unwrap();
@@ -1790,7 +1842,13 @@ fn cut_and_paste_image_via_platform_events() {
     h.step();
     h.step();
     assert_eq!(object_count(h.state_mut()), 1, "empty Event::Paste pasted the floating picture back");
-    assert_eq!(h.state().session.doc.body[0].as_para().unwrap().objects.len(), 1, "floating picture landed in the first paragraph");
+    let first_para = h.state().session.doc.body[0].as_para().unwrap();
+    assert_eq!(first_para.objects.len(), 1, "floating picture landed in the first paragraph");
+    let wordcraft_doc::InlineObject::Image { media, float, .. } = &first_para.objects[0] else {
+        panic!("expected pasted floating image, got {:?}", first_para.objects[0]);
+    };
+    assert_eq!(float.wrap, wordcraft_doc::para::Wrap::Square, "floating picture preserved square wrapping");
+    assert_eq!(h.state().session.doc.media[media].as_slice(), original_png.as_slice(), "floating picture kept the cut image's bytes");
 }
 
 /// A fresh scratch folder for one test.
@@ -2442,7 +2500,10 @@ fn the_default_app_button_shows_only_with_the_hosts_hook() {
         a.run("ui.backstage", json!({"value": true, "page": "options"})).unwrap();
         let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
         h.run_steps(4);
-        assert!(h.query_by_label("Show the community button in the title bar").is_some(), "hook {hook}: the Options page rendered");
+        assert!(
+            h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Show the community button in the title bar").is_some(),
+            "hook {hook}: the Options page rendered"
+        );
         assert_eq!(h.query_all_by_label_contains(LABEL).count(), hook as usize, "hook {hook}: one caption on the button");
         if hook {
             h.get_by_role_and_label(egui::accesskit::Role::Button, LABEL).click();
@@ -2677,6 +2738,57 @@ fn the_ribbon_font_size_box_shows_a_painted_ibeam_on_windows() {
     assert_eq!(linux.output().platform_output.cursor_icon, egui::CursorIcon::Text, "other shells keep the text cursor");
 }
 
+/// #8983: the painted I-beam of #7757 is every text field's on a native Windows shell, not only the ribbon's: the
+/// title bar's search, a dialog's field and the mini toolbar's boxes too. Other shells keep the system text cursor.
+#[test]
+fn text_fields_outside_the_ribbon_show_a_painted_ibeam_on_windows() {
+    use craft::behavior::cursor::{Cursor, PaintedCursor};
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    use craft::ui::InstallSpec;
+    use egui::accesskit::Role;
+
+    type H = egui_kittest::Harness<'static, WordApp>;
+    /// The lowest text input whose value `is` accepts: the mini toolbar's, as the ribbon's twin is above it.
+    fn lowest(h: &H, is: fn(&str) -> bool) -> egui::Rect {
+        let found: Vec<_> = h.get_all_by_role(Role::TextInput).filter(|n| n.value().is_some_and(|v| is(&v))).map(|n| n.rect()).collect();
+        assert!(found.len() > 1, "the ribbon and the mini toolbar both show the box: {found:?}");
+        found.into_iter().max_by(|a, b| a.top().total_cmp(&b.top())).expect("a box")
+    }
+    fn select(a: &mut WordApp) {
+        a.run("text.insert", json!({"text": "Some text"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+    }
+    type Field = (&'static str, fn(&mut WordApp), fn(&H) -> egui::Rect);
+    let fields: [Field; 4] = [
+        ("the title bar's search", |_| {}, |h| h.get_by_label("Search commands and help").rect()),
+        ("the Link dialog's address", |a| drop(a.run("ui.dialog", json!({"name": "link"})).unwrap()), |h| h.get_by_label("Address:").rect()),
+        ("the mini toolbar's font box", select, |h| lowest(h, |v| v.chars().any(char::is_alphabetic))),
+        ("the mini toolbar's size box", select, |h| lowest(h, |v| v.trim().parse::<f64>().is_ok())),
+    ];
+    for (name, open, field) in fields {
+        let hovered = |os: Os| {
+            let shell = ShellInfo::current().os(os).runtime(Runtime::Native).caps(Caps::native(os));
+            let spec = move || InstallSpec::new(shell, std::sync::Arc::new(craft::ui::testing::windows::NoWindows));
+            let mut a = app();
+            // The font box is disabled while the system's fonts load.
+            a.font_catalog = Some(crate::test_harness::fixed_catalog());
+            open(&mut a);
+            let mut h: H = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+            h.run_steps(4);
+            let at = field(&h).center();
+            h.hover_at(at);
+            h.run_steps(2);
+            h
+        };
+        let win = hovered(Os::Windows);
+        assert_eq!(craft::ui::runtime::cursor::current(&win.ctx), Some(Cursor::Painted(PaintedCursor::IBeam)), "{name} on Windows");
+        assert_ne!(win.output().platform_output.cursor_icon, egui::CursorIcon::Text, "{name}: no system I-beam on Windows");
+        for os in [Os::Linux, Os::Mac] {
+            assert_eq!(hovered(os).output().platform_output.cursor_icon, egui::CursorIcon::Text, "{name} on {os:?}");
+        }
+    }
+}
+
 /// #1538: inserting WordArt leaves its text selected, so Delete erased only the text and the
 /// empty box stayed. Escape now selects the box itself, Delete removes it, and a second Escape
 /// is back to a caret in the body.
@@ -2758,6 +2870,44 @@ fn web_downloads_that_drop_content_leave_the_document_unsaved() {
         a.execute("file.saveAs", json!({"path": name})).unwrap();
         assert!(!a.session.dirty, "{name}");
     }
+}
+
+/// #12145: a plain Save or Save As in the browser to a format that doesn't keep everything
+/// (.pdf, .txt…) is a lossy export, so it keeps the document's revision, modified time, last
+/// editor and zoom both before and after settling, and the next real .docx save increments from
+/// the original revision rather than counting the export as a save.
+#[test]
+fn web_lossy_save_without_copy_preserves_save_stamps() {
+    let (mut a, saves) = web_picker_app();
+    a.session.doc.core.modified = "2024-01-02T03:04:05Z".into();
+    a.session.doc.core.revision = 7;
+    a.session.doc.core.last_modified_by = "Previous editor".into();
+    a.run("view.zoom", json!({"value": 125})).unwrap();
+    let before = a.session.doc.core.clone();
+    let zoom = a.session.doc.settings.zoom;
+
+    for (cmd, name) in [("file.saveAs", "export.pdf"), ("file.save", "export.txt")] {
+        a.execute(cmd, json!({"path": name})).unwrap();
+        assert!(a.session.dirty, "{name} leaves the document unsaved");
+        assert_eq!(a.session.doc.core, before, "{name} changed save metadata immediately");
+        assert_eq!(a.session.doc.settings.zoom, zoom, "{name} changed zoom immediately");
+        saves.finish(saves.last(), Ended::Saved);
+        a.settle_saves();
+        assert_eq!(a.session.doc.core, before, "{name} changed save metadata after settling");
+        assert_eq!(a.session.doc.settings.zoom, zoom, "{name} changed zoom after settling");
+    }
+
+    // A failing lossy export after a later real save must not roll back the real save's stamps.
+    a.execute("file.saveAs", json!({"path": "later-fails.pdf"})).unwrap();
+    let lossy = saves.last();
+    a.execute("file.save", json!({"path": "novel.docx"})).unwrap();
+    assert_eq!(a.session.doc.core.revision, before.revision + 1);
+    assert_ne!(a.session.doc.core.modified, before.modified);
+    let real_stamps = a.session.doc.core.clone();
+    saves.finish(saves.last(), Ended::Saved);
+    saves.finish(lossy, Ended::Failed("blocked".into()));
+    a.settle_saves();
+    assert_eq!(a.session.doc.core, real_stamps, "settling a failed lossy save kept the real save's stamps");
 }
 
 /// Web inside a page that keeps the files: the app with `host_save` recording each file it
@@ -3236,6 +3386,27 @@ fn web_save_that_writes_a_document_shown_behind_another_saves_it() {
             a.settle_saves();
         }
         assert!(!a.document_unsaved_by_id(saved), "a save wrote the file, answered first: {write_answered_first}");
+    }
+}
+
+/// A Save that ends while another document is shown leaves the shape picked in that document's
+/// drawing canvas picked: Delete takes the shape and not the whole canvas (#11742).
+#[test]
+fn web_save_that_ends_behind_another_document_keeps_its_picked_canvas_shape() {
+    for ended in [Ended::Saved, Ended::Cancelled] {
+        let (mut a, saves) = web_picker_app();
+        a.execute("file.save", json!({})).unwrap();
+        a.execute("file.new", json!({})).unwrap();
+        a.execute("insert.canvas", json!({})).unwrap();
+        for kind in ["rectangle", "ellipse"] {
+            a.execute("insert.shape", json!({"kind": kind})).unwrap();
+        }
+        a.execute("select.member", json!({"index": 0})).unwrap();
+        saves.finish(saves.last(), ended.clone());
+        a.settle_saves();
+        a.execute("text.delete", json!({})).unwrap();
+        let left = a.session.run("canvas.member", &json!({}));
+        assert!(matches!(&left, Ok(v) if v["members"].as_array().is_some_and(|m| m.len() == 1)), "{ended:?}: {left:?}");
     }
 }
 

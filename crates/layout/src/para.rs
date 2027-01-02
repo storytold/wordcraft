@@ -48,6 +48,8 @@ pub use model::{CellText, ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, Lin
 pub(crate) use paragraph::glue_objects;
 pub use paragraph::layout_para;
 #[cfg(test)]
+pub(crate) use paragraph::layout_para_in;
+#[cfg(test)]
 pub(crate) use paragraph::word_widths;
 pub use proof::{ProofRun, is_list_item, paragraph_issues, proof_runs, proof_text};
 
@@ -401,7 +403,7 @@ mod label_spacing_tests {
             (st.ascent, st.descent) = if i == label_style as usize { label_metrics } else { text_metrics };
         }
         let mark_style = pl.clusters[0].style;
-        break_lines(&mut pl, &env, mark_style, Some(&level));
+        break_lines(&mut pl, &env, mark_style, Some(&level), &p.text);
         pl.lines
     }
 
@@ -617,7 +619,7 @@ mod tests {
         };
         let mut pl = layout_para(&p, &env);
         let mark_style = pl.clusters[0].style;
-        break_lines(&mut pl, &env, mark_style, None);
+        break_lines(&mut pl, &env, mark_style, None, &p.text);
         let c0 = pl.lines[0].c0;
         let c1 = pl.lines[0].c1;
         let last_tab = (c0..c1).rev().find(|k| pl.clusters.get(*k).is_some_and(|c| c.kind == ClKind::Tab)).unwrap();

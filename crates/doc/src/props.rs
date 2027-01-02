@@ -94,6 +94,14 @@ mod tests {
         }
     }
 
+    /// The shared model names a heavy dashed underline `dashHeavy`; it must still load, as a plain dash.
+    #[test]
+    fn underline_accepts_dash_heavy() {
+        let u: Underline = serde_json::from_str("\"dashHeavy\"").unwrap();
+        assert_eq!(u, Underline::Dash);
+        assert_eq!(serde_json::from_str::<Underline>("\"dash\"").unwrap(), Underline::Dash);
+    }
+
     /// The 16 `w14:ligatures` values of [MS-DOCX], each to its flags and back.
     #[test]
     fn ligature_names() {
