@@ -30,7 +30,7 @@ pub(super) use numbers::in_merged_cell;
 pub(crate) use properties::bookmark_holds_equation;
 pub use properties::{bookmark_text, date_picture};
 #[cfg(test)]
-use toc::cached_toc_tabs;
+use toc::cached_toc_format;
 pub use toc::{caret_in_toc, leader, level_range, toc_instr, update_toc};
 pub(crate) use toc::{headings, toc_bookmark};
 use toc::{insert_toc, remove_toc, toc_range};

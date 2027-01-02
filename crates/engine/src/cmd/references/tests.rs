@@ -1198,7 +1198,7 @@ fn toc_tabs_ignore_nonentries() {
             &CharProps::default(),
         )
         .unwrap();
-    assert_eq!(cached_toc_tabs(&s), vec![("TOC2".into(), vec![stop(24.0)])]);
+    assert_eq!(cached_toc_format(&s).tabs, vec![("TOC2".into(), vec![stop(24.0)])]);
 }
 
 /// #1230: a selected picture or shape in a table cell gets its caption in the cell, under
@@ -2209,4 +2209,38 @@ fn rejecting_one_reference_keeps_the_caret_in_a_still_referenced_note() {
     s.run("review.rejectAll", &json!({})).unwrap();
     assert!(s.doc.shown_stories().contains(&caret.story));
     assert_eq!(s.sel.focus, caret);
+}
+
+#[test]
+fn refreshing_contents_keeps_each_entry_direction_even_after_reopening() {
+    for linked in [true, false] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("مقدمة\nIntro\nDetails"));
+        for text in ["مقدمة", "Intro", "Details"] {
+            s.run("select.text", &json!({"text": text})).unwrap();
+            s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+        }
+        s.run("caret.docStart", &json!({})).unwrap();
+        s.run("references.toc", &json!({"hyperlinks": linked})).unwrap();
+        let indices = |s: &Session| {
+            s.doc.body.iter().enumerate().filter_map(|(i, b)| (b.as_para()?.props.style.as_deref() == Some("TOC1")).then_some(i)).collect::<Vec<_>>()
+        };
+        let expected = [Some(true), Some(false), None];
+        for (i, direction) in indices(&s).into_iter().zip(expected) {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+            p.props.bidi = direction;
+            p.props.tabs = None;
+        }
+        // A refresh follows the headings, even when two of them exchange places.
+        let headings: Vec<_> =
+            s.doc.body.iter().enumerate().filter_map(|(i, b)| (b.as_para()?.props.style.as_deref() == Some("Heading1")).then_some(i)).collect();
+        s.doc.body.swap(headings[0], headings[1]);
+        let expected = [Some(false), Some(true), None];
+        let bytes = wordcraft_docx::write(&s.doc).unwrap();
+        for (mut session, command) in [(s, "references.updateToc"), (Session::new(wordcraft_docx::read(&bytes).unwrap()), "references.updateFields")]
+        {
+            session.run(command, &json!({})).unwrap();
+            let directions = indices(&session).iter().map(|&i| session.doc.body[i].as_para().unwrap().props.bidi).collect::<Vec<_>>();
+            assert_eq!(directions, expected, "{command}, linked={linked}");
+        }
+    }
 }

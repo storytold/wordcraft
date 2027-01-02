@@ -453,29 +453,71 @@ fn toc_field(p: &Paragraph) -> Option<String> {
     })
 }
 
-/// The first cached number-separator tab formatting at each TOC level.
-pub(super) fn cached_toc_tabs(s: &Session) -> Vec<(String, Vec<TabStop>)> {
-    let span = toc_range(s).map(|(start, end)| (start.saturating_add(1), end)).or_else(|| {
-        s.doc.field_ranges(StoryRef::Body).into_iter().find_map(|r| {
-            let f = FieldCode::parse(&r.instr);
-            (r.depth == 0 && !r.locked && r.start.path.depth() == 0 && r.end.path.depth() == 0 && f.name == "TOC" && !f.is_table_of_figures())
-                .then_some((r.start.path.last(), r.end.path.last()))
+#[derive(Default)]
+pub(super) struct TocFormat {
+    pub(super) tabs: Vec<(String, Vec<TabStop>)>,
+    directions: std::collections::HashMap<EntryKey, std::collections::VecDeque<Option<bool>>>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum EntryKey {
+    Bookmark(String),
+    Heading(String, String),
+}
+
+/// Capture direct formatting before the range field or its cached paragraphs disappear.
+/// A bookmark follows a renamed or moved heading. Without one, match by level and
+/// heading text, in reading order for repeated titles, ignoring the old page number.
+pub(super) fn cached_toc_format(s: &Session) -> TocFormat {
+    let span = toc_range(s)
+        .and_then(|(start, end)| {
+            let instr = toc_field(s.doc.body.get(start)?.as_para()?)?;
+            Some((start.saturating_add(1), end, FieldCode::parse(&instr)))
         })
-    });
-    let Some(blocks) = span.and_then(|(start, end)| s.doc.body.get(start..=end)) else { return Vec::new() };
-    let mut tabs: Vec<(String, Vec<TabStop>)> = Vec::new();
+        .or_else(|| {
+            s.doc.field_ranges(StoryRef::Body).into_iter().find_map(|r| {
+                let f = FieldCode::parse(&r.instr);
+                (r.depth == 0 && !r.locked && r.start.path.depth() == 0 && r.end.path.depth() == 0 && f.name == "TOC" && !f.is_table_of_figures())
+                    .then_some((r.start.path.last(), r.end.path.last(), f))
+            })
+        });
+    let mut format = TocFormat::default();
+    let Some((start, end, field)) = span else { return format };
+    let Some(blocks) = s.doc.body.get(start..=end) else { return format };
+    let explicit_directions = blocks.iter().any(|b| b.as_para().is_some_and(|p| p.props.bidi.is_some()));
+    let no_pages = field.has('n').then(|| field.arg('n').and_then(level_range).unwrap_or((1, 9)));
+    let sep = field.arg('p').unwrap_or("\t");
     for p in blocks.iter().filter_map(|b| b.as_para()) {
         let Some(style) = &p.props.style else { continue };
+        if !style.starts_with("TOC") || style == "TOCHeading" {
+            continue;
+        }
+        if explicit_directions {
+            let key = if let Some(link) = p.runs.iter().filter_map(|r| r.props.link.as_ref()).find(|link| link.starts_with("#_Toc")) {
+                EntryKey::Bookmark(link.clone())
+            } else {
+                let mut title = p.plain_text();
+                let level = style.strip_prefix("TOC").and_then(|n| n.parse::<u8>().ok());
+                if !level.zip(no_pages).is_some_and(|(n, (a, b))| (a..=b).contains(&n))
+                    && !sep.is_empty()
+                    && let Some(i) = title.rfind(sep)
+                {
+                    title.truncate(i);
+                }
+                EntryKey::Heading(style.clone(), title)
+            };
+            format.directions.entry(key).or_default().push_back(p.props.bidi);
+        }
         let Some(direct) = &p.props.tabs else { continue };
         if !direct.iter().any(|t| matches!(t.align, TabAlign::Left | TabAlign::Center | TabAlign::Decimal)) {
             continue;
         }
-        if !style.starts_with("TOC") || style == "TOCHeading" || tabs.iter().any(|(id, _)| id == style) {
+        if format.tabs.iter().any(|(id, _)| id == style) {
             continue;
         }
-        tabs.push((style.clone(), direct.clone()));
+        format.tabs.push((style.clone(), direct.clone()));
     }
-    tabs
+    format
 }
 
 pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
@@ -488,14 +530,14 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
     if replace && s.doc.settings.track_changes {
         return Err(untracked());
     }
-    let tabs = cached_toc_tabs(s);
+    let format = cached_toc_format(s);
     range_toc_to_field(s)?;
     // Replacing a table puts the new one where the old one was, in place of an empty paragraph.
     let mut placeholder = false;
     let at = match toc_range(s) {
         // `{}` updates the table there; settings replace it where it is.
         Some(_) if !replace => {
-            regenerate_toc(s, None, &tabs)?;
+            regenerate_toc(s, None, format)?;
             return sel_result(s);
         }
         // Word's table with its title above a section break (entries in columns): replacing it
@@ -503,7 +545,7 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
         // above the break (retitled when a title is given), the field takes the new settings in
         // its paragraph ending the title's section, and the new entries follow in their columns.
         Some((start, _)) if title_above_break(s, start).is_some() => {
-            replace_toc_above_break(s, v, start, &tabs)?;
+            replace_toc_above_break(s, v, start, format)?;
             caret_after_toc(s)?;
             return sel_result(s);
         }
@@ -540,7 +582,7 @@ pub(super) fn insert_toc(s: &mut Session, v: &Value) -> CmdResult {
     };
     s.doc.insert_block(StoryRef::Body, &Path::top(i), Block::Para(head))?;
     let leader = leader(p::str(v, "tabLeader").unwrap_or("dot"));
-    regenerate_toc(s, Some(leader), &tabs)?;
+    regenerate_toc(s, Some(leader), format)?;
     caret_after_toc(s)?;
     sel_result(s)
 }
@@ -558,8 +600,8 @@ fn caret_after_toc(s: &mut Session) -> Result<(), CmdError> {
         if starts_list || !next.is_some_and(|b| b.as_para().is_some()) {
             s.doc.insert_block(StoryRef::Body, &Path::top(after), Block::Para(Paragraph::new()))?;
             // Rebuilt as they now are (their leader and tabs), only the page numbers can change.
-            let tabs = cached_toc_tabs(s);
-            regenerate_toc(s, None, &tabs)?;
+            let format = cached_toc_format(s);
+            regenerate_toc(s, None, format)?;
         }
         if let Some((_, end)) = toc_range(s) {
             // Past the markers the paragraph starts with (a heading's `_Toc` bookmark, which its
@@ -584,7 +626,7 @@ fn caret_after_toc(s: &mut Session) -> Result<(), CmdError> {
 /// Replaces a TOC whose title sits above the section break its field's paragraph ends
 /// (`title_above_break`): the field takes `v`'s settings, the title `v`'s `title` if one is given
 /// (otherwise it is kept, as Word's Insert Table of Contents keeps it), and the entries are rebuilt.
-fn replace_toc_above_break(s: &mut Session, v: &Value, start: usize, tabs: &[(String, Vec<TabStop>)]) -> Result<(), CmdError> {
+fn replace_toc_above_break(s: &mut Session, v: &Value, start: usize, format: TocFormat) -> Result<(), CmdError> {
     let new_title = checked_title(v)?;
     let instr = toc_instr(v);
     let field = s.doc.para_mut(StoryRef::Body, &Path::top(start))?;
@@ -607,7 +649,7 @@ fn replace_toc_above_break(s: &mut Session, v: &Value, start: usize, tabs: &[(St
         *old = head;
     }
     let leader = leader(p::str(v, "tabLeader").unwrap_or("dot"));
-    regenerate_toc(s, Some(leader), tabs)?;
+    regenerate_toc(s, Some(leader), format)?;
     s.clamp_selection();
     Ok(())
 }
@@ -655,13 +697,13 @@ fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String,
 
 /// Regenerate the TOC entries with page numbers (two layout passes: entries change pagination).
 pub fn update_toc(s: &mut Session) -> Result<(), CmdError> {
-    let tabs = cached_toc_tabs(s);
-    regenerate_toc(s, None, &tabs)
+    let format = cached_toc_format(s);
+    regenerate_toc(s, None, format)
 }
 
 /// Rebuild the entries the TOC field's switches ask for. The tab leader is `leader`, or the one
 /// the entries had (Word keeps it in the entries' tab stops, not in the field).
-fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, Vec<TabStop>)]) -> Result<(), CmdError> {
+fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, mut format: TocFormat) -> Result<(), CmdError> {
     range_toc_to_field(s)?;
     let Some((start, end)) = toc_range(s) else { return Ok(()) };
     let Some(instr) = s.doc.body.get(start).and_then(|b| b.as_para()).and_then(toc_field) else { return Ok(()) };
@@ -714,6 +756,20 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     };
     let no_pages = f.has('n').then(|| f.arg('n').and_then(level_range).unwrap_or((1, 9)));
     let sep = f.arg('p').map(str::to_string).unwrap_or_else(|| "\t".into());
+    let directions: Vec<_> = entries
+        .iter()
+        .zip(&links)
+        .map(|(entry, link)| {
+            if format.directions.is_empty() {
+                return None;
+            }
+            let key = match link {
+                Some(link) => EntryKey::Bookmark(link.clone()),
+                None => EntryKey::Heading(format!("TOC{}", entry.level + 1), entry.text.clone()),
+            };
+            format.directions.get_mut(&key)?.pop_front().flatten()
+        })
+        .collect();
     let formats = page_formats(s);
     for pass in 0..2 {
         // Pass 1 lays out with the entries in place, so headings below the TOC sit `entries.len()`
@@ -748,13 +804,14 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
             };
             let props = CharProps { link, ..Default::default() };
             let mut para = Paragraph::with_text(&text, props.clone()).styled(&format!("TOC{}", e.level + 1));
+            para.props.bidi = directions.get(k).copied().flatten();
             if let Some(instr) = pageref {
                 let field = InlineObject::Field { instr, result: page.clone(), locked: false, dirty: false, code: false, form: String::new() };
                 para.insert_object(para.len(), field, &props)?;
             }
             para.mark = CharProps::default();
             if e.text.contains('\t') {
-                let cached = tabs.iter().find(|(style, _)| Some(style) == para.props.style.as_ref()).map(|(_, tabs)| tabs.clone());
+                let cached = format.tabs.iter().find(|(style, _)| Some(style) == para.props.style.as_ref()).map(|(_, tabs)| tabs.clone());
                 para.props.tabs = number_tab(s, &para.props, cached.as_deref().unwrap_or_default(), &e.text, width - 0.5).or(cached);
             }
             if show_page && sep.contains('\t') {
