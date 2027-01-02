@@ -233,7 +233,9 @@ impl Alphas {
     /// The outline of picture `bytes`'s opaque pixels within `crop` (left, top, right, bottom
     /// fractions), in unit coordinates of the cropped picture. `None` for pictures without
     /// transparency (or that don't decode), and [`OverBudget`] past the budget: their rectangle
-    /// is their outline.
+    /// is their outline. A crop with a negative side pads the source, so an opaque picture's
+    /// outline is the source's rectangle inside the frame (decoding failures and the budget keep
+    /// the frame).
     pub(crate) fn outline(&mut self, bytes: &[u8], crop: [f32; 4]) -> Result<Option<Vec<(f32, f32)>>, OverBudget> {
         let key = (bytes.as_ptr() as usize, bytes.len());
         let alpha = match self.seen.get(&key) {
@@ -255,7 +257,10 @@ impl Alphas {
                 alpha
             }
         };
-        Ok(alpha.and_then(|a| alpha_in_crop(&a, crop)))
+        let found = alpha.as_deref().and_then(|a| alpha_in_crop(a, crop));
+        // No outline of the pixels: a picture with padding still wraps as the source only, which
+        // is all it draws, when its pixels are known opaque.
+        Ok(found.or_else(|| padded_source(bytes, alpha.is_some(), crop)))
     }
 
     /// The pixels picture `bytes` took of the budget when it was decoded in this layout (0:
@@ -313,6 +318,31 @@ fn decode_alpha(bytes: &[u8], decoded: &mut u64) -> Result<Option<Alpha>, OverBu
     let img = img.into_rgba8();
     let (w, h) = img.dimensions();
     Ok(Some(Alpha { w, h, a: img.pixels().map(|p| p.0[3]).collect() }))
+}
+
+/// The rectangle the source of picture `bytes` covers inside its frame when `crop` pads it (a
+/// negative side), in unit coordinates of the frame; the padding stays clear, so text may come up
+/// to the source. `None` when `crop` pads nothing, and for a picture not known to be opaque:
+/// `decoded` says its transparency was read, else its header must say it has none (a metafile
+/// has no pixels to read). One that fails to decode keeps its frame.
+fn padded_source(bytes: &[u8], decoded: bool, crop: [f32; 4]) -> Option<Vec<(f32, f32)>> {
+    if !crop.iter().any(|v| *v < 0.0) {
+        return None;
+    }
+    let opaque = decoded
+        || craft_metafile::is_metafile(bytes)
+        || wordcraft_geom::picture::probe(bytes).is_ok_and(|p| p.format == image::ImageFormat::Jpeg || !p.has_alpha());
+    if !opaque {
+        return None;
+    }
+    let [cl, ct, vw, vh] = crate::crop_window(crop);
+    // Where the source's edges (0 and 1) fall across the window, kept within the frame.
+    let span = |lo: f64, len: f64| ((-lo / len).clamp(0.0, 1.0) as f32, ((1.0 - lo) / len).clamp(0.0, 1.0) as f32);
+    let ((x0, x1), (y0, y1)) = (span(cl, vw), span(ct, vh));
+    if x1 <= x0 || y1 <= y0 || (x0 <= 0.0 && y0 <= 0.0 && x1 >= 1.0 && y1 >= 1.0) {
+        return None;
+    }
+    Some(vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
 }
 
 /// The outline of `img`'s opaque pixels within `crop`: see [`Alphas::outline`].
@@ -403,6 +433,16 @@ mod tests {
         assert!(half.iter().any(|(x, _)| *x > 0.99), "{half:?}");
         // No transparency: the rectangle.
         assert!(picture_outline(&png(image::RgbImage::new(8, 8).into()), [0.0; 4]).is_none());
+        // A negative side pads it: text keeps off the source only, a third in from the left of
+        // the frame for a left side of -0.5, whether or not the picture has an alpha channel.
+        let opaque = image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 0, 255]));
+        for img in [image::DynamicImage::from(image::RgbImage::new(8, 8)), opaque.into()] {
+            let pts = picture_outline(&png(img), [-0.5, 0.0, 0.0, 0.0]).unwrap_or_default();
+            let xs: Vec<f32> = pts.iter().map(|p| p.0).collect();
+            let (lo, hi) = (xs.iter().copied().fold(f32::MAX, f32::min), xs.iter().copied().fold(f32::MIN, f32::max));
+            assert!(pts.len() >= 3 && (lo - 1.0 / 3.0).abs() < 1e-3 && hi > 1.0 - 1e-6, "{pts:?}");
+            assert!(pts.iter().all(|p| p.1 < 1e-6 || p.1 > 1.0 - 1e-6), "{pts:?}");
+        }
         // #1899: the sliver the renderers draw (0.5% of the axis, when two sides overlap or keep
         // less) has an outline too. Only the bottom-right quarter is opaque, so a column or a row
         // through it is opaque in its second half.
