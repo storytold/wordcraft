@@ -609,9 +609,8 @@ fn a_note_with_other_text_stays_when_its_citation_leaves() {
     assert_eq!(z.ok("Document_getFields", json!([1, "ReferenceMark"]))[2], json!([0]));
     // The citation sits just before the note's mark, so the note's other citations come after it.
     assert!(z.text().ends_with("Doe, Title."));
-    let body = z.s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
-    let cited = body.text.find("Doe, Title.").expect("the citation is in the text");
-    assert!(body.text[cited + "Doe, Title.".len()..].starts_with(OBJ), "the note's mark follows the citation: {:?}", body.text);
+    let cited = fields::list(&z.s.doc).into_iter().find(|f| f.start.story == StoryRef::Body).expect("the citation is in the text");
+    assert_eq!(note_mark_offset(&z, pid), cited.after().off, "the note's mark follows the citation");
     assert!(z.call("Document_convert", json!([1, "x", [], [], 0])).is_err());
     assert!(z.call("Document_convert", json!([1, [999], [], [1], 1])).is_err());
 }
@@ -640,6 +639,81 @@ fn document_convert_moves_multiple_citations_out_of_the_same_note_preserving_ids
     assert_eq!(f[0], json!([a, b]));
     let text = z.text();
     assert!(text.find("(Doe 2020)").unwrap() < text.find("(Roe 2019)").unwrap(), "body order: {text:?}");
+}
+
+/// Where the first body paragraph holds the reference mark of note `pid`.
+fn note_mark_offset(z: &Z, pid: u32) -> usize {
+    let p = z.s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+    p.object_offsets()
+        .into_iter()
+        .zip(&p.objects)
+        .find(|(_, o)| matches!(o, InlineObject::NoteRef { id, .. } if *id == pid))
+        .map(|(off, _)| off)
+        .expect("the note's mark is in the body")
+}
+
+/// A note holding `n` citations, labelled "(C0)", "(C1)"... Returns the ids and the note's id.
+fn shared_note(z: &mut Z, n: usize) -> (Vec<u64>, u32) {
+    z.begin();
+    let mut ids = vec![z.cite(1, "(C0)")];
+    let pid = *z.s.doc.parts.keys().next().unwrap();
+    for i in 1..n {
+        let end = z.s.doc.para(StoryRef::Part(pid), &Path::top(0)).unwrap().len();
+        z.s.sel = Selection::caret(Pos { story: StoryRef::Part(pid), path: Path::top(0), off: end });
+        ids.push(z.cite(1, &format!("(C{i})")));
+    }
+    z.ok("Document_complete", json!([1]));
+    (ids, pid)
+}
+
+#[test]
+fn a_later_citation_leaving_a_shared_note_stays_after_the_ones_that_remain() {
+    let mut z = Z::new("Text.", 5);
+    let (ids, pid) = shared_note(&mut z, 3);
+
+    // Only the second and third leave: the first still reads at the note's mark, before them.
+    z.begin();
+    z.ok("Document_convert", json!([1, [ids[1], ids[2]], ["ReferenceMark", "ReferenceMark"], [0, 0], 2]));
+    z.ok("Document_complete", json!([1]));
+
+    assert_eq!(z.s.doc.parts.len(), 1);
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f[0], json!(ids));
+    assert_eq!(f[2], json!([1, 0, 0]));
+    let moved: Vec<_> = fields::list(&z.s.doc).into_iter().filter(|f| f.start.story == StoryRef::Body).collect();
+    assert_eq!(moved.len(), 2);
+    assert_eq!(note_mark_offset(&z, pid) + OBJ.len_utf8(), moved[0].start.off, "the mark comes first");
+    assert_eq!(moved[0].after(), moved[1].start, "the citations that left keep their order");
+    assert_eq!(z.ok("Field_getText", json!([1, ids[1]])), "(C1)");
+    assert_eq!(z.ok("Field_getText", json!([1, ids[2]])), "(C2)");
+}
+
+#[test]
+fn a_citation_nested_in_a_moved_one_keeps_its_id() {
+    let mut z = Z::new("Text.", 5);
+    z.begin();
+    let a = z.cite(1, "(C0)");
+    let pid = *z.s.doc.parts.keys().next().unwrap();
+    let end = z.s.doc.para(StoryRef::Part(pid), &Path::top(0)).unwrap().len();
+    z.s.sel = Selection::caret(Pos { story: StoryRef::Part(pid), path: Path::top(0), off: end });
+    let b = z.cite(0, r"{\rtf abcd}");
+    let outer = z.s.doc.field_ranges(StoryRef::Part(pid)).into_iter().rfind(|r| r.instr.ends_with(CITE)).unwrap();
+    z.s.sel = Selection::caret(Pos { off: outer.start.off + OBJ.len_utf8() + 2, ..outer.start.clone() });
+    let c = z.cite(0, r"{\rtf 7}");
+    z.ok("Document_complete", json!([1]));
+    let before = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(before[0], json!([a, b, c]));
+
+    z.begin();
+    z.ok("Field_convert", json!([1, b, "ReferenceMark", 0]));
+    z.ok("Document_complete", json!([1]));
+
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f[0], json!([a, b, c]));
+    let list = fields::list(&z.s.doc);
+    assert_eq!(list.iter().map(|f| f.note_index).collect::<Vec<_>>(), vec![1, 0, 0]);
+    assert_eq!(z.ok("Field_getText", json!([1, a])), "(C0)");
+    assert_eq!(z.ok("Field_getText", json!([1, c])), "7");
 }
 
 #[test]
