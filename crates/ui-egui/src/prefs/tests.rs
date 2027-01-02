@@ -125,6 +125,57 @@ fn a_setting_changed_by_command_survives_a_restart() {
     assert!(a.ui.alignment_guides, "a rejected value keeps the setting");
 }
 
+#[test]
+fn explicitly_saved_macros_survive_restart_and_keep_named_bindings() {
+    let mut first = app();
+    let steps = vec![("text.insert".to_string(), json!({"text": "Saved"}))];
+    first.session.macros.insert("Reusable".into(), steps.clone());
+    first.save_macro("Reusable").unwrap();
+    first.session.macros.insert("Second".into(), steps);
+    first.save_macro("Second").unwrap();
+    first.pin_macro("Reusable").unwrap();
+    first.pin_macro("Second").unwrap();
+    let command = crate::app::macro_command("Reusable");
+    first.session.keymap_mut().insert(command.key(), vec!["Mod+Alt+M".into()]);
+
+    let saved = serde_json::to_vec(&first.prefs()).unwrap();
+    let mut reopened = app();
+    reopened.apply_prefs(serde_json::from_slice(&saved).unwrap());
+    assert!(!reopened.session.macros.contains_key("Reusable"), "saved content is kept outside the transient session map");
+    assert_eq!(reopened.ui.macro_qat, ["Reusable", "Second"], "pinned macro order survives restart");
+    assert_eq!(reopened.session.keymap().get(&command.key()).unwrap(), ["Mod+Alt+M"]);
+    assert!(
+        reopened.execute("tools.macros", json!({})).unwrap().get("Reusable").is_none(),
+        "saved content is not exposed in the transient automation list"
+    );
+
+    reopened
+        .execute("tools.macros", json!({"define": {"name": "Reusable", "steps": [{"command": "text.insert", "params": {"text": "Shadow"}}]}}))
+        .unwrap();
+    assert_eq!(reopened.session.macros.get("Reusable").unwrap()[0].1, json!({"text": "Shadow"}));
+    assert!(
+        reopened.execute("tools.macros", json!({"runSaved": "Reusable"})).is_err(),
+        "automation does not list or invoke saved content by default"
+    );
+    reopened.run("tools.macros", json!({"runSaved": "Reusable"})).unwrap();
+    assert_eq!(reopened.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Saved");
+    reopened.execute("tools.macros", json!({"delete": "Reusable"})).unwrap();
+    assert!(reopened.ui.saved_macros.contains_key("Reusable"), "transient deletion leaves the saved definition intact");
+
+    assert!(reopened.delete_macro("Reusable"));
+    assert!(!reopened.ui.saved_macros.contains_key("Reusable"));
+    assert_eq!(reopened.ui.macro_qat, ["Second"]);
+    assert!(reopened.session.keymap().get(&command.key()).is_none());
+}
+
+#[test]
+fn saved_macros_refuse_password_parameters() {
+    let mut a = app();
+    a.session.macros.insert("Secret".into(), vec![("file.encrypt".into(), json!({"options": [{"password": "private"}]}))]);
+    assert!(a.save_macro("Secret").is_err());
+    assert!(!a.ui.saved_macros.contains_key("Secret"));
+}
+
 /// #4368: a saved empty user name stays empty; one of only spaces keeps the default.
 #[test]
 fn a_blank_user_name_survives_a_restart() {

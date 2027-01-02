@@ -31,6 +31,24 @@ fn app_frame(ui: &mut egui::Ui, app: &mut WordApp) {
     app.ui(ui);
 }
 
+/// A saved macro's QAT entry is individually named for accessibility and dispatches through the app command path.
+#[test]
+fn saved_macro_qat_button_is_named_and_runs_the_saved_sequence() {
+    use egui::accesskit::Role;
+
+    let mut app = new_app();
+    app.session.macros.insert("Reusable".into(), vec![("text.insert".into(), json!({"text": "Saved"}))]);
+    app.save_macro("Reusable").unwrap();
+    app.pin_macro("Reusable").unwrap();
+    let mut h = harness(app);
+
+    let button = h.get_by_role_and_label(Role::Button, "Run saved macro: Reusable");
+    assert!(button.rect().is_positive(), "the saved macro has a visible QAT button");
+    button.click();
+    crate::test_harness::frames(&mut h, 4);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Saved");
+}
+
 /// Presses and releases `button` over `at` the way a person does: the pointer arrives and rests a frame before the
 /// press, and the release is a frame of its own. The framework opens a menu from its opener on that sequence;
 /// kittest's `click` sends the move, press and release in one frame.
