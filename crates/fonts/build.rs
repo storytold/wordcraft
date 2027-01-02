@@ -4,7 +4,8 @@
 //! (wasm32) builds embed only the Georgian interface face (about 230 KB), to stay within the web
 //! size budget; the Japanese one is 4.7 MB. With `CRAFT_FONTS_REQUIRED` (releases), a native
 //! build also fails when the checkout has no font for a CJK interface language (Japanese,
-//! Simplified Chinese), as an outdated pin once did (#241). It only reads the local checkout: no
+//! Simplified Chinese), as an outdated pin once did (#241), or lacks a face of the Office
+//! substitutes in `fonts/latin-manifest.txt`. It only reads the local checkout: no
 //! network.
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ fn main() {
     // Office substitute, rather than inferring the manifest from one embedded family.
     println!("cargo::rustc-check-cfg=cfg(craft_latin_manifest)");
     let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
+    let required = std::env::var_os("CRAFT_FONTS_REQUIRED").is_some();
     let mut src = String::from("pub static CRAFT_FONTS: &[CraftFont] = &[\n");
     if let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR").map(PathBuf::from) {
         match craft_fonts(&dir) {
@@ -23,23 +25,28 @@ fn main() {
                 src.push_str(&entries);
                 // The metric-compatible Office substitutes, from the opt-in Latin manifest.
                 match office_substitutes(&dir) {
-                    Ok(latin) => {
+                    Ok((latin, missing)) => {
                         if !wasm {
                             println!("cargo::rustc-cfg=craft_latin_manifest");
                         }
+                        if required && !missing.is_empty() {
+                            let (dir, missing) = (dir.display(), missing.join(", "));
+                            println!("cargo::error=CRAFT_FONTS_DIR={dir}: no {missing} in fonts/latin-manifest.txt (craft-fonts too old?)");
+                        }
                         src.push_str(&latin);
                     }
+                    Err(e) if required => println!("cargo::error=CRAFT_FONTS_DIR={}: {e}", dir.display()),
                     Err(e) => println!("cargo::warning=building without the Office substitute fonts: {e}"),
                 }
                 // Each CJK interface language needs its own face: without the Chinese one, Chinese
                 // menus fall back to the Japanese face and show boxes for simplified hanzi (#241).
-                if std::env::var_os("CRAFT_FONTS_REQUIRED").is_some() && !wasm {
+                if required && !wasm {
                     for s in REQUIRED_SCRIPTS.iter().filter(|s| !covered.iter().any(|c| c == *s)) {
                         println!("cargo::error=CRAFT_FONTS_DIR={}: no {s} font in fonts/manifest.txt (craft-fonts too old?)", dir.display());
                     }
                 }
             }
-            Err(e) if std::env::var_os("CRAFT_FONTS_REQUIRED").is_some() => {
+            Err(e) if required => {
                 println!("cargo::error=CRAFT_FONTS_DIR={}: {e}", dir.display());
             }
             Err(e) => println!("cargo::warning=building without craft-fonts: CRAFT_FONTS_DIR={}: {e}", dir.display()),
@@ -70,13 +77,20 @@ fn craft_fonts(dir: &std::path::Path) -> Result<(String, Vec<String>), String> {
     manifest_fonts(dir, "fonts/manifest.txt", |_, scripts| !wasm || scripts.split(',').any(|s| matches!(s.trim(), "Arab" | "Geor")))
 }
 
-/// The Office substitutes of the Latin manifest (none on the web).
-fn office_substitutes(dir: &std::path::Path) -> Result<String, String> {
+/// Regular, bold, italic and bold italic: each Office substitute has all four.
+const SUBSTITUTE_STYLES: &[&str] = &["Regular", "Bold", "Italic", "Bold Italic"];
+
+/// The Office substitutes of the Latin manifest, and the faces of them it lacks (none of either on
+/// the web).
+fn office_substitutes(dir: &std::path::Path) -> Result<(String, Vec<String>), String> {
     let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|a| a == "wasm32");
     if wasm {
-        return Ok(String::new());
+        return Ok(Default::default());
     }
-    manifest_fonts(dir, "fonts/latin-manifest.txt", |family, _| OFFICE_SUBSTITUTES.contains(&family)).map(|(out, _)| out)
+    let (out, _) = manifest_fonts(dir, "fonts/latin-manifest.txt", |family, _| OFFICE_SUBSTITUTES.contains(&family))?;
+    let faces = OFFICE_SUBSTITUTES.iter().flat_map(|f| SUBSTITUTE_STYLES.iter().map(move |s| (f, s)));
+    let missing = faces.filter(|(f, s)| !out.contains(&format!("family: {f:?}, style: {s:?},"))).map(|(f, s)| format!("{f} {s}")).collect();
+    Ok((out, missing))
 }
 
 /// One `CraftFont { .. }` initialiser per line of the manifest at `rel` that `keep(family,
