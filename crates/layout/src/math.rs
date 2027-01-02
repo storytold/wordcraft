@@ -170,6 +170,7 @@ fn split_number(row: &[MNode]) -> Option<(Arg, Arg, usize)> {
     for (i, n) in row.iter().enumerate() {
         if let MNode::Run(r) = n
             && !r.lit
+            && !r.nor
             && let Some(b) = r.text.find('#')
         {
             let mut left = r.clone();

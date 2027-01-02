@@ -712,7 +712,7 @@ fn enter(s: &mut Session, _: &Value) -> CmdResult {
     let latex = s.math_latex;
     let mut pos = m.pos.clone();
     let mut changed = false;
-    let (_, effect) = with_eq(s, &m.at, |math, _| {
+    let (_, effect) = with_eq(s, &m.at, |math, display| {
         if math.linear {
             return;
         }
@@ -725,6 +725,8 @@ fn enter(s: &mut Session, _: &Value) -> CmdResult {
             changed = true;
         }
         if me::number_equation(&mut math.nodes) {
+            // As with equation.number, only a display equation puts the number at the margin.
+            *display = true;
             pos = MathPos::new(Vec::new(), me::units(&math.nodes));
             changed = true;
         }
@@ -873,7 +875,7 @@ fn without_number(row: Arg) -> Arg {
     let mut out = Vec::new();
     for n in row {
         match n {
-            MNode::Run(mut r) if !r.lit && r.text.contains('#') => {
+            MNode::Run(mut r) if !r.lit && !r.nor && r.text.contains('#') => {
                 if let Some(k) = r.text.find('#') {
                     r.text.truncate(k);
                 }
