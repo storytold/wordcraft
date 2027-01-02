@@ -1,0 +1,1 @@
+- 2026-12-31 · Insert Merge Field previews the placeholder and warns when the name has no matching recipient column, even if the list changes while the panel stays open (#3399).

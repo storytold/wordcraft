@@ -2,11 +2,12 @@ use craft::behavior::{ColumnWidth, SelectionChange, keyed};
 use craft::theme::variant::Tone;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{
-    Bind, CollectionEvent, ColumnKey, ColumnSpec, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    Bind, CollectionEvent, ColumnKey, ColumnSpec, Entry, Politeness, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
 };
 use craft::ui::dialog::DialogId;
 use craft::ui::display::Text;
 use craft::ui::list::{List, ListRow};
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{FormButtons, FormCx, HostedReport, ReportNote};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
@@ -112,11 +113,27 @@ impl WordForm for InsertMergeFieldForm {
     fn body(&mut self, ui: &mut egui::Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
         if self.fields.is_empty() {
             Text::new(tl!("Select recipients first to choose from their fields.")).show(ui);
-        } else if let (Some(name), _) = pick_name(ui, tl!("Fields:"), &self.fields, &self.field) {
+        } else if let (Some(name), _) = pick_name(ui, tl!("Recipient columns:"), &self.fields, &self.field) {
             self.field = name;
         }
-        labelled(ui, tl!("Field:"), |name, ui| TextField::new(name, Bind::bound(&mut self.field)).show(ui));
-        !self.field.trim().is_empty()
+        labelled(ui, tl!("Field name:"), |name, ui| TextField::new(name, Bind::bound(&mut self.field)).show(ui));
+        let field = self.field.trim();
+        if field.is_empty() {
+            return false;
+        }
+        // A custom name is valid even before its recipient list has been attached.
+        let missing = !self.fields.is_empty() && wordcraft_engine::cmd::mailings::field_column(&self.fields, field).is_none();
+        let (tone, message) =
+            if missing { (Tone::Warn, tl!("«{field}» has no matching recipient column.")) } else { (Tone::Info, tl!("Placeholder: «{field}»")) };
+        let mut preview: String = field.chars().take(64).collect();
+        if preview.len() < field.len() {
+            preview.push('…');
+        }
+        Notice::new(tone, crate::i18n::fmt(message, &[("field", &preview)]).to_string())
+            .layout(NoticeLayout::Inline)
+            .announce(Politeness::Polite)
+            .show(ui);
+        true
     }
     fn commands(&self) -> Vec<(String, Value)> {
         vec![("mailings.insertField".into(), json!({"field": self.field.trim()}))]

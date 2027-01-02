@@ -63,7 +63,8 @@ pub(super) fn address_map(headers: &[String]) -> Value {
     })
 }
 
-pub(super) fn field_column(headers: &[String], field: &str) -> Option<usize> {
+/// Find the recipient column used by a merge field, including unambiguous aliases.
+pub fn field_column(headers: &[String], field: &str) -> Option<usize> {
     headers.iter().position(|header| header.eq_ignore_ascii_case(field)).or_else(|| {
         // Word-authored fields can use underscores where the recipient header has spaces.
         let normalize = |byte: u8| if byte == b' ' { b'_' } else { byte.to_ascii_lowercase() };
