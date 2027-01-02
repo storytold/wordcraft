@@ -200,6 +200,56 @@ fn pane_harness(app: crate::WordApp) -> egui_kittest::Harness<'static, crate::Wo
     h
 }
 
+/// The Headings list is laid out again only when what it shows changes: it still follows edits, and its rows still
+/// move the caret after frames that replayed it.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn the_heading_list_follows_edits_and_its_rows_move_the_caret() {
+    use egui_kittest::kittest::Queryable;
+    use serde_json::json;
+    use wordcraft_doc::{CharProps, Document, Paragraph, Pos, para_block};
+
+    let para = |text: &str, style: &str| para_block(Paragraph::with_text(text, CharProps::default()).styled(style));
+    let mut doc = Document::new();
+    doc.body = vec![para("Intro", "Heading1"), para("text", "Normal"), para("Scope", "Heading2"), para("Method", "Heading1"), para("end", "Normal")];
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+    app.run("view.navigationPane", json!({"value": true})).unwrap();
+    app.ui.nav_tab = "headings".into();
+    let mut h = pane_harness(app);
+    let rows = |h: &egui_kittest::Harness<'static, crate::WordApp>| {
+        let all = ["Intro", "Scope", "Method", "New Method"];
+        all.into_iter().filter(|text| h.query_all_by_label(text).next().is_some()).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&h), ["Intro", "Scope", "Method"]);
+
+    // Typing in the text leaves the list as it is; typing in a heading shows in it.
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(1, 0)})).unwrap();
+    for _ in 0..3 {
+        h.state_mut().run("text.insert", json!({"text": "a"})).unwrap();
+        h.step();
+    }
+    h.run_steps(3);
+    assert_eq!(rows(&h), ["Intro", "Scope", "Method"]);
+    h.state_mut().run("caret.set", json!({"pos": Pos::body(3, 0)})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "New "})).unwrap();
+    h.run_steps(3);
+    assert_eq!(rows(&h), ["Intro", "Scope", "New Method"]);
+
+    // A row picked after replayed frames moves the caret, and the pane draws on.
+    h.run_steps(5);
+    h.get_by_label("Scope").click();
+    h.run_steps(4);
+    assert_eq!(h.state().session.sel.focus, Pos::body(2, 0));
+
+    // A collapsed heading hides the ones under it, and shows them again once it is open.
+    let _ = h.state_mut().ui.nav_collapsed.insert(wordcraft_doc::Path::top(0));
+    h.run_steps(3);
+    assert_eq!(rows(&h), ["Intro", "New Method"]);
+    h.state_mut().ui.nav_collapsed.clear();
+    h.run_steps(3);
+    assert_eq!(rows(&h), ["Intro", "Scope", "New Method"]);
+}
+
 /// Every pane's body fits a pane at its narrowest body width: button rows wrap and fields narrow. Restrict
 /// Editing shows its style list and password fields.
 #[test]

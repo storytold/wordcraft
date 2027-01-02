@@ -30,6 +30,10 @@ pub(crate) struct ChromeOpen {
     /// Cached word count `(document_id, count_key, words)` for [`StatusCount::Words`] so typing
     /// avoids full-document text extraction and character scans.
     pub(crate) status_words: Option<(u64, u64, usize)>,
+    /// Counts for [`Self::status_words`]: a typed letter counts its paragraph, not the document.
+    pub(crate) word_counter: wordcraft_doc::WordCounter,
+    /// The Navigation pane's headings and the text they were found in.
+    pub(crate) nav_headings: Option<crate::panes::FoundHeadings>,
     /// Cached ribbon output for `keytips::show` when the ribbon slot replays via `MemoView`.
     pub(crate) last_ribbon: Option<craft::menu::RibbonOutput<String>>,
     /// True while a ribbon context menu is held open so `ribbon_slot_version` advances each frame
@@ -279,7 +283,7 @@ impl WordApp {
             {
                 return words;
             }
-            let words = self.session.word_count();
+            let words = self.chrome.word_counter.count(&self.session.doc, self.session.prefs.count_notes);
             self.chrome.status_words = Some((doc_id, key, words));
             return words;
         }

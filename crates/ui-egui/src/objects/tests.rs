@@ -87,6 +87,34 @@ fn ctrl_shift_drag_copies_along_the_dominant_axis() {
     }
 }
 
+/// A press on a Behind Text object selects it only once it is dragged. After a slow frame that drag can arrive with its
+/// release, so the object isn't selected and the button is already up: it still snaps to the guides.
+#[test]
+fn a_behind_text_drag_that_arrives_with_its_release_still_snaps() {
+    use egui::{Event, Modifiers, PointerButton};
+    let mut app =
+        WordApp::new(wordcraft_engine::Session::new(Document::from_text(&["A line of text over the shape"; 30].join("\n"))), Default::default());
+    app.run("view.commentsPane", json!({"value": false})).unwrap();
+    app.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 60})).unwrap();
+    app.run("arrange.wrap", json!({"wrap": "behindText"})).unwrap();
+    app.run("arrange.bounds", json!({"page": 0, "x": 100, "y": 250})).unwrap();
+    app.run("caret.docStart", json!({})).unwrap();
+    let mut h = rotation_window(app);
+    let centre = h.state_mut().session.layout().pages[0].w / 2.0;
+    let from = crate::canvas::page_to_screen(h.state_mut(), 0, 150.0, 280.0).unwrap();
+    let to = crate::canvas::page_to_screen(h.state_mut(), 0, centre + 1.5, 330.0).unwrap();
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(from));
+    h.event(button(from, true));
+    h.run_steps(1);
+    assert!(selected(h.state()).is_none(), "the press alone is a press on the text");
+    h.input_mut().events.extend([Event::PointerMoved(to), button(to, false)]);
+    h.run_steps(3);
+    let r = h.state_mut().session.layout().find_object(0, |_| true).unwrap().rect;
+    assert!(r.y > 280.0, "the object moved: {r:?}");
+    assert!((r.x + 50.0 - centre).abs() < 0.01, "its centre snaps to the page's: {r:?}");
+}
+
 /// Guides can snap an aligned copy along its free axis, and live Shift changes or Escape
 /// do not leave a stale constraint or commit a cancelled copy.
 #[test]
