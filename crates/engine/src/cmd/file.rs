@@ -556,11 +556,16 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         return Ok(result);
     }
     if saves_document {
+        let renamed = s.path.as_deref() != Some(path.as_path());
         s.path = Some(path.clone());
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
         s.dirty = false;
-        s.relayout();
+        // A page can show the file's name, but nothing else a save changes: saving in place keeps
+        // the layout, so AutoSave doesn't lay a long document out again at each pause in typing.
+        if renamed {
+            s.relayout();
+        }
         // What the file holds now.
         s.md_file = super::md_source::FileText::saved(exact.filter(|_| super::md_source::is_markdown_file(&path)));
     }

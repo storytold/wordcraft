@@ -235,6 +235,104 @@ fn long_endnotes_continue_on_new_pages() {
 }
 
 #[test]
+fn moving_a_footnote_reference_updates_page_fields_in_the_continuation() {
+    let line = |height, new_page| {
+        let mut p = Paragraph::with_text("Text", Default::default());
+        p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(height));
+        p.props.space_after = Some(0.0);
+        p.props.page_break_before = Some(new_page);
+        para_block(p)
+    };
+    let mut doc = Document::new();
+    doc.last_section.page_h = doc.last_section.margin_top + 200.0 + doc.last_section.margin_bottom;
+    doc.body = vec![line(140.0, false), line(60.0, true), line(20.0, true), line(20.0, false)];
+    let id = doc.add_part(PartKind::Footnote, (0..10).map(|_| line(20.0, false)).collect());
+    let last = doc.para_mut(StoryRef::Part(id), &Path::top(9)).unwrap();
+    last.insert_object(0, pageref("PAGE", ""), &Default::default()).unwrap();
+    let reference = InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: "*".into() };
+    doc.insert_object(&Pos::body(0, 0), reference.clone(), &Default::default()).unwrap();
+    let opts = LayoutOptions { incremental: true, ..Default::default() };
+    let mut cache = LayoutCache::new();
+    let before = layout(&doc, &mut cache, &opts);
+
+    // Two note lines on page one and six on page two become eight on page two.
+    // The same continuation waits at the top of page three, but PAGE has changed.
+    doc.body[0] = line(140.0, false);
+    doc.body[1] = line(20.0, true);
+    doc.insert_object(&Pos::body(1, 0), reference, &Default::default()).unwrap();
+    let updated = layout(&doc, &mut cache, &opts);
+    let full = lay(&doc);
+    let result = |l: &DocLayout| shown_in(l, 2, StoryRef::Part(id));
+    assert_eq!(result(&before), ["1"]);
+    assert_eq!(result(&full), ["2"]);
+    assert_eq!(result(&updated), result(&full));
+    assert_eq!(format!("{:?}", updated.pages), format!("{:?}", full.pages));
+}
+
+/// A continued footnote is numbered as its reference stands. When the reference moves past a list
+/// item or a numbered equation, the same lines can wait at the top of a later page, with as much
+/// counted before them, and yet show another number.
+#[test]
+fn moving_a_footnote_reference_past_a_number_updates_the_continuation() {
+    crate::test_fonts();
+    let mut doc = Document::new();
+    let num = Arc::make_mut(&mut doc.numbering).add_list(wordcraft_doc::numbering::ListKind::Numbered);
+    doc.last_section.page_h = doc.last_section.margin_top + 200.0 + doc.last_section.margin_bottom;
+    let line = |height, new_page| {
+        let mut p = Paragraph::with_text("Text", Default::default());
+        p.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(height));
+        p.props.space_after = Some(0.0);
+        p.props.page_break_before = Some(new_page);
+        p
+    };
+    let item = |height, new_page| {
+        let mut p = line(height, new_page);
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        p
+    };
+    let equation = |height, new_page| {
+        let math = wordcraft_doc::math::Math { nodes: wordcraft_doc::math::parse_linear("a=b#"), ..Default::default() };
+        let mut p = Paragraph { props: line(height, new_page).props, ..Paragraph::new() };
+        p.insert_object(0, InlineObject::Equation { linear: "a=b#".into(), display: true, math }, &Default::default()).unwrap();
+        p
+    };
+    let numbered: [(&str, &dyn Fn(f32, bool) -> Paragraph); 2] = [("list item", &item), ("equation", &equation)];
+    let mut stale = Vec::new();
+    for (case, numbered) in numbered {
+        let mut doc = doc.clone();
+        doc.body = [line(140.0, false), numbered(60.0, true), line(20.0, true), line(20.0, false)].map(para_block).into();
+        // The last line of the note has a number too.
+        let mut note: Vec<_> = (0..9).map(|_| para_block(line(20.0, false))).collect();
+        note.push(para_block(numbered(20.0, false)));
+        let id = doc.add_part(PartKind::Footnote, note);
+        let reference = InlineObject::NoteRef { kind: NoteKind::Footnote, id, custom: "*".into() };
+        doc.insert_object(&Pos::body(0, 0), reference.clone(), &Default::default()).unwrap();
+        let opts = LayoutOptions { incremental: true, ..Default::default() };
+        let mut cache = LayoutCache::new();
+        let before = layout(&doc, &mut cache, &opts);
+
+        // The reference moves to a new paragraph after the number: two note lines on page one and
+        // six on page two become eight on page two.
+        doc.body[0] = para_block(line(140.0, false));
+        doc.body[1] = para_block(numbered(10.0, true));
+        doc.body.insert(2, para_block(line(10.0, false)));
+        doc.insert_object(&Pos::body(2, 0), reference, &Default::default()).unwrap();
+        let updated = layout(&doc, &mut cache, &opts);
+        let full = lay(&doc);
+        let continued = |l: &DocLayout| -> Vec<String> {
+            let of_note = |it: &&Placed| matches!(it, Placed::Lines { story: StoryRef::Part(p), .. } if *p == id);
+            l.pages[2].items.iter().filter(of_note).map(|it| format!("{it:?}")).collect()
+        };
+        assert_eq!(continued(&before).len(), continued(&full).len(), "{case}: as many lines");
+        assert!(continued(&before) != continued(&full), "{case}: the number changes");
+        if format!("{:?}", updated.pages) != format!("{:?}", full.pages) {
+            stale.push(case);
+        }
+    }
+    assert!(stale.is_empty(), "not as in a full layout: {stale:?}");
+}
+
+#[test]
 fn caret_in_a_continued_footnote_is_found_on_its_page() {
     crate::test_fonts();
     // #457: one long footnote paragraph split over pages 1 and 2.
@@ -1316,4 +1414,10 @@ fn page_fields_in_one_split_table_cell_use_the_pages_of_their_lines() {
     }
     assert_eq!(fields.len(), 2);
     assert!(fields[0] < fields[1]);
+    // The edit path also needs the second pass with the cell's actual page numbers.
+    let opts = LayoutOptions { incremental: true, ..Default::default() };
+    let mut cache = LayoutCache::new();
+    let edited = crate::layout(&d, &mut cache, &opts);
+    assert_eq!(format!("{:?}", edited.pages), format!("{:?}", layout.pages));
+    assert!(cache.resume.is_none(), "a multi-pass layout cannot supply single-pass resume marks");
 }

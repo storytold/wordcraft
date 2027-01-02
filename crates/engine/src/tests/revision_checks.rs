@@ -22,6 +22,40 @@ fn paragraph_details(s: &mut Session) -> Value {
     result
 }
 
+#[test]
+fn rejecting_one_hidden_deletion_renumbers_footnotes_on_later_pages() {
+    use wordcraft_doc::{Document, Path, RevisionKind};
+    use wordcraft_layout::{LayoutCache, LayoutOptions, layout};
+
+    let mut s = Session::new(Document::from_text(&["Body"; 6].join("\n")));
+    // Let pagination meet again before the second reference, even with the first note restored.
+    for block in 1..6 {
+        s.doc.para_mut(StoryRef::Body, &Path::top(block)).unwrap().props.page_break_before = Some(true);
+    }
+    for block in [0, 5] {
+        s.sel = Selection::caret(Pos::body(block, 4));
+        run(&mut s, "references.footnote", json!({"text": "Note"}));
+    }
+    let id = crate::cmd::new_revision(&mut s, RevisionKind::Delete);
+    let p = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    let end = 4 + OBJ.len_utf8();
+    p.format(4, end, &|c| c.del = Some(id)).unwrap();
+    let opts = LayoutOptions { hide_deleted: true, incremental: true, ..Default::default() };
+    let mut cache = LayoutCache::new();
+    let before = layout(&s.doc, &mut cache, &opts);
+    assert!(before.pages.len() > 2);
+
+    s.sel = Selection { anchor: Pos::body(0, 4), focus: Pos::body(0, end) };
+    run(&mut s, "review.reject", json!({}));
+    assert!(s.doc.para_at(&Pos::body(0, 4)).unwrap().props_of_char(4).del.is_none());
+    let updated = layout(&s.doc, &mut cache, &opts);
+    let full = layout(&s.doc, &mut LayoutCache::new(), &LayoutOptions { incremental: false, ..opts });
+    assert_eq!(updated.pages.len(), full.pages.len());
+    for (i, (a, b)) in updated.pages.iter().zip(&full.pages).enumerate() {
+        assert_eq!(format!("{a:?}"), format!("{b:?}"), "page {} differs from full layout", i + 1);
+    }
+}
+
 /// #10893: resolving a break only resolves that mark. The following mark still has its own author,
 /// current formatting and previous formatting, including when both marks carried a change.
 #[test]
