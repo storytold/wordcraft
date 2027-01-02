@@ -147,6 +147,38 @@ fn format_blocks(blocks: &mut wordcraft_doc::Blocks, f: &dyn Fn(&mut CharProps),
     }
 }
 
+const MAX_MACRO_STEPS: usize = 10_000;
+
+/// Preserve the recorded order and parameters. Never turn a truncated or nested
+/// macro (which the player skips) into a different sequence of CLI commands.
+pub(super) fn macro_script(s: &mut Session, v: &Value) -> CmdResult {
+    let name = p::str(v, "name").ok_or_else(|| CmdError::Params("`name` is required".into()))?;
+    if s.recording.as_ref().is_some_and(|(active, _)| active == name) {
+        return Err(CmdError::Failed("Stop recording this macro before exporting it.".into()));
+    }
+    let steps = s.macros.get(name).ok_or_else(|| CmdError::Params(format!("no macro `{name}`")))?;
+    if steps.is_empty() || steps.len() > MAX_MACRO_STEPS {
+        return Err(CmdError::Failed(format!("A macro script needs 1 to {MAX_MACRO_STEPS} steps.")));
+    }
+    let mut commands = Vec::with_capacity(steps.len());
+    // Check the compact JSON size incrementally, including commas and escaping.
+    let mut script = json!({"commands":[]});
+    let mut bytes = script.to_string().len() as u64;
+    for (id, params) in steps {
+        if id.is_empty() || id == "tools.macros" || !(params.is_object() || params.is_null()) {
+            return Err(CmdError::Failed(format!("Cannot export macro step {} as a script command.", commands.len() + 1)));
+        }
+        let step = json!({"command": id, "params": params});
+        bytes += u64::from(!commands.is_empty()) + step.to_string().len() as u64;
+        if bytes > super::MAX_SCRIPT_BYTES {
+            return Err(CmdError::Failed("The macro exceeds the script size limit.".into()));
+        }
+        commands.push(step);
+    }
+    script["commands"] = Value::Array(commands);
+    Ok(script)
+}
+
 pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(d) = v.get("define") {
         let name = d.get("name").and_then(Value::as_str).unwrap_or("Macro").to_string();
@@ -168,7 +200,7 @@ pub(super) fn macros(s: &mut Session, v: &Value) -> CmdResult {
         let open_at_start = s.documents();
         let start = open_at_start.iter().find(|d| d.active).map(|d| d.id);
         let open_before: Vec<u64> = open_at_start.iter().map(|d| d.id).collect();
-        for (index, (id, params)) in steps.iter().take(10_000).enumerate() {
+        for (index, (id, params)) in steps.iter().take(MAX_MACRO_STEPS).enumerate() {
             if id == "tools.macros" {
                 continue;
             }

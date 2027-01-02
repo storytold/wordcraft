@@ -1,5 +1,5 @@
 use super::actions::{
-    customize_keyboard, customize_ribbon, hf_nav, language, macros, preferred_language, quick_parts, search_commands, select_similar,
+    customize_keyboard, customize_ribbon, hf_nav, language, macro_script, macros, preferred_language, quick_parts, search_commands, select_similar,
     spreadsheet_rows,
 };
 use super::autocorrect::autocorrect_options;
@@ -42,6 +42,9 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"name"?: string} (call again to stop)"#)
         .pure(),
+        CommandSpec::new("tools.macroScript", "Get Macro Script", "View › Macros", macro_script)
+            .params(r#"{"name": string} → {"commands": [{"command", "params"}]} for wordcraft-cli run --script. Reads one finished recording without running it."#)
+            .pure(),
         CommandSpec::new("tools.macros", "Macros", "View › Macros", macros)
             .key("Alt+F8")
             .params(r#"{"run"?: name, "define"?: {"name": string, "steps": [{"command", "params"}]}, "delete"?: name}"#)

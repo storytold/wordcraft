@@ -23,6 +23,9 @@ pub use autocorrect::{AUTOCORRECT, AutoCap, AutoCorrectPrefs, lenient_autocorrec
 #[cfg(test)]
 use compare::{Op, collapse_noise_matches, lcs_len, lcs_ops, token_borrowing_stats};
 pub use specs::specs;
+
+/// The CLI script reader and recorded command export share the same byte limit.
+pub const MAX_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
 pub use typing::{INITIAL_CAPS_EXCEPTIONS, autocorrect, autocorrect_word, emphasis_autoformat, has_emphasis};
 pub(crate) use typing::{is_turkic, lower_char, upper_char};
 

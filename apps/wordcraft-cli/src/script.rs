@@ -15,8 +15,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-/// The largest script read. A job is a list of commands; anything bigger is a mistake.
-pub const MAX_SCRIPT_BYTES: u64 = 4 * 1024 * 1024;
+pub use wordcraft_engine::cmd::tools::MAX_SCRIPT_BYTES;
 /// The most commands a script may hold.
 const MAX_COMMANDS: usize = 100_000;
 /// The most outputs a script may save to.
