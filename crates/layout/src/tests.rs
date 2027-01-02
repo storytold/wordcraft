@@ -43,6 +43,7 @@ mod textbox;
 mod times_twin_fallback;
 mod tracked_effects;
 mod vertical;
+mod wide_inline_beside_float;
 
 const WRAP_TEST_FONT: &str = "Source Sans 3";
 

@@ -1,0 +1,1 @@
+- 2026-12-28 · An inline picture, shape or text box too wide for the gap beside a floating picture now goes below it whole, as a word does, instead of running off the page.

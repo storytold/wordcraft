@@ -850,7 +850,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
     let gone = mark_left_out && (p.text.is_empty() || left.first() == Some(&(0..p.text.len())));
     pl.left_out = left;
     keep_graphemes_whole(&mut pl);
-    break_lines(&mut pl, env, mark_style, env.label.as_ref().map(|(_, l)| l), &p.text);
+    break_lines(&mut pl, env, mark_style, env.label.as_ref().map(|(_, l)| l), p);
     if gone {
         collapse(&mut pl);
     }
