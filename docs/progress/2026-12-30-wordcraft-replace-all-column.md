@@ -1,0 +1,1 @@
+- 2026-12-30 · With Track Changes off, a table column stays selected when Replace All edits its text. Bold then reaches the new paragraphs as well as the unchanged text in those cells, and leaves neighbouring cells alone.

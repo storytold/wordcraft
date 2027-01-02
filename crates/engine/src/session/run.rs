@@ -550,6 +550,11 @@ impl Session {
             }
             self.doc.ensure_nonempty();
             self.doc.prune_text_boxes();
+            if id == "edit.replaceAll"
+                && let Some((before, ..)) = before_doc
+            {
+                crate::cmd::column::after_replace_all(self, before, sel_before);
+            }
             // Whether the command left the document, the selection and the formatting
             // waiting at the caret as they were. A command that replaces the document —
             // a mail merge, a comparison — is not an edit of this one, whatever the new

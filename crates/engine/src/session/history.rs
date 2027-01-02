@@ -37,6 +37,7 @@ impl Session {
             pending_at: self.pending_at.clone(),
             math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: self.column.clone(),
+            widened: self.widened.as_ref().filter(|w| w.sel == self.sel).cloned(),
             edit_before: Some(self.sel.clone()),
             edit_after: None,
             replaces_body: false,
@@ -98,6 +99,7 @@ impl Session {
             pending_at: self.pending_at.clone(),
             math_bold: self.math.as_ref().and_then(|m| Some((m.at.clone(), m.bold?))),
             column: None,
+            widened: None,
         }));
         if self.history.len() > MAX_UNDO {
             self.history.remove(0);
@@ -302,6 +304,7 @@ impl Session {
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             math_bold: self.swap_math_bold(u.math_bold),
             column: std::mem::replace(&mut self.column, u.column),
+            widened: std::mem::replace(&mut self.widened, u.widened),
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,
@@ -339,6 +342,7 @@ impl Session {
             pending_at: std::mem::replace(&mut self.pending_at, u.pending_at),
             math_bold: self.swap_math_bold(u.math_bold),
             column: std::mem::replace(&mut self.column, u.column),
+            widened: std::mem::replace(&mut self.widened, u.widened),
             edit_before: u.edit_after,
             edit_after: u.edit_before,
             replaces_body: u.replaces_body,

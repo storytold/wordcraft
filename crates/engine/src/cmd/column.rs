@@ -6,13 +6,14 @@
 //! selection drops it.
 //! Whole table cells that aren't one run of the text (part of a column, `CellRange`) are a block
 //! of their paragraphs: edits and formatting go cell by cell; table commands take the cells.
+//! Untracked Replace All keeps those cells selected when it changes the document.
 //! Extending the selection from one cell into another (Shift+arrows, Shift+click, a drag) makes
 //! such cells, as in Word (`table::extend_selection`).
 
 use serde_json::{Value, json};
 use wordcraft_doc::edit::Fragment;
 use wordcraft_doc::props::CharProps;
-use wordcraft_doc::{Block, Paragraph, Pos};
+use wordcraft_doc::{Block, Document, Paragraph, Pos};
 use wordcraft_layout::hit::ColumnSelection;
 
 use super::{parse_pos, pos_json};
@@ -184,6 +185,12 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         // Whole cells: table commands take the rectangle between the corners, and Tab moves on
         // from it without clearing it, as in Word.
         _ if cells && (id.starts_with("table.") || matches!(id, "text.tab" | "text.backTab")) => run(s, v),
+        // Let `keep_place` move the actual ends of a drag with the text. `after_replace_all`
+        // rebuilds the displayed corners and pieces from the cells at their new table path.
+        "edit.replaceAll" if cells && !s.doc.settings.track_changes => {
+            s.sel = s.sel_ends().clone();
+            run(s, v)
+        }
         // Copy and Cut of whole cells take a table of them (#1744).
         "edit.copy" | "edit.cut" if cells => run(s, v),
         // Paste can lay a copied table over the selected cells. Let it inspect the selection
@@ -232,6 +239,30 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         }
         _ => run(s, v),
     }
+}
+
+/// A replacement can change both the lengths and the number of paragraphs in the selected cells.
+/// Rebuild their pieces at the new table path once unanchored text boxes have been pruned.
+pub(crate) fn after_replace_all(s: &mut Session, before: &Document, corners: &Selection) {
+    let Some(range) = s.cell_range().filter(|r| !r.stream).cloned() else { return };
+    if !before.same_content(&s.doc) {
+        // As when extending the selection, keep the real ends and the goal column for the
+        // next Shift+arrow. A paragraph can disappear without either corner moving.
+        let ends = s.sel.clone();
+        let goal_x = s.goal_x;
+        if super::table::select_range(s, range.story, &range.table, range.rows, range.cols).is_ok() {
+            if s.sel != ends {
+                s.widened = Some(crate::session::Widened { sel: s.sel.clone(), ends });
+            }
+            s.goal_x = goal_x;
+            return;
+        }
+    }
+    // Keep the usual collapse for a no-op. If the table's text box is gone, clamp only the
+    // first corner into the body: clamping both could select unrelated text there.
+    s.column = None;
+    s.widened = None;
+    s.sel = Selection::caret(corners.anchor.clone());
 }
 
 /// Delete the pieces of a selected cell rectangle for an ordinary Paste replacement.

@@ -267,6 +267,8 @@ pub(super) struct Undo {
     /// The column block or whole cells the selection was (undoing brings the selection back as
     /// it was).
     pub(super) column: Option<ColumnBlock>,
+    /// The drag or keyboard endpoints in this version of the selected cells.
+    pub(super) widened: Option<Widened>,
     /// Where the edit started in the pre-step document, for mapping scoped Find results on Undo/Redo.
     pub(super) edit_before: Option<Selection>,
     /// Where the edit ended in the post-step document, for mapping scoped Find results on Undo/Redo.
