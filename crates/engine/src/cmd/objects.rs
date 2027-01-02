@@ -15,6 +15,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 mod arrange;
 mod embedded;
+mod fit_text_area;
 mod group;
 mod picture;
 mod select;

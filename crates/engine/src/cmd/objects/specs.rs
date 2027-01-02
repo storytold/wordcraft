@@ -154,6 +154,9 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"percent": 0..100}"#)
         .when(has_any_picture),
+        CommandSpec::new("picture.fitTextArea", "Fit Text Area to Picture", "Picture Format › Adjust", super::fit_text_area::fit)
+            .params(r#"{"mode": "alpha" (maximum opacity, default 0) | "nearWhite" (minimum RGB channel on white, default 245), "threshold"?: integer 0..255, "apply"?: "section" (default) | "document"} — Set margins from the largest clear rectangle around the center of the selected bitmap, stretched to each page. Uses the full source image regardless of crop, rotation or placement. The picture does not move. Returns the picture's section settings."#)
+            .when(has_picture),
         CommandSpec::new("picture.removeBackground", "Remove Background", "Picture Format › Adjust", |s, v| {
             each_picture(s, |s| {
                 let tol = p::f32(v, "tolerance").unwrap_or(30.0).clamp(0.0, 255.0);

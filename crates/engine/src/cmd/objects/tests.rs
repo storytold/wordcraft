@@ -589,6 +589,90 @@ fn an_inserted_picture_replaces_a_selected_picture() {
     assert_eq!(s.run("arrange.selectionPane", &json!({})).unwrap().as_array().map(Vec::len), Some(1));
 }
 
+// Original synthetic page borders for #12842, drawn here from pixel coordinates.
+fn insert_border(s: &mut Session, pixels: image::RgbaImage) {
+    let bytes = wordcraft_geom::picture::encode_png(&image::DynamicImage::ImageRgba8(pixels)).unwrap();
+    s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&bytes)})).unwrap();
+}
+
+#[test]
+fn fit_text_area_uses_the_larger_clear_rectangle_and_scales_to_each_section() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.doc.last_section.page_w *= 0.75;
+    insert_border(
+        &mut s,
+        image::RgbaImage::from_fn(20, 12, |x, y| {
+            let blank = (2..18).contains(&x) && (2..10).contains(&y) && (x, y) != (4, 2);
+            image::Rgba([0, 0, 0, if blank { 0 } else { 255 }])
+        }),
+    );
+    let before = s.doc.clone();
+    s.run("picture.fitTextArea", &json!({"mode":"alpha", "apply":"section"})).unwrap();
+    assert_eq!(s.doc.sections()[0].1, before.sections()[0].1);
+    let sect = &s.doc.last_section;
+    // The dot in the top row costs less area if we drop a row than if we drop three columns.
+    assert!((sect.margin_top - sect.page_h * 3.0 / 12.0).abs() < 0.01);
+    assert!((sect.margin_bottom - sect.page_h * 2.0 / 12.0).abs() < 0.01);
+    s.run("picture.fitTextArea", &json!({"mode":"alpha", "apply":"document"})).unwrap();
+    for (_, section) in s.doc.sections() {
+        assert!((section.margin_left - section.page_w / 10.0).abs() < 0.01);
+        assert_eq!(section.margin_right, section.margin_left);
+    }
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sections()[0].1, before.sections()[0].1);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sections(), before.sections());
+}
+
+#[test]
+fn fit_text_area_requires_a_clear_center_and_room_in_every_target_section() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("layout.break", &json!({"kind": "nextPage"})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    insert_border(
+        &mut s,
+        image::RgbaImage::from_fn(10, 20, |x, y| {
+            if (2..8).contains(&x) && (4..15).contains(&y) { image::Rgba([245, 240, 255, 255]) } else { image::Rgba([0, 0, 0, 255]) }
+        }),
+    );
+    s.doc.last_section.page_w = 50.0;
+    let before = s.doc.clone();
+    let depth = s.undo_depth();
+    for args in [
+        json!({"mode":"nearWhite","threshold":241}),
+        json!({"mode":"nearWhite","threshold":240,"apply":"document"}),
+        json!({"mode":"alpha","threshold":256}),
+    ] {
+        assert!(s.run("picture.fitTextArea", &args).is_err());
+        assert_eq!(s.doc.sections(), before.sections());
+        assert_eq!(s.undo_depth(), depth);
+    }
+    s.run("picture.fitTextArea", &json!({"mode":"nearWhite","threshold":240})).unwrap();
+    let section = s.doc.sections()[0].1;
+    assert!((section.margin_top - section.page_h / 5.0).abs() < 0.01);
+    assert!((section.margin_bottom - section.page_h / 4.0).abs() < 0.01);
+}
+
+#[test]
+fn fit_text_area_ignores_a_larger_outside_gap_and_keeps_mirrored_pages_inside() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.doc.settings.mirror_margins = true;
+    insert_border(
+        &mut s,
+        image::RgbaImage::from_fn(11, 11, |x, y| {
+            let blank = y < 3 || ((2..7).contains(&x) && (4..8).contains(&y));
+            image::Rgba([0, 0, 0, if blank { 5 } else { 255 }])
+        }),
+    );
+    s.run("picture.fitTextArea", &json!({"mode": "alpha", "threshold": 5})).unwrap();
+    let section = &s.doc.last_section;
+    assert!((section.margin_top - section.page_h * 4.0 / 11.0).abs() < 0.01);
+    assert!((section.margin_left - section.page_w * 4.0 / 11.0).abs() < 0.01);
+    assert_eq!(section.margin_right, section.margin_left);
+}
+
 /// A PNG whose header (valid CRC) declares `w` × `h` pixels, with one pixel of data.
 fn header_only_png(w: u32, h: u32) -> Vec<u8> {
     let mut b = png(8, 8);
@@ -615,6 +699,7 @@ fn picture_edits_refuse_an_over_budget_header_before_decoding() {
         ("picture.corrections", json!({"brightness": 10})),
         ("picture.color", json!({"mode": "sepia"})),
         ("picture.removeBackground", json!({})),
+        ("picture.fitTextArea", json!({"mode":"alpha"})),
         ("picture.style", json!({"style": "shadow"})),
     ] {
         let e = s.run(id, &v).unwrap_err().to_string();
