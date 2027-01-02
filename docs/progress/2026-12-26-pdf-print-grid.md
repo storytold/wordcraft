@@ -1,0 +1,1 @@
+- 2026-12-26 · PDF and print put text, borders, underlines and strikethroughs where Word for Mac's PDFs have them: on a quarter-point grid, with lines as thick as the font says.

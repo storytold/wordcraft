@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use wordcraft_doc::Paragraph;
 use wordcraft_doc::graphic::PathSeg;
 use wordcraft_doc::para::ShapeKind;
+use wordcraft_fonts::FontFace;
 
 /// Append display items for the half-open line range `l0..l1` of a laid-out paragraph.
 /// `(x, y)` positions the paragraph's left origin and the first selected line's top; later lines
@@ -28,6 +29,8 @@ pub(super) struct LineRender<'a, 'authors, 'author_doc> {
     pub authors: &'authors Authors<'author_doc>,
     pub alpha: f32,
     pub down: bool,
+    /// Put the lines on Word's print grid.
+    pub grid: bool,
 }
 
 struct LineContext<'a, 'authors, 'author_doc> {
@@ -59,7 +62,7 @@ impl LineContext<'_, '_, '_> {
 }
 
 pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
-    let LineRender { doc, story, path, pl, range, origin: (x, y), opts, authors, alpha, down } = input;
+    let LineRender { doc, story, path, pl, range, origin: (x, y), opts, authors, alpha, down, grid } = input;
     let (l0, l1) = (range.start, range.end);
     let Some(first) = pl.lines.get(l0) else { return };
     let para = doc.para(story, path);
@@ -74,16 +77,22 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
         let base = top + (line.baseline - line.top);
         let bottom = top + line.height;
         let ctx = LineContext { doc, story, path, pl, para, line, li, x, top, base, bottom, opts, authors, alpha, down, auto };
+        let from = out.len();
         comment_backgrounds(&ctx, out);
         character_backgrounds(&ctx, out);
         draw_label_and_hyphen(&ctx, out);
         draw_glyph_runs(&ctx, out);
         proofing_marks(&ctx, out);
-        tab_leaders(&ctx, out);
+        tab_leaders(&ctx, grid, out);
+        let objects = out.len();
         inline_objects(&ctx, out);
+        let objects = objects - from..out.len() - from;
         enclosures(&ctx, out);
         draw_rubies(&ctx, out);
         formatting_marks(&ctx, out);
+        if grid {
+            super::print_grid::align(out.get_mut(from..).unwrap_or_default(), objects, pl, li, (x, top));
+        }
     }
 }
 
@@ -446,7 +455,6 @@ fn draw_run_decorations(
     let (pl, line, x, base, alpha) = (ctx.pl, ctx.line, ctx.x, ctx.base, ctx.alpha);
     let (color, text_bg, ins_mark, del_mark) = (marks.color, marks.text_bg, marks.ins_mark, marks.del_mark);
     let rc = &st.rc;
-    let thick = (st.size / 18.0).max(0.5);
     let underline = match (ins_mark, del_mark) {
         (Some(InsertMark::Underline), _) | (_, Some(DeleteMark::Underline)) => Underline::Single,
         (Some(InsertMark::DoubleUnderline), _) | (_, Some(DeleteMark::DoubleUnderline)) => Underline::Double,
@@ -459,22 +467,24 @@ fn draw_run_decorations(
         let spans = if underline != Underline::None || struck { line.spans(k0, k1) } else { Vec::new() };
         for (x0, x1) in spans.into_iter().map(|(a, b)| (x + a, x + b)).filter(|(a, b)| b > a) {
             if underline != Underline::None {
-                let uy = base - ushift + st.size * 0.12;
+                let (down, width) = underline_place(&st.requested_face, &rc.font, st.size, underline);
+                let uy = base - ushift + down;
                 let ucolor = rc.underline_color.unwrap_or(color);
                 if underline == Underline::Words {
                     let words = word_spans(pl, ctx.para, line, (k0, k1), x, (x0, x1));
                     for (a, b) in words {
-                        out.push(Draw::Line { x0: a, y0: uy, x1: b, y1: uy, width: thick, color: ucolor, stroke: Stroke::Solid, alpha, text_bg });
+                        out.push(Draw::Line { x0: a, y0: uy, x1: b, y1: uy, width, color: ucolor, stroke: Stroke::Solid, alpha, text_bg });
                     }
                 } else {
-                    let w = if underline == Underline::Thick { thick * 2.0 } else { thick };
-                    out.push(Draw::Line { x0, y0: uy, x1, y1: uy, width: w, color: ucolor, stroke: stroke_of(underline), alpha, text_bg });
+                    out.push(Draw::Line { x0, y0: uy, x1, y1: uy, width, color: ucolor, stroke: stroke_of(underline), alpha, text_bg });
                 }
             }
             if struck {
-                let sy = base - st.shift - st.size * 0.28;
+                let own = st.requested_face.strikeout.filter(|_| !double);
+                let (down, width) = own.map_or((st.size * -0.28, (st.size / 18.0).max(0.5)), |own| ruled(&st.requested_face, st.size, own));
+                let sy = base - st.shift + down;
                 let stroke = if double { Stroke::Double } else { Stroke::Solid };
-                out.push(Draw::Line { x0, y0: sy, x1, y1: sy, width: thick, color, stroke, alpha, text_bg });
+                out.push(Draw::Line { x0, y0: sy, x1, y1: sy, width, color, stroke, alpha, text_bg });
             }
         }
     }
@@ -501,6 +511,33 @@ fn draw_emphasis_marks(
         let b = x + line.cl_right(kk).unwrap_or(a - x);
         out.push(emphasis_mark(rc.emphasis, (a + b) / 2.0, base - st.shift, st.size, marks.color));
     }
+}
+
+/// How far below the baseline the middle of an underline runs, and its thickness. Word draws the
+/// plain one where the font says, as thick as it says. A face standing in for the font asked for
+/// says nothing of that font's underline (Carlito's is higher and thicker than Calibri's), though
+/// its strikethrough is close: Caladea's is a third of a point from Cambria's in Word at 11 pt.
+fn underline_place(face: &FontFace, font: &str, size: f32, underline: Underline) -> (f32, f32) {
+    let thick = (size / 18.0).max(0.5);
+    match (underline, face.underline) {
+        (Underline::Single | Underline::Words, Some(own)) if is_font(face, font) => ruled(face, size, own),
+        (Underline::Thick, _) => (size * 0.12, thick * 2.0),
+        _ => (size * 0.12, thick),
+    }
+}
+
+/// Whether `face` is the font asked for, by any of its names: the first one where `font` lists
+/// several (`Inter;Arial`), as the others stand in for it.
+fn is_font(face: &FontFace, font: &str) -> bool {
+    let first = font.split(';').map(str::trim).find(|f| !f.is_empty()).unwrap_or_default();
+    let is = |name: &str| face.named(name) || face.local_names.iter().any(|l| l.name.eq_ignore_ascii_case(name));
+    is(first) || is(wordcraft_fonts::word::charset_base_family(first))
+}
+
+/// The middle (below the baseline) and thickness of a font's own line, given by its top.
+fn ruled(face: &FontFace, size: f32, (top, thick): (f64, f64)) -> (f32, f32) {
+    let em = f64::from(size) / face.upem.max(1.0);
+    (((thick / 2.0 - top) * em) as f32, (thick * em) as f32)
 }
 
 /// Whether `c` is an inline picture (or other drawing) with room on its line, not an equation, a
@@ -1055,13 +1092,14 @@ fn proofing_marks(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
-fn tab_leaders(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
+fn tab_leaders(ctx: &LineContext<'_, '_, '_>, grid: bool, out: &mut Vec<Draw>) {
     for (k, leader) in &ctx.line.leaders {
         let (Some(cluster), Some(left), Some(right)) = (ctx.pl.clusters.get(*k), ctx.line.cl_left(*k), ctx.line.cl_right(*k)) else { continue };
         let Some(style) = ctx.pl.styles.get(cluster.style as usize) else { continue };
         let Some(ch) = leader.char() else { continue };
         let gid = style.face.glyph_for(ch);
-        let advance = leader_pitch(style.face.advance(gid) as f32, style.face.upem as f32, style.size);
+        let (units, upem) = (style.face.advance(gid) as f32, style.face.upem as f32);
+        let advance = if grid { super::print_grid::leader_pitch(units * style.size / upem.max(1.0)) } else { leader_pitch(units, upem, style.size) };
         let glyphs = leader_xs(ctx.x + left, ctx.x + right, advance).into_iter().map(|gx| (gid, gx, ctx.base)).collect();
         out.push(Draw::Glyphs {
             face: style.face,

@@ -67,7 +67,7 @@ fn a_superscript_picture_is_underlined_below_the_picture_not_raised_with_the_tex
     };
     for u in [Underline::Single, Underline::Words] {
         // The picture stays on the baseline, so its underline is below the baseline, not raised through the picture.
-        let raised = at(Some(VertAlign::Superscript), u);
-        assert!(raised > 0.0 && raised < 24.0 * 0.12 + 0.01, "{u:?}: below the picture: {raised} under the baseline");
+        let (raised, plain) = (at(Some(VertAlign::Superscript), u), at(None, u));
+        assert!(raised > 0.0 && raised < plain + 0.01, "{u:?}: below the picture: {raised} under the baseline, {plain} without superscript");
     }
 }

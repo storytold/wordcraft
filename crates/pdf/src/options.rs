@@ -74,6 +74,7 @@ impl PdfOptions {
             markup: self.include_markup,
             placeholders: false,
             revisions: self.revisions.clone(),
+            print_grid: true,
             ..Default::default()
         }
     }

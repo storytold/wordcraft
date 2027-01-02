@@ -36,12 +36,14 @@ mod picture_glue;
 mod picture_glue_touching;
 mod picture_underline;
 mod picture_wrapped_leading;
+mod print_grid;
 mod styleref;
 mod table_contact;
 mod table_first_line;
 mod textbox;
 mod times_twin_fallback;
 mod tracked_effects;
+mod underline;
 mod vertical;
 
 const WRAP_TEST_FONT: &str = "Source Sans 3";
