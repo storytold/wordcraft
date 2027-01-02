@@ -1,0 +1,1 @@
+- 2026-12-23 · A table row that splits at the end of a page keeps the paragraph spacing in its cells, as in Word: a line stays only with its space after, a paragraph that goes on keeps its space before, and a row moves on whole rather than leave a cell empty.
