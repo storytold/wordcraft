@@ -423,10 +423,10 @@ impl Bridge {
         Ok(())
     }
 
-    /// Move a citation to the text (`note` 0), a footnote (1) or an endnote (2). The field keeps
-    /// its place in document order, so its id stays valid.
+    /// Move a citation to the text (`note` 0), a footnote (1) or an endnote (2), keeping
+    /// `self.ids` aligned with document order when the move reorders fields.
     fn convert_field(&mut self, s: &mut Session, id: u64, note: i64) -> Result<(), String> {
-        let (_, f) = self.field(s, id)?;
+        let (old_idx, f) = self.field(s, id)?;
         let target = match note {
             1 => Some(PartKind::Footnote),
             2 => Some(PartKind::Endnote),
@@ -444,6 +444,11 @@ impl Bridge {
         }
         self.begin_edit(s);
         let saved = s.sel.clone();
+        // The fields the range carries (the citation and any field nested in it) and whether
+        // the note holds a field before it.
+        let before = fields::list(&s.doc);
+        let carried = 1 + before.iter().skip(old_idx + 1).take_while(|g| g.start.story == f.start.story && g.start < f.end).count();
+        let earlier_in_note = before.iter().take(old_idx).any(|g| g.start.story == f.start.story);
         let frag = s.doc.copy_range(&f.start, &f.after());
         s.doc.delete_range(&f.start, &f.after()).map_err(|e| e.to_string())?;
         // Where the citation goes in the text: where it was, or where its note's mark was.
@@ -453,13 +458,23 @@ impl Bridge {
                 Some(p) => p,
                 None => {
                     let r = note_ref_pos(s, pid).ok_or("the note's reference mark was not found")?;
-                    Pos { off: r.off + OBJ.len_utf8(), ..r }
+                    if earlier_in_note {
+                        // An earlier citation stays in the note, which reads at its mark: this
+                        // one goes after the mark and after the citations that left before it.
+                        past_citations(s, r)
+                    } else {
+                        // Nothing stays before it: just before the mark, after the citations
+                        // that left before it (they sit before the mark too), and the ones
+                        // still in the note come after it.
+                        r
+                    }
                 }
             },
         };
-        match target {
+        let new_start = match target {
             None => {
                 s.doc.insert_fragment(&at, &frag).map_err(|e| e.to_string())?;
+                at
             }
             Some(kind) => {
                 s.sel = Selection::caret(at.clone());
@@ -468,17 +483,35 @@ impl Bridge {
                 if let Err(e) = s.run(cmd, &json!({})) {
                     // Put the citation back where it was taken from.
                     let _ = s.doc.insert_fragment(&at, &frag);
+                    self.reindex(s, old_idx, carried, &at);
                     s.sel = saved;
                     Self::end_edit(s);
                     return Err(e.to_string());
                 }
                 let c = s.sel.focus.clone();
                 s.doc.insert_fragment(&c, &frag).map_err(|e| e.to_string())?;
+                c
             }
-        }
+        };
+        self.reindex(s, old_idx, carried, &new_start);
         s.sel = saved;
         Self::end_edit(s);
         Ok(())
+    }
+
+    /// After `carried` fields (a citation and the fields nested in it) moved from index
+    /// `old_idx` to the field starting at `new_start`, move their ids with them.
+    fn reindex(&mut self, s: &Session, old_idx: usize, carried: usize, new_start: &Pos) {
+        let list = fields::list(&s.doc);
+        if self.ids.len() != list.len() || old_idx + carried > self.ids.len() {
+            return;
+        }
+        if let Some(new_idx) = list.iter().position(|nf| nf.start == *new_start)
+            && new_idx + carried <= list.len()
+        {
+            let moved: Vec<u64> = self.ids.drain(old_idx..old_idx + carried).collect();
+            self.ids.splice(new_idx..new_idx, moved);
+        }
     }
 
     /// `Document_convert`: each id once (listed again, its last note type wins), every id
@@ -512,6 +545,9 @@ impl Bridge {
         if let Some((id, _)) = todo.iter().find(|(id, _)| !at.contains_key(id)) {
             return Err(format!("no field with id {id}"));
         }
+        // In document order, whatever order the ids came in: where a citation leaves a shared note
+        // depends on the ones before it having left first.
+        todo.sort_by_key(|(id, _)| at.get(id).copied().unwrap_or(usize::MAX));
         for (id, note) in todo {
             let f = at.get(&id).and_then(|k| list.get(*k)).ok_or_else(|| format!("no field with id {id}"))?;
             if !moves(s, f, note) {
@@ -614,6 +650,37 @@ fn note_ref_pos(s: &Session, id: u32) -> Option<Pos> {
         }
     }
     None
+}
+
+/// Just after the note reference mark at `mark` and after the citations that follow it
+/// directly: a Zotero field, or the mark of a note holding one.
+fn past_citations(s: &Session, mark: Pos) -> Pos {
+    let list = fields::list(&s.doc);
+    let in_notes: std::collections::HashSet<u32> = list
+        .iter()
+        .filter_map(|f| match f.start.story {
+            StoryRef::Part(id) => Some(id),
+            StoryRef::Body => None,
+        })
+        .collect();
+    let mut cur = Pos { off: mark.off + OBJ.len_utf8(), ..mark };
+    // Each step passes one field or mark, so the fields bound the loop.
+    for _ in 0..=list.len().saturating_mul(2) {
+        if let Some(f) = list.iter().find(|f| f.start == cur) {
+            cur = f.after();
+            continue;
+        }
+        let is_note = s
+            .doc
+            .para(cur.story, &cur.path)
+            .and_then(|p| p.object_at(cur.off))
+            .is_some_and(|o| matches!(o, InlineObject::NoteRef { id, .. } if in_notes.contains(id)));
+        if !is_note {
+            break;
+        }
+        cur.off += OBJ.len_utf8();
+    }
+    cur
 }
 
 /// After deleting a citation that was alone in a note, remove the note too (as Word's plugin
