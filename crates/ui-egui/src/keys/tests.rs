@@ -1638,6 +1638,26 @@ fn ctrl_space_clears_formatting_on_windows() {
     assert!(!is_bold(&mut h), "bold cleared after Ctrl+Space");
 }
 
+/// #4604: Ctrl+Shift+Space puts a no-break space between two words, on macOS with the Control key as well as with
+/// Command, so the words can't part at a line end. Control+Shift+Space typed a plain space there.
+#[test]
+fn ctrl_shift_space_types_a_no_break_space_on_every_platform() {
+    use craft::host::target::Os;
+    let os = if cfg!(target_os = "macos") { Os::Mac } else { Os::Windows };
+    let chords: &[&str] = if cfg!(target_os = "macos") { &["Ctrl+Shift+Space", "Mod+Shift+Space"] } else { &["Mod+Shift+Space"] };
+    for chord in chords {
+        let mut h = alt_frame_app();
+        craft::ui::testing::windows::set_os(&h.ctx, os);
+        crate::test_harness::frame(&mut h);
+        batch_frame(&mut h, vec![egui::Event::Text("alpha".into())]);
+        let (key, held) = craft::keymap::Chord::parse(chord).unwrap().to_egui_input(os);
+        mods_frame(&mut h, held, vec![key_event(key, true, held)]);
+        mods_frame(&mut h, Modifiers::NONE, vec![key_event(key, false, Modifiers::NONE)]);
+        batch_frame(&mut h, vec![egui::Event::Text("beta".into())]);
+        assert_eq!(body(h.state()), "alpha\u{a0}beta", "{chord}: one no-break space and no plain one");
+    }
+}
+
 /// #11908: Find Next, Change Case and Word Count (on macOS Find Previous) run from their keys, not the steps of the
 /// framework's find bar, which has the same default keys and no place in WordCraft.
 #[test]
