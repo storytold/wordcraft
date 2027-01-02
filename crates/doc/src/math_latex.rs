@@ -24,7 +24,7 @@ enum Tok {
 }
 
 /// Commands whose `{…}` argument is text, where spaces are part of the content.
-const TEXT_COMMANDS: &[&str] = &["text", "textrm", "mbox", "textnormal", "textbf", "textit"];
+const TEXT_COMMANDS: &[&str] = &["text", "textrm", "mbox", "textnormal", "textbf", "textit", "tag"];
 
 fn tokenize(s: &str) -> Vec<Tok> {
     let cs: Vec<char> = s.chars().take(20_000).collect();
@@ -86,8 +86,12 @@ fn tokenize(s: &str) -> Vec<Tok> {
             '^' => out.push(Tok::Sup),
             '_' => out.push(Tok::Sub),
             '&' => out.push(Tok::Amp),
-            // White space between a text command and its `{` doesn't end the wait.
+            // White space (or `*` on `\tag*{…}`) between a text command and its `{` doesn't end the wait.
             ' ' | '\t' | '\n' | '\r' => text_next = was_text_next,
+            '*' if was_text_next => {
+                text_next = true;
+                out.push(Tok::Ch('*'));
+            }
             '~' => out.push(Tok::Ch('\u{A0}')),
             c => out.push(Tok::Ch(c)),
         }
@@ -111,7 +115,7 @@ pub fn parse_latex(s: &str) -> Arg {
         p.i += 1;
     }
     let out = merge_runs(out);
-    if out.iter().any(|n| matches!(n, MNode::Run(r) if !r.nor && r.text.contains('#'))) {
+    if crate::math::has_number_mark(&out) {
         return vec![MNode::EqArr { rows: vec![out] }];
     }
     out
@@ -760,7 +764,11 @@ fn restyle(a: Arg, sty: Option<MSty>, scr: MScr, nor: bool) -> Arg {
 /// The equation as LaTeX.
 pub fn to_latex(nodes: &[MNode]) -> String {
     let mut s = String::new();
-    arg(nodes, &mut s, 0);
+    if let [MNode::EqArr { rows }] = nodes {
+        top_equation_array_node(rows, &mut s, 1);
+    } else {
+        arg(nodes, &mut s, 0);
+    }
     s.trim().to_string()
 }
 
@@ -1061,6 +1069,116 @@ fn accent_node(character: char, expression: &[MNode], output: &mut String, depth
     braced(expression, output, depth);
 }
 
+fn plain_tag_run(run: &MRun) -> bool {
+    !run.nor
+        && !run.lit
+        && run.sty.is_none()
+        && run.scr == MScr::Roman
+        && run.size.is_none()
+        && run.color.is_none()
+        && run.font.is_none()
+        && run.brk.is_none()
+        && !run.text.contains('\n')
+}
+
+/// Split a row at its top-level equation-number `#` when the trailing number is plain text that
+/// `\tag{…}` or `\tag*{…}` can represent.
+fn split_tag_row(row: &[MNode]) -> Option<(Arg, String)> {
+    let mut eq = Vec::new();
+    for (i, n) in row.iter().enumerate() {
+        if let MNode::Run(r) = n
+            && !r.lit
+            && !r.nor
+            && let Some(b) = r.text.find('#')
+        {
+            if b > 0 {
+                let mut left = r.clone();
+                left.text.truncate(b);
+                eq.push(MNode::Run(left));
+            }
+            let mut tail = String::new();
+            let rest = r.text.get(b + 1..).unwrap_or("");
+            if !rest.is_empty() {
+                let mut right = r.clone();
+                right.text = rest.to_string();
+                if !plain_tag_run(&right) {
+                    return None;
+                }
+                tail.push_str(rest);
+            }
+            for after in row.get(i + 1..).unwrap_or(&[]) {
+                let MNode::Run(t) = after else { return None };
+                if !plain_tag_run(t) {
+                    return None;
+                }
+                tail.push_str(&t.text);
+            }
+            return Some((eq, tail));
+        }
+        eq.push(n.clone());
+    }
+    None
+}
+
+fn emit_tag(tail: &str, output: &mut String) {
+    if let Some(inner) = tail.strip_prefix(" (").and_then(|s| s.strip_suffix(')')) {
+        output.push_str("\\tag{");
+        text_chars(inner, output);
+        output.push('}');
+    } else {
+        output.push_str("\\tag*{");
+        text_chars(tail, output);
+        output.push('}');
+    }
+}
+
+fn emit_aligned_nodes(row: &[MNode], output: &mut String, depth: usize) {
+    for child_node in row {
+        match child_node {
+            MNode::Run(run) if !run.lit && !run.nor && run.text.contains('&') => {
+                for (index, part) in run.text.split('&').enumerate() {
+                    if index > 0 {
+                        output.push('&');
+                    }
+                    let mut piece = run.clone();
+                    piece.text = part.to_string();
+                    run_node(&piece, output);
+                }
+            }
+            other => node(other, output, depth + 1),
+        }
+    }
+}
+
+fn top_equation_array_node(rows: &[Arg], output: &mut String, depth: usize) {
+    if let [row] = rows
+        && !row.iter().any(|n| matches!(n, MNode::Run(r) if !r.lit && !r.nor && r.text.contains('&')))
+        && let Some((eq, tail)) = split_tag_row(row)
+    {
+        arg(&eq, output, depth);
+        emit_tag(&tail, output);
+        return;
+    }
+    let split: Vec<Option<(Arg, String)>> = rows.iter().map(|row| split_tag_row(row)).collect();
+    if split.iter().all(Option::is_none) {
+        equation_array_node(rows, output, depth);
+        return;
+    }
+    output.push_str("\\begin{align*}");
+    for (index, (row, tagged)) in rows.iter().zip(split.iter()).enumerate() {
+        if index > 0 {
+            output.push_str("\\\\");
+        }
+        if let Some((eq, tail)) = tagged {
+            emit_aligned_nodes(eq, output, depth);
+            emit_tag(tail, output);
+        } else {
+            emit_aligned_nodes(row, output, depth);
+        }
+    }
+    output.push_str("\\end{align*}");
+}
+
 fn equation_array_node(rows: &[Arg], output: &mut String, depth: usize) {
     if rows.len() == 1
         && let Some(row) = rows.first()
@@ -1074,21 +1192,7 @@ fn equation_array_node(rows: &[Arg], output: &mut String, depth: usize) {
         if index > 0 {
             output.push_str("\\\\");
         }
-        for child_node in row {
-            match child_node {
-                MNode::Run(run) if !run.lit && run.text.contains('&') => {
-                    for (index, part) in run.text.split('&').enumerate() {
-                        if index > 0 {
-                            output.push('&');
-                        }
-                        let mut piece = run.clone();
-                        piece.text = part.to_string();
-                        run_node(&piece, output);
-                    }
-                }
-                other => node(other, output, depth + 1),
-            }
-        }
+        emit_aligned_nodes(row, output, depth);
     }
     output.push_str("\\end{aligned}");
 }
@@ -1133,6 +1237,120 @@ mod tests {
         let n = parse_latex(r"\mathbb{R}\hat{x}\text{ if }\overbrace{a+b}^{k}");
         assert!(matches!(&n[0], MNode::Run(r) if r.scr == MScr::DoubleStruck));
         let _ = (LimLoc::UndOvr, MathJc::Center);
+    }
+
+    #[test]
+    fn equation_number_tag_and_literal_hash_round_trip() {
+        // Single-line numbered equations with \tag and \tag* round-trip cleanly and keep linear form.
+        for (input, expected_tex, expected_lin) in [
+            (r"E=mc^2 \tag{1}", r"E=m{c}^{2}\tag{1}", "E=mc^2# (1)"),
+            (r"E=mc^2 \tag*{A}", r"E=m{c}^{2}\tag*{A}", "E=mc^2#A"),
+            (r"E=mc^2 \tag*{(A)}", r"E=m{c}^{2}\tag*{(A)}", "E=mc^2#(A)"),
+            (r"a+b=c \tag{2.3a}", r"a+b=c\tag{2.3a}", "a+b=c# (2.3a)"),
+            (r"E=mc^2 \tag{Eq. 1}", r"E=m{c}^{2}\tag{Eq. 1}", "E=mc^2# (Eq. 1)"),
+            (r"E=mc^2 \tag*{App. A}", r"E=m{c}^{2}\tag*{App. A}", "E=mc^2#App. A"),
+        ] {
+            let nodes = parse_latex(input);
+            let [MNode::EqArr { rows }] = &nodes[..] else { panic!("{input} -> {nodes:#?}") };
+            assert_eq!(rows.len(), 1);
+            assert!(crate::math::has_number_mark(&rows[0]), "{input} -> {nodes:#?}");
+            let tex = to_latex(&nodes);
+            assert_eq!(tex, expected_tex, "{input}");
+            assert_eq!(parse_latex(&tex), nodes, "{input} round-trip via {tex}");
+            assert_eq!(crate::math::to_linear(&nodes), expected_lin, "{input} linear");
+        }
+
+        // Multi-line aligned/align environments with numbers use `align*` (valid in amsmath/MathJax/KaTeX);
+        // unnumbered arrays stay `aligned`.
+        for (input, expected_tex, row_marks) in [
+            (r"\begin{aligned} a &= 1 \tag{1} \\ b &= 2 \end{aligned}", r"\begin{align*}a&=1\tag{1}\\b&=2\end{align*}", [true, false]),
+            (r"\begin{align} a &= 1 \tag{1} \\ b &= 2 \tag*{A} \end{align}", r"\begin{align*}a&=1\tag{1}\\b&=2\tag*{A}\end{align*}", [true, true]),
+            (r"\begin{aligned} a &= 1 \\ b &= 2 \end{aligned}", r"\begin{aligned}a&=1\\b&=2\end{aligned}", [false, false]),
+        ] {
+            let nodes = parse_latex(input);
+            let [MNode::EqArr { rows }] = &nodes[..] else { panic!("{input} -> {nodes:#?}") };
+            assert_eq!(rows.len(), 2);
+            assert_eq!([crate::math::has_number_mark(&rows[0]), crate::math::has_number_mark(&rows[1])], row_marks, "{input}");
+            let tex = to_latex(&nodes);
+            assert_eq!(tex, expected_tex, "{input}");
+            assert_eq!(parse_latex(&tex), nodes, "{input} round-trip via {tex}");
+        }
+
+        let single_aligned_tagged = parse_latex(r"\begin{aligned} a &= 1 \tag{1} \end{aligned}");
+        assert_eq!(to_latex(&single_aligned_tagged), r"\begin{align*}a&=1\tag{1}\end{align*}");
+        assert_eq!(parse_latex(&to_latex(&single_aligned_tagged)), single_aligned_tagged);
+
+        // Nested or sibling EqArr with a number mark must keep `main` output (no `\tag` or `align*`).
+        let numbered_single = MNode::EqArr { rows: vec![vec![MNode::Run(MRun::new("x=1# (1)"))]] };
+        let numbered_multi = MNode::EqArr { rows: vec![vec![MNode::Run(MRun::new("a&=1# (1)"))], vec![MNode::Run(MRun::new("b&=2"))]] };
+        for (label, nodes, expected) in [
+            (
+                "in frac",
+                vec![MNode::Frac { kind: FracKind::Bar, num: vec![numbered_multi.clone()], den: vec![MNode::Run(MRun::new("2"))] }],
+                r"\frac{\begin{aligned}a&=1\# (1)\\b&=2\end{aligned}}{2}",
+            ),
+            (
+                "in delim",
+                vec![MNode::Delim {
+                    beg: Some('('),
+                    end: Some(')'),
+                    sep: None,
+                    grow: true,
+                    shp_match: false,
+                    elems: vec![vec![numbered_multi.clone()]],
+                }],
+                r"\left(\begin{aligned}a&=1\# (1)\\b&=2\end{aligned}\right)",
+            ),
+            (
+                "in matrix",
+                vec![MNode::Matrix { rows: vec![vec![vec![numbered_single.clone()]]], col_jc: Vec::new() }],
+                r"\begin{matrix}x=1\# (1)\end{matrix}",
+            ),
+            ("sibling single", vec![MNode::Run(MRun::new("x+")), numbered_single], r"x+x=1\# (1)"),
+            ("sibling multi", vec![MNode::Run(MRun::new("x+")), numbered_multi], r"x+\begin{aligned}a&=1\# (1)\\b&=2\end{aligned}"),
+        ] {
+            assert_eq!(to_latex(&nodes), expected, "{label}");
+        }
+
+        // Literal `\#` alone, in an expression, and inside `\text{...}` is not wrapped in EqArr.
+        for (input, expected_tex, expected_lin) in
+            [(r"\#", r"\#", "#"), (r"n = \# S", r"n=\#S", "n=#S"), (r"\text{item \#1}", r"\text{item \#1}", "item #1")]
+        {
+            let nodes = parse_latex(input);
+            assert!(!matches!(nodes.as_slice(), [MNode::EqArr { .. }]), "{input} must not wrap in EqArr: {nodes:#?}");
+            assert!(!crate::math::has_number_mark(&nodes), "{input} must not have number mark: {nodes:#?}");
+            let tex = to_latex(&nodes);
+            assert_eq!(tex, expected_tex, "{input}");
+            assert_eq!(parse_latex(&tex), nodes, "{input} round-trip via {tex}");
+            assert_eq!(crate::math::to_linear(&nodes), expected_lin, "{input} linear");
+        }
+
+        // An equation with both a literal `\#` and a `\tag{1}` keeps both across round-trip.
+        let both = parse_latex(r"n = \# S \tag{1}");
+        let [MNode::EqArr { rows }] = &both[..] else { panic!("{both:#?}") };
+        assert!(crate::math::has_number_mark(&rows[0]), "{both:#?}");
+        assert!(rows[0].iter().any(|n| matches!(n, MNode::Run(r) if r.lit && r.text == "#")), "{both:#?}");
+        let both_tex = to_latex(&both);
+        assert_eq!(both_tex, r"n=\#S\tag{1}");
+        assert_eq!(parse_latex(&both_tex), both, "round-trip via {both_tex}");
+        assert_eq!(crate::math::to_linear(&both), "n=#S# (1)");
+
+        // Structured number parts that cannot be written as plain `\tag` fall back to `main` output.
+        let structured = vec![MNode::EqArr {
+            rows: vec![vec![
+                MNode::Run(MRun::new("x=1#")),
+                MNode::Frac { kind: FracKind::Bar, num: vec![MNode::Run(MRun::new("1"))], den: vec![MNode::Run(MRun::new("2"))] },
+            ]],
+        }];
+        assert_eq!(to_latex(&structured), r"x=1\#\frac{1}{2}");
+
+        let structured_amp = vec![MNode::EqArr {
+            rows: vec![vec![
+                MNode::Run(MRun::new("a&=1#")),
+                MNode::Frac { kind: FracKind::Bar, num: vec![MNode::Run(MRun::new("1"))], den: vec![MNode::Run(MRun::new("2"))] },
+            ]],
+        }];
+        assert_eq!(to_latex(&structured_amp), r"a\&=1\#\frac{1}{2}");
     }
 
     #[test]
