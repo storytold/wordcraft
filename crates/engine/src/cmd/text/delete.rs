@@ -40,7 +40,13 @@ fn adjacent_check_box(p: &wordcraft_doc::Paragraph, caret: usize, backwards: boo
     let ControlKind::CheckBox { checked_char, unchecked_char, .. } = control.kind else { return None };
     let mark = start.checked_add(OBJ.len_utf8())?;
     let ch = p.text.get(mark..)?.chars().next()?;
-    if ch == OBJ || (ch != checked_char && ch != unchecked_char) || !control.lock.can_edit() {
+    // A symbol font's character is stored as the font's code or as U+F000 plus that code: the
+    // control can name the one and hold the other (as `mark_of` in controls.rs accepts).
+    let code = |c: char| match u32::from(c) {
+        u @ 0xF020..=0xF0FF => u - 0xF000,
+        u => u,
+    };
+    if ch == OBJ || (code(ch) != code(checked_char) && code(ch) != code(unchecked_char)) || !control.lock.can_edit() {
         return None;
     }
     let end = mark.checked_add(ch.len_utf8())?;
