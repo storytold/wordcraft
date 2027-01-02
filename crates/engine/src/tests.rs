@@ -35,6 +35,7 @@ mod paste_line_breaks;
 mod paste_table_in_cell;
 mod read_line_breaks;
 mod replace_all_caret;
+mod replace_objects;
 mod revision_checks;
 mod run_guard;
 mod similar;
