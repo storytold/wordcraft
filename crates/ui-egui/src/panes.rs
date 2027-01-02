@@ -47,6 +47,8 @@ pub enum Pane {
     /// SmartArt Design › Text Pane, while a SmartArt graphic WordCraft can edit is selected.
     SmartArtText,
     Navigation,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    Documents,
     Clipboard,
     Styles,
     StyleInspector,
@@ -63,6 +65,8 @@ impl Pane {
         match self {
             Self::SmartArtText => "Text Pane",
             Self::Navigation => "Navigation",
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            Self::Documents => "Documents",
             Self::Clipboard => "Clipboard",
             Self::Styles => "Styles",
             Self::StyleInspector => "Style Inspector",
@@ -81,6 +85,8 @@ impl Pane {
         match self {
             Self::SmartArtText => (PaneEdge::Start, 250.0),
             Self::Navigation => (PaneEdge::Start, 260.0),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            Self::Documents => (PaneEdge::Start, 260.0),
             Self::Clipboard => (PaneEdge::Start, 250.0),
             Self::Styles => (PaneEdge::End, 250.0),
             Self::StyleInspector => (PaneEdge::End, 240.0),
@@ -114,6 +120,8 @@ impl Pane {
         match self {
             Self::SmartArtText => "smartArtText",
             Self::Navigation => "navigation",
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            Self::Documents => "documents",
             Self::Clipboard => "clipboard",
             Self::Styles => "styles",
             Self::StyleInspector => "styleInspector",
@@ -126,9 +134,11 @@ impl Pane {
         }
     }
 
-    const ALL: [Self; 11] = [
+    const ALL: &[Self] = &[
         Self::SmartArtText,
         Self::Navigation,
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        Self::Documents,
         Self::Clipboard,
         Self::Styles,
         Self::StyleInspector,
@@ -141,7 +151,7 @@ impl Pane {
     ];
 
     fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|pane| pane.key() == key)
+        Self::ALL.iter().copied().find(|pane| pane.key() == key)
     }
 
     /// The command that closes the pane; Restrict Editing has none and closes in [`host::close`].
@@ -156,6 +166,8 @@ impl Pane {
             Self::AltText => Some("view.altTextPane"),
             Self::FormatShape => Some("view.formatShapePane"),
             Self::Comments => Some("view.commentsPane"),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            Self::Documents => None,
             Self::RestrictEditing | Self::Proofing => None,
         }
     }
@@ -166,6 +178,8 @@ fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
     match pane {
         Pane::SmartArtText => crate::dialogs_smart_art::text_pane(app, ui),
         Pane::Navigation => nav(app, ui),
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        Pane::Documents => crate::folder_documents::show(app, ui),
         Pane::Clipboard => clipboard(app, ui),
         Pane::Styles => styles(app, ui),
         Pane::StyleInspector => inspector(app, ui),
