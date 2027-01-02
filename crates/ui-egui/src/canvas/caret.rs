@@ -150,7 +150,12 @@ pub(crate) fn paint_caret(app: &mut WordApp, ui: &mut Ui, pass: &ToolPass, body:
     // active window: a window in the background asks for no frames to blink it (#7674).
     let active = focused && ctx.input(|input| input.focused);
     let doc = app.session.layout();
-    let Some(pl) = place(app, &doc, body.pages) else { return };
+    let Some(pl) = place(app, &doc, body.pages) else {
+        // A window resized until no page fits places none. The page still owns the input method: a pass that reported
+        // nothing would turn it off, and the system would drop the composition while the page went on showing it (#4141).
+        crate::keys::report_editor(app, pass, &ctx, Rect::from_min_size(pass.rect.min, vec2(1.0, 1.0)));
+        return;
+    };
 
     let zoom_key = body.view.zoom.to_bits();
     // The glide runs in content space: where the document's origin lands on screen.

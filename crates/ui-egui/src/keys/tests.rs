@@ -1582,6 +1582,33 @@ fn observe_ime_drops_a_preedit_without_focus() {
     assert_eq!(h.state().canvas.ime_preedit_range, None);
 }
 
+/// A window resized until no page fits keeps the input method on, so the composition goes on and commits once the
+/// window is large again. The page used to report no editor there: the system dropped the composition, and the page
+/// kept showing marked text that no key could delete (#4141).
+#[test]
+fn a_composition_survives_a_window_too_small_for_a_page() {
+    let mut h = alt_frame_app();
+    run(&mut h, "document.setText", json!({"text": "ABCDE"}));
+    caret(&mut h, 2);
+    alt_frame(&mut h, vec![preedit("おはよう")]);
+
+    h.set_size(egui::vec2(300.0, 160.0));
+    for _ in 0..4 {
+        crate::test_harness::frame(&mut h);
+        assert!(h.output().platform_output.ime.is_some(), "the input method stays on");
+        assert!(!interrupted(&h), "and is not asked to start afresh");
+    }
+    assert!(h.state().canvas.laid_page_rects().is_empty(), "no page fits");
+
+    h.set_size(egui::vec2(1440.0, 900.0));
+    crate::test_harness::frames(&mut h, 4);
+    alt_frame(&mut h, vec![preedit("おは")]);
+    assert_eq!(h.state().canvas.ime_preedit, "おは", "the composition is still editable");
+    alt_frame(&mut h, vec![preedit(""), commit("おは")]);
+    assert_eq!(body(h.state()), "ABおはCDE");
+    assert!(h.state().canvas.ime_preedit.is_empty());
+}
+
 #[test]
 fn typing_with_smart_art_selected_types_into_an_item() {
     let mut h = alt_frame_app();
