@@ -118,7 +118,8 @@ those values in the same reviewed change that `nightly-signer` is then advanced 
 - Shared reusable entrypoints are `nightly-unsigned.yml` and `nightly-release.yml` in
   `storytold/craft-common-actions`. Both must resolve to a **real reviewed public immutable commit**;
   the defining workflow SHA and tooling input must match.
-- `packaging/windows/sign.ps1 -Required` is the app-owned Windows adapter, invoked only from the
+- The shared craft-common-actions `actions/setup-windows-signing/sign.ps1 -Required` is the Windows
+  signer; this repository has no signing script of its own, invoked only from the
   immutable release execution SHA checkout.
 
 ## Local regression checks
