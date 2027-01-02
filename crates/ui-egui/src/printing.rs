@@ -433,7 +433,8 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         app.session.doc.settings.page_picture = picture;
     }
     let result = pdf.and_then(|(bytes, plan)| {
-        if chooses && plan.chosen.checked_mul(settings.copies as usize).is_none_or(|pages| pages > wordcraft_engine::print::MAX_PRINT_PAGES) {
+        // The spooler repeats every filled slot, including repeated page numbers.
+        if chooses && plan.pages.len().checked_mul(settings.copies as usize).is_none_or(|pages| pages > wordcraft_engine::print::MAX_PRINT_PAGES) {
             return Err("the selected pages and copies exceed the print-job page limit".into());
         }
         let len = bytes.len();

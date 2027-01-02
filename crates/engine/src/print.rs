@@ -22,19 +22,28 @@ pub const MAX_COPIES: u32 = 999;
 /// Most pages (counting copies) one print job holds.
 pub const MAX_PRINT_PAGES: usize = 5000;
 
-/// Parses a custom page range like `1-3, 5, 8-` into 0-based page indexes, in the order typed
-/// (Word prints them in document order; so does this: sorted, without repeats). Pages are
-/// 1-based in the text; `8-` means "to the last page" and `-3` "from the first". An empty text,
-/// page 0, a page past `total`, a reversed range or anything else is an error.
+/// Parse an ordinary custom page range into zero-based indexes in document order, without repeats.
 pub fn parse_page_range(spec: &str, total: usize) -> Result<Vec<usize>, String> {
+    let ranges = page_ranges(spec, total)?;
+    let mut keep = vec![false; total];
+    for range in ranges {
+        if let Some(selected) = keep.get_mut(range) {
+            selected.fill(true);
+        }
+    }
+    Ok(keep.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect())
+}
+
+/// Validate all the ranges before expanding any. Pages are one-based in the text.
+/// `8-` means "to the last page" and `-3` means "from the first".
+fn page_ranges(spec: &str, total: usize) -> Result<Vec<std::ops::Range<usize>>, String> {
     if spec.chars().count() > MAX_SPEC_CHARS {
         return Err("the page range is too long".into());
     }
     if total == 0 {
         return Err("the document has no pages".into());
     }
-    let mut keep = vec![false; total];
-    let mut any = false;
+    let mut ranges = Vec::new();
     for item in spec.split([',', ';']) {
         let item: String = item.chars().filter(|c| !c.is_whitespace()).collect();
         if item.is_empty() {
@@ -66,15 +75,12 @@ pub fn parse_page_range(spec: &str, total: usize) -> Result<Vec<usize>, String> 
                 (from, to)
             }
         };
-        for flag in keep.iter_mut().take(to).skip(from - 1) {
-            *flag = true;
-        }
-        any = true;
+        ranges.push(from - 1..to);
     }
-    if !any {
+    if ranges.is_empty() {
         return Err("type the pages to print, like 1-3, 5".into());
     }
-    Ok(keep.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect())
+    Ok(ranges)
 }
 
 /// What a print job holds: the pages (0-based, copies included, in print order).
@@ -96,30 +102,39 @@ pub fn plan(v: &Value, total: usize, current: (usize, usize)) -> Result<PrintPla
     let bad = |m: String| CmdError::Params(m);
     let pages_text = p::str(v, "pages").filter(|t| !t.trim().is_empty());
     let range = p::str(v, "range").unwrap_or(if pages_text.is_some() { "custom" } else { "all" });
+    let keep: fn(&usize) -> bool = match p::str(v, "parity").unwrap_or("all") {
+        "all" => |_| true,
+        "odd" => |i| i % 2 == 0,
+        "even" => |i| i % 2 == 1,
+        other => return Err(bad(format!("unknown parity `{other}`; use all, odd or even"))),
+    };
+    let slots = range == "custom" && matches!(imposition(v)?, Imposition::NUp(_));
     let last = total.saturating_sub(1);
     let mut pages: Vec<usize> = match range {
         "all" => (0..total).collect(),
         "current" => vec![current.0.min(last)],
         "selection" => (current.0.min(last)..=current.1.min(last).max(current.0.min(last))).collect(),
+        // A multi-page grid takes a sequence of slots, so 1,1 fills two cells.
+        // Apply parity while expanding and stop at one past the job limit even for 1-,1-,…
+        "custom" if slots => {
+            page_ranges(pages_text.unwrap_or(""), total).map_err(bad)?.into_iter().flatten().filter(keep).take(MAX_PRINT_PAGES + 1).collect()
+        }
         "custom" => parse_page_range(pages_text.unwrap_or(""), total).map_err(bad)?,
         other => return Err(bad(format!("unknown range `{other}`; use all, current, selection or custom"))),
     };
-    match p::str(v, "parity").unwrap_or("all") {
-        "all" => {}
-        // Page numbers are 1-based: the odd ones are indexes 0, 2, 4…
-        "odd" => pages.retain(|i| i % 2 == 0),
-        "even" => pages.retain(|i| i % 2 == 1),
-        other => return Err(bad(format!("unknown parity `{other}`; use all, odd or even"))),
+    if !slots {
+        pages.retain(keep);
     }
     if pages.is_empty() {
         return Err(bad("no pages to print with these settings".into()));
     }
     let copies = p::u64(v, "copies").unwrap_or(1).clamp(1, u64::from(MAX_COPIES)) as u32;
-    let chosen = pages.len();
-    let total_out = chosen.checked_mul(copies as usize).filter(|n| *n <= MAX_PRINT_PAGES);
+    let placements = pages.len();
+    let total_out = placements.checked_mul(copies as usize).filter(|n| *n <= MAX_PRINT_PAGES);
     let Some(total_out) = total_out else {
-        return Err(bad(format!("{chosen} pages × {copies} copies is more than the {MAX_PRINT_PAGES} pages one print job can hold")));
+        return Err(bad(format!("{placements} pages × {copies} copies is more than the {MAX_PRINT_PAGES} pages one print job can hold")));
     };
+    let chosen = if slots { pages.iter().collect::<std::collections::HashSet<_>>().len() } else { placements };
     let mut out = Vec::with_capacity(total_out);
     if p::bool(v, "collate").unwrap_or(true) {
         for _ in 0..copies {
@@ -246,7 +261,7 @@ impl Session {
             sheet_copies: plan.copies,
             sheet_collate: p::bool(v, "collate").unwrap_or(true),
             // Repeated pages would repeat the structure tree's entries too.
-            tagged: plan.copies <= 1,
+            tagged: plan.copies <= 1 && plan.pages.len() == plan.chosen,
             include_markup: markup.markup,
             comments: markup.comments,
             paper,
@@ -304,6 +319,26 @@ mod tests {
         assert_eq!(p(json!({"range": "current", "copies": 1e12})).map(|v| v.len()), Ok(MAX_COPIES as usize));
         assert!(plan(&json!({"copies": 999}), 600, (0, 0)).is_err());
         assert_eq!(p(json!({"copies": -5, "range": "current"})), Ok(vec![2]));
+    }
+
+    #[test]
+    fn multi_page_sheets_keep_repeated_pages_in_the_order_entered() {
+        let s = Session::new(wordcraft_doc::Document::from_text("one\u{c}two\u{c}three"));
+        let settings = json!({"pagesPerSheet": 2, "pages": "1,1", "paper": "A4"});
+        let lay = s.export_layout();
+        let preview = sheets(&settings, &lay, (0, 0)).unwrap();
+        let slots = &preview[0].slots;
+        assert_eq!(slots.iter().map(|slot| slot.page).collect::<Vec<_>>(), [0, 0]);
+        assert!(slots[0].x + slots[0].width <= slots[1].x);
+        let (_, printed) = s.print_pdf(&settings).unwrap();
+        assert_eq!(printed.pages, [0, 0]);
+        assert_eq!(printed.chosen, 1);
+
+        let order = json!({"pagesPerSheet":4, "pages":"3,1-3,1", "parity":"odd", "copies":2});
+        assert_eq!(plan(&order, 3, (0, 0)).unwrap().pages, [2, 0, 2, 0, 2, 0, 2, 0]);
+        assert!(plan(&json!({"pagesPerSheet":2,"pages":"1-,1-"}), MAX_PRINT_PAGES, (0, 0)).is_err());
+        assert!(plan(&json!({"pagesPerSheet":2,"pages":"1,1,1,1,1,1","copies":999}), 1, (0, 0)).is_err());
+        assert_eq!(plan(&json!({"pagesPerSheet":"booklet","pages":"1,1"}), 1, (0, 0)).unwrap().pages, [0]);
     }
 
     #[test]

@@ -567,6 +567,18 @@ fn ui_print_honours_the_print_settings() {
     assert_eq!(rec.sent_count(), 1);
 }
 
+#[test]
+fn the_spooler_counts_repeated_slots_toward_the_print_limit() {
+    let mut app = typed();
+    let rec = Recorder::new(Reply::Sent);
+    app.services.print = Some(rec.spool());
+    discover_printers(&mut app);
+    let params = json!({"pages":"1,1,1,1,1,1", "pagesPerSheet":2, "copies":999});
+    let error = app.run("ui.print", params).unwrap_err();
+    assert!(error.contains("page limit"), "{error}");
+    assert_eq!(rec.sent_count(), 0);
+}
+
 /// The Print page shows the Print button only when the host can print, and the button
 /// prints through `ui.print`.
 #[test]

@@ -393,6 +393,8 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
     choice(ui, tl!("Pages per sheet"), "print_pages_per_sheet", &mut sheet.pages_per_sheet, &PAGES_PER_SHEET);
     if sheet.pages_per_sheet.starts_with("booklet") {
         Text::new(tl!("Booklets: duplex on the short edge. Blank pages are added at the end.")).show(ui);
+    } else if sheet.pages_per_sheet != "1" && sheet.range == "custom" {
+        Text::new(tl!("Enter pages in sheet order. For example, 1,1 prints the first page twice.")).show(ui);
     }
     // Word: Pages per sheet › Scale to paper size. Only the printout changes.
     let mut papers = vec![(NO_SCALING, "No Scaling")];
