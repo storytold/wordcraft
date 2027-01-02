@@ -3,7 +3,7 @@ use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::FormCx;
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::sections::{DialogRole, FooterButton, Section};
 use craft::ui::text::{NumberField, TextField};
 use serde::{Deserialize, Serialize};
@@ -11,13 +11,15 @@ use serde_json::{Value, json};
 use wordcraft_engine::cmd::mailings::{ENVELOPE_SIZES, LABEL_PRODUCTS};
 use wordcraft_geom::Region;
 
+use super::length_field;
 use crate::WordApp;
 use crate::dialogs::host::{Asks, WordForm, labelled, open_form};
 
 // ---------------------------------------------------------------------------------------------
 // Envelopes
 
-/// The Envelopes dialog's fields. `size` indexes [`ENVELOPE_SIZES`].
+/// The Envelopes dialog's fields. `size` indexes [`ENVELOPE_SIZES`]; one past the last is Custom size,
+/// which sends `width` and `height` (points) instead.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvelopeForm {
@@ -25,9 +27,28 @@ pub struct EnvelopeForm {
     pub ret: String,
     pub omit_return: bool,
     pub size: usize,
+    /// The custom size in points; follows the chosen size until Custom size is chosen.
+    #[serde(default = "default_width")]
+    pub width: f32,
+    #[serde(default = "default_height")]
+    pub height: f32,
     /// The document's region, whose decimal separator words the size labels.
     #[serde(skip)]
     pub region: Region,
+    /// The user's length unit, which only the app knows; read with the form.
+    #[serde(skip)]
+    lengths: Option<LengthUnits>,
+}
+
+/// The engine accepts custom envelope sides from 2 in to 22 in.
+const CUSTOM_RANGE: std::ops::RangeInclusive<f64> = 144.0..=1584.0;
+
+fn default_width() -> f32 {
+    ENVELOPE_SIZES[0].1
+}
+
+fn default_height() -> f32 {
+    ENVELOPE_SIZES[0].2
 }
 
 impl EnvelopeForm {
@@ -39,6 +60,9 @@ impl EnvelopeForm {
             ret: String::new(),
             omit_return: false,
             size: 0,
+            width: default_width(),
+            height: default_height(),
+            lengths: Some(crate::options::lengths(app.session.units())),
             // PLAN: assumed `Session::region()` (`engine/src/session/query.rs:164`) gives a `Region` that is `Clone`.
             region: app.session.region().clone(),
         }
@@ -46,8 +70,11 @@ impl EnvelopeForm {
 
     /// `mailings.envelopes` parameters; `add` puts the envelope at the start of this document.
     pub fn params(&self, add: bool) -> Value {
-        let size = ENVELOPE_SIZES.get(self.size).map_or("Envelope #10", |s| s.0);
         let ret = if self.omit_return { "" } else { self.ret.as_str() };
+        if self.size >= ENVELOPE_SIZES.len() {
+            return json!({"delivery": self.delivery, "return": ret, "width": self.width, "height": self.height, "add": add});
+        }
+        let size = ENVELOPE_SIZES.get(self.size).map_or("Envelope #10", |s| s.0);
         json!({"delivery": self.delivery, "return": ret, "size": size, "add": add})
     }
 }
@@ -70,14 +97,24 @@ impl WordForm for EnvelopeForm {
         Some(tl!("Add to Document").into())
     }
     fn body(&mut self, ui: &mut egui::Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
-        let sizes: Vec<Entry<usize>> =
+        let mut sizes: Vec<Entry<usize>> =
             ENVELOPE_SIZES.iter().enumerate().map(|(i, (n, w, h))| Entry::new(i, envelope_label(n, *w, *h, &self.region))).collect();
+        sizes.push(Entry::new(ENVELOPE_SIZES.len(), tl!("Custom size")));
+        // Custom size starts from the size chosen last.
+        if let Some((_, w, h)) = ENVELOPE_SIZES.get(self.size) {
+            (self.width, self.height) = (*w, *h);
+        }
         labelled(ui, tl!("Delivery address:"), |name, ui| TextField::new(name, Bind::bound(&mut self.delivery)).lines(4).show(ui));
         Checkbox::new(Bind::bound(&mut self.omit_return)).label(tl!("Omit")).show(ui);
         labelled(ui, tl!("Return address:"), |name, ui| {
             TextField::new(name, Bind::bound(&mut self.ret)).lines(3).enabled(!self.omit_return).show(ui)
         });
         labelled(ui, tl!("Envelope size:"), |name, ui| Select::new(name, Bind::bound(&mut self.size), &sizes).show(ui));
+        if self.size >= ENVELOPE_SIZES.len() {
+            let lengths = self.lengths.unwrap_or_else(super::points);
+            length_field(ui, tl!("Width:"), &mut self.width, lengths, CUSTOM_RANGE, true);
+            length_field(ui, tl!("Height:"), &mut self.height, lengths, CUSTOM_RANGE, true);
+        }
         self.ready()
     }
     fn commands(&self) -> Vec<(String, Value)> {

@@ -435,6 +435,23 @@ fn envelope_dialog_adds_an_envelope_section() {
     assert!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains("Thanks."));
 }
 
+/// #11187: Custom size in the Envelopes dialog sends the typed width and height, and the
+/// envelope's page takes that size (landscape), not a listed one.
+#[test]
+fn envelope_dialog_custom_size_sets_the_page() {
+    let mut a = app();
+    a.run("mailings.envelopes", json!({})).unwrap();
+    let mut f: EnvelopeForm = form(&mut a);
+    f.delivery = "Jo Doe\n1 Main St".into();
+    f.size = ENVELOPE_SIZES.len();
+    (f.width, f.height) = (500.0, 400.0);
+    a.run("mailings.envelopes", f.params(true)).unwrap();
+    let secs = a.session.doc.sections();
+    let page = &secs[0].1;
+    assert!(page.page_w > page.page_h, "landscape");
+    assert!((page.page_w - 500.0).abs() < 1.0 && (page.page_h - 400.0).abs() < 1.0, "{}x{}", page.page_w, page.page_h);
+}
+
 /// A table `cols` wide, typed cell by cell (empty cells are skipped over); the caret ends in
 /// the last cell.
 fn table_app(cols: usize, cells: &[&str]) -> WordApp {
