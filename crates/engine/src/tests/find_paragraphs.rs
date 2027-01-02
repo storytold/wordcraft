@@ -179,6 +179,126 @@ fn regex_cross_paragraph_replace_preserves_following_paragraph_props() {
 }
 
 #[test]
+fn tracked_replace_preserves_paragraph_formatting_on_accept_and_reject() {
+    for command in ["edit.replace", "edit.replaceAll"] {
+        for object in [false, true] {
+            let mut s = s();
+            run(&mut s, "document.setText", json!({"text": "Alpha end\nbeta start\ntail"}));
+            run(&mut s, "caret.docStart", json!({}));
+            run(&mut s, "para.style", json!({"style": "Heading1"}));
+            run(&mut s, "para.bullets", json!({}));
+            if object {
+                let eq = wordcraft_doc::InlineObject::Equation { linear: "x".into(), display: false, math: Default::default() };
+                s.doc.insert_object(&Pos::body(0, 6), eq, &Default::default()).unwrap();
+            }
+            s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().mark.bold = Some(true);
+            let state = |doc: &Document| {
+                doc.body
+                    .iter()
+                    .map(|b| {
+                        let p = b.as_para().unwrap();
+                        (p.props.clone(), p.mark.clone())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = state(&s.doc);
+            let original = text(&s);
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+            run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(1, 10)}));
+            let result = run(&mut s, command, json!({"text": r"Alpha .*end\n(beta start)", "with": r"New end\n$1!", "regex": true}));
+            assert_eq!(result["replaced"], 1, "{command}, object={object}");
+            let mut reject = crate::Session::new(s.doc.clone());
+            run(&mut s, "review.acceptAll", json!({}));
+            assert_eq!(text(&s), "New end\nbeta start!\ntail");
+            assert_eq!(state(&s.doc), before, "{command}, accept, object={object}");
+            run(&mut reject, "review.rejectAll", json!({}));
+            assert_eq!(text(&reject), original);
+            assert_eq!(state(&reject.doc), before, "{command}, reject, object={object}");
+        }
+    }
+}
+
+#[test]
+fn tracked_replace_at_a_paragraph_edge_respects_locked_controls() {
+    use wordcraft_doc::InlineObject;
+    use wordcraft_doc::control::{ContentControl, ControlKind, ControlLock};
+    for (whole, block) in [(false, true), (true, true), (true, false)] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": "Start\n\none\ntwo\nEnd"}));
+        let mut control = ContentControl::new(ControlKind::RichText);
+        control.block = block;
+        control.lock = ControlLock::ContentLocked;
+        s.doc.insert_object(&Pos::body(2, 0), InlineObject::ControlStart { control: Box::new(control) }, &Default::default()).unwrap();
+        s.doc.insert_object(&Pos::body(3, 3), InlineObject::ControlEnd, &Default::default()).unwrap();
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        let pattern = if whole { r"(?s)Start.*\nEnd" } else { r"\n\n" };
+        let with = if whole { r"new\ntext" } else { r"\n" };
+        let result = run(&mut s, "edit.replaceAll", json!({"text":pattern,"with":with,"regex":true}));
+        assert_eq!(result["replaced"], 1);
+        run(&mut s, "review.acceptAll", json!({}));
+        assert_eq!(text(&s), if whole { "new\ntext" } else { "Start\none\ntwo\nEnd" });
+        assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), usize::from(!whole));
+    }
+}
+
+#[test]
+fn tracked_replace_rejects_an_automatic_paragraph_direction_change() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Alpha\n123"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "edit.replaceAll", json!({"text":r"Alpha\n123", "with":r"New\nשלום", "regex":true}));
+    let bidi = |doc: &Document| doc.para(StoryRef::Body, &Path::top(1)).unwrap().props.bidi;
+    assert_eq!(bidi(&s.doc), Some(true));
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(bidi(&s.doc), None);
+    assert_eq!(text(&s), "Alpha\n123");
+}
+
+#[test]
+fn tracked_replace_does_not_keep_a_replaced_section_break() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "first\nsecond"}));
+    s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::default());
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    let result = run(&mut s, "edit.replaceAll", json!({"text":"^b", "with":"^p"}));
+    assert_eq!(result["replaced"], 1);
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(text(&s), "first\nsecond");
+    assert_eq!(s.doc.sections().len(), 1);
+}
+
+#[test]
+fn tracked_replace_changes_only_the_extra_breaks() {
+    for (original, insert_middle, with, expected) in [
+        ("one\nmiddle\ntwo", false, r"first\nlast", "first\nlast"),
+        ("one\ntwo", true, r"first\nlast", "first\nlast"),
+        ("one\ntwo", false, r"first\nextra\nlast", "first\nextra\nlast"),
+    ] {
+        let mut s = s();
+        run(&mut s, "document.setText", json!({"text": original}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "para.alignCenter", json!({}));
+        let last = |doc: &Document| doc.body.last().unwrap().as_para().unwrap().props.clone();
+        let props = last(&s.doc);
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        if insert_middle {
+            run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+            run(&mut s, "edit.pasteText", json!({"text": "\nmiddle"}));
+            assert_eq!(text(&s), "one\nmiddle\ntwo");
+        }
+        let result = run(&mut s, "edit.replaceAll", json!({"text": r"(?s)one.*\ntwo", "with": with, "regex": true}));
+        assert_eq!(result["replaced"], 1);
+        let mut reject = crate::Session::new(s.doc.clone());
+        run(&mut s, "review.acceptAll", json!({}));
+        assert_eq!(text(&s), expected);
+        assert_eq!(last(&s.doc), props);
+        run(&mut reject, "review.rejectAll", json!({}));
+        assert_eq!(text(&reject), original);
+        assert_eq!(last(&reject.doc), props);
+    }
+}
+
+#[test]
 fn single_replace_with_soft_break_preserves_following_paragraph_props() {
     let mut s = s();
     run(&mut s, "document.setText", json!({"text": "asoft\nbeta start\ntail"}));
