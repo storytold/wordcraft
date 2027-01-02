@@ -125,8 +125,82 @@ fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
     .fold(catalog, |catalog, id| catalog.replace_defaults(id, Vec::new()))
 }
 
+/// Commands whose visual formatting does not round-trip through the Markdown writer.
+/// Leave text edits, headings, lists, emphasis and strikethrough alone.
+fn markdown_loses_formatting(id: &str) -> bool {
+    matches!(
+        id,
+        "format.font"
+            | "format.size"
+            | "format.growFont"
+            | "format.shrinkFont"
+            | "format.growFont1"
+            | "format.shrinkFont1"
+            | "format.underline"
+            | "format.wordUnderline"
+            | "format.doubleUnderline"
+            | "format.underlineColor"
+            | "format.doubleStrikethrough"
+            | "format.superscript"
+            | "format.subscript"
+            | "format.smallCaps"
+            | "format.allCaps"
+            | "format.color"
+            | "format.highlight"
+            | "format.shading"
+            | "format.border"
+            | "format.textEffects"
+            | "format.outline"
+            | "format.shadow"
+            | "format.emboss"
+            | "format.engrave"
+            | "format.hidden"
+            | "format.position"
+            | "format.scale"
+            | "format.spacing"
+            | "format.emphasisMark"
+            | "para.align"
+            | "para.alignLeft"
+            | "para.alignRight"
+            | "para.alignCenter"
+            | "para.justify"
+            | "para.distribute"
+            | "para.ltr"
+            | "para.rtl"
+            | "para.lineSpacing"
+            | "para.single"
+            | "para.oneAndHalf"
+            | "para.double"
+            | "para.spacing"
+            | "para.addSpaceBefore"
+            | "para.removeSpaceAfter"
+            | "para.shading"
+            | "para.borders"
+            | "para.keepNext"
+            | "para.keepLines"
+            | "para.pageBreakBefore"
+            | "para.widowControl"
+            | "para.tabs"
+            | "layout.margins"
+            | "layout.size"
+            | "layout.orientation"
+            | "layout.columns"
+            | "layout.textDirection"
+            | "layout.verticalAlign"
+            | "layout.lineNumbers"
+            | "layout.pageSetup"
+            | "design.theme"
+            | "design.themeFonts"
+            | "design.themeColors"
+            | "design.paragraphSpacing"
+            | "design.pageColor"
+            | "design.pageBorders"
+            | "design.watermark"
+    )
+}
+
 /// Precomputed command references, translated hints, and last gate results for
-/// [`WordApp::command_input`], rebuilt when the engine registry or interface language changes.
+/// [`WordApp::command_input`], rebuilt when the engine registry, interface language or Markdown status changes.
 ///
 /// Every command's gate predicate still runs on every frame so enabled/disabled state is never
 /// stale; only the per-frame `CATALOG.lines()` parsing, `i18n` hint formatting, and full
@@ -134,6 +208,7 @@ fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
 pub(crate) struct CommandStatesCache {
     registry: Arc<wordcraft_engine::Registry>,
     lang: &'static str,
+    markdown: bool,
     /// `(id, location, label, prebuilt CommandRef, last (enabled, reason))` for every registered
     /// engine command, in registry order.
     registered: Vec<(&'static str, &'static str, &'static str, CommandRef, Option<(bool, Option<&'static str>)>)>,
@@ -150,7 +225,7 @@ pub(crate) struct CommandStatesCache {
 }
 
 impl CommandStatesCache {
-    fn new(registry: Arc<wordcraft_engine::Registry>, lang: &'static str) -> Self {
+    fn new(registry: Arc<wordcraft_engine::Registry>, lang: &'static str, markdown: bool) -> Self {
         let registered = registry.all().iter().map(|spec| (spec.id, spec.location, spec.label, CommandRef::new(spec.id), None)).collect();
         let ui_commands = ["ui.collapseRibbon", "ui.resetInterfaceSize", "ui.print", "ui.printSubmit"]
             .into_iter()
@@ -160,15 +235,35 @@ impl CommandStatesCache {
         let unimplemented = unimplemented_catalog_commands(&registry).map(|(id, ..)| (id, CommandRef::new(id), None)).collect();
         let commands_dialog = (CommandRef::with_params("ui.dialog", json!({"name": "commands"})), None);
         let unavailable_hint = crate::widgets::command_hint("", "", Some("")).map(Arc::from);
-        CommandStatesCache { registry, lang, registered, ui_commands, unimplemented, commands_dialog, unavailable_hint, hints: HashMap::new() }
+        CommandStatesCache {
+            registry,
+            lang,
+            markdown,
+            registered,
+            ui_commands,
+            unimplemented,
+            commands_dialog,
+            unavailable_hint,
+            hints: HashMap::new(),
+        }
     }
 
-    fn matches(&self, registry: &Arc<wordcraft_engine::Registry>, lang: &'static str) -> bool {
-        self.lang == lang && Arc::ptr_eq(&self.registry, registry)
+    fn matches(&self, registry: &Arc<wordcraft_engine::Registry>, lang: &'static str, markdown: bool) -> bool {
+        self.lang == lang && self.markdown == markdown && Arc::ptr_eq(&self.registry, registry)
     }
 
     fn hint_for(&mut self, idx: usize, location: &str, label: &str, reason: Option<&'static str>) -> Option<Arc<str>> {
-        self.hints.entry((idx, reason)).or_insert_with(|| crate::widgets::command_hint(location, label, reason).map(Arc::from)).clone()
+        self.hints
+            .entry((idx, reason))
+            .or_insert_with(|| {
+                let mut hint = crate::widgets::command_hint(location, label, reason)?;
+                if self.markdown && reason.is_none() && markdown_loses_formatting(self.registered[idx].0) {
+                    hint.push('\n');
+                    hint.push_str(tl!("Markdown may discard this formatting when you save."));
+                }
+                Some(Arc::from(hint))
+            })
+            .clone()
     }
 }
 
@@ -324,9 +419,10 @@ impl WordApp {
             input = input.catalog(catalog);
         }
         let lang = crate::i18n::current().code();
+        let markdown = self.has_document() && self.session.path.as_deref().is_some_and(wordcraft_engine::cmd::md_source::is_markdown_file);
         let (mut cache, fresh_cache) = match self.command_states_cache.take() {
-            Some(cache) if cache.matches(&registry, lang) => (cache, false),
-            _ => (CommandStatesCache::new(registry, lang), true),
+            Some(cache) if cache.matches(&registry, lang, markdown) => (cache, false),
+            _ => (CommandStatesCache::new(registry, lang, markdown), true),
         };
 
         // Re-evaluate every command's gate without allocating on idle frames. A fresh cache has

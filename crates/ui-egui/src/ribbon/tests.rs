@@ -1564,6 +1564,25 @@ fn table_styles_gallery_uses_large_landscape_thumbnails() {
     assert!(tiles.windows(2).all(|w| w[0].1.max.x <= w[1].1.min.x + 0.01), "Table Styles tiles sit side by side without overlapping: {tiles:?}");
 }
 
+/// #12603: a format change can leave all command gates unchanged. The hint must still
+/// follow the document, without disabling a command the user may want before Save As.
+#[test]
+fn markdown_format_hints_follow_the_document_and_leave_emphasis_alone() {
+    use egui::accesskit::Role;
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let mut h = tab_harness(app, "Home");
+    for (name, markdown) in [("note.docx", false), ("note.MD", true), ("note.markdown", true), ("note.odt", false)] {
+        h.state_mut().session.path = Some(name.into());
+        crate::test_harness::frames(&mut h, 2);
+        for (button, lossy) in [("Align Left", true), ("Increase Font Size", true), ("Bold", false), ("Italic", false)] {
+            let item = h.get_by_role_and_label(Role::Button, button);
+            let description = item.accesskit_node().description().unwrap_or_default();
+            assert_eq!(description.contains("Markdown"), markdown && lossy, "{name} {button} {description}");
+            assert!(!item.accesskit_node().is_disabled());
+        }
+    }
+}
+
 /// #7308: the compact menu and split buttons of Home › Font and Home › Paragraph show their icons
 /// alone (keeping their names for access and tooltips) even in a wide window, leaving room for all
 /// six tiles of the Styles gallery at 1920 pt.
