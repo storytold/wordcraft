@@ -1186,6 +1186,101 @@ fn adopt_revised_blocks(
     doc.adopt_fragment(&frag).into_iter().map(Arc::new).collect()
 }
 
+/// Whether the DOCX writer saves `p`'s first character as a framed drop-cap paragraph.
+fn saves_drop_cap(p: &Paragraph) -> bool {
+    p.props.drop_cap.is_some_and(|lines| lines > 0)
+        && p.text.chars().next().is_some_and(|c| !matches!(c, OBJ | '\t' | '\n' | '\u{c}' | '\u{e}') && p.text.len() > c.len_utf8())
+}
+
+/// Whether the pair can be shown whole. A section break, or an object (a comment's or bookmark's
+/// anchor, a note, a field), would then be there twice: such a pair keeps the word diff.
+fn can_show_whole(a: &Paragraph, b: &Paragraph) -> bool {
+    [a, b].iter().all(|p| p.section.is_none() && p.objects.is_empty())
+}
+
+/// The word diff of a changed pair, or `None` when a drop cap means the two must be shown whole:
+/// saved, the framed first letter and the rest would otherwise each mix or lose a side.
+fn diff_pair(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Option<Paragraph> {
+    // Plain revised text can't carry a drop cap: the original's is kept.
+    let (cap_a, cap_b) = (saves_drop_cap(a), if ctx.plain_revised { saves_drop_cap(a) } else { saves_drop_cap(b) });
+    let whole = can_show_whole(a, b);
+    if whole && cap_a != cap_b {
+        return None;
+    }
+    let p = word_diff(doc, a, b, ctx);
+    let starts_tracked = p.runs.iter().find(|r| r.len > 0).is_some_and(|r| r.props.ins == Some(ctx.ins) || r.props.del == Some(ctx.del));
+    (!(whole && cap_a && starts_tracked)).then_some(p)
+}
+
+/// Tracks the original block `a` as deleted whole and the revised block `b` as inserted whole.
+fn push_whole(out: &mut Vec<Arc<Block>>, a: Option<&Arc<Block>>, b: Option<&Arc<Block>>, ctx: &DiffCtx<'_>) {
+    if let Some(x) = a {
+        out.push(Arc::new(mark_block(x, &|c| {
+            // An existing deletion is another author's: keep their revision
+            // stamp instead of re-attributing the paragraph to this compare.
+            c.del.get_or_insert(ctx.del);
+        })));
+    }
+    if let Some(x) = b {
+        let mut blk = (**x).clone();
+        strip_block_revisions(&mut blk, ctx.preserve_del);
+        mark_inserted(&mut blk, ctx);
+        out.push(Arc::new(blk));
+    }
+}
+
+/// Tracks every run and paragraph mark of `blk` as inserted.
+fn mark_inserted(blk: &mut Block, ctx: &DiffCtx<'_>) {
+    mark_block_mut(blk, &|c| {
+        if ctx.preserve_del.is_none() {
+            c.del = None;
+        }
+        c.ins = Some(ctx.ins);
+    });
+}
+
+/// The revised paragraph `b` as it is shown inserted whole next to the deleted original `a`: the
+/// text, properties and paragraph mark `word_diff` keeps of it. Matching text keeps what
+/// `word_diff` gives it: the original's run formatting for plain revised text (which has none of
+/// its own) and, under Combine, the original's pending deletions. Revised text that is pending
+/// deletion stays so. The original's deleted text is left out: it is in the deleted paragraph.
+fn revised_whole(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
+    // Revision numbers `word_diff` gives to the text it deletes and the text it inserts, told apart
+    // from any real one, so that this diff leaves no revision behind in the document.
+    const INS: u32 = u32::MAX - 1;
+    const DEL: u32 = u32::MAX;
+    let opts = CompareOptions { formatting: false, ..*ctx.opts };
+    let (mut char_fallbacks, mut table_fallbacks) = (0usize, 0usize);
+    let mut scratch = DiffCtx {
+        ins: INS,
+        del: DEL,
+        preserve_del: ctx.preserve_del,
+        opts: &opts,
+        author: ctx.author,
+        date: ctx.date,
+        budget: &mut *ctx.budget,
+        char_fallbacks: &mut char_fallbacks,
+        table_fallbacks: &mut table_fallbacks,
+        changes: 0,
+        plain_revised: ctx.plain_revised,
+    };
+    let diffed = word_diff(doc, a, b, &mut scratch);
+    let mut p = diffed.clone();
+    p.text.clear();
+    p.runs.clear();
+    let mut at = 0usize;
+    for r in &diffed.runs {
+        let text = diffed.text.get(at..at.saturating_add(r.len)).unwrap_or_default();
+        at = at.saturating_add(r.len);
+        if r.props.del != Some(DEL) {
+            append_text_segment(&mut p, text, &CharProps { ins: None, fmt_change: None, ..r.props.clone() });
+        }
+    }
+    p.normalize();
+    p.touch();
+    p
+}
+
 /// Compare two block slices (`old` vs `new`) at table nesting `depth`, emitting tracked changes.
 fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: &mut DiffCtx<'_>, depth: usize) -> Vec<Arc<Block>> {
     let key = |b: &Arc<Block>| match &**b {
@@ -1258,27 +1353,21 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                 for x in 0..dels.max(inss) {
                     let (a, b) = (if x < dels { old.get(i + x) } else { None }, if x < inss { new.get(j + x) } else { None });
                     match (a.map(|x| &**x), b.map(|x| &**x)) {
-                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => out.push(para_block(word_diff(doc, pa, pb, ctx))),
-                        _ => {
-                            if let Some(x) = a {
-                                out.push(Arc::new(mark_block(x, &|c| {
-                                    // An existing deletion is another author's: keep their revision
-                                    // stamp instead of re-attributing the paragraph to this compare.
-                                    c.del.get_or_insert(ctx.del);
-                                })));
-                            }
-                            if let Some(x) = b {
-                                let mut blk = (**x).clone();
-                                strip_block_revisions(&mut blk, ctx.preserve_del);
-                                mark_block_mut(&mut blk, &|c| {
-                                    if ctx.preserve_del.is_none() {
-                                        c.del = None;
-                                    }
-                                    c.ins = Some(ctx.ins);
-                                });
-                                out.push(Arc::new(blk));
+                        (Some(Block::Para(pa)), Some(Block::Para(pb))) => {
+                            let before = *ctx.budget;
+                            if let Some(p) = diff_pair(doc, pa, pb, ctx) {
+                                out.push(para_block(p));
+                            } else {
+                                // `diff_pair` may have aligned the pair and dropped the result:
+                                // the alignment is charged once, by `revised_whole`.
+                                *ctx.budget = before;
+                                let mut revised = Block::Para(revised_whole(doc, pa, pb, ctx));
+                                mark_inserted(&mut revised, ctx);
+                                push_whole(&mut out, a, None, ctx);
+                                out.push(Arc::new(revised));
                             }
                         }
+                        _ => push_whole(&mut out, a, b, ctx),
                     }
                     ctx.changes = ctx.changes.saturating_add(1);
                 }
