@@ -6343,3 +6343,41 @@ fn undo_right_after_enter_undoes_only_the_autocorrect() {
     assert_eq!(exact(&s), ["hello", ""]);
     assert_eq!(s.sel.focus, Pos::body(1, 0));
 }
+
+/// #5330: the first Tab can use a non-grid indent above, measured from the
+/// current paragraph's own leading edge. Backspace and undo still work.
+#[test]
+fn first_tab_follows_the_nearest_preceding_indent() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First\nSecond"));
+    run(&mut s, "tools.autocorrect", json!({"tabIndent": true}));
+    run(&mut s, "para.indents", json!({"left": 23, "firstLine": 19}));
+    let second = Pos::body(1, 0);
+    s.sel = crate::Selection::caret(second.clone());
+    run(&mut s, "para.indents", json!({"left": 26}));
+    let before = s.doc.clone();
+    typ(&mut s, "\t");
+    let props = &s.doc.para_at(&second).unwrap().props;
+    assert_eq!(props.indent_left.unwrap() + props.indent_first.unwrap(), 23.0 + 19.0);
+    assert_eq!(s.sel.focus, second);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+    typ(&mut s, "\t\u{8}");
+    let restored = &s.doc.para_at(&second).unwrap().props;
+    assert_eq!(restored.indent_first, Some(0.0));
+    assert_eq!(restored.indent_left, Some(26.0));
+}
+
+#[test]
+fn first_tab_skips_bar_stops_and_does_not_cross_a_section() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First\nSecond"));
+    run(&mut s, "tools.autocorrect", json!({"tabIndent": true}));
+    run(&mut s, "para.tabs", json!({"tabs": [{"pos":12,"align":"bar"}, {"pos":83}, {"pos":51}]}));
+    let second = Pos::body(1, 0);
+    s.sel = crate::Selection::caret(second.clone());
+    typ(&mut s, "\t");
+    assert_eq!(s.doc.para_at(&second).unwrap().props.indent_first, Some(51.0));
+    run(&mut s, "edit.undo", json!({}));
+    s.doc.para_mut(StoryRef::Body, &Pos::body(0, 0).path).unwrap().section = Some(Box::default());
+    typ(&mut s, "\t");
+    assert_eq!(s.doc.para_at(&second).unwrap().props.indent_first, Some(s.doc.settings.default_tab));
+}

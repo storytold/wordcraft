@@ -279,13 +279,40 @@ fn tab_indents(s: &mut Session, f: &Pos) -> bool {
     l.line_bounds(f, s.page_hint).is_some_and(|(a, _)| a == *f)
 }
 
-/// Tab before the first line indents the first line by one default tab stop; before any other
-/// line, or when the first line is indented or hanging already, it indents the whole paragraph.
+/// Distance to the nearest forward text edge or tab stop in the immediately
+/// preceding paragraph. Stay in the same container and section. Bar tabs draw
+/// a rule, and a numbered paragraph's leading edge belongs to its list.
+fn preceding_indent(s: &Session, f: &Pos, start: f32, bidi: bool) -> Option<f32> {
+    let path = f.path.with_last(f.path.last().checked_sub(1)?);
+    let above = s.doc.para(f.story, &path)?;
+    if above.section.is_some() {
+        return None;
+    }
+    let mut r = s.doc.styles.resolve_para(&above.props);
+    if r.bidi != bidi || r.numbering.is_some_and(|n| n.num != 0) {
+        return None;
+    }
+    if r.indent_chars[0] != 0.0 || r.indent_chars[2] != 0.0 {
+        r.set_char_unit(s.doc.styles.resolve_char(above.props.style.as_deref(), &above.mark).size);
+    }
+    let stops = r.tabs.iter().filter(|t| t.align != wordcraft_doc::props::TabAlign::Bar).map(|t| t.pos);
+    [r.indent_left, r.indent_left + r.indent_first]
+        .into_iter()
+        .chain(stops)
+        .filter(|&at| at > 0.0)
+        .map(|at| at - start)
+        .filter(|&distance| distance > 0.01 && distance <= 1584.0)
+        .min_by(f32::total_cmp)
+}
+
+/// Tab before the first line follows the paragraph above, or indents the first line by
+/// one default tab stop. Before any other line, or when the first line is already
+/// indented or hanging, it indents the whole paragraph.
 /// Before a later line of a list item, numbered directly or by its style, it takes the item down
 /// a level.
 fn indent_by_tab(s: &mut Session, f: &Pos) -> CmdResult {
     let Some(para) = s.doc.para_at(f) else { return sel_result(s) };
-    let r = s.doc.styles.resolve_para(&para.props);
+    let mut r = s.doc.styles.resolve_para(&para.props);
     if f.off > 0
         && para.props.numbering.is_none()
         && let Some(n) = r.numbering.filter(|n| n.num != 0)
@@ -300,7 +327,10 @@ fn indent_by_tab(s: &mut Session, f: &Pos) -> CmdResult {
         return sel_result(s);
     }
     if f.off == 0 && r.indent_first == 0.0 && r.indent_chars[2] == 0.0 {
-        let tab = s.doc.settings.default_tab.max(1.0);
+        if r.indent_chars[0] != 0.0 {
+            r.set_char_unit(s.doc.styles.resolve_char(para.props.style.as_deref(), &para.mark).size);
+        }
+        let tab = preceding_indent(s, f, r.indent_left, r.bidi).unwrap_or_else(|| s.doc.settings.default_tab.max(1.0));
         let p = s.doc.para_mut(f.story, &f.path)?;
         p.props.indent_first = Some(tab);
         p.props.cancel_char_indents(false, false, true);
