@@ -402,11 +402,7 @@ mod tests {
         let catalog = a.catalog().expect("catalog");
         let areas = super::areas();
 
-        for (id, tab, group, category) in [
-            ("insert.video", "Insert", "Media", "Insert"),
-            ("draw.inkToMath", "Draw", "Convert", "Draw"),
-            ("view.readLayout", "Read Mode", "View", "Contextual Tabs"),
-        ] {
+        for (id, tab, group, category) in [("insert.video", "Insert", "Media", "Insert"), ("draw.inkToMath", "Draw", "Convert", "Draw")] {
             let command = CommandRef::new(id);
             assert!(a.session.registry.get(id).is_none(), "{id} is still unimplemented");
             let def = catalog.defs().iter().find(|def| def.command == command).unwrap_or_else(|| panic!("{id} in catalog"));
@@ -417,6 +413,18 @@ mod tests {
             let state = a.command_states.get(&command);
             assert!(state.is_some_and(|state| !state.is_enabled()), "{id} publishes an explicit disabled state");
         }
+    }
+
+    /// #8899: Read Mode's Layout, a command since #7634, stays filed under the contextual tabs.
+    #[test]
+    fn read_mode_layout_is_filed_under_the_contextual_tabs() {
+        let mut a = app();
+        let catalog = a.catalog().expect("catalog");
+        let areas = super::areas();
+        assert!(a.session.registry.get("view.readLayout").is_some(), "view.readLayout is a command");
+        let def = catalog.defs().iter().find(|def| def.command == CommandRef::new("view.readLayout")).expect("view.readLayout in catalog");
+        let categories: Vec<_> = areas.iter().filter(|area| (area.rows)(def)).map(|area| area.id).collect();
+        assert_eq!(categories, ["Contextual Tabs", "All Commands"], "Layout is filed under the contextual tabs");
     }
 
     /// #7971: the board's catalog files each engine command under its ribbon tab.

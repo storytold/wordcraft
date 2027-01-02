@@ -456,6 +456,7 @@ impl WordApp {
         v.outline.first_line_only.hash(&mut h);
         v.outline.hide_formatting.hash(&mut h);
         v.read_column_width.map(f32::to_bits).hash(&mut h);
+        v.read_pages.hash(&mut h);
         v.read_zoom.to_bits().hash(&mut h);
         v.read_line_spacing.map(f32::to_bits).hash(&mut h);
         std::mem::discriminant(&v.read_page_color).hash(&mut h);
@@ -576,6 +577,7 @@ impl WordApp {
         self.session.view.read_height.to_bits().hash(&mut h);
         self.session.view.read_line_spacing.map(f32::to_bits).hash(&mut h);
         self.session.view.read_column_width.map(f32::to_bits).hash(&mut h);
+        self.session.view.read_pages.hash(&mut h);
         self.chrome.page_total.hash(&mut h);
         self.session.doc.settings.track_changes.hash(&mut h);
         self.session.read_aloud.open.hash(&mut h);
