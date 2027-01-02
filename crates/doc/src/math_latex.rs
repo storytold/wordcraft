@@ -412,6 +412,7 @@ impl Lp {
                 }
                 let t = self.raw_arg();
                 let name = vec![MNode::Run(MRun::plain(t))];
+                self.defer_leading_tags();
                 if starred && self.peek() == Some(&Tok::Sub) {
                     self.i += 1;
                     let lim = self.arg();
@@ -528,6 +529,7 @@ impl Lp {
             name if FUNCTION_NAMES.contains(&name) => {
                 let plain = vec![MNode::Run(MRun::plain(name))];
                 let limits = matches!(name, "lim" | "liminf" | "limsup" | "max" | "min" | "sup" | "inf" | "det" | "gcd" | "Pr");
+                self.defer_leading_tags();
                 let named = if limits && self.peek() == Some(&Tok::Sub) {
                     self.i += 1;
                     let lim = self.arg();
@@ -559,11 +561,29 @@ impl Lp {
         }
     }
 
-    /// A function name applied to the next atom (with its scripts).
-    fn apply(&mut self, name: Arg) -> Arg {
+    /// The end of the sequence being read: no more input, or the `}`, `&`, `\\`, `\right`,
+    /// `\middle` or `\end` that closes it.
+    fn at_seq_end(&self) -> bool {
+        match self.peek() {
+            None | Some(Tok::Close | Tok::Amp | Tok::Row) => true,
+            Some(Tok::Cmd(c)) => matches!(c.as_str(), "right" | "middle" | "end"),
+            Some(_) => false,
+        }
+    }
+
+    /// Defer any leading `\tag` / `\tag*` tokens when `row_tags` is active.
+    fn defer_leading_tags(&mut self) {
         while self.row_tags.is_some() && matches!(self.peek(), Some(Tok::Cmd(c)) if c == "tag") {
             self.i += 1;
             let _ = self.defer_tag();
+        }
+    }
+
+    /// A function name applied to the next atom (with its scripts).
+    fn apply(&mut self, name: Arg) -> Arg {
+        self.defer_leading_tags();
+        if self.at_seq_end() {
+            return name;
         }
         let mut e = self.atom();
         while let Some(t @ (Tok::Sup | Tok::Sub)) = self.peek().cloned() {
@@ -1607,10 +1627,12 @@ mod tests {
     fn function_operand_after_deferred_tag() {
         for (mid_tag, end_tag, round_trips) in [
             (r"\sin\tag{1} x", r"\sin x\tag{1}", true),
-            // Re-parsing `{\sin }^{2}` needs #12916; nodes, to_latex and to_linear match end-tag form.
+            (r"\sin\tag{1}^2 x", r"\sin^2 x\tag{1}", false),
             (r"\sin^2\tag*{A} x", r"\sin^2 x\tag*{A}", false),
+            (r"\lim\tag{1}_{x} f", r"\lim_{x} f\tag{1}", true),
             (r"\operatorname{log}\tag{1} x", r"\operatorname{log} x\tag{1}", true),
             (r"\operatorname{sgn}\tag{1} x", r"\operatorname{sgn} x\tag{1}", false),
+            (r"\operatorname*{arg}\tag{1}_{x} f", r"\operatorname*{arg}_{x} f\tag{1}", false),
         ] {
             let nodes = parse_latex(mid_tag);
             let end_nodes = parse_latex(end_tag);
@@ -1630,6 +1652,29 @@ mod tests {
         let bare_tex = to_latex(&bare_fn);
         assert_eq!(bare_tex, r"\sin \tag{1}");
         assert_eq!(parse_latex(&bare_tex), bare_fn, "bare fn round-trip via {bare_tex}");
+    }
+
+    #[test]
+    fn function_name_with_tag_preserves_seq_delimiters() {
+        // `\\`, `&`, `}`, `\right`, `\middle`, and `\end` after `\sin\tag{1}` must not be consumed by `apply`.
+        for (input, expected_tex) in [
+            (r"\begin{align}a&=\sin\tag{1}\\b&=2\end{align}", r"\begin{align*}a&=\sin \tag{1}\\b&=2\end{align*}"),
+            (r"\begin{align}\sin\tag{1}&=1\\b&=2\end{align}", r"\begin{align*}\sin &=1\tag{1}\\b&=2\end{align*}"),
+            (r"\frac{\sin\tag{1}}{2}", r"\frac{\sin }{2}\tag{1}"),
+            (r"\left(\sin\tag{1}\right)x", r"\left(\sin \right)x\tag{1}"),
+            (r"\left(\sin\tag{1}\middle| y\right)", r"\left(\sin \middle|y\right)\tag{1}"),
+        ] {
+            let nodes = parse_latex(input);
+            let tex = to_latex(&nodes);
+            assert_eq!(tex, expected_tex, "{input}");
+            assert_eq!(parse_latex(&tex), nodes, "{input} round-trip via {tex}");
+        }
+        // `\end` boundary: `\sin\tag{1}` before `\end{align}` leaves `\end{align}` intact so trailing `x` stays outside.
+        let end_case = parse_latex(r"\begin{align}a&=\sin\tag{1}\end{align}x");
+        let [MNode::EqArr { rows }, MNode::Run(trailing)] = end_case.as_slice() else { panic!("{end_case:#?}") };
+        assert_eq!(rows.len(), 1, "{end_case:#?}");
+        assert!(crate::math::has_number_mark(&rows[0]), "{end_case:#?}");
+        assert_eq!(trailing.text, "x", "{end_case:#?}");
     }
 
     #[test]
