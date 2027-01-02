@@ -565,7 +565,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                         top < last_top - 0.01 && top.max(0.0) >= over.prev_end - 0.01
                     })
                 });
-                raised = over.map(|over| over.keep_clear(ctx, &mut items, &excl, (width, table), &mut y));
+                raised = over.map(|over| over.keep_clear(ctx, &mut items, &excl, (width, table), (&mut y, &mut prev_leading)));
             }
         }
     }
@@ -605,15 +605,15 @@ impl<'a> Above<'a> {
     }
 
     /// Lays the paragraph out around the areas `excl` if its text reaches into the last one, of a
-    /// table anchored at `y`, which moves with what the paragraph gains. Says whether its first line
-    /// went below that table.
+    /// table anchored at `y`, which moves with what the paragraph gains; `leading` becomes that of
+    /// its new last line. Says whether its first line went below that table.
     fn keep_clear(
         &self,
         ctx: &mut Ctx,
         items: &mut [Placed],
         excl: &[WrapArea],
         (width, table): (f32, Option<&para::CellText>),
-        y: &mut f32,
+        (y, leading): (&mut f32, &mut f32),
     ) -> bool {
         let (Some(Placed::Lines { para, l1, y: line_y, .. }), Some((area, ..))) = (items.get_mut(self.item), excl.last()) else { return false };
         if para.lines.last().is_none_or(|l| self.top + l.top + l.height - l.leading <= area.y) {
@@ -623,6 +623,7 @@ impl<'a> Above<'a> {
         *line_y = self.top + around.lines.first().map_or(0.0, |l| l.top.max(0.0));
         *l1 = around.lines.len();
         *y += around.height - self.height;
+        *leading = around.lines.last().map_or(0.0, |l| l.leading);
         *para = around;
         *line_y >= area.bottom() - 0.01
     }
