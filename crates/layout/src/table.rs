@@ -1122,6 +1122,11 @@ pub(crate) fn merge_rows_after(t: &Table, ri: usize) -> usize {
 }
 
 impl RowLayout {
+    /// What the row draws in a table that isn't cut into pages.
+    pub(crate) fn whole(&self) -> impl Iterator<Item = &Placed> {
+        self.items.iter().chain(&self.merge.joins)
+    }
+
     /// The items of the table itself beside the row's cells, before theirs: the outer borders and the
     /// shading of a table with cell spacing.
     fn outline(&self) -> &[Placed] {

@@ -512,7 +512,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let is_background = |it: &&Placed| matches!(it, Placed::Fill { .. } | Placed::Clip { .. });
             let backgrounds = top.iter().filter(is_background);
             let rules = top.iter().filter(|it| !is_background(it));
-            let joins: &[Placed] = if body && !starts_fragment { &row.merge.joins } else { &[] };
+            let joins: &[Placed] = if starts_fragment { &[] } else { &row.merge.joins };
             for it in backgrounds.chain(&row.items).chain(rules).chain(joins) {
                 let mut it = it.clone();
                 let is_merge = match &it {
@@ -782,7 +782,7 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
         if let Some(pg) = pb.page() {
             let mut y = r.y;
             for row in &tl.rows {
-                for it in &row.items {
+                for it in row.whole() {
                     let mut it = it.clone();
                     it.translate(r.x, y);
                     pg.items.push(it);

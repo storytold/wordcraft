@@ -190,6 +190,26 @@ fn a_merged_cell_closes_on_each_page() {
 }
 
 #[test]
+fn a_merged_cell_is_closed_in_nested_floating_and_header_tables() {
+    let mut outer = table(1, 1, None);
+    outer.rows[0].cells[0].blocks = vec![Arc::new(Block::Table(merged(3))), para_block(Paragraph::new())];
+    let mut floating = merged(3);
+    floating.props.float = Some(Default::default());
+    let mut headed = table(60, 2, Some(GAP));
+    let head = merged(2);
+    headed.props.borders = head.props.borders;
+    for (row, h) in headed.rows.iter_mut().zip(head.rows) {
+        *row = h;
+        row.props.header = true;
+    }
+    for t in [outer, floating, headed] {
+        let l = lay(t);
+        assert!(!rules(&l, 1.0).is_empty());
+        assert_closed(&l);
+    }
+}
+
+#[test]
 fn a_split_rows_cells_close_on_each_page() {
     let mut t = table(1, 2, Some(GAP));
     t.props.borders = Some(Borders { between: border(1.0), inside_v: border(1.0), ..Default::default() });
