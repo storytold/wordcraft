@@ -888,15 +888,37 @@ fn whole_table_heights(l: &DocLayout, doc: &Document, target: &ResizeTarget) -> 
         // Equal tops can be a zero-height row whose every cell is part of a vertical merge, or
         // the first row of another flow region. A table wider than its column overlaps the
         // neighbouring column, so horizontal extents can't tell them apart: keep rows together
-        // at an equal top only when the table's own merges make the first one collapse, so
-        // geometry trims the spanning cell.
+        // at an equal top only when the table's own merges make the first one collapse, and
+        // the two rows draw every grid line they share at the same x (a flow region moves the
+        // table sideways), so geometry trims the spanning cell.
         let merged_row =
             |r: usize| t.rows.get(r).is_some_and(|row| !row.cells.is_empty() && row.cells.iter().all(|c| c.props.vmerge != VMerge::None));
+        let n = t.cols();
+        let rtl = t.props.bidi_visual;
+        let edges = |row: usize| -> Vec<(usize, f32)> {
+            mine.iter()
+                .filter(|b| b.row == row)
+                .flat_map(|b| {
+                    let g = t.grid_col(b.row, b.cell);
+                    let span = t.rows.get(b.row).and_then(|r| r.cells.get(b.cell)).map_or(1, wordcraft_doc::Cell::span);
+                    let end = g.saturating_add(span).min(n);
+                    if rtl {
+                        [(n.saturating_sub(end), b.rect.x), (n.saturating_sub(g), b.rect.right())]
+                    } else {
+                        [(g, b.rect.x), (end, b.rect.right())]
+                    }
+                })
+                .collect()
+        };
+        let same_region = |a: usize, b: usize| {
+            let (ea, eb) = (edges(a), edges(b));
+            ea.iter().all(|(i, x)| eb.iter().all(|(j, y)| i != j || (x - y).abs() <= 0.5))
+        };
         for fragment in mine.chunk_by(|a, b| {
             if a.row == b.row && a.cell < b.cell {
                 return true;
             }
-            a.row < b.row && (a.rect.y < b.rect.y || (a.rect.y == b.rect.y && (a.row..b.row).all(merged_row)))
+            a.row < b.row && (a.rect.y < b.rect.y || (a.rect.y == b.rect.y && (a.row..b.row).all(merged_row) && same_region(a.row, b.row)))
         }) {
             let (_, rows) = geometry(t, fragment);
             for row in rows {
