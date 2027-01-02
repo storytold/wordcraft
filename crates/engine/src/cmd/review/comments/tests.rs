@@ -1,6 +1,4 @@
 use super::*;
-use std::hint::black_box;
-use std::time::{Duration, Instant};
 use wordcraft_doc::{Document, Path};
 
 fn marked(objects: Vec<InlineObject>) -> Session {
@@ -20,105 +18,46 @@ fn marker_heavy(n: usize) -> Session {
     marked(objects)
 }
 
-// CPU time avoids host scheduling delays on Linux. Missing, unchanged or decreasing counters
-// use elapsed time; a missing counter must never turn a sample into zero work.
-fn cpu_nanos() -> Option<u64> {
-    std::fs::read_to_string("/proc/thread-self/schedstat").ok()?.split_whitespace().next()?.parse().ok()
-}
-
-fn cost(mut work: impl FnMut()) -> Duration {
-    let mut best = Duration::MAX;
-    for _ in 0..3 {
-        let start = Instant::now();
-        let cpu = cpu_nanos();
-        let mut rounds = 0;
-        loop {
-            work();
-            rounds += 1;
-            if start.elapsed() >= Duration::from_millis(10) {
-                break;
-            }
-        }
-        let used = cpu.zip(cpu_nanos()).and_then(|(a, b)| b.checked_sub(a)).filter(|n| *n > 0);
-        best = best.min(used.map(Duration::from_nanos).unwrap_or_else(|| start.elapsed()) / rounds);
-    }
-    best
-}
-
-fn scales(mut small: impl FnMut(), mut large: impl FnMut()) {
-    small();
-    large();
-    let a = cost(small);
-    let b = cost(large);
-    eprintln!("comment walk, 8x input: {a:?} -> {b:?}");
-    assert!(b < a.saturating_mul(24), "8x input must not take quadratic work: {a:?} -> {b:?}");
+fn scales(check: impl Fn(&mut Session, usize)) {
+    let measure = |n| {
+        let mut s = marker_heavy(n);
+        wordcraft_doc::work::count(|| check(&mut s, n))
+    };
+    let a = measure(2_048);
+    let b = measure(16_384);
+    assert!(a > 0 && b <= a * 12, "steps for 8x the markers: {a} -> {b}");
 }
 
 #[test]
 fn listing_markers_scales_without_rescanning_prefixes() {
-    let a = marker_heavy(2_048);
-    let b = marker_heavy(16_384);
-    scales(
-        || {
-            black_box(comment_list(black_box(&a)));
-        },
-        || {
-            black_box(comment_list(black_box(&b)));
-        },
-    );
+    scales(|s, n| assert_eq!(comment_list(s), [(7, Some(Pos::body(0, 2 + n * 3)))]));
 }
 
 #[test]
 fn caret_targeting_scales_without_rescanning_prefixes() {
-    let mut a = marker_heavy(2_048);
-    let mut b = marker_heavy(16_384);
-    for s in [&mut a, &mut b] {
+    scales(|s, _| {
         s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
-    }
-    scales(
-        || {
-            assert_eq!(black_box(comment_at_caret(black_box(&a))), Some(7));
-        },
-        || {
-            assert_eq!(black_box(comment_at_caret(black_box(&b))), Some(7));
-        },
-    );
+        assert_eq!(comment_at_caret(s), Some(7));
+    });
 }
 
 #[test]
 fn anchor_lookup_scales_without_rescanning_prefixes() {
-    let mut a = marker_heavy(2_048);
-    let mut b = marker_heavy(16_384);
-    let absent = BTreeSet::from([999]);
-    scales(
-        || {
-            remove_anchors(black_box(&mut a), &absent).unwrap();
-        },
-        || {
-            remove_anchors(black_box(&mut b), &absent).unwrap();
-        },
-    );
+    scales(|s, n| {
+        remove_anchors(s, &BTreeSet::from([999])).unwrap();
+        assert_eq!(s.doc.body[0].as_para().unwrap().objects.len(), n + 1);
+    });
 }
 
 #[test]
-fn unanchored_membership_scales_without_searching_the_growing_list() {
-    fn unanchored(n: u32) -> Session {
-        let mut s = Session::new(Document::new());
-        for id in 0..n {
-            s.doc.comments.insert(id, Comment::default());
-        }
-        s
+fn unanchored_comments_follow_a_lone_end_marker_in_numeric_order() {
+    let mut s = marked(vec![InlineObject::CommentEnd { id: 7 }]);
+    for id in (0..16_384).rev() {
+        s.doc.comments.entry(id).or_default();
     }
-    let a = unanchored(2_048);
-    let b = unanchored(16_384);
-    scales(
-        || {
-            black_box(comment_list(black_box(&a)));
-        },
-        || {
-            black_box(comment_list(black_box(&b)));
-        },
-    );
+    let got = comment_list(&s);
+    assert_eq!(got[0], (7, Some(Pos::body(0, 2))));
+    assert!(got[1..].iter().cloned().eq((0..16_384).filter(|id| *id != 7).map(|id| (id, None))));
 }
 
 #[test]

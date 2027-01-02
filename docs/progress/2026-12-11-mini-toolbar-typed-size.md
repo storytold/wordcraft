@@ -1,0 +1,1 @@
+- 2026-12-11 · The floating formatting toolbar and the text context menu apply the font size typed before Enter, including 4 pt when the list offers 48 pt. Clicking a size or choosing it with the arrow keys still applies that row (#8501).

@@ -7,12 +7,11 @@ use std::io::Write;
 use wordcraft_doc::{InlineObject, StoryRef};
 
 fn zip(entries: &[(&str, &str)]) -> Vec<u8> {
-    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut zw = craft_zip::Writer::new();
     for (name, body) in entries {
-        zw.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
-        zw.write_all(body.as_bytes()).unwrap();
+        zw.add(name, body.as_bytes(), craft_zip::Compression::Deflated).unwrap();
     }
-    zw.finish().unwrap().into_inner()
+    zw.finish().unwrap()
 }
 
 /// A field run: its code, its cached result, and whether it carries `w:fldLock`.
@@ -130,6 +129,72 @@ fn a_date_field_in_a_header_is_refreshed_too() {
     assert_eq!(found, [today], "the header's field is refreshed as well as the body's");
 }
 
+/// A document whose `docDefaults` set `lang`, so a field run that names no language inherits it,
+/// as a German Word document does.
+fn open_body_in_lang(lang: &str, body: &str) -> wordcraft_doc::Document {
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+    let styles = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:lang w:val="{lang}"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#
+    );
+    let doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#
+    );
+    wordcraft_engine::io::open_bytes(
+        "d.docx",
+        &zip(&[("_rels/.rels", rels), ("word/document.xml", &doc), ("word/_rels/document.xml.rels", doc_rels), ("word/styles.xml", &styles)]),
+    )
+    .expect("opens")
+}
+
+/// German documents carry their language in `docDefaults`, not on each field run. A `DATE` field
+/// without `\@` therefore uses `dd.MM.yyyy`, and `MMMM`/`dddd` name the day in German, on open
+/// and on an explicit refresh, for `de-DE`, `de-AT` and `de-CH` (#7146).
+#[test]
+fn german_date_fields_inherit_the_document_default_language() {
+    const PICTURE: &str = "dddd, d. MMMM yyyy";
+    for lang in ["de-DE", "de-AT", "de-CH"] {
+        let d = open_body_in_lang(
+            lang,
+            &format!(
+                "<w:p>{}</w:p><w:p>{}</w:p>",
+                field(&format!(r#"DATE \@ "{PICTURE}""#), "Wednesday, 1 January 2020", false),
+                field("DATE", "1/1/2020", false)
+            ),
+        );
+        let expected = wordcraft_engine::cmd::insert::format_date_in(PICTURE, Some(lang));
+        let got = fields(&d);
+        assert_eq!(got.len(), 2, "{lang}");
+        assert_eq!(got[0].1, expected, "{lang}: weekday and month names come from docDefaults");
+        assert_ne!(got[0].1, wordcraft_engine::cmd::insert::format_date_in(PICTURE, None), "{lang}: not the English names");
+        assert_eq!(
+            got[1].1,
+            wordcraft_engine::cmd::insert::format_date_in("dd.MM.yyyy", Some(lang)),
+            "{lang}: a DATE field without a picture uses the German default"
+        );
+        // Saving and reopening keeps the inherited language, and an explicit refresh does not
+        // fall back to English.
+        let written = wordcraft_docx::write(&d).unwrap();
+        let mut reopened = wordcraft_engine::io::open_bytes("reopened.docx", &written).unwrap();
+        wordcraft_engine::cmd::references::refresh_date_fields(&mut reopened);
+        let got = fields(&reopened);
+        assert_eq!(got[0].1, expected, "{lang}: after round-trip");
+        assert_eq!(got[1].1, wordcraft_engine::cmd::insert::format_date_in("dd.MM.yyyy", Some(lang)), "{lang}: after round-trip");
+    }
+}
+
+/// A `TIME` field whose picture carries German name tokens inherits the language too, so the
+/// English result cached in the fixture is replaced with German weekday and month names.
+#[test]
+fn a_german_time_field_uses_german_names() {
+    const PICTURE: &str = "dddd, d. MMMM yyyy 'um' HH:mm";
+    let d =
+        open_body_in_lang("de-DE", &format!("<w:p>{}</w:p>", field(&format!(r#"TIME \@ "{PICTURE}""#), "Wednesday, 1 January 2020 um 00:00", false)));
+    let got = fields(&d);
+    assert_eq!(got[0].0, format!(r#"TIME \@ "{PICTURE}""#));
+    assert_eq!(got[0].1, wordcraft_engine::cmd::insert::format_date_in(PICTURE, Some("de-DE")));
+}
+
 /// A minimal Word 97-2003 file whose only paragraph holds a `DATE` field cached as " 2001":
 /// FIB, one compressed text piece, and the Clx that points at it.
 fn binary_doc_with_stale_date() -> Vec<u8> {
@@ -185,4 +250,37 @@ fn binary_doc_opened_by_extension_refreshes_date_fields() {
         let got = fields(&wordcraft_engine::io::open_bytes(name, &bytes).expect("opens"));
         assert_eq!(got, expected, "{name}: DATE field stale after opening");
     }
+}
+
+/// Regression from a synthetic Word document: a visible Brazilian long date is
+/// stored in a TIME field and pt-BR is present only in docDefaults, not in field runs.
+#[test]
+fn a_word_time_field_inherits_pt_br_from_document_defaults() {
+    const PICTURE: &str = "d' de 'MMMM' de 'yyyy";
+    const CODE: &str = r#"TIME \@ "d' de 'MMMM' de 'yyyy""#;
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc_rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#;
+    let styles = r#"<?xml version="1.0" encoding="UTF-8"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:lang w:val="pt-BR"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#;
+    let doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Cidade, </w:t></w:r>{}</w:p><w:p><w:r><w:t>Cidade, </w:t></w:r>{}</w:p></w:body></w:document>"#,
+        field(CODE, "22 de setembro de 2026", false),
+        field(CODE, "22 de setembro de 2026", false)
+    );
+    let source = zip(&[("_rels/.rels", rels), ("word/document.xml", &doc), ("word/_rels/document.xml.rels", doc_rels), ("word/styles.xml", styles)]);
+    let original = wordcraft_engine::io::open_bytes("pt-br-word.docx", &source).unwrap();
+    let expected = wordcraft_engine::cmd::insert::format_date_in(PICTURE, Some("pt-BR"));
+    let assert_correct = |document: &wordcraft_doc::Document| {
+        let got = fields(document);
+        assert_eq!(got.len(), 2, "both original fields survive");
+        for (code, result) in got {
+            assert_eq!(code, CODE, "field instruction remains editable");
+            assert_eq!(result, expected, "quoted Portuguese words and month names");
+            assert!(!result.contains("October") && !result.contains('\''));
+            assert_eq!(result.matches(" de ").count(), 2);
+        }
+    };
+    assert_correct(&original);
+    let written = wordcraft_docx::write(&original).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes("reopened.docx", &written).unwrap();
+    assert_correct(&reopened);
 }

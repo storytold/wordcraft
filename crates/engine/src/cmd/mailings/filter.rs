@@ -119,6 +119,8 @@ pub(super) fn compare_cells(a: &str, b: &str) -> std::cmp::Ordering {
     let number = |s: &str| s.parse::<f64>().ok().filter(|x| x.is_finite());
     let (a, b) = (a.trim(), b.trim());
     match (number(a), number(b)) {
+        // A spreadsheet can export -0.00. It ties with 0 for both filtering and sorting.
+        (Some(x), Some(y)) if x == y => std::cmp::Ordering::Equal,
         (Some(x), Some(y)) => x.total_cmp(&y),
         (Some(_), None) => Less,
         (None, Some(_)) => Greater,
@@ -255,7 +257,7 @@ pub(super) fn parse_sort(headers: &[String], v: Option<&Value>) -> Result<Vec<So
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(a)) => a.clone(),
         Some(o @ (Value::Object(_) | Value::String(_))) => vec![o.clone()],
-        Some(_) => return Err(CmdError::Params("`sort` must be an array of {field, descending}".into())),
+        Some(_) => return Err(CmdError::Params("`sort` must be a field name, a {field, descending} object, an array of those, or null".into())),
     };
     if arr.len() > MAX_SORT_KEYS {
         return Err(CmdError::Params(format!("at most {MAX_SORT_KEYS} sort keys")));
