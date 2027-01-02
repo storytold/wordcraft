@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use wordcraft_doc::eq::{EncloseShape, EncloseStyle, Enclosure};
 use wordcraft_doc::props::{Border, CharProps, Highlight, Rgb, TextColor, Underline, VertAlign};
 use wordcraft_doc::resolve::ResolvedChar;
-use wordcraft_doc::{Document, InlineObject, PartKind, Pos, RevisionKind, StoryRef};
+use wordcraft_doc::{Document, InlineObject, PartKind, Path, Pos, RevisionKind, StoryRef};
 
 use super::sel_result;
 use super::tools::{is_turkic, lower_char, upper_char};
@@ -199,7 +199,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"mark"?: "none" | "dot" | "comma" | "circle" | "underDot"}"#),
         CommandSpec::new("format.charStyle", "Apply Character Style", "Home › Styles", char_style).params(r#"{"style": string}"#),
-        CommandSpec::new("format.set", "Set Character Formatting", "Home › Font › Font", set).params(r#"{"props": CharProps}"#),
+        CommandSpec::new("format.set", "Set Character Formatting", "Home › Font › Font", set).params(r#"{"props": CharProps, "keepComplexFont"?: boolean}"#),
         CommandSpec::new("format.fontDialog", "Font Dialog", "Home › Font", |s, _| {
             s.push_ui_request(json!({"open": "font"}));
             sel_result(s)
@@ -981,7 +981,80 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     props.size_cs = props.size_cs.or(props.size);
     props.bold_cs = props.bold_cs.or(props.bold);
     props.italic_cs = props.italic_cs.or(props.italic);
+    // `keepComplexFont` (the Font dialog's Latin-only edit): a run whose complex-script family
+    // follows its Latin font keeps the family it shows now, as a run that names one does.
+    if p::bool(v, "keepComplexFont") == Some(true)
+        && props.font_cs.is_none()
+        && let Some(font) = &props.font
+    {
+        pin_complex_family(s, font)?;
+    }
     apply(s, &|c| c.overlay(&props))
+}
+
+/// Names the complex-script family of each run that would follow a new Latin `font`, so the run keeps
+/// the family it resolves to now: the runs `format.set` formats (a column selection's rows, a text box,
+/// the selection or the word at a caret), through the paragraph, character and table styles. A run that
+/// names its own family, or whose family does not follow `font`, is left as it is, and so is the paragraph
+/// mark.
+fn pin_complex_family(s: &mut Session, font: &str) -> Result<(), CmdError> {
+    let ranges = match column_rows(s) {
+        Some(rows) => rows,
+        None => selected_text_box(s).or_else(|| target(s)).into_iter().collect(),
+    };
+    for (a, b) in ranges {
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        for path in s.doc.paths_between(&a, &b) {
+            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let from = if path == a.path { a.off } else { 0 };
+            let to = if path == b.path { b.off } else { p.len() };
+            // Runs with equal direct formatting resolve alike, so each distinct one is resolved once.
+            let table = cell_text_props(&s.doc, a.story, &path);
+            let style = p.props.style.as_deref();
+            let mut pins: Vec<(CharProps, String)> = Vec::new();
+            for (r, c) in p.run_ranges() {
+                if r.end <= from || r.start >= to || r.is_empty() || c.font_cs.is_some() || pins.iter().any(|(seen, _)| seen == c) {
+                    continue;
+                }
+                let now = s.doc.styles.resolve_char_in(style, table.as_ref(), c).font_cs;
+                let then = s.doc.styles.resolve_char_in(style, table.as_ref(), &CharProps { font: Some(font.to_string()), ..c.clone() }).font_cs;
+                if now != then {
+                    pins.push((c.clone(), now));
+                }
+            }
+            if pins.is_empty() {
+                continue;
+            }
+            // One pass over the run range: the paragraph mark is not part of it.
+            let pin = |c: &mut CharProps| {
+                if c.font_cs.is_none()
+                    && let Some((_, family)) = pins.iter().find(|(seen, _)| seen == c)
+                {
+                    c.font_cs = Some(family.clone());
+                }
+            };
+            s.doc.para_mut(a.story, &path)?.format(from, to, &pin)?;
+        }
+    }
+    Ok(())
+}
+
+/// The text formatting the table style gives the cell holding paragraph `path`, as layout resolves it
+/// (each part of the cell's region over the last); `None` outside a table or without a table style.
+fn cell_text_props(doc: &Document, story: StoryRef, path: &Path) -> Option<CharProps> {
+    use wordcraft_doc::styles::PartSet;
+
+    let (table_path, ri, ci) = path.cell()?;
+    let table = doc.table(story, &table_path)?;
+    let style = table.props.style.as_deref().and_then(|id| doc.styles.table_style(id))?;
+    let cell = table.rows.get(ri)?.cells.get(ci)?;
+    let sizes = (style.parts.band_size.unwrap_or(0), style.parts.col_band_size.unwrap_or(0));
+    let region = PartSet::of_cell(&table.props.look, sizes, (ri, table.rows.len()), (table.grid_col(ri, ci), cell.span(), table.cols()));
+    let mut chr = CharProps::default();
+    for part in region.iter() {
+        chr.overlay(&style.part(part).chr);
+    }
+    Some(chr)
 }
 
 /// What the ribbon shows: the formatting at the selection (mixed values are null), cached per
@@ -1053,6 +1126,7 @@ fn compute_state(s: &Session) -> Value {
         "font": font,
         "fontShownAs": shown_as,
         "fontEastAsia": font_ea,
+        "fontCs": same(&|r| json!(r.font_cs)),
         "namedEastAsianFont": named_east_asian,
         "size": same(&|r| json!(r.size)),
         // In an equation being edited, the math text's bold at the caret (#10462).
