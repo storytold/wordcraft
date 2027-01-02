@@ -1805,24 +1805,32 @@ impl Document {
             media.insert(key.clone(), self.add_media(data.to_vec(), ext));
         }
         let mut abs_map = BTreeMap::new();
+        let mut max_abstract = self.numbering.abstracts.iter().map(|b| b.id).max();
         for a in &src.numbering.abstracts {
             let abstracts = &self.numbering.abstracts;
-            let Some(id) = crate::parts::free_id(abstracts.iter().map(|b| b.id).max(), abstracts.iter().map(|b| b.id), 0) else {
+            let Some(id) = crate::parts::free_id(max_abstract, abstracts.iter().map(|b| b.id), 0) else {
                 continue;
             };
+            max_abstract = Some(max_abstract.map_or(id, |m| m.max(id)));
             abs_map.insert(a.id, id);
             let mut a = crate::numbering::AbstractNum { id, ..a.clone() };
             a.levels.iter_mut().for_each(|l| restyle(&mut l.style));
             Arc::make_mut(&mut self.numbering).abstracts.push(a);
         }
         let mut nums = BTreeMap::new();
+        let mut max_num = self.numbering.nums.iter().map(|m| m.id).max();
         for n in &src.numbering.nums {
-            let list_nums = &self.numbering.nums;
-            let Some(id) = crate::parts::free_id(list_nums.iter().map(|m| m.id).max(), list_nums.iter().map(|m| m.id), 1) else {
+            // A list whose definition isn't in the other document stays no list, rather than
+            // naming whichever definition of ours now has that id.
+            let Some(&abstract_id) = abs_map.get(&n.abstract_id) else {
                 continue;
             };
+            let list_nums = &self.numbering.nums;
+            let Some(id) = crate::parts::free_id(max_num, list_nums.iter().map(|m| m.id), 1) else {
+                continue;
+            };
+            max_num = Some(max_num.map_or(id, |m| m.max(id)));
             nums.insert(n.id, id);
-            let abstract_id = abs_map.get(&n.abstract_id).copied().unwrap_or(n.abstract_id);
             let mut n = crate::numbering::Num { id, abstract_id, ..n.clone() };
             n.level_overrides.iter_mut().for_each(|(_, l)| restyle(&mut l.style));
             Arc::make_mut(&mut self.numbering).nums.push(n);
