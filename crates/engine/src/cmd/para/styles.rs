@@ -1,6 +1,6 @@
 use super::format::fmt;
 use super::lists::touch_all;
-use super::{CharProps, CmdError, CmdResult, ParaProps, Pos, Session, Style, StyleKind, Value, json, p, sel_result};
+use super::{CharProps, CmdError, CmdResult, NumRef, ParaProps, Pos, Session, Style, StyleKind, Value, json, p, sel_result};
 use std::sync::Arc;
 
 pub(super) fn style_id(s: &Session, name: &str) -> Result<String, CmdError> {
@@ -180,6 +180,34 @@ fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// The indents a paragraph whose list comes from its style gets over its list level's: those of
+/// the style giving the list and the ones based on it. Once the paragraph holds the number itself
+/// the level's indents replace them, so a paragraph that keeps its number takes them directly.
+fn indents_over_level(sheet: &wordcraft_doc::styles::StyleSheet, props: &ParaProps) -> ParaProps {
+    let style = props.style.as_deref().unwrap_or("Normal");
+    let (left, first) = sheet.indents_over_list(style);
+    let have = sheet.para_style_props(style).0;
+    let mut out = ParaProps::default();
+    if left {
+        (out.indent_left, out.indent_left_chars) = (have.indent_left, have.indent_left_chars);
+    }
+    if first {
+        (out.indent_first, out.indent_first_chars) = (have.indent_first, have.indent_first_chars);
+    }
+    out
+}
+
+/// Give `props` the indents `kept` holds, where it sets none of its own.
+fn take_indents(props: &mut ParaProps, kept: &ParaProps) {
+    let unset = |v: Option<f32>, chars: Option<f32>| v.is_none() && chars.is_none_or(|c| c == 0.0);
+    if unset(props.indent_left, props.indent_left_chars) {
+        (props.indent_left, props.indent_left_chars) = (kept.indent_left, kept.indent_left_chars);
+    }
+    if unset(props.indent_first, props.indent_first_chars) {
+        (props.indent_first, props.indent_first_chars) = (kept.indent_first, kept.indent_first_chars);
+    }
+}
+
 pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
     let name = p::req_str(v, "name")?.trim().to_string();
     if name.is_empty() {
@@ -215,7 +243,7 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
     {
         st.para = para.props.clone();
         st.para.style = None;
-        st.para.numbering = None;
+        st.para.numbering = st.para.numbering.filter(|n| n.num != 0);
         // A symbol's own font is the symbol's, not the style's.
         st.chr = para.props_at(s.sel.focus.off).clone().without_symbol();
         st.chr.style = None;
@@ -225,8 +253,32 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
         st.chr.fmt_change = None;
         st.para = st.para.formatting();
     }
+    let list = st.para.numbering;
+    let story = s.sel.focus.story;
+    // Selected items at another level or in another list keep their own number, whether it is
+    // direct (numbering switched off included) or comes from their style.
+    let others: Vec<_> = crate::cmd::selected_paths(s)
+        .into_iter()
+        .filter_map(|path| {
+            let props = &s.doc.para(story, &path)?.props;
+            let (own, indents) = match props.numbering {
+                Some(n) => (Some(n).filter(|n| n.num == 0 || Some(*n) != list)?, ParaProps::default()),
+                None => {
+                    (s.doc.styles.resolve_para(props).numbering.filter(|n| n.num != 0 && Some(*n) != list)?, indents_over_level(&s.doc.styles, props))
+                }
+            };
+            Some((path, own, indents))
+        })
+        .collect();
     Arc::make_mut(&mut s.doc.styles).upsert(st);
     apply_style(s, &json!({"style": id}))?;
+    if list.is_some() {
+        for (path, own, indents) in others {
+            let props = &mut s.doc.para_mut(story, &path)?.props;
+            props.numbering = Some(own);
+            take_indents(props, &indents);
+        }
+    }
     Ok(json!({"id": id}))
 }
 
@@ -536,9 +588,11 @@ pub(super) fn modify_style(s: &mut Session, v: &Value) -> CmdResult {
 /// style, character style and direct formatting, read at the start of the selection — so every
 /// paragraph using the style changes. A paragraph style is then applied to the selected
 /// paragraphs, whose direct formatting the style now carries is dropped (other direct formatting,
-/// a bold word say, stays). The style keeps its outline level and list numbering.
+/// a bold word say, stays). The style keeps its outline level. It takes on the list and level of a
+/// numbered selection, and keeps its own when the selection has none; Normal (the default style) never takes a list,
+/// as nearly every other style is based on it.
 pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
-    let (a, b) = s.sel.ordered();
+    let (a, _) = s.sel.ordered();
     let Some(para) = s.doc.para_at(&a).cloned() else { return sel_result(s) };
     let id = match p::str(v, "style") {
         Some(n) => style_id(s, n)?,
@@ -564,9 +618,38 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
     };
     char_chain(&mut want_c, direct.style.as_deref());
     want_c.overlay(&CharProps { style: None, ..direct.formatting() });
+    let numbering = para.props.numbering.or(want_p.numbering).filter(|n| n.num != 0);
+    let inherited = para.props.numbering.is_none();
+    let list = numbering.filter(|_| target.kind == StyleKind::Paragraph && id != "Normal" && !target.default && !(inherited && para_style == id));
+    // The selected paragraphs, and the list each keeps when it comes from a style other than the
+    // target, with the indents that style gave it over the level's, read before the target or the
+    // styles inheriting from it change.
+    let paths = crate::cmd::selected_paths(s);
+    let kept: Vec<Option<(NumRef, ParaProps)>> = paths
+        .iter()
+        .map(|path| {
+            let props = &s.doc.para(a.story, path)?.props;
+            // A paragraph with direct numbering keeps it; one in the target style follows the style.
+            if list.is_none() || props.numbering.is_some() || props.style.as_deref().unwrap_or("Normal") == id {
+                return None;
+            }
+            let own = sheet.resolve_para(props).numbering.filter(|n| n.num != 0 && Some(*n) != list)?;
+            Some((own, indents_over_level(sheet, props)))
+        })
+        .collect();
+    if list.is_some() {
+        // The list level's indents win over those of the styles below the one giving the list.
+        let (left, first) = if inherited { sheet.indents_over_list(&para_style) } else { (false, false) };
+        if !left {
+            (want_p.indent_left, want_p.indent_left_chars) = (None, None);
+        }
+        if !first {
+            (want_p.indent_first, want_p.indent_first_chars) = (None, None);
+        }
+    }
     want_p.overlay(&ParaProps { style: None, numbering: None, ..para.props.formatting() });
     // How the style looks now, in the same terms.
-    let (have_p, have_c) = match target.kind {
+    let (mut have_p, have_c) = match target.kind {
         StyleKind::Character => {
             let (pp, mut cc) = sheet.para_style_props(&para_style);
             char_chain(&mut cc, Some(&id));
@@ -574,19 +657,42 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
         }
         _ => sheet.para_style_props(&id),
     };
+    if list.is_some() {
+        // Once the style gives the list, only its own indents count over the level's.
+        let own = &target.para;
+        (have_p.indent_left, have_p.indent_left_chars) = (own.indent_left, own.indent_left_chars);
+        (have_p.indent_first, have_p.indent_first_chars) = (own.indent_first, own.indent_first_chars);
+    }
     let chr = retarget(&target.chr, &have_c, &want_c, CHAR_KEEP)?;
     let pp = if target.kind == StyleKind::Paragraph { retarget(&target.para, &have_p, &want_p, PARA_KEEP)? } else { target.para.clone() };
     if let Some(st) = Arc::make_mut(&mut s.doc.styles).get_mut(&id) {
         st.chr = chr;
         st.para = pp;
+        // A style that already gives this very list keeps following its base style: nothing in
+        // its paragraph properties would record that it stopped.
+        if list.is_some() && list != target.para.numbering {
+            st.para.numbering = list;
+            st.numbering_from_base = false;
+        }
+    }
+    if list.is_some() {
+        crate::cmd::fmt_revisions::recompute_inherited_numbering(Arc::make_mut(&mut s.doc.styles));
     }
     if target.kind == StyleKind::Paragraph {
         // The selected paragraphs take the style; what it now gives them needn't stay direct.
-        let paths = s.doc.paths_between(&a, &b);
-        for path in paths {
+        for (path, kept) in paths.into_iter().zip(kept) {
             let p = s.doc.para_mut(a.story, &path)?;
             p.props.style = Some(id.clone());
-            p.props = strip_matching(&p.props, &want_p, PARA_KEEP);
+            if let Some((own, indents)) = kept {
+                p.props.numbering = Some(own);
+                take_indents(&mut p.props, &indents);
+            }
+            if list.is_some() && p.props.numbering == list {
+                p.props.numbering = None;
+            }
+            // An item keeping its own number keeps its indents: its level's would replace them.
+            let keep = if list.is_some() && p.props.numbering.is_some() { LIST_ITEM_KEEP } else { PARA_KEEP };
+            p.props = strip_matching(&p.props, &want_p, keep);
             let len = p.len();
             p.format(0, len, &|c| *c = strip_matching(c, &want_c, CHAR_KEEP))?;
             p.mark = strip_matching(&p.mark, &want_c, CHAR_KEEP);
@@ -601,8 +707,12 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
 const CHAR_KEEP: &[&str] = &["style", "link", "ins", "del", "fmtChange"];
 
 /// Paragraph properties Update to Match leaves alone: the style, its outline level (a heading
-/// stays a heading), list numbering and revisions.
+/// stays a heading), list numbering (handled apart) and revisions.
 const PARA_KEEP: &[&str] = &["style", "outlineLevel", "numbering", "numChange", "fmtChange"];
+
+/// [`PARA_KEEP`] and the indents.
+const LIST_ITEM_KEEP: &[&str] =
+    &["style", "outlineLevel", "numbering", "numChange", "fmtChange", "indentLeft", "indentLeftChars", "indentFirst", "indentFirstChars"];
 
 fn props_map<T: serde::Serialize>(t: &T) -> serde_json::Map<String, Value> {
     match serde_json::to_value(t) {

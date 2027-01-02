@@ -160,6 +160,7 @@ fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result
     for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
         fmt_revisions::resolve_style(st, accept);
     }
+    fmt_revisions::recompute_inherited_numbering(std::sync::Arc::make_mut(&mut s.doc.styles));
     Ok(true)
 }
 
@@ -204,6 +205,7 @@ fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) ->
     for st in std::sync::Arc::make_mut(&mut s.doc.styles).styles.iter_mut().filter(|st| st.id == style) {
         fmt_revisions::resolve_style_rev(st, rev, accept);
     }
+    fmt_revisions::recompute_inherited_numbering(std::sync::Arc::make_mut(&mut s.doc.styles));
     true
 }
 
@@ -489,6 +491,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
         for st in &mut std::sync::Arc::make_mut(&mut s.doc.styles).styles {
             fmt_revisions::resolve_style(st, accept);
         }
+        fmt_revisions::recompute_inherited_numbering(std::sync::Arc::make_mut(&mut s.doc.styles));
     }
     // The note separators are block lists of their own, not stories; they must not keep ids of
     // revisions that are about to be dropped.

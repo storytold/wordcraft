@@ -187,7 +187,9 @@ impl Recorder<'_> {
 
     /// Record the style-definition changes between `before` and `after` (the same style list):
     /// a style `after` formats differently from `before` carries the style as it was.
-    fn styles(&mut self, before: &[Style], after: &mut [Style]) {
+    /// Returns whether a style went back to inheriting its list, for the caller to recompute it.
+    fn styles(&mut self, before: &[Style], after: &mut [Style]) -> bool {
+        let mut inherits_again = false;
         for (b, a) in before.iter().zip(after.iter_mut()) {
             if b.id != a.id || b == &*a {
                 continue;
@@ -203,6 +205,18 @@ impl Recorder<'_> {
             if let Some(Replacement(want)) = self.change_values(b.para.formatting(), a.para.formatting(), &b.para_change, &a.para_change) {
                 a.para_change = want;
             }
+            // Rejecting the change gives the style back its list and, with it, whether that list
+            // was inherited from the based-on style: a command that gave the style its own list
+            // cleared that.
+            // A change that puts the old properties back leaves no change to reject, so the style
+            // follows its base again as it did before.
+            if a.para_change.is_none() && b.para_change.is_some() && b.old_numbering_from_base && !a.numbering_from_base {
+                a.numbering_from_base = true;
+                inherits_again = true;
+            }
+            let continued = a.para_change.as_ref().zip(b.para_change.as_ref()).is_some_and(|(x, y)| x.rev == y.rev);
+            a.old_numbering_from_base =
+                a.para_change.is_some() && ((continued && b.old_numbering_from_base) || (b.numbering_from_base && !a.numbering_from_base));
             if let Some(Replacement(want)) = self.change_values(b.chr.formatting(), a.chr.formatting(), &b.chr_change, &a.chr_change) {
                 a.chr_change = want;
             }
@@ -210,6 +224,7 @@ impl Recorder<'_> {
                 self.rid = command_rid;
             }
         }
+        inherits_again
     }
 }
 
@@ -243,7 +258,9 @@ pub(crate) fn record(s: &mut Session, id: &str, before: &Document) {
             r.blocks(&pb.blocks, &mut pa.blocks, 0);
         }
     }
-    r.styles(&before.styles.styles, &mut std::sync::Arc::make_mut(&mut doc.styles).styles);
+    if r.styles(&before.styles.styles, &mut std::sync::Arc::make_mut(&mut doc.styles).styles) {
+        recompute_inherited_numbering(std::sync::Arc::make_mut(&mut doc.styles));
+    }
 }
 
 /// Builds the tracked paragraph-property change for a command that also changes the paragraph's
@@ -544,6 +561,10 @@ pub fn resolve_cell(c: &mut Cell, accept: bool) {
 pub fn resolve_style(st: &mut Style, accept: bool) {
     if let Some(ch) = st.para_change.take().filter(|_| !accept) {
         st.para = ch.old;
+        st.numbering_from_base |= st.old_numbering_from_base;
+    }
+    if st.para_change.is_none() {
+        st.old_numbering_from_base = false;
     }
     if let Some(ch) = st.chr_change.take().filter(|_| !accept) {
         st.chr = ch.old;
@@ -555,6 +576,10 @@ pub fn resolve_style(st: &mut Style, accept: bool) {
 pub fn resolve_style_rev(st: &mut Style, rev: u32, accept: bool) {
     if let Some(ch) = st.para_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
         st.para = ch.old;
+        st.numbering_from_base |= st.old_numbering_from_base;
+    }
+    if st.para_change.is_none() {
+        st.old_numbering_from_base = false;
     }
     if let Some(ch) = st.chr_change.take_if(|ch| ch.rev == rev).filter(|_| !accept) {
         st.chr = ch.old;
