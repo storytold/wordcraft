@@ -204,6 +204,21 @@ fn plan(dest: &Table, src: &Table, shape: &SourceShape, row0: usize, col0: usize
 
 /// Overwrite cells from the top-left of a selection while it still identifies a rectangle.
 pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment, normalize_contrast: bool) -> Result<bool, CmdError> {
+    paste_over_selection_with_formatting(s, frag, CellFormatting::Source, normalize_contrast)
+}
+
+/// Merge Formatting over a cell selection uses the same overwrite placement as default Paste,
+/// keeping the destination cells' formatting.
+pub(super) fn paste_over_selection_merging_formatting(s: &mut Session, frag: &Fragment) -> Result<bool, CmdError> {
+    paste_over_selection_with_formatting(s, frag, CellFormatting::Destination, false)
+}
+
+fn paste_over_selection_with_formatting(
+    s: &mut Session,
+    frag: &Fragment,
+    formatting: CellFormatting,
+    normalize_contrast: bool,
+) -> Result<bool, CmdError> {
     let Some(range) = s.cell_range() else { return Ok(false) };
     if s.doc.settings.track_changes || s.doc.control_at(&s.sel.ordered().0).is_some() {
         return Ok(false);
@@ -216,7 +231,7 @@ pub(super) fn paste_over_selection(s: &mut Session, frag: &Fragment, normalize_c
     let table = range.table.clone();
     let Some(dest) = s.doc.table(story, &table) else { return Ok(false) };
     let Some(edit) = plan(dest, src, &shape, row, col, false) else { return Ok(false) };
-    let (rows, cols) = apply_plan(s, frag, story, &table, (row, col), edit, CellFormatting::Source)?;
+    let (rows, cols) = apply_plan(s, frag, story, &table, (row, col), edit, formatting)?;
     if normalize_contrast {
         super::paste_contrast::normalize_table_cells(&mut s.doc, story, &table, rows, cols);
     }

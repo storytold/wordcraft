@@ -349,15 +349,12 @@ fn paste(s: &mut Session, v: &Value) -> CmdResult {
 }
 
 fn insert_pasted(s: &mut Session, pasted: super::paste::Pasted, external: bool) -> CmdResult {
-    if let super::paste::Pasted::Fragment(frag) = &pasted
-        && super::paste_cells::paste_over_selection(s, frag, external)?
-    {
-        return sel_result(s);
-    }
-    super::column::delete_cell_segments(s)?;
     match pasted {
-        super::paste::Pasted::Fragment(frag) => super::paste::insert_with(s, frag, true, external)?,
-        super::paste::Pasted::Text(text) => super::paste::insert_text(s, &text)?,
+        super::paste::Pasted::Fragment(frag) => super::paste::insert_over_cells(s, frag, external)?,
+        super::paste::Pasted::Text(text) => {
+            super::column::delete_cell_segments(s)?;
+            super::paste::insert_text(s, &text)?;
+        }
     }
     sel_result(s)
 }
@@ -376,6 +373,10 @@ fn paste_nested(s: &mut Session, v: &Value) -> CmdResult {
 /// Merge Formatting: the pasted text takes the destination's formatting, keeping its emphasis.
 fn paste_merge(s: &mut Session, v: &Value) -> CmdResult {
     let frag = super::paste::merge_fragment(s, v)?;
+    if super::paste_cells::paste_over_selection_merging_formatting(s, &frag)? {
+        return sel_result(s);
+    }
+    super::column::delete_cell_segments(s)?;
     if !super::paste_cells::paste_cells_merging_formatting(s, &frag)? {
         super::paste::insert_as_is_spaced(s, frag)?;
     }

@@ -143,7 +143,10 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
     // The proofing language goes on the block's pieces and leaves the block as it is, like character
     // formatting. A block without text takes it at its corner, like any other edit.
     let marks_block = id == "review.language" && super::format::column_rows(s).is_some();
-    if matches!(id, "caret.set" | "select.collapse") || (mutates && !marks_block && !id.starts_with("format.") && !id.starts_with("para.")) {
+    let opens_paste_special = id == "edit.pasteSpecial" && p::str(v, "as").is_none();
+    if matches!(id, "caret.set" | "select.collapse")
+        || (mutates && !marks_block && !opens_paste_special && !id.starts_with("format.") && !id.starts_with("para."))
+    {
         s.column_mode = false;
     }
     // Extending the selection (Shift+arrows, Shift+click, a drag) goes on from where it really
@@ -186,9 +189,12 @@ pub(crate) fn dispatch(s: &mut Session, id: &str, mutates: bool, run: fn(&mut Se
         _ if cells && (id.starts_with("table.") || matches!(id, "text.tab" | "text.backTab")) => run(s, v),
         // Copy and Cut of whole cells take a table of them (#1744).
         "edit.copy" | "edit.cut" if cells => run(s, v),
-        // Paste can lay a copied table over the selected cells. Let it inspect the selection
+        // Opening Paste Special without a chosen format only lists formats for the dialog:
+        // leave any column or cell selection untouched until a format is confirmed.
+        "edit.pasteSpecial" if p::str(v, "as").is_none() => run(s, v),
+        // Paste commands that can lay a copied table over selected cells inspect the selection
         // before the ordinary column replacement deletes it.
-        "edit.paste" if cells => run(s, v),
+        "edit.paste" | "edit.pasteMerge" | "edit.pasteSpecial" | "edit.pasteClipboardItem" if cells => run(s, v),
         "edit.copy" => copy(s, &segs),
         "edit.cut" => {
             // What the deletion takes goes to the clipboard too.

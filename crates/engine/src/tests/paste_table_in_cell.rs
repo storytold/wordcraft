@@ -850,6 +850,223 @@ fn inserted_rows_clear_template_fmt_and_merge_changes() {
 }
 
 #[test]
+fn paste_special_dialog_open_and_cancel_leave_selected_cells_and_text_column_unchanged() {
+    // 1. Table column selection (non-stream cell block): opening Paste Special with no `as`
+    // (empty clipboard or populated clipboard, normal or tracked) must be a complete no-op.
+    for track in [false, true] {
+        let mut s = dest(0, 0);
+        s.doc.settings.track_changes = track;
+        s.run("table.selectColumn", &json!({})).unwrap();
+        assert!(s.cell_range().is_some() && s.column_segments().is_some());
+        s.dirty = false;
+        let before = (s.doc.clone(), s.sel.clone(), s.column.clone(), s.column_mode, s.dirty, s.rev(), s.undo_depth());
+
+        let r = s.run("edit.pasteSpecial", &json!({})).unwrap();
+        assert_eq!(r["formats"], json!([]));
+        assert_eq!(s.ui_requests.last().and_then(|u| u["open"].as_str()), Some("pasteSpecial"));
+        assert_eq!((s.doc.clone(), s.sel.clone(), s.column.clone(), s.column_mode, s.dirty, s.rev(), s.undo_depth()), before, "track={track}");
+        assert_eq!(grid(t0(&s)), rows(&["d11,d12,d13", "d21,d22,d23", "d31,d32,d33"]), "track={track}");
+
+        // Cancelling the dialog sends no follow-up command; state remains identical.
+        s.ui_requests.clear();
+        assert_eq!((s.doc.clone(), s.sel.clone(), s.column.clone(), s.column_mode, s.dirty, s.rev(), s.undo_depth()), before, "cancel track={track}");
+    }
+
+    // 2. Ordinary text column selection (`select.column`, with `column_mode` on): opening Paste
+    // Special leaves text, block selection, column mode, dirty flag and undo untouched.
+    let mut s = Session::new(Document::from_text("alpha\nbeta\ngamma"));
+    s.run("select.column", &json!({"anchor": {"block": 0, "off": 1}, "focus": {"block": 2, "off": 3}})).unwrap();
+    s.column_mode = true;
+    s.dirty = false;
+    let before = (s.doc.clone(), s.sel.clone(), s.column.clone(), s.column_mode, s.dirty, s.rev(), s.undo_depth());
+
+    let r = s.run("edit.pasteSpecial", &json!({"text": "ZZ"})).unwrap();
+    assert!(r["formats"].as_array().is_some_and(|a| !a.is_empty()));
+    assert_eq!(s.ui_requests.last().and_then(|u| u["open"].as_str()), Some("pasteSpecial"));
+    assert_eq!((s.doc.clone(), s.sel.clone(), s.column.clone(), s.column_mode, s.dirty, s.rev(), s.undo_depth()), before);
+}
+
+#[test]
+fn paste_special_with_format_and_failures_over_selected_cells_and_text_column() {
+    // 1. Confirming Paste Special `as: "formatted"` with a copied 3x1 table over a selected column
+    // overwrites the column flatly in one Undo step.
+    let mut s = dest(0, 0);
+    let original = t0(&s).clone();
+    copy(&mut s, table("s", 3, 1));
+    s.run("table.selectColumn", &json!({})).unwrap();
+    s.run("edit.pasteSpecial", &json!({})).unwrap();
+    let r = s.run("edit.pasteSpecial", &json!({"as": "formatted"})).unwrap();
+    assert_eq!(r["pastedAs"], "formatted");
+    assert!(!nested(t0(&s)));
+    assert_eq!(grid(t0(&s)), rows(&["s11,d12,d13", "s21,d22,d23", "s31,d32,d33"]));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(t0(&s), &original, "one Undo restores the table");
+
+    // 2. Confirming Paste Special `as: "html"` with a 2x2 table over a selected table overwrites
+    // flatly without nesting, in one Undo step.
+    let mut s = dest(0, 0);
+    s.doc.body[0] = Arc::new(Block::Table(table("d", 2, 2)));
+    let original = t0(&s).clone();
+    s.run("table.selectTable", &json!({})).unwrap();
+    let html = "<table><tr><td>h11</td><td>h12</td></tr><tr><td>h21</td><td>h22</td></tr></table>";
+    let r = s.run("edit.pasteSpecial", &json!({"as": "html", "html": html})).unwrap();
+    assert_eq!(r["pastedAs"], "html");
+    assert!(!nested(t0(&s)));
+    assert_eq!(grid(t0(&s)), rows(&["h11,h12", "h21,h22"]));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(t0(&s), &original);
+
+    // 3. Confirming Paste Special `as: "text"` over a selected column replaces the selected column
+    // cells and leaves other columns intact, in one Undo step.
+    let mut s = dest(0, 0);
+    let original = t0(&s).clone();
+    s.run("table.selectColumn", &json!({})).unwrap();
+    let r = s.run("edit.pasteSpecial", &json!({"as": "text", "text": "Hello"})).unwrap();
+    assert_eq!(r["pastedAs"], "text");
+    assert_eq!(grid(t0(&s)), rows(&["Hello,d12,d13", ",d22,d23", ",d32,d33"]));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(t0(&s), &original);
+
+    // 4. Failed pastes (empty clipboard, unavailable format, bad picture) must not lose selected cells.
+    let mut s = dest(0, 0);
+    s.run("table.selectColumn", &json!({})).unwrap();
+    s.dirty = false;
+    let before = (s.doc.clone(), s.sel.clone(), s.column.clone(), s.dirty, s.undo_depth());
+    assert!(s.run("edit.pasteSpecial", &json!({"as": "formatted"})).is_err());
+    assert!(s.run("edit.pasteSpecial", &json!({"as": "rtf", "text": "plain"})).is_err());
+    assert!(s.run("edit.pasteSpecial", &json!({"as": "picture", "picture": "%%%"})).is_err());
+    assert!(s.run("edit.pasteMerge", &json!({})).is_err());
+    assert!(s.run("edit.pasteMerge", &json!({"rtf": "not rtf"})).is_err());
+    assert_eq!((s.doc.clone(), s.sel.clone(), s.column.clone(), s.dirty, s.undo_depth()), before);
+
+    // 5. Ordinary text column selection keeps replacing the selected block on confirmed Paste Special
+    // (same result as `edit.paste`) and keeps the block intact when a format fails.
+    let mut expected = Session::new(Document::from_text("alpha\nbeta\ngamma"));
+    expected.run("select.column", &json!({"anchor": {"block": 0, "off": 1}, "focus": {"block": 2, "off": 3}})).unwrap();
+    expected.run("edit.paste", &json!({"text": "X"})).unwrap();
+
+    let mut s = Session::new(Document::from_text("alpha\nbeta\ngamma"));
+    s.run("select.column", &json!({"anchor": {"block": 0, "off": 1}, "focus": {"block": 2, "off": 3}})).unwrap();
+    let before = (s.doc.clone(), s.sel.clone(), s.column.clone());
+    assert!(s.run("edit.pasteSpecial", &json!({"as": "rtf", "text": "plain"})).is_err());
+    assert_eq!((s.doc.clone(), s.sel.clone(), s.column.clone()), before);
+
+    s.run("edit.pasteSpecial", &json!({"as": "text", "text": "X"})).unwrap();
+    assert_ne!(s.doc.plain_text(StoryRef::Body), "alpha\nbeta\ngamma");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), expected.doc.plain_text(StoryRef::Body));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "alpha\nbeta\ngamma");
+}
+
+#[test]
+fn paste_merge_and_clipboard_item_over_selected_table_cells() {
+    use wordcraft_doc::CharProps;
+    use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, CellProps, Rgb, VAlign};
+
+    let formatting = |p: &CellProps| (p.shading, p.borders, p.valign, p.margins);
+    let mut source = table("s", 2, 2);
+    for cell in source.rows.iter_mut().flat_map(|r| &mut r.cells) {
+        cell.props.shading = Some(Rgb(200, 30, 30));
+        cell.props.borders = Some(Borders::all(Border { style: BorderStyle::Double, width: 1.5, color: None, space: 0.0 }));
+        cell.props.valign = Some(VAlign::Bottom);
+        cell.props.margins = Some([3.0, 9.0, 3.0, 9.0]);
+        let mut para = Paragraph::with_text(&cell_text(cell), CharProps { bold: Some(true), ..Default::default() });
+        para.props.align = Some(Align::Right);
+        cell.blocks = vec![para_block(para)];
+    }
+
+    let mut destination = table("d", 2, 2);
+    for (r, row) in destination.rows.iter_mut().enumerate() {
+        for (c, cell) in row.cells.iter_mut().enumerate() {
+            cell.props.shading = Some(Rgb(10 * r as u8, 128, 10 * c as u8));
+            cell.props.borders = Some(Borders::all(Border { style: BorderStyle::Single, width: 1.0, color: None, space: 0.0 }));
+            cell.props.valign = Some(VAlign::Center);
+            cell.props.margins = Some([2.0, 5.0, 2.0, 5.0]);
+            let mut para = Paragraph::with_text(&cell_text(cell), CharProps::default());
+            para.props.align = Some(Align::Center);
+            cell.blocks = vec![para_block(para)];
+        }
+    }
+
+    // 1. `edit.pasteMerge` 2x2 over selected 2x2 table (`table.selectTable`, stream selection)
+    // and over a 2x2 non-stream cell block in a 3x3 table overwrites flatly with destination formatting.
+    for whole_table in [true, false] {
+        let mut s = dest(0, 0);
+        if whole_table {
+            s.doc.body[0] = Arc::new(Block::Table(destination.clone()));
+            s.run("table.selectTable", &json!({})).unwrap();
+        } else {
+            let mut dest3 = table("d", 3, 3);
+            for r in 0..2 {
+                for c in 0..2 {
+                    dest3.rows[r].cells[c] = destination.rows[r].cells[c].clone();
+                }
+            }
+            s.doc.body[0] = Arc::new(Block::Table(dest3));
+            crate::cmd::table::extend_selection(&mut s, Pos::new(StoryRef::Body, Path(vec![0, 1, 1, 0]), 0));
+            assert!(s.column_segments().is_some());
+        }
+        let before = t0(&s).clone();
+        copy(&mut s, source.clone());
+        s.run("edit.pasteMerge", &json!({})).unwrap();
+
+        let t = t0(&s);
+        assert!(!nested(t), "whole_table={whole_table}");
+        for r in 0..2 {
+            for c in 0..2 {
+                let pasted = &t.rows[r].cells[c];
+                let dest_cell = &destination.rows[r].cells[c];
+                assert_eq!(cell_text(pasted), cell_text(&source.rows[r].cells[c]), "whole_table={whole_table} ({r},{c})");
+                assert_eq!(formatting(&pasted.props), formatting(&dest_cell.props), "destination cell formatting kept ({r},{c})");
+                let para = pasted.blocks[0].as_para().unwrap();
+                assert_eq!(para.props.align, Some(Align::Center), "destination paragraph alignment kept");
+                assert_eq!(para.runs[0].props.bold, Some(true), "source emphasis kept");
+            }
+        }
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(t0(&s), &before, "one Undo restores whole_table={whole_table}");
+    }
+
+    // 2. `edit.pasteClipboardItem` over a selected 2x2 cell block overwrites flatly (same as `edit.paste`),
+    // and an invalid index leaves the selected cells untouched.
+    let mut s = dest(0, 0);
+    let original = t0(&s).clone();
+    let frag = Fragment::new(vec![Block::Table(table("s", 2, 2))], Default::default(), Default::default());
+    s.clip_history.push(&frag, &frag.clipboard_text());
+    crate::cmd::table::extend_selection(&mut s, Pos::new(StoryRef::Body, Path(vec![0, 1, 1, 0]), 0));
+    assert!(s.column_segments().is_some());
+
+    let before_err = (s.doc.clone(), s.sel.clone(), s.column.clone());
+    assert!(s.run("edit.pasteClipboardItem", &json!({"index": 99})).is_err());
+    assert_eq!((s.doc.clone(), s.sel.clone(), s.column.clone()), before_err);
+
+    s.run("edit.pasteClipboardItem", &json!({"index": 0})).unwrap();
+    assert!(!nested(t0(&s)));
+    assert_eq!(grid(t0(&s)), rows(&["s11,s12,d13", "s21,s22,d23", "d31,d32,d33"]));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(t0(&s), &original, "one Undo restores after pasteClipboardItem");
+}
+
+#[test]
+fn paste_special_and_merge_over_selected_cells_with_track_changes() {
+    for (cmd, params) in [("edit.pasteSpecial", json!({"as": "text", "text": "New"})), ("edit.pasteMerge", json!({"text": "New"}))] {
+        let mut s = dest(0, 0);
+        let original = t0(&s).clone();
+        s.doc.settings.track_changes = true;
+        s.run("table.selectColumn", &json!({})).unwrap();
+        let depth = s.undo_depth();
+        s.run(cmd, &params).unwrap();
+        assert_eq!(s.undo_depth(), depth + 1, "one Undo step for {cmd}");
+        assert!(!s.doc.revisions.is_empty(), "tracked revisions recorded for {cmd}");
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(grid(t0(&s)), rows(&["d11,d12,d13", "d21,d22,d23", "d31,d32,d33"]), "rejectAll restores cells for {cmd}");
+        s.run("edit.undo", &json!({})).unwrap();
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(t0(&s), &original, "undo restores original table for {cmd}");
+    }
+}
+
+#[test]
 fn copied_cell_background_reaches_another_document() {
     for select in ["table.selectTable", "table.selectCell"] {
         let mut s = dest(0, 0);
