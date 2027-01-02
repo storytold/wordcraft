@@ -1076,6 +1076,80 @@ fn cropped_picture_feather_changes_the_edge_without_changing_shared_pixels() {
     assert_eq!(doc.media[&media].as_slice(), png);
 }
 
+#[test]
+fn picture_soft_edges_preserve_opaque_paper_and_shapes_behind_them() {
+    use wordcraft_doc::picfx::PicFx;
+    use wordcraft_geom::Rect;
+
+    let mut d = Document::new();
+    let png = wordcraft_geom::picture::encode_format(
+        &image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(2, 2, image::Rgba([180, 30, 20, 255]))),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let media = d.add_media(png, "png");
+    let area = Rect::new(0.0, 0.0, 176.0, 128.0);
+    for shape_behind in [false, true] {
+        let mut backdrop = vec![Draw::Fill { rect: area, color: Rgb::WHITE, alpha: 1.0, text_bg: false }];
+        if shape_behind {
+            backdrop.push(Draw::Shape {
+                rect: Rect::new(0.0, 0.0, 100.0, 128.0),
+                kind: ShapeKind::Ellipse,
+                fill: Some(wordcraft_layout::display::Paint::solid(Rgb(20, 100, 220))),
+                stroke: None,
+                stroke_width: 0.0,
+                effects: Default::default(),
+                corner: None,
+                dash: Vec::new(),
+                cap: Default::default(),
+            });
+        }
+        for scale in [1.0, 2.0] {
+            let render = |items: &[Draw]| render_items(&d, items, area, scale, &RenderOptions::default());
+            let background = render(&backdrop);
+            for soft_edge_emu in [None, Some(0), Some(6 * 12_700), Some(25 * 12_700)] {
+                for alpha in [1.0, 0.5] {
+                    let picture = Draw::Image {
+                        rect: Rect::new(16.0, 16.0, 144.0, 96.0),
+                        media: media.clone(),
+                        crop: [0.0; 4],
+                        alpha,
+                        fx: PicFx { soft_edge_emu, ..Default::default() },
+                        alt: String::new(),
+                        decorative: false,
+                        link: None,
+                    };
+                    let isolated = render(std::slice::from_ref(&picture));
+                    let mut scene = backdrop.clone();
+                    scene.push(picture);
+                    let composed = render(&scene);
+                    assert!(
+                        composed.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+                        "opaque backdrop lost: shape={shape_behind}, scale={scale}, soft_edge_emu={soft_edge_emu:?}, alpha={alpha}"
+                    );
+                    // Source-over must preserve both the paper and the shape under the
+                    // feather, including the picture's own opacity. Sample both side edges
+                    // and the centre, away from the ellipse's antialiased boundary.
+                    for x in [17.0, 22.0, 41.0, 88.0, 153.0, 158.0] {
+                        let (x, y) = ((x * scale) as u32, (64.0 * scale) as u32);
+                        let foreground = isolated.pixel(x, y);
+                        let behind = background.pixel(x, y);
+                        let actual = composed.pixel(x, y);
+                        let a = u32::from(foreground[3]);
+                        for channel in 0..3 {
+                            let expected = (u32::from(foreground[channel]) * a + u32::from(behind[channel]) * (255 - a) + 127) / 255;
+                            assert!(
+                                (i32::from(actual[channel]) - expected as i32).abs() <= 3,
+                                "backdrop colour changed: shape={shape_behind}, scale={scale}, soft_edge_emu={soft_edge_emu:?}, alpha={alpha}, at=({x},{y}), actual={actual:?}, foreground={foreground:?}, behind={behind:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A letterhead's page frame (a `frame` shape in the header) is drawn as a border with a hole,
 /// not a filled box over the whole page.
 #[test]
