@@ -545,6 +545,9 @@ impl Bridge {
         if let Some((id, _)) = todo.iter().find(|(id, _)| !at.contains_key(id)) {
             return Err(format!("no field with id {id}"));
         }
+        // In document order, whatever order the ids came in: where a citation leaves a shared note
+        // depends on the ones before it having left first.
+        todo.sort_by_key(|(id, _)| at.get(id).copied().unwrap_or(usize::MAX));
         for (id, note) in todo {
             let f = at.get(&id).and_then(|k| list.get(*k)).ok_or_else(|| format!("no field with id {id}"))?;
             if !moves(s, f, note) {

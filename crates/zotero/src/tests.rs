@@ -689,6 +689,22 @@ fn a_later_citation_leaving_a_shared_note_stays_after_the_ones_that_remain() {
 }
 
 #[test]
+fn citations_leave_a_shared_note_in_document_order_whatever_order_the_ids_come_in() {
+    let cases: [(&[usize], &str); 3] = [(&[2, 1], "(C1)(C2)"), (&[1, 0, 2], "(C0)(C1)(C2)"), (&[2, 0, 1], "(C0)(C1)(C2)")];
+    for (order, want) in cases {
+        let mut z = Z::new("Text.", 5);
+        let (ids, _) = shared_note(&mut z, 3);
+        let picked: Vec<u64> = order.iter().map(|k| ids[*k]).collect();
+        let kinds: Vec<&str> = picked.iter().map(|_| "ReferenceMark").collect();
+        z.begin();
+        z.ok("Document_convert", json!([1, picked, kinds, vec![0; picked.len()], 2]));
+        z.ok("Document_complete", json!([1]));
+        assert_eq!(z.ok("Document_getFields", json!([1, "ReferenceMark"]))[0], json!(ids), "{order:?}");
+        assert_eq!(z.text(), format!("Text.{want}"), "{order:?}");
+    }
+}
+
+#[test]
 fn a_citation_nested_in_a_moved_one_keeps_its_id() {
     let mut z = Z::new("Text.", 5);
     z.begin();
