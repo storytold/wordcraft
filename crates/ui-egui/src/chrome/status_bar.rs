@@ -149,7 +149,10 @@ fn count(app: &mut WordApp, ui: &mut Ui) {
     let text = if app.session.sel.is_collapsed() || crate::objects::selected(app).is_some() {
         status_count_text(unit, total, None)
     } else {
-        let selected = crate::count_in_unit(&app.session.selected_text(), unit);
+        let selected = match unit {
+            crate::StatusCount::Words => app.session.selected_word_count(),
+            _ => crate::count_in_unit(&app.session.selected_counted_text(), unit),
+        };
         status_count_text(unit, total, Some(selected))
     };
     let out = item(ui, text, None);

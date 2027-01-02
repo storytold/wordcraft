@@ -120,6 +120,45 @@ fn word_count_includes_numbered_labels_with_nothing_suffix() {
     assert_eq!(d.word_count(), 5);
 }
 
+/// #4828: a deleted item can go away before a following paragraph, but not on its own.
+#[test]
+fn word_count_leaves_out_the_number_of_an_item_deleted_whole() {
+    let mut d = Document::new();
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    let (kept, deleted) = (CharProps::default(), CharProps { del: Some(0), ..Default::default() });
+    for (text, mark, alone, followed) in [(&kept, &deleted, 2, 2), (&deleted, &kept, 1, 1), (&deleted, &deleted, 1, 0)] {
+        let mut p = Paragraph::with_text("Apple", text.clone());
+        p.mark = mark.clone();
+        p.props.numbering = Some(props::NumRef { num, level: 0 });
+        d.body = vec![para_block(p)];
+        assert_eq!(d.word_count(), alone);
+        d.body.push(para_block(Paragraph::new()));
+        assert_eq!(d.word_count(), followed);
+    }
+}
+
+/// An item deleted whole is gone once accepted, so it doesn't advance the numbers after it.
+#[test]
+fn word_count_numbers_follow_an_item_deleted_whole() {
+    let mut d = Document::new();
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    let aid = d.numbering.num(num).expect("list num exists").abstract_id;
+    let a = Arc::make_mut(&mut d.numbering).abstracts.iter_mut().find(|a| a.id == aid).expect("abstract num exists");
+    a.levels[0].format = section::NumFormat::CardinalText;
+    a.levels[0].start = 99;
+    let deleted = CharProps { del: Some(0), ..Default::default() };
+    let mut first = Paragraph::with_text("Apple", deleted.clone());
+    first.mark = deleted;
+    let mut second = Paragraph::with_text("Banana", CharProps::default());
+    for p in [&mut first, &mut second] {
+        p.props.numbering = Some(props::NumRef { num, level: 0 });
+    }
+    d.body = vec![Arc::new(Block::Para(first)), Arc::new(Block::Para(second.clone()))];
+    let tracked = d.word_count();
+    d.body = vec![Arc::new(Block::Para(second))];
+    assert_eq!(tracked, d.word_count());
+}
+
 /// #4547: a generated CJK list label such as 第十二章 still counts as one word.
 #[test]
 fn word_count_keeps_a_cjk_list_label_one_word() {
@@ -682,6 +721,73 @@ fn nested_tables(levels: usize, blocks: Blocks) -> Blocks {
         t.rows[0].cells[0].blocks = inner;
         vec![Arc::new(Block::Table(t))]
     })
+}
+
+#[test]
+fn word_count_keeps_list_order_through_a_deep_table() {
+    let mut d = Document::new();
+    d.revisions.push(Revision::new(RevisionKind::Delete, "Writer", ""));
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    let aid = d.numbering.num(num).unwrap().abstract_id;
+    let list = Arc::make_mut(&mut d.numbering).abstracts.iter_mut().find(|a| a.id == aid).unwrap();
+    list.levels[0].format = section::NumFormat::CardinalText;
+    list.levels[0].start = 99;
+    let item = |text| {
+        let mut p = Paragraph::with_text(text, CharProps::default());
+        p.props.numbering = Some(props::NumRef { num, level: 0 });
+        p
+    };
+    let mut first = item("sun");
+    first.mark.del = Some(0);
+    let mut last = item("flower");
+    last.mark.del = Some(0);
+    let mut t = Table::new(1, 2, 200.0);
+    t.rows[0].cells[0].blocks = vec![para_block(first), para_block(last)];
+    t.rows[0].cells[1].blocks = Document::from_text("seed").body;
+    d.body = nested_tables(PARA_WALK_DEPTH, vec![Arc::new(Block::Table(t))]);
+    d.body.push(para_block(item("water")));
+    // Ninety-nine sunflower | seed | One Hundred water. The second mark can't join cells.
+    assert_eq!(d.word_count(), 6);
+}
+
+#[test]
+fn range_word_count_follows_a_selection_inside_a_deep_cell() {
+    let mut d = Document::new();
+    d.revisions.push(Revision::new(RevisionKind::Delete, "Writer", ""));
+    let mut first = Paragraph::with_text("a sun", CharProps::default());
+    first.mark.del = Some(0);
+    let mut blocks = Document::from_text("flower\nseed packet").body;
+    blocks.insert(0, para_block(first));
+    for depth in [PARA_WALK_DEPTH, PARA_WALK_DEPTH + 1] {
+        d.body = nested_tables(depth, blocks.clone());
+        let path = Path(vec![0; 3 * depth + 1]);
+        let at = |i, off| Pos::new(StoryRef::Body, path.with_last(i), off);
+        let start = at(0, 2);
+        let end = at(2, 4);
+        assert_eq!(d.range_word_count(&at(1, 0), &at(1, 6)), 1, "flower at depth {depth}");
+        assert_eq!(d.copy_range(&start, &end).counted_text(), "sun\nflower\nseed");
+        assert_eq!(d.range_word_count(&end, &start), 2, "sunflower seed at depth {depth}");
+    }
+}
+
+#[test]
+fn range_word_count_includes_a_nested_table_only_when_the_selection_takes_it() {
+    let mut d = Document::new();
+    let mut row = Table::new(1, 2, 200.0);
+    let mut left = Document::from_text("north").body;
+    left.extend(nested_tables(1, Document::from_text("centre").body));
+    left.extend(Document::from_text("south").body);
+    row.rows[0].cells[0].blocks = left;
+    row.rows[0].cells[1].blocks = Document::from_text("east").body;
+    d.body = nested_tables(PARA_WALK_DEPTH - 1, vec![Arc::new(Block::Table(row)), para_block(Paragraph::new())]);
+    let prefix = vec![0; 3 * (PARA_WALK_DEPTH - 1) + 1];
+    let at = |cell, i, off| Pos::new(StoryRef::Body, Path([prefix.as_slice(), &[0, cell, i]].concat()), off);
+    let end = at(1, 0, 4);
+    // A partial row takes only the paragraphs the story walk sees. The whole row and
+    // the range within its first cell both take the nested table as a block.
+    assert_eq!(d.range_word_count(&at(0, 0, 1), &end), 3);
+    assert_eq!(d.range_word_count(&at(0, 0, 0), &end), 4);
+    assert_eq!(d.range_word_count(&at(0, 0, 1), &at(0, 2, 5)), 3);
 }
 
 /// A paragraph showing text box story `story` (drawing id `id`).

@@ -3,6 +3,7 @@
 //! paste a fragment.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,10 @@ pub struct Fragment {
     /// copied: by the id of the box linked to, the linking box's id and its stamps then.
     #[serde(skip)]
     link_in: BTreeMap<u32, (u32, Vec<u64>)>,
+}
+
+fn has_body_text(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace() && c != OBJ)
 }
 
 impl Fragment {
@@ -139,13 +144,17 @@ impl Fragment {
         ids
     }
 
+    /// Look in the text boxes only when the body has nothing but whitespace or object markers.
+    fn use_text_boxes(&self, text: &str) -> bool {
+        !self.parts.is_empty() && !has_body_text(text)
+    }
+
     /// The plain text representation of the fragment's body, falling back to text box part stories
     /// when the body text has no real text (empty or only whitespace/object markers).
     pub fn plain_text(&self) -> String {
         let d = self.to_document();
         let text = d.plain_text(crate::StoryRef::Body);
-        let has_body_text = text.chars().any(|c| !c.is_whitespace() && c != OBJ);
-        if !has_body_text && !self.parts.is_empty() {
+        if self.use_text_boxes(&text) {
             let parts: Vec<String> =
                 self.text_box_ids().into_iter().map(|id| d.plain_text(crate::StoryRef::Part(id))).filter(|s| !s.is_empty()).collect();
             if !parts.is_empty() {
@@ -153,6 +162,35 @@ impl Fragment {
             }
         }
         text
+    }
+    /// The text the counts cover: [`Self::plain_text`] without tracked deletions, and without the
+    /// text boxes that only a tracked deletion shows. As there, only the boxes the body shows
+    /// itself count, not the ones inside them; a box that several of those anchors show counts once.
+    pub fn counted_text(&self) -> String {
+        let d = self.to_document();
+        let text = d.counted_text(crate::StoryRef::Body);
+        if !self.use_text_boxes(&text) {
+            return text;
+        }
+        let boxes: Vec<String> =
+            self.live_text_box_ids().into_iter().map(|id| d.counted_text(crate::StoryRef::Part(id))).filter(|s| !s.is_empty()).collect();
+        if boxes.is_empty() { text } else { boxes.join("\n") }
+    }
+
+    fn live_text_box_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = Vec::new();
+        for b in &self.blocks {
+            each_para(b, 0, &mut |p| {
+                for o in p.live_objects() {
+                    for id in o.text_boxes() {
+                        if self.parts.get(&id).is_some_and(|part| part.kind == crate::PartKind::TextBox) && !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            });
+        }
+        ids
     }
     /// The fragment as the body of a new document (default styles).
     pub fn to_document(&self) -> Document {
@@ -197,8 +235,7 @@ impl Fragment {
     pub fn clipboard_text(&self) -> String {
         let d = self.to_document();
         let text = d.shown_text(crate::StoryRef::Body);
-        let has_body_text = text.chars().any(|c| !c.is_whitespace() && c != OBJ);
-        if !has_body_text && !self.parts.is_empty() {
+        if self.use_text_boxes(&text) {
             let parts: Vec<String> =
                 self.text_box_ids().into_iter().map(|id| d.shown_text(crate::StoryRef::Part(id))).filter(|s| !s.is_empty()).collect();
             if !parts.is_empty() {
@@ -1403,6 +1440,53 @@ impl Document {
         out
     }
 
+    /// Selected words exclude generated list labels, including inside selected text boxes.
+    pub fn range_word_count(&self, a: &Pos, b: &Pos) -> usize {
+        let text = self.text_for_word_count(a, b);
+        if self.parts.is_empty() || has_body_text(&text) {
+            return crate::count_words(&text);
+        }
+        self.copy_range(a, b)
+            .live_text_box_ids()
+            .into_iter()
+            .filter_map(|id| self.story(crate::StoryRef::Part(id)))
+            .map(|bl| crate::count_words(&crate::text_walk::counted_text_of(bl, true)))
+            .sum()
+    }
+
+    /// A deleted mark joins only to the next sibling paragraph. Check the original paths:
+    /// a partial table copy can put paragraphs from different cells next to one another.
+    fn text_for_word_count(&self, a: &Pos, b: &Pos) -> String {
+        let mut text = String::new();
+        let mut join = None;
+        self.visit_range_blocks(a, b, |path, block, part| match block {
+            Block::Para(p) => {
+                if !text.is_empty() && join.as_ref() != Some(&path) {
+                    text.push('\n');
+                }
+                let mut dropped = p.deleted_ranges();
+                if let Some(r) = part {
+                    if r.start > 0 {
+                        dropped.push(0..r.start);
+                    }
+                    if r.end < p.len() {
+                        dropped.push(r.end..p.len());
+                    }
+                }
+                text.push_str(&p.text_without(&dropped));
+                join = p.mark.del.map(|_| path.with_last(path.last() + 1));
+            }
+            Block::Table(t) => {
+                join = None;
+                for cell in t.rows.iter().flat_map(|r| &r.cells) {
+                    text.push('\n');
+                    text.push_str(&crate::text_walk::counted_text_of(&cell.blocks, true));
+                }
+            }
+        });
+        text
+    }
+
     /// Delete `a..b`. Returns the position where the deletion collapsed to. On error the document
     /// is unchanged: both ends are checked before anything is deleted.
     pub fn delete_range(&mut self, a: &Pos, b: &Pos) -> Result<Pos> {
@@ -1706,7 +1790,8 @@ impl Document {
         if a.story != b.story || a.off != 0 || a.path.parent() == b.path.parent() {
             return None;
         }
-        let mut paths: Option<Vec<Path>> = None;
+        // For the live selection count, check the table's edges at their original depth
+        // without listing every paragraph in the story.
         // Table block paths are the prefixes of a cell paragraph's path one block deep, then
         // every three steps (block, row, cell) deeper.
         let mut n = 1usize;
@@ -1715,17 +1800,14 @@ impl Document {
             if !b.path.0.starts_with(pre) {
                 return None;
             }
-            let tp = Path(pre.to_vec());
-            if self.table(a.story, &tp).is_some() {
-                let paths = paths.get_or_insert_with(|| self.para_paths(a.story));
-                let mut inside = paths.iter().filter(|p| p.0.starts_with(pre));
-                if let Some(first) = inside.next() {
-                    let last = inside.next_back().unwrap_or(first);
-                    let end = self.para(a.story, last).map_or(0, Paragraph::len);
-                    if *first == a.path && *last == b.path && b.off >= end {
-                        return Some(tp);
-                    }
-                }
+            let mut tp = Path(pre.to_vec());
+            let depth = tp.depth();
+            if let Some(block @ Block::Table(_)) = self.block(a.story, &tp)
+                && edge_para_in_block(block, &mut tp.0, depth, false).as_ref() == Some(&a.path)
+                && edge_para_in_block(block, &mut tp.0, depth, true).as_ref() == Some(&b.path)
+                && self.para_at(&b).is_some_and(|p| b.off >= p.len())
+            {
+                return Some(tp);
             }
             n = n.saturating_add(3);
         }
@@ -2050,51 +2132,56 @@ impl Document {
         out
     }
 
-    /// Copy paragraphs in linear document order between `a` and `b` inclusive (#5906).
-    fn copy_para_range(&self, a: &Pos, b: &Pos) -> Vec<Block> {
-        let (a, b) = order(a, b);
+    fn copy_blocks(&self, a: &Pos, b: &Pos) -> Vec<Block> {
         let mut out = Vec::new();
-        for p in self.paths_between(&a, &b) {
-            if let Some(para) = self.para(a.story, &p) {
-                let from = if p == a.path { a.off } else { 0 };
-                let to = if p == b.path { b.off } else { para.len() };
-                let clear = p == b.path && b.off < para.len();
-                out.push(Block::Para(trim_para(para, from, to, clear)));
-            }
-        }
+        self.visit_range_blocks(a, b, |_, block, part| {
+            out.push(match (block, part) {
+                (Block::Para(p), Some(r)) => Block::Para(trim_para(p, r.start, r.end, r.end < p.len())),
+                _ => block.clone(),
+            });
+        });
         out
     }
 
-    /// Copy blocks spanning `a..b`, preserving whole tables when covered across containers (#5906).
-    fn copy_blocks(&self, a: &Pos, b: &Pos) -> Vec<Block> {
+    /// Visit individual paragraphs of a partial table in document order (#5906).
+    fn visit_para_range(&self, a: &Pos, b: &Pos, visit: &mut impl FnMut(Path, &Block, Option<Range<usize>>)) {
         let (a, b) = order(a, b);
-        let mut out = Vec::new();
+        for path in self.paths_between(&a, &b) {
+            if let Some(block @ Block::Para(p)) = self.block(a.story, &path) {
+                let from = if path == a.path { a.off } else { 0 };
+                let to = if path == b.path { b.off } else { p.len() };
+                visit(path, block, Some(from..to));
+            }
+        }
+    }
+
+    /// The blocks a copy takes, with their original paths and any paragraph slices. A range
+    /// in one cell addresses its blocks directly, even below the story's paragraph walk.
+    fn visit_range_blocks(&self, a: &Pos, b: &Pos, mut visit: impl FnMut(Path, &Block, Option<Range<usize>>)) {
+        let (a, b) = order(a, b);
         if a.story != b.story {
-            return out;
+            return;
         }
         if a.path.parent() == b.path.parent() {
-            let Some(bl) = self.container(a.story, &a.path) else { return out };
+            let Some(bl) = self.container(a.story, &a.path) else { return };
             for i in a.path.last()..=b.path.last() {
                 let Some(blk) = bl.get(i) else { break };
-                match &**blk {
-                    Block::Para(p) => {
-                        let to = if i == b.path.last() { b.off } else { p.len() };
-                        let from = if i == a.path.last() { a.off } else { 0 };
-                        let clear = i == b.path.last() && to < p.len();
-                        out.push(Block::Para(trim_para(p, from, to, clear)));
-                    }
-                    Block::Table(_) => out.push((**blk).clone()),
-                }
+                let part = blk.as_para().map(|p| {
+                    let from = if i == a.path.last() { a.off } else { 0 };
+                    let to = if i == b.path.last() { b.off } else { p.len() };
+                    from..to
+                });
+                visit(a.path.with_last(i), blk, part);
             }
-            return out;
+            return;
         }
 
         // Across the cells of a whole table: the table itself, not its cells' paragraphs (#1744).
         if let Some(tp) = self.whole_table(&a, &b)
             && let Some(blk) = self.block(a.story, &tp)
         {
-            out.push(blk.clone());
-            return out;
+            visit(tp, blk, None);
+            return;
         }
 
         // Find the lowest common ancestor container.
@@ -2108,15 +2195,15 @@ impl Document {
         };
 
         let (Some(&ia), Some(&ib)) = (a.path.0.get(level), b.path.0.get(level)) else {
-            return self.copy_para_range(&a, &b);
+            return self.visit_para_range(&a, &b, &mut visit);
         };
         let (ia, ib) = (ia as usize, ib as usize);
         if ia >= ib {
-            return self.copy_para_range(&a, &b);
+            return self.visit_para_range(&a, &b, &mut visit);
         }
 
         let Some(bl) = self.container(a.story, &block_path(ia)) else {
-            return self.copy_para_range(&a, &b);
+            return self.visit_para_range(&a, &b, &mut visit);
         };
 
         let edge_para = |i: usize, last: bool| -> Option<Path> {
@@ -2145,44 +2232,41 @@ impl Document {
         // Start block ia:
         if a_covers {
             if let Some(blk) = bl.get(ia) {
-                out.push((**blk).clone());
+                visit(block_path(ia), blk, None);
             }
         } else if a.path.0.len() == level + 1 {
             if let Some(blk) = bl.get(ia)
                 && let Block::Para(p) = &**blk
             {
-                out.push(Block::Para(trim_para(p, a.off, p.len(), false)));
+                visit(a.path.clone(), blk, Some(a.off..p.len()));
             }
         } else if let Some(last_in_a) = edge_para(ia, true) {
             let end_pos = Pos { story: a.story, path: last_in_a.clone(), off: self.para(a.story, &last_in_a).map_or(0, Paragraph::len) };
-            out.extend(self.copy_para_range(&a, &end_pos));
+            self.visit_para_range(&a, &end_pos, &mut visit);
         }
 
         // Blocks strictly between ia and ib: whole blocks
         for i in ia + 1..ib {
             if let Some(blk) = bl.get(i) {
-                out.push((**blk).clone());
+                visit(block_path(i), blk, None);
             }
         }
 
         // End block ib:
         if b_covers {
             if let Some(blk) = bl.get(ib) {
-                out.push((**blk).clone());
+                visit(block_path(ib), blk, None);
             }
         } else if b.path.0.len() == level + 1 {
             if let Some(blk) = bl.get(ib)
-                && let Block::Para(p) = &**blk
+                && blk.as_para().is_some()
             {
-                let clear = b.off < p.len();
-                out.push(Block::Para(trim_para(p, 0, b.off, clear)));
+                visit(b.path.clone(), blk, Some(0..b.off));
             }
         } else if let Some(first_in_b) = edge_para(ib, false) {
             let start_pos = Pos { story: b.story, path: first_in_b, off: 0 };
-            out.extend(self.copy_para_range(&start_pos, &b));
+            self.visit_para_range(&start_pos, &b, &mut visit);
         }
-
-        out
     }
 
     /// Give every text box in `blocks` a new story of its own, copied from `parts` (or, for a

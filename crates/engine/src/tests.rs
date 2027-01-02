@@ -10097,6 +10097,174 @@ fn word_count_with_an_object_selected_counts_the_document() {
     assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"].as_u64(), Some(1));
 }
 
+#[test]
+fn word_count_keeps_the_number_of_the_paragraph_that_survives_accept_all() {
+    use wordcraft_doc::{Block, CharProps, Document, ListKind, Paragraph, Revision, RevisionKind, Table, para_block, props::NumRef};
+
+    let deleted = |numbered: bool| {
+        let mut p = Paragraph::with_text("Apple", CharProps { del: Some(0), ..Default::default() });
+        p.mark.del = Some(0);
+        p.props.style = numbered.then(|| "ListParagraph".into());
+        para_block(p)
+    };
+    let mut table = Table::new(1, 1, 150.0);
+    table.rows[0].cells[0].blocks = vec![deleted(true)];
+    let mut prefix = Paragraph::with_text("Pine", CharProps::default());
+    prefix.mark.del = Some(0);
+    let mut item = Paragraph::with_text("apple", CharProps::default());
+    item.props.style = Some("ListParagraph".into());
+    for (body, words) in [
+        (vec![deleted(true)], 1),
+        (vec![deleted(true), deleted(false)], 1),
+        (vec![deleted(false), deleted(true)], 0),
+        (vec![Arc::new(Block::Table(table)), para_block(Paragraph::with_text("Banana", CharProps::default()))], 2),
+        (vec![para_block(prefix), deleted(true), para_block(item)], 1), // Pineapple, without a number.
+    ] {
+        let mut d = Document::new();
+        d.body = body;
+        d.revisions.push(Revision::new(RevisionKind::Delete, "Writer", ""));
+        let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+        Arc::make_mut(&mut d.styles).get_mut("ListParagraph").unwrap().para.numbering = Some(NumRef { num, level: 0 });
+        let mut s = Session::new(d);
+        let count = |s: &mut Session| {
+            run(s, "caret.docStart", json!({}));
+            assert!(s.sel.is_collapsed());
+            run(s, "review.wordCount", json!({}))["words"].clone()
+        };
+        let tracked = count(&mut s);
+        run(&mut s, "review.acceptAll", json!({}));
+        assert_eq!(count(&mut s), words);
+        assert_eq!(tracked, words);
+    }
+}
+
+#[test]
+fn word_count_takes_the_selected_box_when_a_field_shows_only_an_object_marker() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "red blue"}));
+    run(&mut s, "insert.field", json!({"instr": "DOCVARIABLE test", "result": " \u{fffc} "}));
+    run(&mut s, "insert.textBox", json!({"text": "mint"}));
+    // The field and the box each occupy three bytes in the body.
+    for (from, to, text) in [(0, 14, "red blue \u{fffc} "), (8, 11, " \u{fffc} "), (8, 14, "mint")] {
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, from), "focus": Pos::body(0, to)}));
+        assert_eq!(s.selected_text(), text);
+        assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"], wordcraft_doc::count_words(text));
+    }
+}
+
+#[test]
+fn word_count_includes_a_deep_cell_and_its_neighbours() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("before\nafter"));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    for _ in 0..=wordcraft_doc::PARA_WALK_DEPTH {
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    }
+    let start = s.sel.focus.clone();
+    run(&mut s, "text.insert", json!({"text": "red apple"}));
+    let end = s.sel.focus.clone();
+    let stats = run(&mut s, "review.wordCount", json!({}));
+    assert_eq!(stats["words"], 4);
+    assert_eq!(stats["characters"], 19);
+    assert_eq!(stats["charactersWithSpaces"], 20);
+    assert_eq!(stats["paragraphs"], 3);
+    run(&mut s, "select.range", json!({"anchor": end, "focus": Pos { off: 4, ..start }}));
+    assert_eq!(s.selected_text(), "apple");
+    let selected = run(&mut s, "review.wordCount", json!({}));
+    assert_eq!(selected["words"], 1);
+    assert_eq!(selected["characters"], 5);
+    assert_eq!(s.word_count(), 4);
+}
+
+#[test]
+fn selected_word_count_joins_across_deleted_marks_without_changing_the_selection() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("a Sun\nflow\ner bed"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    for block in [2, 1] {
+        run(&mut s, "caret.set", json!({"pos": Pos::body(block, 0)}));
+        run(&mut s, "text.backspace", json!({}));
+    }
+    let (a, b) = (Pos::body(0, 2), Pos::body(2, 2));
+    for (anchor, focus) in [(&a, &b), (&b, &a)] {
+        run(&mut s, "select.range", json!({"anchor": anchor, "focus": focus}));
+        let counts = run(&mut s, "review.wordCount", json!({}));
+        assert_eq!(s.selected_text(), "Sun\nflow\ner");
+        assert_eq!(counts["paragraphs"], 3);
+        assert_eq!(counts["charactersWithSpaces"], 9);
+        assert_eq!(counts["words"], 1);
+    }
+    for (action, words) in [("review.acceptAll", 3), ("edit.undo", 3), ("review.rejectAll", 5)] {
+        run(&mut s, action, json!({}));
+        run(&mut s, "select.all", json!({}));
+        assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"], words, "{action}");
+    }
+}
+
+#[test]
+fn selected_word_count_joins_inside_a_cell_but_not_across_cells() {
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Revision, RevisionKind, Table, para_block};
+
+    let mut d = Document::new();
+    d.revisions.push(Revision::new(RevisionKind::Delete, "Writer", ""));
+    let mut table = Table::new(1, 2, 300.0);
+    let marked = |text| {
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.mark.del = Some(0);
+        para_block(p)
+    };
+    table.rows[0].cells[0].blocks = vec![marked("Pine"), marked("apple")];
+    table.rows[0].cells[1].blocks = vec![para_block(Paragraph::with_text("tree", Default::default()))];
+    d.body.insert(0, Arc::new(Block::Table(table)));
+    let mut s = Session::new(d);
+    run(&mut s, "select.all", json!({}));
+    assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"], 2);
+    // A partial copy flattens the cells to paragraphs. Their boundary still separates words.
+    let at = |cell, off| Pos::new(StoryRef::Body, Path(vec![0, 0, cell, 0]), off);
+    run(&mut s, "select.range", json!({"anchor": at(0, 1), "focus": at(1, 2)}));
+    assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"], 2);
+}
+
+#[test]
+fn selected_word_count_joins_inside_a_box_but_not_across_boxes() {
+    let mut s = s();
+    run(&mut s, "insert.textBox", json!({"text": "Pine"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    let start = s.sel.focus.clone();
+    run(&mut s, "text.insert", json!({"text": "apple"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": start}));
+    run(&mut s, "text.backspace", json!({}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(0, 3)}));
+    run(&mut s, "insert.textBox", json!({"text": "tree"}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 6)}));
+    assert_eq!(s.selected_text(), "Pine\napple\ntree");
+    assert_eq!(run(&mut s, "review.wordCount", json!({}))["words"], 2);
+}
+
+/// Word Count leaves tracked deletions out: the document and a selection already count what they
+/// will once the changes are accepted.
+#[test]
+fn word_count_leaves_tracked_deletions_out() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "one two three\nfour\nfive six", "paragraphs": true}));
+    run(&mut s, "insert.textBox", json!({"text": "in the box"}));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    // A word, a whole paragraph and the text box.
+    for (a, b) in [(Pos::body(0, 4), Pos::body(0, 8)), (Pos::body(1, 0), Pos::body(2, 0)), (Pos::body(2, 8), Pos::body(2, 11))] {
+        run(&mut s, "select.range", json!({"anchor": a, "focus": b}));
+        run(&mut s, "text.delete", json!({}));
+    }
+    let counts = |s: &mut Session| {
+        ["caret.docStart", "select.all"].map(|select| {
+            run(s, select, json!({}));
+            let v = run(s, "review.wordCount", json!({}));
+            ["words", "characters", "charactersWithSpaces", "paragraphs"].map(|count| v[count].clone())
+        })
+    };
+    let tracked = counts(&mut s);
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(tracked, counts(&mut s));
+}
+
 /// #2982: a property imported from a file made by an older Word may have a name longer than
 /// today's limit. Such a name is still deletable (the dialog sends `null`), while setting or
 /// renaming a property to it stays refused.

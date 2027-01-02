@@ -176,39 +176,149 @@ pub(crate) fn text_of(bl: &Blocks, out: &mut String, depth: usize, mode: TextMod
     }
 }
 
-pub(crate) fn story_word_count_of(
-    bl: &Blocks,
-    numbering: &Numbering,
-    styles: &styles::StyleSheet,
-    counters: &mut numbering::Counters,
-    depth: usize,
-) -> usize {
-    if depth > 16 {
-        return 0;
+/// Final text for counts. Keep the row and cell separators of `text_of`, but use an
+/// explicit stack: an imported table can be deeper than that general text walk goes.
+/// Only the word count of a selection joins adjacent paragraphs across deleted marks.
+pub(crate) fn counted_text_of(bl: &Blocks, join_marks: bool) -> String {
+    enum Part<'a> {
+        Blocks(&'a [std::sync::Arc<Block>]),
+        Rows(&'a [crate::Row]),
+        Cells(&'a [crate::Cell]),
+        EndCell { start: usize, last: bool },
     }
-    let mut total = 0usize;
-    for b in bl {
-        match &**b {
-            Block::Para(p) => {
-                let n = p.props.numbering.or_else(|| styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
-                if let Some(n) = n
-                    && let Some((label, def)) = counters.next_label(numbering, n.num, n.level)
-                    && !matches!(def.format, section::NumFormat::Bullet | section::NumFormat::None)
-                {
-                    total = total.saturating_add(count_label_words(&label));
-                }
-                total = total.saturating_add(count_words(&p.plain_text()));
-                if p.section.is_some() {
-                    counters.section_break(numbering);
-                }
-            }
-            Block::Table(t) => {
-                for row in &t.rows {
-                    for c in &row.cells {
-                        total = total.saturating_add(story_word_count_of(&c.blocks, numbering, styles, counters, depth + 1));
+    let mut out = String::new();
+    let mut pending = Vec::new();
+    let mut part = Part::Blocks(bl);
+    loop {
+        match part {
+            Part::Blocks(mut blocks) => {
+                while let Some((block, rest)) = blocks.split_first() {
+                    blocks = rest;
+                    match &**block {
+                        Block::Para(p) => {
+                            out.push_str(&p.final_text());
+                            let join = join_marks && p.mark.del.is_some() && rest.first().is_some_and(|b| b.as_para().is_some());
+                            if !join {
+                                out.push('\n');
+                            }
+                        }
+                        Block::Table(t) => {
+                            pending.push(Part::Blocks(rest));
+                            pending.push(Part::Rows(&t.rows));
+                            break;
+                        }
                     }
                 }
             }
+            Part::Rows(rows) => {
+                if let Some((row, rest)) = rows.split_first() {
+                    pending.push(Part::Rows(rest));
+                    pending.push(Part::Cells(&row.cells));
+                }
+            }
+            Part::Cells(cells) => {
+                if let Some((cell, rest)) = cells.split_first() {
+                    pending.push(Part::Cells(rest));
+                    pending.push(Part::EndCell { start: out.len(), last: rest.is_empty() });
+                    pending.push(Part::Blocks(&cell.blocks));
+                } else {
+                    out.push('\n');
+                }
+            }
+            Part::EndCell { start, last } => {
+                let cell = out.split_off(start);
+                out.push_str(&cell.trim_end_matches('\n').replace('\n', " "));
+                if !last {
+                    out.push('\t');
+                }
+            }
+        }
+        let Some(next) = pending.pop() else { break };
+        part = next;
+    }
+    if out.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+fn empty_on_accept(p: &para::Paragraph) -> bool {
+    p.runs.iter().all(|r| r.len == 0 || r.props.del.is_some())
+}
+
+/// The blocks to count, and whether removing the last paragraph after a table leaves a
+/// new, default paragraph (`Document::remove_block`). Its style can supply a number too.
+fn on_accept(bl: &Blocks) -> (&[std::sync::Arc<Block>], bool) {
+    // Accept All works backwards. Trailing deletions stop at a section break or the
+    // only paragraph left in this story or cell, which keeps its list properties.
+    let first_para = bl.iter().position(|b| b.as_para().is_some()).unwrap_or(bl.len());
+    let mut blocks = bl.as_slice();
+    while let Some((last, rest)) = blocks.split_last()
+        && rest.len() > first_para
+        && last.as_para().is_some_and(|p| p.mark.del.is_some() && p.section.is_none() && empty_on_accept(p))
+    {
+        blocks = rest;
+    }
+    (blocks, blocks.len() < bl.len() && blocks.last().is_some_and(|b| b.as_table().is_some()))
+}
+
+pub(crate) fn story_word_count_of(bl: &Blocks, numbering: &Numbering, styles: &styles::StyleSheet, counters: &mut numbering::Counters) -> usize {
+    let label_words = |props: &crate::ParaProps, counters: &mut numbering::Counters| {
+        let n = props.numbering.or_else(|| styles.resolve_para(props).numbering).filter(|n| n.num != 0);
+        if let Some(n) = n
+            && let Some((label, def)) = counters.next_label(numbering, n.num, n.level)
+            && !matches!(def.format, section::NumFormat::Bullet | section::NumFormat::None)
+        {
+            count_label_words(&label)
+        } else {
+            0
+        }
+    };
+    let mut total = 0usize;
+    let mut prefix = None::<String>;
+    // Tables can nest deeper than the paragraph walk. Keep one iterator per open table
+    // so that the next label after a table follows all its cells, in reading order.
+    let mut tables = Vec::new();
+    let (mut blocks, mut default_after) = on_accept(bl);
+    loop {
+        if let Some((block, rest)) = blocks.split_first() {
+            blocks = rest;
+            match &**block {
+                Block::Para(p) => {
+                    // A deleted mark joins only to a following paragraph, never across a table.
+                    // The first paragraph supplies the number unless it disappears altogether.
+                    let join_next = p.mark.del.is_some() && rest.first().is_some_and(|b| b.as_para().is_some());
+                    if join_next && empty_on_accept(p) {
+                        continue;
+                    }
+                    let mut text = p.final_text();
+                    if let Some(mut start) = prefix.take() {
+                        start.push_str(&text);
+                        text = start;
+                    } else {
+                        total = total.saturating_add(label_words(&p.props, counters));
+                    }
+                    if join_next {
+                        prefix = Some(text);
+                        continue;
+                    }
+                    total = total.saturating_add(count_words(&text));
+                    if p.section.is_some() {
+                        counters.section_break(numbering);
+                    }
+                    continue;
+                }
+                Block::Table(t) => tables.push((rest, default_after, t.rows.iter().flat_map(|r| &r.cells))),
+            }
+        } else if default_after {
+            total = total.saturating_add(label_words(&crate::ParaProps::default(), counters));
+        }
+        let Some((rest, after, cells)) = tables.last_mut() else { break };
+        if let Some(cell) = cells.next() {
+            (blocks, default_after) = on_accept(&cell.blocks);
+        } else {
+            (blocks, default_after) = (*rest, *after);
+            tables.pop();
         }
     }
     total

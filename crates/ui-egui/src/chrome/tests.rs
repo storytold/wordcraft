@@ -333,6 +333,36 @@ fn the_status_bar_totals_are_the_word_count_dialogs_numbers() {
     assert_eq!(line(StatusCount::CharactersNoSpaces), "6 of 21 characters (no spaces)");
 }
 
+/// With a selection the status bar leaves tracked deletions out of both numbers, so the selection never
+/// has more words than the document.
+#[test]
+fn the_status_bar_leaves_tracked_deletions_out_of_a_selection() {
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "one two three"})).unwrap();
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("select.text", json!({"text": "two "})).unwrap();
+    a.run("text.delete", json!({})).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    let h = harness(a);
+    assert!(h.query_by_label("2 of 2 words").is_some());
+}
+
+#[test]
+fn the_status_bar_counts_a_word_joined_by_a_deleted_mark_once_in_the_selection() {
+    let mut a = new_app();
+    a.run("text.insert", json!({"text": "Pine\napple", "paragraphs": true})).unwrap();
+    a.run("review.trackChanges", json!({"value": true})).unwrap();
+    a.run("caret.set", json!({"pos": {"block": 1, "off": 0}})).unwrap();
+    a.run("text.backspace", json!({})).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    let mut h = harness(a);
+    assert_eq!(h.get_by_label_contains(" of 1 words").accesskit_node().label().as_deref(), Some("1 of 1 words"));
+    h.state_mut().run("review.rejectAll", json!({})).unwrap();
+    h.state_mut().run("select.all", json!({})).unwrap();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.query_by_label("2 of 2 words").is_some());
+}
+
 #[test]
 fn cached_status_count_words_matches_full_counts_across_edits() {
     let mut a = new_app();
