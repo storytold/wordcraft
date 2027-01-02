@@ -466,6 +466,36 @@ fn page_setup_menus_mark_the_current_setting() {
     }
 }
 
+/// #3041: the arrow beside each Text Direction choice points the way the selected text will read.
+#[test]
+fn text_direction_previews_follow_the_rotation_of_their_rows() {
+    use wordcraft_doc::props::TextDirection;
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+    let mut h = tab_harness(app, "Layout");
+    click_button(&mut h, "Direction");
+    for (name, axis) in [("Horizontal", egui::Vec2::RIGHT), ("90°", egui::Vec2::DOWN), ("270°", egui::Vec2::UP)] {
+        let row = h.get(menu_row(name)).rect();
+        // The shaft is the longest stroke of the sample. Ignore the radio mark and the label.
+        let shaft = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                let egui::Shape::LineSegment { points: [a, b], .. } = s.shape else { return None };
+                let visible = row.intersect(s.clip_rect);
+                (visible.contains(a) && visible.contains(b)).then_some(b - a)
+            })
+            .max_by(|a, b| a.length_sq().total_cmp(&b.length_sq()))
+            .unwrap_or_else(|| panic!("missing arrow for {name}"));
+        assert!(shaft.dot(axis) > shaft.dot(axis.rot90()).abs(), "{name}: {shaft:?}");
+    }
+    click_row(&mut h, "270°");
+    assert_eq!(wordcraft_engine::cmd::page::text_direction_at(&h.state().session), TextDirection::Up);
+    click_button(&mut h, "Direction");
+    assert!(checked(&h).iter().any(|label| label.contains("270°")));
+}
+
 /// Change List Level › draws a row per level, named "Level 1" to "Level 9" with the caret's
 /// level marked; a click moves the paragraph to that level.
 #[test]
