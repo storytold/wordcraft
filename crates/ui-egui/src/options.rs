@@ -176,10 +176,7 @@ impl Strings {
         let smoothing_id = id_of(&app.session.prefs.text_smoothing);
         let numerals = [NumeralMode::Arabic, NumeralMode::Hindi, NumeralMode::Context, NumeralMode::System]
             .iter()
-            .map(|m| {
-                let label = if crate::i18n::current().code() == "pl" { crate::i18n::tc("numerals", m.label()) } else { tl!(m.label()) };
-                (id_of(m), label.to_string())
-            })
+            .map(|m| (id_of(m), crate::i18n::tc("numerals", m.label()).to_string()))
             .collect();
         let numeral_id = id_of(&app.session.view.numeral);
 
