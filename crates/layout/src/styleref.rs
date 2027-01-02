@@ -248,8 +248,13 @@ impl StyleIndex {
         match range {
             Some((first, last)) => At::Page { first, last: Some(last) },
             None => {
-                let first = self.entries.iter().position(|e| e.path.0.first().is_some_and(|b| *b as usize >= first_block));
-                At::Page { first: first.unwrap_or(self.entries.len()), last: None }
+                // Body paragraphs are in document order. Nested cells share their table's
+                // top-level block, so find its first paragraph even on a page with no paths.
+                let first = self.entries.partition_point(|e| {
+                    crate::work::steps(1);
+                    e.path.0.first().is_none_or(|b| (*b as usize) < first_block)
+                });
+                At::Page { first, last: None }
             }
         }
     }
@@ -505,6 +510,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_page_without_body_paths_finds_the_first_paragraph_of_its_block() {
+        crate::test_fonts();
+        use wordcraft_doc::{Block, Table};
+        let mut d = Document::from_text("before\nafter");
+        let mut table = Table::new(2, 2, 200.0);
+        table.rows[0].cells[0].blocks.push(std::sync::Arc::new(Block::Table(Table::new(1, 1, 100.0))));
+        d.body.insert(1, std::sync::Arc::new(Block::Table(table)));
+        let ix = StyleIndex::build(&d);
+        for block in [0, 1, 2, 3, usize::MAX] {
+            let first = ix.entries.iter().position(|e| e.path.0.first().is_some_and(|b| *b as usize >= block)).unwrap_or(ix.entries.len());
+            assert_eq!(ix.page_at(std::iter::empty(), block), At::Page { first, last: None });
+        }
+        assert_eq!(StyleIndex::default().page_at(std::iter::empty(), 0), At::Page { first: 0, last: None });
+    }
+
+    #[test]
+    fn a_page_without_body_paths_does_not_scan_the_body() {
+        crate::test_fonts();
+        let probes = |n: usize| {
+            let ix = StyleIndex::build(&Document::from_text(&vec!["body"; n].join("\n")));
+            crate::work::count(|| {
+                assert_eq!(ix.page_at(std::iter::empty(), n - 1), At::Page { first: n - 1, last: None });
+            })
+        };
+        let (small, big) = (probes(256), probes(2_048));
+        assert!(small > 0 && big <= 2 * small, "probes for 8x the body: {small} -> {big}");
     }
 
     #[test]
