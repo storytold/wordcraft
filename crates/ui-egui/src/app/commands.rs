@@ -919,6 +919,14 @@ impl WordApp {
                 }
                 json!({})
             }
+            "ui.copyImage" => {
+                let result = system_clipboard::copy_image(self);
+                self.status(match &result {
+                    Ok(_) => tl!("Copied the original image").to_string(),
+                    Err(error) => error.clone(),
+                });
+                return Some(result);
+            }
             "ui.changePicture" => {
                 let Some(media) = self.selected_picture_media() else {
                     return Some(Err("select a picture first".into()));

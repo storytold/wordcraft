@@ -307,6 +307,9 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
     }
     item(app, ui, "Cut", "edit.cut", json!({}));
     item(app, ui, "Copy", "edit.copy", json!({}));
+    if crate::system_clipboard::selected_image(app).is_some() {
+        item(app, ui, "Copy Original Image", "ui.copyImage", json!({}));
+    }
     // How to paste, chosen before pasting (#2583): the ribbon's Paste menu, item for item. Paste
     // keeps the clipboard's formatting (Word's Keep Source Formatting).
     paste_menu_item(app, ui);
