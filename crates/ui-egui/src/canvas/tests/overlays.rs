@@ -89,6 +89,89 @@ fn the_equation_frame_holds_the_equation_and_its_strip() {
     assert!((strips[0] - strips[1]).abs() < 1e-3, "the strip keeps its screen size at every zoom: {strips:?}");
 }
 
+/// A window with "Some text before [equation] and after." and the equation being edited, the
+/// place of its grip on screen, and one in the text before it to drop it at.
+fn equation_grip_rig() -> (H, Pos2, Pos2) {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("text.insert", json!({"text": "Some text before  and after."})).unwrap();
+    a.session.sel = wordcraft_engine::Selection::caret(wordcraft_doc::Pos::body(0, 17));
+    a.run("insert.equation", json!({"linear": "a/b"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for _ in 0..6 {
+        h.app_frame();
+    }
+    let app = h.state_mut();
+    let at = app.session.math.as_ref().expect("the equation is being edited").at.clone();
+    let bx = app.session.layout().equation_box(&at, 0).unwrap();
+    // The grip is centred on the frame's corner, just outside the equation's.
+    let grip = page_to_screen(app, 0, bx.x, bx.top).expect("on screen") - vec2(1.0, 1.0);
+    let drop = page_to_screen(app, 0, bx.x - 40.0, bx.base).expect("on screen");
+    (h, grip, drop)
+}
+
+/// The body's first paragraph with each equation as `[eq]`.
+fn text_with_equations(h: &H) -> String {
+    let doc = &h.state().session.doc;
+    doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0))
+        .map_or_else(String::new, |p| p.text.replace(wordcraft_doc::para::OBJ, "[eq]"))
+}
+
+/// Presses the grip with `mods` held and drags it to `to`, without letting go.
+fn drag_grip(h: &mut H, grip: Pos2, to: Pos2, mods: egui::Modifiers) {
+    h.event(egui::Event::ModifiersChanged(mods));
+    h.event(egui::Event::PointerMoved(grip));
+    h.app_frame();
+    h.event(egui::Event::PointerButton { pos: grip, button: egui::PointerButton::Primary, pressed: true, modifiers: mods });
+    h.app_frame();
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(grip + (to - grip) * (k as f32 / 4.0)));
+        h.app_frame();
+    }
+}
+
+/// #3431: Ctrl+drag (Option+drag on a Mac) of the equation's grip leaves the equation and drops a
+/// copy; a plain drag moves it.
+#[test]
+fn dragging_the_equation_grip_with_the_copy_key_copies_it() {
+    let copy_key = if cfg!(target_os = "macos") { egui::Modifiers::ALT } else { egui::Modifiers::CTRL | egui::Modifiers::COMMAND };
+    for (mods, copies) in [(egui::Modifiers::NONE, false), (copy_key, true)] {
+        let (mut h, grip, to) = equation_grip_rig();
+        drag_grip(&mut h, grip, to, mods);
+        h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: mods });
+        for _ in 0..3 {
+            h.app_frame();
+        }
+        let text = text_with_equations(&h);
+        assert_eq!(text.replace("[eq]", ""), "Some text before  and after.");
+        assert_eq!(text.contains("before [eq] and"), copies, "{mods:?}: the original in {text:?}");
+        assert_eq!(text.matches("[eq]").count(), if copies { 2 } else { 1 }, "{mods:?}: {text:?}");
+    }
+}
+
+/// Editing that ends while the grip is held ends the drag too: the next equation opened shows no
+/// drop bar from it.
+#[test]
+fn an_equation_grip_drag_ends_with_the_editing() {
+    let (mut h, grip, to) = equation_grip_rig();
+    drag_grip(&mut h, grip, to, egui::Modifiers::NONE);
+    assert!(h.state().canvas.eq_grip.as_ref().is_some_and(|g| g.drop.is_some()), "the drag is under way");
+    h.state_mut().run("equation.exit", json!({})).unwrap();
+    h.app_frame();
+    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.app_frame();
+    h.state_mut().run("equation.edit", json!({})).unwrap();
+    h.app_frame();
+    assert!(h.state().session.math.is_some());
+    assert!(h.state().canvas.eq_grip.is_none(), "the drag outlived the editing");
+}
+
 #[test]
 fn floating_picture_can_be_dragged_in_front_of_or_behind_text() {
     for wrap in ["inFrontOfText", "behindText"] {
