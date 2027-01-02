@@ -1260,7 +1260,7 @@ mod tests {
             (r"{a+b}_i", r"{a+b}_{i}", "〖a+b〗_i"),
             (r"{a+b}_i^2", r"{a+b}_{i}^{2}", "〖a+b〗_i^2"),
             (r"{x}^2", r"{x}^{2}", "x^2"),
-            (r"{ab}^2", r"{ab}^{2}", "ab^2"),
+            (r"{ab}^2", r"{ab}^{2}", "〖ab〗^2"),
             (r"{}^2", r"{}^{2}", "〖〗^2"),
             (r"{{a+b}}^2", r"{a+b}^{2}", "〖a+b〗^2"),
             (r"{{a+b}^2}^3", r"{{a+b}^{2}}^{3}", "〖〖a+b〗^2〗^3"),
@@ -1272,6 +1272,7 @@ mod tests {
             let lin = crate::math::to_linear(&nodes);
             assert_eq!(lin, expected_lin, "{input} linear");
             assert!(!lin.contains('(') && !lin.contains(')'), "{input} linear gained parens: {lin}");
+            assert_eq!(crate::math::parse_linear(&lin), nodes, "{input} linear round-trip via {lin}");
         }
         assert_eq!(parse_latex(r"{x}^2"), parse_latex(r"x^2"));
         assert_eq!(parse_latex(r"{{a+b}}^2"), parse_latex(r"{a+b}^2"));
