@@ -5,6 +5,8 @@ mod new_page;
 mod pages;
 mod recent;
 mod thumbs;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod trash;
 
 pub(crate) use recent::Details as RecentDetails;
 

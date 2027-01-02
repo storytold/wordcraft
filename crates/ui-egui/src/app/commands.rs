@@ -1284,6 +1284,8 @@ impl WordApp {
                 }
                 json!({"startScreen": self.ui.start_screen})
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            "ui.recentTrash" => return Some(crate::backstage::trash::ask(self, s("path"))),
             "ui.recentCopyPath" => return Some(self.copy_recent_path(s("path"))),
             "ui.recentRemove" => {
                 // Backstage ▸ Home/Open ▸ Recent: take one document off the list (Word's context
@@ -1682,6 +1684,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.startScreen"
             | "ui.citations.provider"
             | "ui.recentCopyPath"
+            | "ui.recentTrash"
             | "ui.recentRemove"
             | "ui.recentClear"
             | "ui.displayServer"

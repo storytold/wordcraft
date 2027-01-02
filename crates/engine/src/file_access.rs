@@ -256,7 +256,7 @@ fn windows_identity(path: &Path) -> Option<(u64, u64)> {
 /// name one file, whatever their spelling (case, `.` and `..`, links, Windows' short names).
 /// Reading it needs no access to the file's contents.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+pub fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
