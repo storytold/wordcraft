@@ -52,6 +52,7 @@ impl WordApp {
     /// front instead, or a new one opens for it.
     pub(crate) fn sync_document(&mut self) {
         self.reconcile_closing();
+        self.prune_comment_tracking();
         let id = self.session.document_id();
         if self.windows.native() {
             self.prune_windows();
@@ -98,6 +99,16 @@ impl WordApp {
                 self.canvas.focus_page_after_pass();
             }
         }
+        self.prune_comment_tracking();
+    }
+
+    /// Drop comment tracking entries (`new_comments` and `pending_comment_focus`) for closed documents.
+    pub(crate) fn prune_comment_tracking(&mut self) {
+        let session = &self.session;
+        self.canvas.new_comments.retain(|(d, _)| session.is_open(*d));
+        if self.canvas.pending_comment_focus.is_some_and(|(d, _)| !session.is_open(d)) {
+            self.canvas.pending_comment_focus = None;
+        }
     }
 
     /// The active document is `to` and no longer `from`: `from`'s own state is put aside (or
@@ -132,6 +143,7 @@ impl WordApp {
         self.canvas.comment_draft_id = back.comment_draft_id;
         let session = &self.session;
         self.parked.retain(|d, _| session.is_open(*d));
+        self.prune_comment_tracking();
         seen
     }
 
