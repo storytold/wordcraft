@@ -89,7 +89,9 @@ pub(super) fn name(font: &skrifa::FontRef<'_>, ids: &[StringId]) -> Option<Strin
 
 /// The family's names in other languages: localized typographic family names (name ID 16) stand
 /// for `family`, localized legacy family names (name ID 1) for `id1` (or for `family` when the
-/// font has no typographic names). Bounded: a damaged font can list any number of records.
+/// font has no typographic names). One name can stand for both: a claimant's own family as well as
+/// the one it claims (see `keep_own_faces`). Bounded for each: a damaged font can list any number
+/// of records.
 fn local_names(f: &skrifa::FontRef<'_>, family: &str, id1: Option<&str>) -> Vec<LocalName> {
     const MAX_NAMES: usize = 64;
     let typographic = f.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME).next().is_some();
@@ -97,18 +99,20 @@ fn local_names(f: &skrifa::FontRef<'_>, family: &str, id1: Option<&str>) -> Vec<
     let mut out: Vec<LocalName> = Vec::new();
     for (id, english) in [(StringId::TYPOGRAPHIC_FAMILY_NAME, Some(family)), (StringId::FAMILY_NAME, legacy)] {
         let Some(english) = english else { continue };
+        let mut added = 0;
         for s in f.localized_strings(id) {
             let Some(lang) = s.language().map(str::to_ascii_lowercase) else { continue };
             if lang == "en" || lang.starts_with("en-") {
                 continue;
             }
             let name: String = s.chars().take(MAX_NAME_CHARS).collect::<String>().trim().to_string();
-            if name.is_empty() || name.eq_ignore_ascii_case(english) || out.iter().any(|n| n.lang == lang && n.name == name) {
+            if name.is_empty() || name.eq_ignore_ascii_case(english) || out.iter().any(|n| n.lang == lang && n.name == name && n.english == english) {
                 continue;
             }
-            if out.len() >= MAX_NAMES {
-                return out;
+            if added >= MAX_NAMES {
+                break;
             }
+            added += 1;
             out.push(LocalName { lang, name, english: english.to_string() });
         }
     }
@@ -370,8 +374,8 @@ pub(super) fn font_faces(f: &skrifa::FontRef<'_>, index: u32) -> Vec<Found> {
 pub(super) const MAX_FILE_FACES: usize = 256;
 
 /// Parse the faces in `data` (a font file or collection), at most `limit` of them; a variable
-/// font yields one face per named instance. A face with the family and style of an earlier one
-/// is left out (a collection can list one font many times, #3716).
+/// font yields one face per named instance. A face with the family, style and legacy family name
+/// of an earlier one is left out (a collection can list one font many times, #3716).
 pub(super) fn enumerate_faces(data: &[u8], limit: usize) -> Vec<Found> {
     let count = match FileRef::new(data) {
         Ok(FileRef::Font(_)) => 1,
@@ -382,7 +386,7 @@ pub(super) fn enumerate_faces(data: &[u8], limit: usize) -> Vec<Found> {
     (0..count)
         .filter_map(|i| skrifa::FontRef::from_index(data, i).ok().map(|f| font_faces(&f, i)))
         .flatten()
-        .filter(|f| seen.insert((f.family.to_ascii_lowercase(), f.style.to_ascii_lowercase())))
+        .filter(|f| seen.insert((f.family.to_ascii_lowercase(), f.style.to_ascii_lowercase(), f.legacy.to_ascii_lowercase())))
         .take(limit)
         .collect()
 }
