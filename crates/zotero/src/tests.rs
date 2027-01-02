@@ -727,3 +727,34 @@ fn note_style_bibliography_populates_after_switching_citations_to_footnotes() {
     assert_eq!(f[0], json!([cite, bib_id]));
     assert_eq!(f[2], json!([1, 0]));
 }
+
+#[test]
+fn bookmark_requests_do_not_insert_a_second_citation_or_change_preferences() {
+    let mut z = Z::new("Text (2020)", 6);
+    z.begin();
+    assert_eq!(z.ok("Document_canInsertField", json!([1, "Bookmark"])), false);
+    assert!(z.call("Document_insertField", json!([1, "Bookmark", 0])).is_err());
+    assert!(z.call("Document_setDocumentData", json!([1, PREFS.replace("ReferenceMark", "Bookmark")])).is_err());
+    assert_eq!(z.ok("Document_getDocumentData", json!([1])), "");
+    assert_eq!(z.text(), "Text (2020)");
+    assert!(fields::list(&z.s.doc).is_empty());
+    assert!(!z.s.can_undo());
+}
+
+#[test]
+fn bookmark_probes_and_mixed_conversions_leave_fields_alone() {
+    let mut z = Z::new("One. Two.", 4);
+    z.begin();
+    let a = z.cite(0, "(2020)");
+    z.s.sel = Selection::caret(Pos::body(0, 0));
+    let b = z.cite(0, "(2021)");
+    z.s.sel = Selection::caret(fields::list(&z.s.doc)[0].content_start());
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "ReferenceMark"]))[0], b);
+    assert_eq!(z.ok("Document_cursorInField", json!([1, "Bookmark"])), Value::Null);
+    assert_eq!(z.ok("Document_getFields", json!([1, "Bookmark"])), json!([[], [], []]));
+    let before = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert!(z.call("Document_convert", json!([1, [a, b], ["ReferenceMark", "Bookmark"], [1, 1], 2])).is_err());
+    assert!(z.call("Field_convert", json!([1, a, "Bookmark", 1])).is_err());
+    assert_eq!(z.ok("Document_getFields", json!([1, "ReferenceMark"])), before);
+    assert_eq!(note_count(&z.s.doc, wordcraft_doc::PartKind::Footnote), 0);
+}

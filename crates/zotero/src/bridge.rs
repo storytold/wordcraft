@@ -27,6 +27,7 @@ pub const BIB_STYLE: &str = "Bibliography";
 /// The text a new field holds until Zotero writes its result. Zotero reads a new field back
 /// before filling it, and takes an empty bibliography for one the user deleted (and unlinks it).
 const PLACEHOLDER: &str = "{Citation}";
+const BOOKMARK_ERROR: &str = "WordCraft does not support Zotero bookmarks. Choose Reference Marks in Document Preferences.";
 /// Where Zotero's placeholder links point.
 const PLACEHOLDER_URL: &str = "https://www.zotero.org/?";
 
@@ -88,6 +89,10 @@ type R = Result<Value, String>;
 fn arg(c: &Call, i: usize) -> Result<&Value, String> {
     c.args.get(i).ok_or_else(|| format!("{}: missing argument {}", c.method, i + 1))
 }
+fn is_bookmark(kind: &Value) -> bool {
+    kind == "Bookmark" || kind.as_array().is_some_and(|kinds| kinds.iter().any(|k| k == "Bookmark"))
+}
+
 fn arg_str(c: &Call, i: usize) -> Result<String, String> {
     match arg(c, i)? {
         Value::String(s) => Ok(s.clone()),
@@ -218,10 +223,19 @@ impl Bridge {
                 host.activate();
                 Ok(Value::Null)
             }
+            // Zotero can probe both storage types. A regular field must never look like a
+            // bookmark, and an explicit bookmark insertion must not replace the selection.
+            "Document_canInsertField" if c.args.get(1).is_some_and(is_bookmark) => Ok(json!(false)),
+            "Document_cursorInField" if c.args.get(1).is_some_and(is_bookmark) => Ok(Value::Null),
+            "Document_getFields" if c.args.get(1).is_some_and(is_bookmark) => Ok(json!([[], [], []])),
+            "Document_insertField" if c.args.get(1).is_some_and(is_bookmark) => Err(BOOKMARK_ERROR.into()),
             "Document_canInsertField" => Ok(json!(fields::can_insert_at(&s.doc, &s.sel.ordered().0))),
             "Document_getDocumentData" => Ok(json!(fields::get_prefs(&s.doc))),
             "Document_setDocumentData" => {
                 let data = arg_str(c, 1)?;
+                if data.contains(r#"name="fieldType" value="Bookmark""#) {
+                    return Err(BOOKMARK_ERROR.into());
+                }
                 if data != fields::get_prefs(&s.doc) {
                     self.begin_edit(s);
                     fields::set_prefs(&mut s.doc, &data);
@@ -280,8 +294,8 @@ impl Bridge {
                 Self::end_edit(s);
                 Ok(Value::Null)
             }
-            // Zotero's field kinds are one kind in WordCraft; only the note type matters: a
-            // citation moves between the text, footnotes and endnotes (switching styles).
+            // Check the whole request before moving even the first citation to a note.
+            "Field_convert" | "Document_convert" if c.args.get(2).is_some_and(is_bookmark) => Err(BOOKMARK_ERROR.into()),
             "Document_convert" => {
                 let Value::Array(ids) = arg(c, 1)? else { return Err("field ids must be an array".into()) };
                 let notes = c.args.get(3).unwrap_or(&Value::Null);

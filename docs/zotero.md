@@ -62,7 +62,10 @@ Word's "Field" in the file.)
 
 ## Limits
 
-- Zotero's "Bookmarks" field type isn't supported; keep the default.
+- Zotero's "Bookmarks" field type isn't supported; keep the default, "Reference Marks".
+  WordCraft refuses explicit requests to insert or convert citations to bookmarks. When
+  a document already uses bookmarks, edit those citations in the application that created
+  them. Inserting a regular citation in their place would leave two separate citations.
 - Zotero's document transfer (Export/Import Document) isn't needed and isn't supported.
 - The web version can't reach Zotero (browsers can't open the socket).
 
