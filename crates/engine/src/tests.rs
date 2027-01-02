@@ -1806,6 +1806,16 @@ fn regex_replace_expands_groups() {
     }
 }
 
+#[test]
+fn regex_replace_decodes_braced_hex_without_reinterpreting_the_result() {
+    let replace = |with: &str| rep_mode("ab", "(a)(b)", with, json!({"regex":true}));
+    assert_eq!(replace(r"$2\x{20}$1\x{202f}\x{1F642}"), "b a\u{202f}🙂");
+    assert_eq!(replace(r"\x{24}1\x{5E}p\\x{20}"), r"$1^p\x{20}");
+    let invalid = r"\x{} \x{-1} \x{gg} \x{d800} \x{110000} \x{0} \x{fffc} \x{20";
+    assert_eq!(replace(invalid), invalid);
+    assert_eq!(rep_mode("ab", "a", r"\x{20}", json!({})), r"\x{20}b");
+}
+
 /// The body text after Replace All of `q` with `with` in `text`, matching case, with `extra` options.
 fn rep_mode(text: &str, q: &str, with: &str, extra: serde_json::Value) -> String {
     let mut s = s();

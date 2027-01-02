@@ -485,6 +485,22 @@ fn regex_ref(chars: &[char], i: usize, c: char) -> Option<(Ref, usize)> {
         return match next {
             'n' => Some((Ref::Char(PARA_MARK), 1)),
             't' => Some((Ref::Char('\t'), 1)),
+            // \x{…} inserts a scalar literally. Stop after six digits even on an
+            // unclosed escape, so a string of malformed prefixes stays linear.
+            'x' if chars.get(i + 1) == Some(&'{') => {
+                let digits = chars.get(i + 2..)?;
+                let len = digits.iter().take(7).position(|&c| c == '}')?;
+                if len == 0 {
+                    return None;
+                }
+                let code = digits[..len].iter().try_fold(0, |n, c| Some(n * 16 + c.to_digit(16)?))?;
+                let ch = char::from_u32(code)?;
+                // Never synthesize an inline object or an unsupported control.
+                if ch == wordcraft_doc::para::OBJ || (ch.is_control() && !matches!(ch, '\t' | '\n' | '\r')) {
+                    return None;
+                }
+                Some((Ref::Char(ch), len + 3))
+            }
             // `\$` and `\^` keep a `$` or `^` as typed (no group, no `^` code).
             '\\' | '$' | '^' => Some((Ref::Char(next), 1)),
             '1'..='9' => Some((Ref::Group(next.to_digit(10).map(|d| Piece::Group(d as usize))), 1)),
