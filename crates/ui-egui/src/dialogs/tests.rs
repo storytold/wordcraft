@@ -107,6 +107,56 @@ fn press(h: &mut egui_kittest::Harness<'_, WordApp>, label: &str) {
     h.run_steps(3);
 }
 
+#[test]
+fn formula_dialog_pastes_functions_and_bookmarks_and_applies_custom_number_format() {
+    use egui::accesskit::Role;
+
+    let mut app = app_with("");
+    app.run("table.quick", json!({"kind": "matrix"})).unwrap();
+    app.run(
+        "select.range",
+        json!({"anchor": {"story": "body", "path": [1, 1, 1, 0], "off": 0}, "focus": {"story": "body", "path": [1, 1, 1, 0], "off": 1}}),
+    )
+    .unwrap();
+    app.run("insert.bookmark", json!({"name": "Amount"})).unwrap();
+    app.run("caret.set", json!({"pos": {"story": "body", "path": [1, 3, 1, 0], "off": 0}})).unwrap();
+    app.run("table.insertRowBelow", json!({})).unwrap();
+    app.run("caret.set", json!({"pos": {"story": "body", "path": [1, 4, 1, 0], "off": 0}})).unwrap();
+    let mut h = app_harness(app);
+    h.state_mut().run("table.formula", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(fields_of(h.state(), "tableFormula")["formula"], "=SUM(ABOVE)");
+    set_field(&mut h, "tableFormula", "formula", json!("="));
+
+    h.get_by_role_and_label(Role::ComboBox, "Paste function:").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ListBoxOption, "ABS").click();
+    h.run_steps(3);
+    assert_eq!(fields_of(h.state(), "tableFormula")["formula"], "=ABS()");
+
+    set_field(&mut h, "tableFormula", "formula", json!("=ABS("));
+    h.get_by_role_and_label(Role::ComboBox, "Paste bookmark:").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ListBoxOption, "Amount").click();
+    h.run_steps(3);
+    assert_eq!(fields_of(h.state(), "tableFormula")["formula"], "=ABS(Amount");
+    set_field(&mut h, "tableFormula", "formula", json!("=ABS(Amount)"));
+
+    h.get_by_role_and_label(Role::ComboBox, "Number format:").click();
+    h.step();
+    h.event(egui::Event::Text("0.000".into()));
+    h.step();
+    h.key_press(egui::Key::Tab);
+    h.run_steps(3);
+    assert_eq!(fields_of(h.state(), "tableFormula")["numberFormat"], "0.000");
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "tableFormula"));
+    let s = &h.state().session;
+    let p = s.doc.para_at(&s.sel.focus).unwrap();
+    assert!(p.objects.iter().any(|o| matches!(o, wordcraft_doc::InlineObject::Field { instr, result, .. }
+        if instr == r#"=ABS(AMOUNT) \# "0.000""# && result == "1.000")));
+}
+
 fn confirm(h: &mut egui_kittest::Harness<'_, WordApp>, id: DialogId) {
     let ctx = h.ctx.clone();
     h.state_mut().dialog_host.confirm_by_id(&ctx, id);

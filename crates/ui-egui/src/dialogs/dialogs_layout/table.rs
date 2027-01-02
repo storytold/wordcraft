@@ -6,7 +6,7 @@ use craft::ui::form::Field;
 use craft::ui::layout_components::Stack;
 use craft::ui::notices::Notice;
 use craft::ui::patterns::form_dialogs::FormCx;
-use craft::ui::pickers::Select;
+use craft::ui::pickers::{ComboBox, Select};
 use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::sections::Section;
 use craft::ui::text::{NamedOr, NumberName, TextField};
@@ -36,15 +36,17 @@ impl NumberName for Auto {
 // ---------------------------------------------------------------------------------------------
 // Formula
 
-/// The functions `table.formula` works out, offered by Paste function.
-pub const FORMULA_FUNCTIONS: [&str; 6] = ["AVERAGE", "COUNT", "MAX", "MIN", "PRODUCT", "SUM"];
+pub use wordcraft_engine::cmd::table_formula::FORMULA_FUNCTIONS;
 
-/// The table Formula dialog's field: the formula, suggested as Word does from the numbers next
-/// to the caret's cell (`=SUM(ABOVE)`, else `=SUM(LEFT)`, else a bare `=`).
+/// The table Formula dialog. The formula is suggested from the numbers next to the caret's cell
+/// (`=SUM(ABOVE)`, else `=SUM(LEFT)`, else a bare `=`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FormulaForm {
     pub formula: String,
+    pub number_format: String,
+    #[serde(skip)]
+    bookmarks: Vec<String>,
 }
 
 impl FormulaForm {
@@ -66,7 +68,7 @@ impl FormulaForm {
         } else {
             "="
         };
-        Some(FormulaForm { formula: formula.into() })
+        Some(FormulaForm { formula: formula.into(), ..Default::default() })
     }
 
     /// Paste function: `NAME()` at the end of the formula.
@@ -77,7 +79,7 @@ impl FormulaForm {
 
     /// `table.formula` parameters for OK.
     pub fn params(&self) -> Value {
-        json!({"formula": self.formula.trim()})
+        json!({"formula": self.formula.trim(), "numberFormat": self.number_format})
     }
 }
 
@@ -90,16 +92,29 @@ impl WordForm for FormulaForm {
         tl!("Formula").to_string().into()
     }
 
+    fn prepare(&mut self, app: &WordApp) {
+        self.bookmarks = crate::dialogs::bookmarks::bookmark_names(&app.session.doc, false, false);
+    }
+
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
         Field::new(tl!("Formula:").to_string()).id_salt("formula").show(ui, |ui, _| {
             TextField::new(tl!("Formula:").to_string(), Bind::bound(&mut self.formula)).show(ui);
         });
+        let formats: Vec<Entry<String>> =
+            ["0", "0.00", "#,##0", "#,##0.00", "0%", "0.00%"].into_iter().map(|n| Entry::new(n.to_string(), n.to_string())).collect();
+        labelled(ui, tl!("Number format:").to_string(), |name, ui| ComboBox::new(name, Bind::bound(&mut self.number_format), &formats).show(ui));
         let functions: Vec<Entry<String>> = FORMULA_FUNCTIONS.iter().map(|n| Entry::new((*n).to_string(), (*n).to_string())).collect();
         let mut picked = String::new();
         labelled(ui, tl!("Paste function:").to_string(), |name, ui| Select::new(name, Bind::bound(&mut picked), &functions).show(ui));
         if !picked.is_empty() {
             self.paste(&picked);
         }
+        let bookmarks: Vec<Entry<String>> = self.bookmarks.iter().map(|n| Entry::new(n.clone(), n.clone())).collect();
+        let mut picked = String::new();
+        labelled(ui, tl!("Paste bookmark:").to_string(), |name, ui| {
+            Select::new(name, Bind::bound(&mut picked), &bookmarks).enabled(!bookmarks.is_empty()).show(ui)
+        });
+        self.formula.push_str(&picked);
         self.formula.trim().starts_with('=') && self.formula.trim().len() > 1
     }
 
