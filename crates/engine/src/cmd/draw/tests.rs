@@ -441,3 +441,22 @@ fn add_pen_validates_and_saved_galleries_drop_junk() {
     let back: super::DrawState = serde_json::from_value(serde_json::to_value(&d).unwrap()).unwrap();
     assert_eq!(back.pens, d.pens);
 }
+
+#[test]
+fn toggle_eraser_restores_the_last_tool_even_after_picking_eraser_again() {
+    use super::DrawMode;
+    let mut s = session();
+    s.run("draw.addPen", &json!({"kind": "highlighter", "color": "AB1234", "width": 9})).unwrap();
+    let before = s.view.draw.clone();
+    s.run("draw.toggleEraser", &json!({})).unwrap();
+    assert_eq!(s.view.draw.mode, DrawMode::Eraser);
+    s.run("draw.eraser", &json!({})).unwrap();
+    assert_eq!(s.view.draw.mode, DrawMode::Eraser);
+    s.run("draw.toggleEraser", &json!({})).unwrap();
+    assert_eq!(s.view.draw, before);
+
+    s.run("draw.lasso", &json!({})).unwrap();
+    s.run("draw.eraser", &json!({})).unwrap();
+    s.run("draw.toggleEraser", &json!({})).unwrap();
+    assert_eq!(s.view.draw.mode, DrawMode::Lasso);
+}

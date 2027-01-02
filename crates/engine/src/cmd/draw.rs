@@ -136,6 +136,9 @@ pub struct LassoSelection {
 #[serde(default, rename_all = "camelCase")]
 pub struct DrawState {
     pub mode: DrawMode,
+    /// Tool to resume after erasing in this view. A restored view falls back to Select.
+    #[serde(skip)]
+    pub before_eraser: DrawMode,
     pub pen: PenSettings,
     pub pencil: PenSettings,
     pub highlighter: PenSettings,
@@ -155,6 +158,7 @@ impl Default for DrawState {
     fn default() -> Self {
         DrawState {
             mode: DrawMode::Select,
+            before_eraser: DrawMode::Select,
             pen: PenSettings::of(InkTool::Pen),
             pencil: PenSettings::of(InkTool::Pencil),
             highlighter: PenSettings::of(InkTool::Highlighter),
@@ -167,6 +171,13 @@ impl Default for DrawState {
 }
 
 impl DrawState {
+    fn pick_eraser(&mut self) {
+        if self.mode != DrawMode::Eraser {
+            self.before_eraser = self.mode;
+            self.mode = DrawMode::Eraser;
+        }
+    }
+
     pub fn settings(&self, tool: InkTool) -> PenSettings {
         match tool {
             InkTool::Pen => self.pen,
@@ -213,10 +224,21 @@ pub fn specs() -> Vec<CommandSpec> {
             if v.get("page").is_some() || v.get("x").is_some() || v.get("y").is_some() {
                 return s.run("draw.erase", v);
             }
-            s.view.draw.mode = DrawMode::Eraser;
+            s.view.draw.pick_eraser();
             state(s)
         })
         .params(r#"{"page"?: n, "x"?: pt, "y"?: pt}  (no point: use the eraser; a point: delete the ink stroke there)"#)
+        .pure(),
+        CommandSpec::new("draw.toggleEraser", "Toggle Eraser", "Draw › Tools", |s, _| {
+            let draw = &mut s.view.draw;
+            if draw.mode == DrawMode::Eraser {
+                draw.mode = std::mem::take(&mut draw.before_eraser);
+            } else {
+                draw.pick_eraser();
+            }
+            state(s)
+        })
+        .params("{}  (switch between the ink eraser and the previous drawing tool)")
         .pure(),
         CommandSpec::new("draw.pen", "Pen", "Draw › Pens", |s, v| pen(s, v, InkTool::Pen)).params(PEN_PARAMS).pure(),
         CommandSpec::new("draw.pencil", "Pencil", "Draw › Pens", |s, v| pen(s, v, InkTool::Pencil)).params(PEN_PARAMS).pure(),
