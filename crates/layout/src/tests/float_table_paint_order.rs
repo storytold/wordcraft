@@ -321,3 +321,50 @@ fn matching_paragraph_shading_stays_with_the_floating_cell_above_a_body_border()
     assert!(fill.is_some_and(|k| k > border), "cell shading {fill:?} must cover body border {border}");
     assert_reading_permutation(page);
 }
+
+#[test]
+fn page_reading_items_restores_document_order_and_handles_empty_or_short_map() {
+    crate::test_fonts();
+    // Empty reading map: direct order without remapping.
+    let plain = Document::from_text("One\nTwo");
+    let plain_layout = lay(&plain);
+    let plain_page = &plain_layout.pages[0];
+    assert!(plain_page.reading.is_empty());
+    let plain_paths: Vec<Vec<u32>> = plain_page
+        .reading_items()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Body, path, .. } => Some(path.0.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(plain_paths, vec![vec![0], vec![1]]);
+
+    // Raised floating table: paint order moves it after block 2, reading_items restores block 0 -> table -> block 2.
+    let mut d = Document::from_text("Before\nAfter");
+    d.insert_block(StoryRef::Body, &Path::top(1), floating_table(&["Row 1", "Row 2"], 150.0, 0.0, 0.0, TABLE_A_SHADE)).unwrap();
+    let l = lay(&d);
+    let mut page = l.pages[0].clone();
+    assert!(!page.reading.is_empty());
+    let paint_paths: Vec<Vec<u32>> = page
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Body, path, .. } => Some(path.0.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paint_paths, vec![vec![0], vec![2], vec![1, 0, 0, 0], vec![1, 1, 0, 0]]);
+    let reading_paths: Vec<Vec<u32>> = page
+        .reading_items()
+        .filter_map(|it| match it {
+            Placed::Lines { story: StoryRef::Body, path, .. } => Some(path.0.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reading_paths, vec![vec![0], vec![1, 0, 0, 0], vec![1, 1, 0, 0], vec![2]]);
+
+    // Items appended past `reading.len()` (e.g. comment balloons) stay at the end in place.
+    let tail = Placed::Fill { rect: Rect::new(0.0, 0.0, 4.0, 4.0), color: Rgb(1, 2, 3) };
+    page.items.push(tail);
+    assert!(matches!(page.reading_items().last(), Some(Placed::Fill { color: Rgb(1, 2, 3), .. })));
+}

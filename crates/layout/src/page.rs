@@ -5,6 +5,44 @@ use super::notes::{NOTE_SEP, NOTE_SEP_W, NoteBox, NoteSeps, v_span};
 use super::placed::Placed;
 use super::{Block, Border, FloatAlign, Page, ParaLayout, Rect, SectionProps, StoryRef};
 
+enum ReadingItems<'a> {
+    Direct(std::slice::Iter<'a, Placed>),
+    Mapped { items: &'a [Placed], order: std::vec::IntoIter<usize> },
+}
+
+impl<'a> Iterator for ReadingItems<'a> {
+    type Item = &'a Placed;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            ReadingItems::Direct(iter) => iter.next(),
+            ReadingItems::Mapped { items, order } => order.next().and_then(|i| items.get(i)),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            ReadingItems::Direct(iter) => iter.size_hint(),
+            ReadingItems::Mapped { order, .. } => order.size_hint(),
+        }
+    }
+}
+
+impl Page {
+    /// Body items in document reading order: [`Self::items`] directly when [`Self::reading`] is
+    /// empty (without sorting or allocating), otherwise ordered by each item's reading rank
+    /// (items past `reading`'s end keep their index).
+    pub fn reading_items(&self) -> impl Iterator<Item = &Placed> + '_ {
+        if self.reading.is_empty() {
+            ReadingItems::Direct(self.items.iter())
+        } else {
+            let mut order: Vec<usize> = (0..self.items.len()).collect();
+            order.sort_by_key(|&i| self.reading.get(i).copied().unwrap_or(i));
+            ReadingItems::Mapped { items: &self.items, order: order.into_iter() }
+        }
+    }
+}
+
 /// Paint layer above body text for [`PageBuilder::raise_front`]: floating tables sit over body
 /// text and paragraph shading so later shading cannot cover them (#7728), while foreground
 /// floating objects stay above floating tables even when anchored earlier.
