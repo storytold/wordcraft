@@ -1517,6 +1517,20 @@ fn vertical_moves_stop_at_an_indented_line_on_either_side_of_a_wrap() {
 }
 
 #[test]
+fn up_from_a_one_point_line_leaves_it_when_the_goal_is_past_its_end() {
+    crate::test_fonts();
+    let mut d = Document::from_text(&format!("{}\nX", "wrapping text ".repeat(3)));
+    let p = para_props(&mut d, 1);
+    p.line_spacing = Some(wordcraft_doc::props::LineSpacing::Exactly(1.0));
+    p.indent_right = Some(468.0 - 30.0);
+    let l = lay(&d);
+    let here = Pos::body(1, 1);
+    let x = l.caret(&here).unwrap().x;
+    let (up, _, _) = l.vertical(&here, Some(x + 60.0), -1, 0).unwrap();
+    assert_eq!(up.path, Path::top(0), "Up reaches the previous paragraph");
+}
+
+#[test]
 fn selection_bar_finds_the_line_beside_the_pointer() {
     crate::test_fonts();
     // #856: the left margin beside a line is Word's selection bar.

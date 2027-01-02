@@ -384,7 +384,9 @@ fn between(pos: &Pos, target: &LineHit<'_>, line: &LineHit<'_>) -> bool {
     let (a, b) = ((&pos.path, pos.off), (target.path, end.start));
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
     let at = (line.path, candidate.start);
-    lo < at && at < hi && !beside(&pos.path, line.path) && !beside(target.path, line.path)
+    // The caret's own line is never between: a short line can still count as beyond the caret.
+    let own = line.path == &pos.path && line.li == line.para.line_of(pos.off);
+    !own && lo < at && at < hi && !beside(&pos.path, line.path) && !beside(target.path, line.path)
 }
 
 /// The position in turned text (a table cell's text direction) of `story` under page point
