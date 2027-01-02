@@ -345,7 +345,17 @@ fn split_columns(s: &mut Session, l: &DocLayout, page: usize, x: f32, (ya, yb): 
             }
             t.grid.insert((k + 1).min(t.grid.len()), right);
             for r in 0..t.rows.len() {
-                let Some(ci) = t.cell_at_grid(r, k) else { continue };
+                let Some(ci) = t.cell_at_grid(r, k) else {
+                    // The line is in the columns the row skips, before its first cell or after its last.
+                    let Some(row) = t.rows.get_mut(r) else { continue };
+                    let end = row.first_grid() + row.cells.iter().map(Cell::span).sum::<usize>();
+                    if k < row.first_grid() {
+                        row.props.grid_before = row.first_grid() as u32 + 1;
+                    } else if k < end + row.grid_after() {
+                        row.props.grid_after = row.grid_after() as u32 + 1;
+                    }
+                    continue;
+                };
                 let a = t.grid_col(r, ci);
                 let Some(row) = t.rows.get_mut(r) else { continue };
                 let Some(cell) = row.cells.get_mut(ci) else { continue };
@@ -724,6 +734,38 @@ mod tests {
         assert!(s.run("table.eraser", &json!({"page": 0, "x": c.x + c.w / 2.0, "y": c.y + c.h / 2.0})).is_err());
         assert!(s.run("table.eraser", &json!({"page": 0, "x": 1e30, "y": -1e30})).is_err());
         assert_eq!(first_table(&s), start);
+    }
+
+    /// A vertical line that adds a grid column inside the columns another row skips, before its
+    /// cells or after them, leaves that row's cells where they are drawn.
+    #[test]
+    fn a_line_beside_skipped_columns_moves_no_cell() {
+        for before in [true, false] {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            s.run("insert.table", &json!({"rows": 2, "cols": 2})).unwrap();
+            let t = s.doc.body.iter_mut().find_map(|b| match std::sync::Arc::make_mut(b) {
+                Block::Table(t) => Some(t),
+                _ => None,
+            });
+            let row = &mut t.unwrap().rows[1];
+            row.cells.pop();
+            if before {
+                row.props.grid_before = 1;
+            } else {
+                row.props.grid_after = 1;
+            }
+            s.touch();
+            let kept = cell_rect(&mut s, 1, 0);
+            let r = cell_rect(&mut s, 0, if before { 0 } else { 1 });
+            let x = r.x + r.w / 2.0;
+            s.run("table.draw", &json!({"page": 0, "x0": x, "y0": r.y + 1.0, "x1": x, "y1": r.bottom() - 1.0})).unwrap();
+            let t = first_table(&s);
+            assert_eq!(t.grid.len(), 3);
+            let covered = t.rows[1].first_grid() + t.rows[1].cells[0].span() + t.rows[1].grid_after();
+            assert_eq!(covered, 3, "before {before}");
+            let now = cell_rect(&mut s, 1, 0);
+            assert!((now.x - kept.x).abs() < 0.5 && (now.w - kept.w).abs() < 0.5, "before {before}: {now:?} vs {kept:?}");
+        }
     }
 
     /// A 3x3 table with columns 1 and 2 merged down rows 0-1 (made with the eraser itself).
