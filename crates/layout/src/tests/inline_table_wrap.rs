@@ -1,6 +1,6 @@
 //! Synthetic cover-page geometry for #10727. The pictures are layout markers with no image asset.
 use super::lay;
-use crate::{Arc, Block, DocLayout, Document, Path, Placed, Rect, StoryRef};
+use crate::{Arc, Block, DocLayout, Document, HfSlot, Path, Placed, Rect, StoryRef};
 use wordcraft_doc::para::{Anchor, Float, InlineObject, LINE_BREAK, ShapeKind, Wrap, WrapText};
 use wordcraft_doc::props::{Align, Border, BorderStyle, Borders, HeightRule, LineSpacing, Rgb, TableFloat, VMerge};
 use wordcraft_doc::wrap::WrapPolygon;
@@ -437,6 +437,192 @@ fn inline_table_fits_the_remainder_of_a_side_span_beside_a_footer_table() {
     let (page, _, y) = paragraph(&l, 2);
     assert_eq!(page, 0);
     assert!(y >= cell.bottom() - EPS);
+}
+
+fn page_positioned_footer(rect: Rect, clearance: f32) -> Document {
+    let mut doc = Document::from_text("Dispatch schedule");
+    doc.settings.compat_mode = Some(15);
+    doc.last_section.page_w = 612.0;
+    doc.last_section.page_h = 792.0;
+    doc.last_section.margin_left = 36.0;
+    doc.last_section.margin_right = 36.0;
+    doc.last_section.margin_top = 36.0;
+    doc.last_section.margin_bottom = 36.0;
+    doc.last_section.footer = 20.0;
+
+    let mut anchored = Table::new(1, 1, rect.w);
+    anchored.props.float =
+        Some(TableFloat { x: rect.x, y: rect.y, h_rel: Anchor::Page, v_rel: Anchor::Page, dist: [0.0, clearance, 0.0, 0.0], ..Default::default() });
+    anchored.rows[0].props.height = Some(rect.h);
+    anchored.rows[0].props.height_rule = HeightRule::Exact;
+    anchored.rows[0].cells[0].blocks = vec![para_block(text("Footer inventory"))];
+    doc.last_section.footers.default = Some(doc.add_part(PartKind::Footer, vec![Arc::new(Block::Table(anchored))]));
+    doc
+}
+
+fn positioned_footer_cell(layout: &DocLayout) -> Rect {
+    layout.pages[0]
+        .footer
+        .iter()
+        .find_map(|item| match item {
+            Placed::Cell { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .expect("positioned footer table")
+}
+
+fn schedule_rows(doc: &mut Document, width: f32, rows: usize, height: f32) {
+    for (i, row) in table(doc, width, rows).rows.iter_mut().enumerate() {
+        row.props.height = Some(height);
+        row.props.height_rule = HeightRule::Exact;
+        row.cells[0].blocks = vec![para_block(text(&format!("Batch {i}")))];
+    }
+}
+
+#[test]
+fn inline_table_rows_stop_above_a_page_positioned_footer_table() {
+    const ROWS: usize = 42;
+    const ROW_HEIGHT: f32 = 24.0;
+    const CLEARANCE: f32 = 22.0;
+    let doc = page_positioned_footer(Rect::new(145.0, 699.0, 430.0, 78.0), CLEARANCE);
+    let width = doc.last_section.text_width();
+    for (width, beside, exact_margin) in [(width, false, false), (80.0, true, false), (width, false, true)] {
+        let mut doc = doc.clone();
+        if exact_margin {
+            doc.last_section.margin_bottom = -doc.last_section.margin_bottom;
+        }
+        schedule_rows(&mut doc, width, ROWS, ROW_HEIGHT);
+
+        let layout = lay(&doc);
+        let first_page_rows = cells(&layout, 0);
+        let (_, last_cell) = first_page_rows.last().expect("body table begins on page one");
+        let footer_cell = positioned_footer_cell(&layout);
+        let boundary = footer_cell.y - CLEARANCE;
+        if beside {
+            assert!(last_cell.right() <= footer_cell.x && last_cell.bottom() > footer_cell.y);
+        } else if exact_margin {
+            assert!(last_cell.right() > footer_cell.x && last_cell.bottom() > footer_cell.y);
+        } else {
+            assert!(last_cell.right() > footer_cell.x && last_cell.x < footer_cell.right());
+            assert!(last_cell.bottom() <= boundary + EPS, "last body row {last_cell:?} crosses the clearance at {boundary}");
+            assert!(last_cell.bottom() + ROW_HEIGHT > boundary - EPS, "a complete row could still fit above the footer");
+        }
+        assert_eq!(layout.pages.len(), 2);
+        let rows: Vec<_> = first_page_rows.into_iter().chain(cells(&layout, 1)).map(|(row, _)| row).collect();
+        assert_eq!(rows, (0..ROWS).collect::<Vec<_>>(), "pagination must keep every row in order");
+    }
+}
+
+#[test]
+fn inline_table_rows_resume_below_a_page_positioned_footer_table() {
+    const CLEARANCE: f32 = 22.0;
+    let mut doc = page_positioned_footer(Rect::new(145.0, 260.0, 430.0, 80.0), CLEARANCE);
+    let width = doc.last_section.text_width();
+    schedule_rows(&mut doc, width, 18, 24.0);
+
+    let layout = lay(&doc);
+    assert_eq!(layout.pages.len(), 1, "rows have room to resume on the same page");
+    let footer = positioned_footer_cell(&layout);
+    let rows = cells(&layout, 0);
+    assert_eq!(rows.iter().map(|(row, _)| *row).collect::<Vec<_>>(), (0..18).collect::<Vec<_>>());
+    let above = |cell: &Rect| cell.bottom() <= footer.y - CLEARANCE + EPS;
+    let below = |cell: &Rect| cell.y >= footer.bottom() - EPS;
+    assert!(rows.iter().all(|(_, cell)| above(cell) || below(cell)), "rows enter the footer: {rows:?}");
+    assert!(rows.iter().any(|(_, cell)| above(cell)) && rows.iter().any(|(_, cell)| below(cell)));
+}
+
+#[test]
+fn inline_table_rows_make_progress_when_a_repeated_footer_leaves_no_room() {
+    let mut doc = page_positioned_footer(Rect::new(145.0, 52.0, 430.0, 725.0), 8.0);
+    let width = doc.last_section.text_width();
+    schedule_rows(&mut doc, width, 2, 24.0);
+
+    let layout = lay(&doc);
+    assert!(layout.pages.len() <= 2, "a footer on every page must not stall pagination");
+    let rows: Vec<_> = (0..layout.pages.len()).flat_map(|page| cells(&layout, page)).map(|(row, _)| row).collect();
+    assert_eq!(rows, [0, 1], "the fallback must preserve both body rows in order");
+}
+
+#[test]
+fn inline_table_kept_rows_try_another_footer_before_relaxing_the_keep() {
+    const CLEARANCE: f32 = 8.0;
+    for slot in [HfSlot::Default, HfSlot::First, HfSlot::Even] {
+        let mut doc = page_positioned_footer(Rect::new(145.0, 111.0, 430.0, 666.0), CLEARANCE);
+        if slot != HfSlot::Default {
+            let mut roomy = page_positioned_footer(Rect::new(145.0, 340.0, 430.0, 437.0), CLEARANCE);
+            let id = roomy.last_section.footers.default.unwrap();
+            let roomy = doc.add_part(PartKind::Footer, roomy.parts.remove(&id).unwrap().blocks);
+            if slot == HfSlot::First {
+                doc.last_section.title_page = true;
+                doc.last_section.footers.first = doc.last_section.footers.default.replace(roomy);
+            } else {
+                doc.settings.even_odd_headers = true;
+                doc.last_section.footers.even = Some(roomy);
+            }
+        }
+
+        let width = doc.last_section.text_width();
+        schedule_rows(&mut doc, width, 4, 24.0);
+        for row in 0..2 {
+            doc.para_mut(StoryRef::Body, &Path(vec![1, row, 0, 0])).unwrap().props.keep_next = Some(true);
+        }
+        let layout = lay(&doc);
+        assert!(layout.pages.len() <= 3, "the keep chain stalled under {slot:?} footer");
+        let rows: Vec<_> = (0..layout.pages.len()).flat_map(|page| cells(&layout, page)).collect();
+        assert_eq!(rows.iter().map(|(row, _)| *row).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert!(cells(&layout, 0).is_empty(), "give the kept rows a chance to fit on the next page");
+        let next_page = cells(&layout, 1);
+        if slot == HfSlot::Default {
+            let boundary = positioned_footer_cell(&layout).y - CLEARANCE;
+            assert!(!next_page.is_empty() && rows.iter().all(|(_, rect)| rect.bottom() <= boundary + EPS));
+        } else {
+            assert!(next_page.len() >= 3, "preserve the whole keep chain beside the roomier footer");
+        }
+    }
+}
+
+#[test]
+fn inline_table_keeps_rows_together_across_column_and_footer_changes() {
+    const CLEARANCE: f32 = 9.0;
+    for column_count in [2, 3] {
+        let two_columns = column_count == 2;
+        let footer = if two_columns { Rect::new(322.0, 112.0, 262.0, 675.0) } else { Rect::new(30.0, 112.0, 355.0, 675.0) };
+        let mut doc = page_positioned_footer(footer, CLEARANCE);
+        doc.last_section.columns.count = column_count;
+        if two_columns {
+            let heading = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+            heading.props.line_spacing = Some(LineSpacing::Exactly(672.0));
+            heading.props.space_before = Some(0.0);
+            heading.props.space_after = Some(0.0);
+        } else {
+            let mut wide = page_positioned_footer(Rect::new(29.0, 112.0, 557.0, 675.0), CLEARANCE);
+            let id = wide.last_section.footers.default.unwrap();
+            let wide = doc.add_part(PartKind::Footer, wide.parts.remove(&id).unwrap().blocks);
+            doc.last_section.title_page = true;
+            doc.settings.even_odd_headers = true;
+            doc.last_section.footers.first = Some(wide);
+            doc.last_section.footers.even = Some(wide);
+        }
+
+        let gap = doc.last_section.columns.space;
+        let width = (doc.last_section.text_width() - gap * (column_count - 1) as f32) / column_count as f32;
+        schedule_rows(&mut doc, width, 4, 24.0);
+        for row in 0..2 {
+            doc.para_mut(StoryRef::Body, &Path(vec![1, row, 0, 0])).unwrap().props.keep_next = Some(true);
+        }
+
+        let layout = lay(&doc);
+        let rows: Vec<_> =
+            (0..layout.pages.len()).flat_map(|page| cells(&layout, page).into_iter().map(move |(row, rect)| (page, row, rect))).collect();
+        assert_eq!(rows.iter().map(|&(_, row, _)| row).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        let (page, column) = if two_columns { (1, 0) } else { (2, 2) };
+        let column_x = doc.last_section.margin_left + column as f32 * (width + gap);
+        assert_eq!(layout.pages.len(), page + 1);
+        assert!(
+            rows.iter().take(3).all(|(i, _, rect)| *i == page && (rect.x - column_x).abs() < EPS),
+            "the keep chain must reach the column that fits it: {rows:?}"
+        );
+    }
 }
 
 #[test]
