@@ -179,6 +179,9 @@ pub struct Exclusion {
     /// A paragraph continuing after a hidden paragraph mark (`Joint::fit`): keeps the 20pt minimum
     /// span rather than the 18pt floating-object minimum (#9160).
     pub joint: bool,
+    /// How far text beside a floating table stays off its left and right edges besides
+    /// (`FloatPlace::overhang`); the minimum span is measured without it.
+    pub overhang: (f32, f32),
 }
 
 impl Exclusion {

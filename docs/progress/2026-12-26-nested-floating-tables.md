@@ -1,0 +1,1 @@
+- 2026-12-26 · A floating table nested in a table cell stays below the cell's top and off the other floating tables there, and a line it is raised over goes below or beside it instead of being covered. An empty paragraph that is alone in a continuous section keeps its line and the space after it.
