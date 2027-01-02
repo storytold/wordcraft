@@ -99,9 +99,28 @@ pub(super) fn new_comment(s: &mut Session, v: &Value) -> CmdResult {
             ..Default::default()
         },
     );
+    // Text typed next to the anchors gets the formatting it would without them (`caret_props`).
     let props = Default::default();
     s.doc.insert_object(&b, InlineObject::CommentEnd { id }, &props)?;
     s.doc.insert_object(&a, InlineObject::CommentStart { id }, &props)?;
+    // Keep the selection on the same text: past the start anchor, before the end anchor.
+    let shift = |p: &mut Pos| {
+        let n = wordcraft_doc::para::OBJ.len_utf8();
+        if p.story == b.story && p.path == b.path && p.off > b.off {
+            p.off += n;
+        }
+        if p.story == a.story && p.path == a.path && p.off >= a.off {
+            p.off += n;
+        }
+    };
+    // Formatting Backspace carried over to the caret moves with it (#6518).
+    if s.sel.is_collapsed()
+        && let Some(at) = s.pending_at.as_mut().filter(|at| **at == s.sel.focus)
+    {
+        shift(at);
+    }
+    shift(&mut s.sel.anchor);
+    shift(&mut s.sel.focus);
     if !s.balloons_shown() || !s.prefs.markup.comments {
         s.view.comments_pane = true;
     }
