@@ -73,22 +73,9 @@ pub fn specs() -> Vec<CommandSpec> {
             s.doc.settings.even_odd_headers = p::bool(v, "value").unwrap_or(!s.doc.settings.even_odd_headers);
             sel_result(s)
         }),
-        CommandSpec::new("layout.pageNumberFormat", "Format Page Numbers", "Insert › Header & Footer › Page Number", |s, v| {
-            let fmt = p::str(v, "format").map(wordcraft_doc::section::NumFormat::from_ooxml);
-            with_sect(s, |x| {
-                if let Some(f) = fmt {
-                    x.page_num_format = f;
-                }
-                // Left out entirely: the numbering keeps its start. Given as null: the pages
-                // number on from the section before (the dialog's "Continue from previous
-                // section"). A number: numbering starts there.
-                if v.get("start").is_some() {
-                    x.page_num_start = p::u64(v, "start").map(|n| n.min(100_000) as u32);
-                }
-            })
-        })
+        CommandSpec::new("layout.pageNumberFormat", "Format Page Numbers", "Insert › Header & Footer › Page Number", page_number_format)
         .params(
-            r#"{"format"?: "decimal|lowerRoman|upperRoman|lowerLetter|upperLetter", "start"?: n | null} ("start" left out: the numbering keeps its start; null: the pages number on from the section before; a number: numbering starts there)"#,
+            r#"{"format"?: "decimal|lowerRoman|upperRoman|lowerLetter|upperLetter", "start"?: n | null, "chapterStyle"?: 1-9 | null, "chapterSep"?: "hyphen|period|colon|emDash|enDash"} (omitted settings stay unchanged, null start continues from the previous section, null chapterStyle clears both chapter settings)"#,
         ),
         CommandSpec::new("layout.documentGrid", "Document Grid", "Layout › Page Setup › Document Grid", document_grid).params(
             r#"{"type"?: "none|lines|linesAndChars|snapToChars", "linesPerPage"?: n (sets the line pitch from the text height), "charsPerLine"?: n (sets the character pitch from the text width), "linePitch"?: pt, "charSpace"?: n (4096ths of a point added to the default font size: the character pitch)} — left out stays as it is; returns the grid with its lines per page and characters per line"#,
@@ -98,6 +85,45 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .pure(),
     ]
+}
+
+fn page_number_format(s: &mut Session, v: &Value) -> CmdResult {
+    use wordcraft_doc::section::{ChapterSep, NumFormat};
+
+    let fmt = p::str(v, "format").map(NumFormat::from_ooxml);
+    let chapter = match v.get("chapterStyle") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(level) => {
+            let Some(n @ 1..=9) = level.as_u64() else {
+                return Err(CmdError::Params("chapterStyle must be a heading level from 1 to 9 or null".into()));
+            };
+            Some(Some(n as u8))
+        }
+    };
+    let separator = match v.get("chapterSep") {
+        None => None,
+        Some(_) if chapter == Some(None) => return Err(CmdError::Params("Cannot set chapterSep while clearing chapterStyle".into())),
+        Some(sep) => Some(sep.as_str().and_then(ChapterSep::from_ooxml).ok_or_else(|| CmdError::Params("Unknown chapterSep".into()))?),
+    };
+    with_sect(s, |x| {
+        if let Some(f) = fmt {
+            x.page_num_format = f;
+        }
+        // Null continues from the previous section. Omitting start preserves the current setting.
+        if v.get("start").is_some() {
+            x.page_num_start = p::u64(v, "start").map(|n| n.min(100_000) as u32);
+        }
+        if let Some(level) = chapter {
+            x.chapter_style = level;
+            if level.is_none() {
+                x.chapter_sep = None;
+            }
+        }
+        if let Some(sep) = separator {
+            x.chapter_sep = Some(sep);
+        }
+    })
 }
 
 /// Line Numbers: on with a restart mode (`value`), or off (`none`). `start`, `countBy` and

@@ -925,3 +925,24 @@ fn exact_margins_survive_margins_and_orientation() {
     sides.sort_by(f32::total_cmp);
     assert_eq!(sides, [40.0, 60.0], "the exact margins' sizes go to the sides");
 }
+
+#[test]
+fn page_number_format_chapter_options_validate_and_clear_together() {
+    use wordcraft_doc::section::ChapterSep;
+    let mut s = doc();
+    let command = "layout.pageNumberFormat";
+    s.run(command, &json!({"chapterStyle":2,"chapterSep":"period","start":4})).unwrap();
+    let x = sect(&s);
+    assert_eq!((x.chapter_style, x.chapter_sep), (Some(2), Some(ChapterSep::Period)));
+    for bad in [json!({"chapterStyle":0}), json!({"chapterStyle":10}), json!({"chapterSep":"bad","start":1})] {
+        assert!(s.run(command, &bad).is_err());
+        assert_eq!(sect(&s), x);
+    }
+    s.run(command, &json!({"format":"upperRoman"})).unwrap();
+    assert_eq!(sect(&s).chapter_style, Some(2));
+    s.run(command, &json!({"chapterStyle":null})).unwrap();
+    let x = sect(&s);
+    assert_eq!((x.chapter_style, x.chapter_sep, x.page_num_start), (None, None, Some(4)));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(sect(&s).chapter_sep, Some(ChapterSep::Period));
+}

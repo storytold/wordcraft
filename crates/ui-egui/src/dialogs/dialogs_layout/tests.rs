@@ -1107,3 +1107,71 @@ fn page_numbers_dialog_edits_start_at_and_updates_footer() {
     assert_eq!(h.state().session.doc.last_section.page_num_start, None, "clicking Continue overrides focused Start at blur commit");
     assert_eq!(footer_shown(h.state_mut(), 1), "2");
 }
+
+#[test]
+fn page_numbers_dialog_chapter_toggle_updates_the_second_section_footer() {
+    use crate::test_harness::frames;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use wordcraft_doc::{ListKind, Path, StoryRef, props::NumRef};
+
+    let mut a = app();
+    let num = Arc::make_mut(&mut a.session.doc.numbering).add_list(ListKind::Numbered);
+    let p = a.session.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.style = Some("Heading1".into());
+    p.props.numbering = Some(NumRef { num, level: 0 });
+    a.run("caret.set", json!({"pos": wordcraft_doc::Pos::body(1, 0)})).unwrap();
+    a.run("layout.break", json!({"kind":"nextPage"})).unwrap();
+    a.run("insert.editFooter", json!({"page":1})).unwrap();
+    a.run("insert.pageNumber", json!({"position":"bottom"})).unwrap();
+    a.run("ui.dialog", json!({"name":"pageNumbers"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    for expected in ["1-2", "2"] {
+        frames(&mut h, 4);
+        h.get_by_role_and_label(Role::CheckBox, "Include chapter number").focus();
+        frames(&mut h, 2);
+        h.key_press(egui::Key::Space);
+        frames(&mut h, 3);
+        h.get_by_role_and_label(Role::Button, "OK").click();
+        frames(&mut h, 3);
+        let footer = &h.state_mut().session.layout().pages[1].footer;
+        assert!(
+            footer.iter().any(|it| matches!(it, wordcraft_layout::Placed::Lines { para, .. } if para.shown.iter().any(|s| s.1 == expected))),
+            "expected {expected}"
+        );
+        if expected == "1-2" {
+            h.state_mut().run("ui.dialog", json!({"name":"pageNumbers"})).unwrap();
+        }
+    }
+}
+
+#[test]
+fn page_numbers_dialog_automation_can_remove_an_existing_chapter_prefix() {
+    let mut a = app();
+    a.run("layout.pageNumberFormat", json!({"chapterStyle":2,"chapterSep":"period"})).unwrap();
+    a.run("ui.dialog", json!({"name":"pageNumbers"})).unwrap();
+    let id = craft::ui::dialog::dialog_id("pageNumbers");
+    a.dialog_host.set_json_field(&egui::Context::default(), id, "includeChapter", json!(false)).unwrap();
+    let f: PageNumbersForm = form(&mut a);
+    a.run("layout.pageNumberFormat", f.params()).unwrap();
+    let section = &a.session.doc.last_section;
+    assert_eq!((section.chapter_style, section.chapter_sep), (None, None));
+}
+
+#[test]
+fn page_numbers_dialog_refuses_a_stale_chapter_edit() {
+    let mut a = app();
+    a.run("layout.pageNumberFormat", json!({"chapterStyle":2})).unwrap();
+    let mut f = PageNumbersForm::read(&a);
+    f.chapter_sep = "period".into();
+    assert!(f.check(&a).is_ok());
+    a.run("layout.pageNumberFormat", json!({"chapterStyle":null})).unwrap();
+    assert!(f.check(&a).is_err());
+}
