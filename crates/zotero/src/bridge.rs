@@ -3,7 +3,9 @@
 //! changes are a single undo step ("Zotero").
 //!
 //! Field ids handed to Zotero stay valid for the transaction: they are kept in a list parallel
-//! to the document-order list of Zotero fields, updated as fields are inserted and removed.
+//! to the document-order list of Zotero fields, updated as fields are inserted and removed. A
+//! change made outside the bridge (Undo, Redo, another document) that reorders or replaces the
+//! fields makes the bridge number them afresh, so an old id is refused, not moved to another field.
 
 use std::collections::HashMap;
 
@@ -70,6 +72,9 @@ pub struct Bridge {
     doc_id: i64,
     ids: Vec<u64>,
     next_id: u64,
+    /// The document as this bridge last left it: a change made behind its back (Undo, Redo,
+    /// another document in the session) is noticed by comparing against it.
+    synced: Option<Synced>,
     /// The undo checkpoint for this transaction has been taken.
     checkpointed: bool,
     /// Field (by id) the caret should end up after: the one just inserted.
@@ -81,6 +86,17 @@ pub struct Bridge {
     selected: bool,
     /// `Document_complete` arrived.
     pub completed: bool,
+}
+
+/// What the bridge saw of the document when its last call ended.
+#[derive(Debug)]
+struct Synced {
+    /// `Session::document_id` of the document.
+    doc: u64,
+    /// `Session::rev` when the call ended.
+    rev: u64,
+    /// A hash of the fields' codes and note numbers, in document order.
+    shape: u64,
 }
 
 type R = Result<Value, String>;
@@ -141,6 +157,42 @@ impl Bridge {
         list
     }
 
+    /// A hash of the fields' codes and note numbers in document order: what changes when fields
+    /// are reordered, added or removed, and not when text is typed around them.
+    fn shape(s: &Session) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        for f in fields::list(&s.doc) {
+            (f.code, f.note_index).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Ids follow the fields by position, so a change made outside the bridge since its last
+    /// call (Undo or Redo putting fields back in their old order, another document) would leave
+    /// them pointing at the wrong fields even with the same number of fields. When the fields'
+    /// codes or order differ from what the bridge left, forget the ids: they are numbered afresh
+    /// (new numbers, never reused), and a handle Zotero still holds is refused.
+    fn drop_stale_ids(&mut self, s: &Session) {
+        let Some(last) = &self.synced else { return };
+        let doc = s.document_id();
+        if last.doc == doc && last.rev == s.rev() {
+            return;
+        }
+        if last.doc != doc || last.shape != Self::shape(s) {
+            self.ids.clear();
+        }
+    }
+
+    /// Remember the document as this call leaves it (only hashing the fields when it changed).
+    fn note_synced(&mut self, s: &Session) {
+        let (doc, rev) = (s.document_id(), s.rev());
+        if self.synced.as_ref().is_some_and(|l| l.doc == doc && l.rev == rev) {
+            return;
+        }
+        self.synced = Some(Synced { doc, rev, shape: Self::shape(s) });
+    }
+
     fn field(&mut self, s: &Session, id: u64) -> Result<(usize, ZField), String> {
         let list = self.fields(s);
         let k = self.ids.iter().position(|x| *x == id).ok_or_else(|| format!("no field with id {id}"))?;
@@ -185,7 +237,9 @@ impl Bridge {
 
     /// Answer one call. Errors become `ERR:` replies; Zotero shows them and cancels.
     pub fn handle(&mut self, s: &mut Session, host: &mut dyn Host, c: &Call) -> R {
+        self.drop_stale_ids(s);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(s, host, c)));
+        self.note_synced(s);
         match r {
             Ok(r) => r,
             Err(_) => {
@@ -661,8 +715,12 @@ fn remove_empty_note(s: &mut Session, f: &ZField) -> Option<Pos> {
         // A table is content too: the note stays when anything but paragraphs is left in it.
         let p = b.as_para()?;
         rest.push_str(&p.text);
-        // A picture, shape, equation... is content too, even though it has no text.
-        if !p.objects.iter().all(|o| o.is_marker() || matches!(o, InlineObject::NoteRef { .. })) {
+        // A picture, shape, equation... is content too, even though it has no text, and so is
+        // a field that is still there (a citation whose result is empty keeps its code).
+        let empty = |o: &InlineObject| {
+            (o.is_marker() && !matches!(o, InlineObject::FieldStart { .. } | InlineObject::FieldEnd)) || matches!(o, InlineObject::NoteRef { .. })
+        };
+        if !p.objects.iter().all(empty) {
             return None;
         }
     }

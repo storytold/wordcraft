@@ -757,6 +757,60 @@ fn bibliography_moved_with_a_nested_field_keeps_every_field_id() {
 }
 
 #[test]
+fn undo_of_a_bibliography_move_does_not_leave_ids_on_the_wrong_fields() {
+    let mut z = Z::new("Text. ", 6);
+    z.begin();
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 1]));
+    let bib_id = r[0].as_u64().unwrap();
+    z.ok("Field_setCode", json!([1, bib_id, "TEMP"]));
+    z.cite(1, "(Roe 2021)");
+    z.cite(1, "(Zane 2022)");
+    z.ok("Document_complete", json!([1]));
+    // A second command moves the bibliography out of the shared note: ids rotate with it.
+    z.begin();
+    let before = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(before[1], json!(["TEMP", CITE, CITE]));
+    let ids: Vec<u64> = serde_json::from_value(before[0].clone()).unwrap();
+    z.ok("Field_setCode", json!([1, ids[0], BIBL]));
+    let moved = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(moved, json!([[ids[1], ids[2], ids[0]], [CITE, CITE, BIBL], [1, 1, 0]]));
+    // Undo puts the fields back in their old order with the same count: the old ids must not
+    // now resolve to other fields.
+    assert!(z.s.undo());
+    for id in &ids {
+        assert!(z.call("Field_getText", json!([1, id])).is_err(), "id {id} is refused, not moved onto another field");
+    }
+    let after = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(after[1], json!(["TEMP", CITE, CITE]));
+    let fresh: Vec<u64> = serde_json::from_value(after[0].clone()).unwrap();
+    assert!(fresh.iter().all(|id| !ids.contains(id)), "numbered afresh: {fresh:?} vs {ids:?}");
+    // The fresh ids work, and the bridge keeps them while nothing changes behind its back.
+    z.ok("Field_setCode", json!([1, fresh[0], BIBL]));
+    assert_eq!(z.ok("Document_getFields", json!([1, "ReferenceMark"]))[0], json!([fresh[1], fresh[2], fresh[0]]));
+}
+
+#[test]
+fn a_bibliography_leaving_a_note_keeps_an_empty_citation_and_its_id() {
+    let mut z = Z::new("Text. ", 6);
+    z.begin();
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 1]));
+    let bib_id = r[0].as_u64().unwrap();
+    z.ok("Field_setCode", json!([1, bib_id, "TEMP"]));
+    let r = z.ok("Document_insertField", json!([1, "ReferenceMark", 1]));
+    let cite_id = r[0].as_u64().unwrap();
+    z.ok("Field_setCode", json!([1, cite_id, CITE]));
+    z.ok("Field_setText", json!([1, cite_id, "", true]));
+    z.ok("Field_setCode", json!([1, bib_id, BIBL]));
+    assert_eq!(note_count(&z.s.doc, wordcraft_doc::PartKind::Footnote), 1, "the note with the empty citation stays");
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f[1], json!([CITE, BIBL]));
+    assert_eq!(f[0].as_array().unwrap().len(), 2);
+    let ids: Vec<u64> = serde_json::from_value(f[0].clone()).unwrap();
+    assert!(ids.contains(&bib_id) && ids.contains(&cite_id), "ids kept: {ids:?}");
+    z.ok("Field_setText", json!([1, bib_id, r"{\rtf Doe, J. (2020).\par}", true]));
+}
+
+#[test]
 fn a_note_with_a_table_stays_when_the_bibliography_leaves_it() {
     use wordcraft_doc::{Block, PartKind, Table};
     let mut z = Z::new("Text. ", 6);
