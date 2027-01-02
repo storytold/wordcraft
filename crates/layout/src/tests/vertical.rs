@@ -310,6 +310,17 @@ fn tate_chu_yoko_ignores_trailing_line_spaces() {
     let ol = lay(&only_space);
     let om = rotated_marks(&display::page_display(&only_space, &ol.pages[0], &Default::default()));
     assert!(om.is_empty(), "a space-only vert run allocates no upright slot: {om:?}");
+
+    // Under `DeleteMark::Hash`, the trailing space glyph becomes a visible `#`, so it stays
+    // upright in `tate_chu_yoko` with the rest of the run instead of being emitted lying down.
+    let mut hashed = vert_doc("12 ");
+    hashed.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Ana", ""));
+    hashed.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(0, 3, &|c: &mut CharProps| c.del = Some(0)).unwrap();
+    let hl = lay(&hashed);
+    let mut opts = display::DisplayOptions { markup: true, ..Default::default() };
+    opts.revisions.delete_mark = display::DeleteMark::Hash;
+    let hmarks = rotated_marks(&display::page_display(&hashed, &hl.pages[0], &opts));
+    assert_eq!(hmarks.len(), 3, "deleted vert run with trailing space keeps all three '#' marks upright: {hmarks:?}");
 }
 
 /// A `vert` run keeps its decorations and tracked-change marks: its underline, strikethrough and

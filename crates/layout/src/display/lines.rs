@@ -363,12 +363,17 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
         if ctx.down && rc.vert {
             // 縦中横: the run across the line, upright (see [`tate_chu_yoko`]). Trailing
             // line-end spaces do not get slots of their own, but remain emitted for PDF text.
-            let mut vert_end = end_k;
-            if end == ctx.line.c1 {
-                while vert_end > start
-                    && ctx.pl.clusters.get(vert_end - 1).is_some_and(|c| matches!(c.kind, ClKind::Space | ClKind::Marker | ClKind::LineBreak))
-                {
-                    vert_end -= 1;
+            // Under `DeleteMark::Hash`, every glyph (including trailing spaces) was replaced
+            // with a visible `#`, so keep it in `tate_chu_yoko` so it stays upright.
+            let mut vert_end = end;
+            if marks.del_mark != Some(DeleteMark::Hash) {
+                vert_end = end_k;
+                if end == ctx.line.c1 {
+                    while vert_end > start
+                        && ctx.pl.clusters.get(vert_end - 1).is_some_and(|c| matches!(c.kind, ClKind::Space | ClKind::Marker | ClKind::LineBreak))
+                    {
+                        vert_end -= 1;
+                    }
                 }
             }
             let keep_g: usize = (start..vert_end)
