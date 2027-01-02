@@ -209,13 +209,13 @@ pub(crate) fn page_rulers(
     {
         let at = Some((x, row.y));
         let to = (to_page(d.border.position), row.y);
-        table_drag(app, layout, pi, BorderDrag { phase: d.phase, edge: Edge::Column(line), at, to, mods: d.mods });
+        table_drag(app, layout, pi, BorderDrag { phase: d.phase, edge: Edge::Column(line), at, to, mods: d.mods, horizontal: horizontal.is_some() });
     }
     if let Some(d) = row_drag {
         let at = bottoms.get(d.index).map(|(_, b)| (b.x + b.w / 2.0, b.bottom()));
         let edge = bottoms.get(d.index).map(|(r, _)| Edge::Row(*r));
         if let (Some(edge), Some(at)) = (edge, at) {
-            table_drag(app, layout, pi, BorderDrag { phase: d.phase, edge, at: Some(at), to: (at.0, d.position), mods: d.mods });
+            table_drag(app, layout, pi, BorderDrag { phase: d.phase, edge, at: Some(at), to: (at.0, d.position), mods: d.mods, horizontal: false });
         }
     }
 }
@@ -228,12 +228,14 @@ struct BorderDrag {
     at: Option<(f32, f32)>,
     to: (f32, f32),
     mods: craft::keymap::Mods,
+    /// Reported by the Draft or Web Layout ruler, not a Print page's.
+    horizontal: bool,
 }
 
 /// One table border drag: the preview follows each step, and the commit runs `table.resizeDrag` once. A press and
 /// release without a move changes nothing, and a cancel drops the preview.
 fn table_drag(app: &mut WordApp, layout: &DocLayout, page: usize, drag: BorderDrag) {
-    let BorderDrag { phase, edge, at, to, mods } = drag;
+    let BorderDrag { phase, edge, at, to, mods, horizontal } = drag;
     let Some(at) = at else { return };
     match phase {
         GesturePhase::Begin => {}
@@ -241,6 +243,9 @@ fn table_drag(app: &mut WordApp, layout: &DocLayout, page: usize, drag: BorderDr
         phase => {
             // PLAN: assumed `ruler_params(app: &mut WordApp, layout: &DocLayout, page: usize, edge: Edge, at: (f32, f32), to: (f32, f32), mods: Mods) -> Option<Value>` (canvas-w13)
             let params = ruler_params(app, layout, page, edge, at, to, mods);
+            if horizontal && params.is_some() {
+                crate::table_resize::ResizeDrag::mark_horizontal(app);
+            }
             if phase == GesturePhase::Commit {
                 app.canvas.table_resize = None;
                 let moved = (to.0 - at.0).abs() >= 0.5 || (to.1 - at.1).abs() >= 0.5;

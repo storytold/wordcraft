@@ -1194,11 +1194,16 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         app.canvas.mini_dismissed = None;
     }
     balloons::balloons(app, ui, &out, layout, view_rect);
+    // A border drag a ruler started ends only on that kind of ruler: when it is hidden, or the view changed to one
+    // whose rulers are the other kind, nothing can finish it, so drop it with its preview.
+    let stale = |drag: &crate::table_resize::ResizeDrag| {
+        drag.on_ruler() && !(page_rulers && drag.on_ruler_kind(false) || horizontal.is_some() && drag.on_ruler_kind(true))
+    };
+    if app.canvas.table_resize.as_ref().is_some_and(stale) {
+        app.canvas.table_resize = None;
+    }
     if page_rulers || horizontal.is_some() {
         rulers::page_rulers(app, ui, &out, layout, horizontal);
-    } else if app.canvas.table_resize.as_ref().is_some_and(crate::table_resize::ResizeDrag::on_ruler) {
-        // Hidden rulers can't finish a border drag they started: drop it with its preview.
-        app.canvas.table_resize = None;
     }
     // The one context-menu ask of the pass: Shift+F10 or `ui.contextMenu` (below the caret), a click on the equation
     // frame's options strip, then the tool host's own request by how it was asked for.
