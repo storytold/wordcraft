@@ -10292,6 +10292,46 @@ mod budget_tests {
         assert!(!report.coverage_notes.iter().any(|n| n.contains("pairing")), "a matched pair leaves nothing pending: {:?}", report.coverage_notes);
     }
 
+    /// Issue #11352: a malformed or misplaced XML declaration in an unreferenced part (graded as a
+    /// Warning) must not stop the scan from reaching a later failure-grade defect in the same part.
+    #[test]
+    fn malformed_xml_declaration_does_not_hide_later_defect() {
+        let validate_extra = |extra: &str| {
+            let zip = tiny_zip(&[
+                ("[Content_Types].xml", content_types_with_override("word/extra.xml", "application/xml")),
+                ("_rels/.rels", package_rels()),
+                ("word/document.xml", document()),
+                ("word/_rels/document.xml.rels", doc_rels()),
+                ("word/extra.xml", extra.as_bytes().to_vec()),
+            ]);
+            validate_bytes(&zip)
+        };
+
+        for bad_decl in [r#"<?xml version="1.0" wrong="yes"?><r><x:child/></r>"#, r#" <?xml version="1.0"?><r><x:child/></r>"#] {
+            let report = validate_extra(bad_decl);
+            assert_eq!(report.verdict, Verdict::Fail, "{bad_decl}: {:?}", report.findings);
+            assert!(
+                report.findings.iter().any(|f| f.rule == "XML-UNDECLARED-PREFIX" && f.severity == Severity::Corrupt),
+                "{bad_decl}: expected XML-UNDECLARED-PREFIX at Corrupt severity: {:?}",
+                report.findings
+            );
+            assert!(
+                report.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Warning),
+                "{bad_decl}: expected XML-MALFORMED at Warning severity: {:?}",
+                report.findings
+            );
+        }
+
+        // Controls: valid declaration + undeclared prefix fails; malformed declaration alone passes with Warning.
+        let valid_decl = validate_extra(r#"<?xml version="1.0"?><r><x:child/></r>"#);
+        assert_eq!(valid_decl.verdict, Verdict::Fail, "findings: {:?}", valid_decl.findings);
+        assert!(valid_decl.findings.iter().any(|f| f.rule == "XML-UNDECLARED-PREFIX" && f.severity == Severity::Corrupt));
+
+        let decl_only = validate_extra(r#"<?xml version="1.0" wrong="yes"?><r/>"#);
+        assert_eq!(decl_only.verdict, Verdict::Pass, "findings: {:?}", decl_only.findings);
+        assert!(decl_only.findings.iter().any(|f| f.rule == "XML-MALFORMED" && f.severity == Severity::Warning));
+    }
+
     /// Finding 2 canary: a bookmark pair split by the fact budget must not be reported as unpaired
     /// on the partial scan; the same document under normal limits still reports `BOOKMARK-UNPAIRED`.
     #[test]
