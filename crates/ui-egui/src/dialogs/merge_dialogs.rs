@@ -37,7 +37,9 @@ pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
             Some(open_form(app, parent, SelectTableForm { sheets, selected: 0, headers: true, params: load }))
         }
         "findRecipient" => Some(open_find_recipient(app, parent)),
-        "mergeRecords" | "printRecords" => Some(open_merge_records(app, parent, name == "printRecords")),
+        "mergeRecords" | "printRecords" => {
+            Some(open_merge_records(app, parent, name == "printRecords", params.get("product").filter(|p| !p.is_null()).cloned()))
+        }
         "ruleIf" | "ruleSkipIf" => Some(open_merge_rule(app, parent, name == "ruleSkipIf")),
         "matchFields" | "checkErrors" => {
             let id = if name == "matchFields" { "mailings.matchFields" } else { "mailings.checkErrors" };
@@ -230,6 +232,10 @@ pub(crate) fn open_find_recipient(app: &mut WordApp, parent: Option<DialogId>) -
 pub struct MergeRecordsForm {
     #[serde(skip)]
     pub print: bool,
+    /// The label product the command was given, passed on with the chosen records.
+    /// Kept in the form's fields, so editing another field doesn't drop it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<Value>,
     pub choice: u8,
     pub from: Option<f64>,
     pub to: Option<f64>,
@@ -245,6 +251,14 @@ fn record_bound(value: f64) -> Value {
 impl MergeRecordsForm {
     /// The command's parameters; `None` for a range that isn't two numbers.
     fn params(&self) -> Option<Value> {
+        let mut params = self.records()?;
+        if let (Some(product), Some(fields)) = (&self.product, params.as_object_mut()) {
+            fields.insert("product".into(), product.clone());
+        }
+        Some(params)
+    }
+    /// Just the record selection, as `merge_range` reads it.
+    fn records(&self) -> Option<Value> {
         match self.choice {
             0 => Some(json!({"records": "all"})),
             1 => Some(json!({"records": "current"})),
@@ -298,7 +312,7 @@ impl WordForm for MergeRecordsForm {
     }
     /// An empty or out-of-range selection is refused before any save prompt.
     fn check(&self, app: &WordApp) -> Result<(), Label> {
-        let p = self.params().ok_or_else(|| -> Label { tl!("Enter a number.").into() })?;
+        let p = self.records().ok_or_else(|| -> Label { tl!("Enter a number.").into() })?;
         wordcraft_engine::cmd::mailings::merge_range(&app.session, &p).map(|_| ()).map_err(|e| Label::from(e.to_string()))
     }
     fn commands(&self) -> Vec<(String, Value)> {
@@ -307,10 +321,11 @@ impl WordForm for MergeRecordsForm {
     }
 }
 
-/// Opens Merge Records (`print`: Merge to Printer), over all records.
-pub(crate) fn open_merge_records(app: &mut WordApp, parent: Option<DialogId>, print: bool) -> DialogId {
+/// Opens Merge Records (`print`: Merge to Printer), over all records; `product` is the label
+/// product the command was given, if any.
+pub(crate) fn open_merge_records(app: &mut WordApp, parent: Option<DialogId>, print: bool, product: Option<Value>) -> DialogId {
     let last = app.session.merge.rows.len() as f64;
-    open_form(app, parent, MergeRecordsForm { print, choice: 0, from: Some(1.0), to: Some(last) })
+    open_form(app, parent, MergeRecordsForm { print, product, choice: 0, from: Some(1.0), to: Some(last) })
 }
 
 // ---------------------------------------------------------------------------------------------

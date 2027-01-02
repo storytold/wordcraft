@@ -575,6 +575,23 @@ fn merge_records_dialog_checks_the_range_before_merging() {
     assert!(body_of(h.state()).contains("unsaved"), "the unsaved document is still open");
 }
 
+/// The records dialog hands the label product its command was given on to the merge.
+#[test]
+fn merge_records_dialog_keeps_the_label_product() {
+    let mut app = app_with("");
+    let _ = app.run("mailings.start", json!({"kind": "labels"}));
+    let rows: Vec<_> = (0..15).map(|i| json!({"FirstName": format!("Recipient{i}"), "Address": "Oak Street"})).collect();
+    let _ = app.run("mailings.recipients", json!({"rows": rows}));
+    let mut h = app_harness(app);
+    h.run_steps(3);
+    open_named(&mut h, "mergeRecords", json!({"product": "a4-2x7"}));
+    set_field(&mut h, "mergeRecords", "choice", json!(0));
+    press(&mut h, "OK");
+    assert!(!is_open(h.state(), "mergeRecords"));
+    assert!(h.state().session.print_layout(false).pages.len() > 1, "the A4 sheets hold 14 labels");
+    assert!(body_of(h.state()).contains("Recipient14"));
+}
+
 /// #10942: typing fractional record numbers into From or To in the Merge Records / Merge to
 /// Printer dialogs is refused instead of truncated to whole records.
 #[test]
