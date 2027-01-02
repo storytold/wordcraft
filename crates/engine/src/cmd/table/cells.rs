@@ -13,13 +13,23 @@ pub(super) fn with_table(s: &mut Session, f: impl Fn(&mut Table)) -> CmdResult {
     sel_result(s)
 }
 
+/// Whether whole cells are selected (one cell, a row, a column…) in the table the selection is
+/// in, rather than the caret or text.
+pub(super) fn whole_cells_selected(s: &Session) -> bool {
+    whole_cells(s).is_some()
+}
+
+/// The selected whole cells' range and their table, when whole cells are selected.
+fn whole_cells(s: &Session) -> Option<(&crate::CellRange, &Table)> {
+    let range = s.cell_range()?;
+    s.sel.focus.path.cell().filter(|(tp, _, _)| *tp == range.table)?;
+    s.doc.table(range.story, &range.table).map(|t| (range, t))
+}
+
 /// Selected cells: (row, cell) pairs covered by the selection (at least the caret's cell).
 pub fn selected_cells(s: &Session) -> Vec<(usize, usize)> {
     // Whole cells selected (a column, say): just those, by grid column, so merged cells count.
-    if let Some(range) = s.cell_range()
-        && s.sel.focus.path.cell().is_some_and(|(tp, _, _)| tp == range.table)
-        && let Some(t) = s.doc.table(range.story, &range.table)
-    {
+    if let Some((range, t)) = whole_cells(s) {
         return range.cells(t);
     }
     let (a, b) = s.sel.ordered();

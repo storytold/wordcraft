@@ -25,9 +25,9 @@ pub(crate) use clear::{backspace_cells, clear_cells};
 use clear::{cell_prefix, guard_delete, text_spans};
 use convert::{formula, from_text, quick_table, sort_table, to_text};
 pub use convert::{text_table_cells, text_table_lines};
-use layout::{autofit, borders, fix_caret, properties, set_column_widths};
+use layout::{autofit, borders, distribute_columns, distribute_rows, fix_caret, properties, set_column_widths};
 pub(crate) use layout::{cell_block_borders, sync_cell_widths, text_direction, touch_cells};
-pub(crate) use select::{extend_selection, grow_select_all, select_cell_first, select_range};
+pub(crate) use select::{extend_selection, grow_select_all, keep_selected_cells, select_cell_first, select_range};
 use select::{select_cells, select_column};
 pub use structure::split_targets;
 pub(super) use structure::{col, row};
@@ -125,22 +125,10 @@ pub fn specs() -> Vec<CommandSpec> {
         t(CommandSpec::new("table.textDirection", "Text Direction", "Table Layout › Alignment", text_direction)
             .params(r#"{"value"?: "horizontal|down|up"} (default: the next direction after the caret cell's, like Word's button)"#)),
         t(CommandSpec::new("table.autofit", "AutoFit", "Table Layout › Cell Size", autofit).params(r#"{"mode": "contents|window|fixed"}"#)),
-        t(CommandSpec::new("table.distributeColumns", "Distribute Columns", "Table Layout › Cell Size", |s, _| {
-            with_table(s, |t| {
-                let total: f32 = t.grid.iter().sum();
-                let n = t.grid.len().max(1) as f32;
-                t.grid.iter_mut().for_each(|g| *g = total / n);
-                sync_cell_widths(t);
-            })
-        })),
-        t(CommandSpec::new("table.distributeRows", "Distribute Rows", "Table Layout › Cell Size", |s, _| {
-            with_table(s, |t| {
-                let h = t.rows.iter().filter_map(|r| r.props.height).fold(0.0f32, f32::max).max(18.0);
-                for r in &mut t.rows {
-                    r.props.height = Some(h);
-                }
-            })
-        })),
+        t(CommandSpec::new("table.distributeColumns", "Distribute Columns", "Table Layout › Cell Size", distribute_columns)
+            .params(r#"{} (the selected cells share their width evenly, row by row; with the caret alone every column of the table)"#)),
+        t(CommandSpec::new("table.distributeRows", "Distribute Rows", "Table Layout › Cell Size", distribute_rows)
+            .params(r#"{} (the selected rows, or with the caret alone every row)"#)),
         t(CommandSpec::new("table.columnWidth", "Table Column Width", "Table Layout › Cell Size", |s, v| {
             let w = p::req_f32(v, "width")?.clamp(6.0, 1584.0);
             let cells = selected_cells(s);
