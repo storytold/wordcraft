@@ -76,6 +76,40 @@ impl SpoolBackend for Fake {
     }
 }
 
+/// A rejected job must not refresh fields in the live document.
+#[test]
+fn custom_print_margins_reject_before_updating_fields() {
+    let fake = Fake::accepting();
+    let mut app = app_over(&fake);
+    choose_queue(&mut app, json!({}));
+    app.ui.update_fields_before_print = true;
+    app.run("insert.field", json!({"instr":"DOCPROPERTY Title","result":"stale"})).unwrap();
+    app.session.doc.core.title = "Updated report".into();
+    let before = serde_json::to_value(&app.session.doc).unwrap();
+    let job = json!({"customMarginsCm":{"top":1,"bottom":1,"left":30,"right":1}});
+    assert!(app.run("ui.printSubmit", job).is_err());
+    assert_eq!(fake.jobs(), 0);
+    assert_eq!(serde_json::to_value(&app.session.doc).unwrap(), before);
+    app.run("references.updateFields", json!({"all":true})).unwrap();
+    assert_ne!(serde_json::to_value(&app.session.doc).unwrap(), before);
+}
+
+/// A page made reachable by custom margins can be submitted to the native spooler.
+#[test]
+fn custom_print_margins_apply_before_native_page_selection() {
+    let fake = Fake::accepting();
+    let doc = wordcraft_doc::Document::from_text(&"line\n".repeat(120));
+    let mut app = app_with(Session::new(doc), &fake);
+    choose_queue(&mut app, json!({}));
+    let original = app.session.print_pdf(&json!({})).unwrap().1.chosen;
+    let mut job = json!({"pages": (original + 1).to_string()});
+    assert!(app.run("ui.printSubmit", job.clone()).is_err());
+    assert_eq!(fake.jobs(), 0);
+    job["customMarginsCm"] = json!({"top":8,"bottom":8,"left":1.75,"right":1.5});
+    app.run("ui.printSubmit", job).unwrap();
+    assert_eq!(fake.jobs(), 1);
+}
+
 /// An app whose spool is `fake`, with a blank document.
 fn app_over(fake: &Arc<Fake>) -> WordApp {
     app_with(Session::new(wordcraft_doc::Document::new()), fake)

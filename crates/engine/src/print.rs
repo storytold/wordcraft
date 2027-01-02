@@ -15,6 +15,76 @@ pub use wordcraft_pdf::imposition::{Imposition, Sheet};
 
 use crate::{CmdError, Session, p};
 
+/// Physical margins in centimetres for this print job only.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrintMargins {
+    /// Space above the text.
+    pub top: f64,
+    /// Space below the text.
+    pub bottom: f64,
+    /// Space on the left.
+    pub left: f64,
+    /// Space on the right.
+    pub right: f64,
+}
+
+impl PrintMargins {
+    /// Read a complete override, with null restoring the document's own margins.
+    pub fn read(v: &Value, doc: &wordcraft_doc::Document) -> Result<Option<Self>, CmdError> {
+        let Some(value) = v.get("customMarginsCm").filter(|m| !m.is_null()) else { return Ok(None) };
+        let margins: Self = serde_json::from_value(value.clone())
+            .map_err(|_| CmdError::Params("customMarginsCm requires top, bottom, left and right in centimetres".into()))?;
+        let [t, b, l, r] = margins.points();
+        if ![margins.top, margins.bottom, margins.left, margins.right].iter().all(|x| x.is_finite() && *x >= 0.0)
+            || !doc.sections().iter().all(|&(_, s)| {
+                if !crate::cmd::page::margins_fit((s.page_w, s.page_h), (t, b, l, r), s.gutter) {
+                    return false;
+                }
+                if s.columns.count == 1 && s.columns.widths.is_empty() {
+                    return true;
+                }
+                // Fixed widths and minimum column widths can overflow even when the page
+                // has room for text. Check both edges since RTL columns grow leftwards.
+                let mut section = s.clone();
+                section.margin_left = l;
+                section.margin_right = r;
+                let width = section.text_width();
+                section.column_boxes().iter().all(|&(x, w)| x >= -0.01 && x + w <= width + 0.01)
+            })
+        {
+            return Err(CmdError::Params(crate::cmd::page::MARGINS_DONT_FIT.into()));
+        }
+        Ok(Some(margins))
+    }
+
+    /// Convert once at the boundary to layout units.
+    fn points(self) -> [f32; 4] {
+        [self.top, self.bottom, self.left, self.right].map(|cm| (cm * 72.0 / 2.54) as f32)
+    }
+
+    /// Change only the output copy, including section breaks before the final section.
+    fn apply(self, doc: &mut wordcraft_doc::Document) {
+        let set = |s: &mut wordcraft_doc::SectionProps| {
+            // Negative vertical margins fix the body edge even under a tall header or footer.
+            let [top, bottom, left, right] = self.points();
+            s.margin_top = top.copysign(s.margin_top);
+            s.margin_bottom = bottom.copysign(s.margin_bottom);
+            s.margin_left = left;
+            s.margin_right = right;
+        };
+        for block in &mut doc.body {
+            if matches!(&**block, wordcraft_doc::Block::Para(p) if p.section.is_some())
+                && let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(block)
+                && let Some(section) = p.section.as_mut()
+            {
+                set(section);
+            }
+        }
+        set(&mut doc.last_section);
+    }
+}
+
 /// Longest page-range text accepted.
 pub const MAX_SPEC_CHARS: usize = 500;
 /// Most copies one print job asks for.
@@ -225,6 +295,25 @@ impl Session {
         self.print_pdf_with(v, false)
     }
 
+    /// Prepare the same output document for preview, PDF and printer pagination.
+    fn print_document(&self, v: &Value) -> Result<std::borrow::Cow<'_, wordcraft_doc::Document>, CmdError> {
+        use std::borrow::Cow;
+        let mut doc = Cow::Borrowed(&self.doc);
+        if let Some(margins) = PrintMargins::read(v, &self.doc)? {
+            margins.apply(doc.to_mut());
+        }
+        if let Some(updated) = crate::cmd::references::output_fields(&doc) {
+            doc = Cow::Owned(updated);
+        }
+        Ok(doc)
+    }
+
+    /// Paginate with the print job's margins before choosing pages or imposing sheets.
+    pub fn print_layout_for(&self, v: &Value, markup: bool) -> Result<std::sync::Arc<DocLayout>, CmdError> {
+        let doc = self.print_document(v)?;
+        Ok(self.output_layout_of(&doc, markup, !markup))
+    }
+
     /// Render a shared sheet plan for a saved PDF or an annotation-free printer job.
     fn print_pdf_with(&self, v: &Value, links: bool) -> Result<(Vec<u8>, PrintPlan), CmdError> {
         if !v.is_object() {
@@ -232,8 +321,8 @@ impl Session {
         }
         // Print Markup (File › Print) decides whether tracked changes and comments print.
         let markup = crate::cmd::file::export_options(self, v);
-        let out = crate::cmd::references::output_fields(&self.doc);
-        let doc = out.as_ref().unwrap_or(&self.doc);
+        let output = self.print_document(v)?;
+        let doc = output.as_ref();
         let lay = self.output_layout_of(doc, markup.markup, !markup.markup);
         let plan = plan(v, lay.pages.len(), self.current_pages(&lay))?;
         let mut single = v.clone();
@@ -275,6 +364,68 @@ pub(crate) fn print_pdf_to_file(s: &mut Session, v: &Value) -> Result<Value, Cmd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fixed body edge may overlap a tall running head or foot, unlike a minimum margin.
+    #[test]
+    fn custom_print_margins_keep_fixed_edges_under_tall_headers_and_footers() {
+        use wordcraft_doc::{Document, Paragraph, PartKind, para_block};
+        let mut doc = Document::from_text(&"Body line\n".repeat(150));
+        let band = || (0..6).map(|_| para_block(Paragraph::with_text("Running text", Default::default()))).collect();
+        let head = doc.add_part(PartKind::Header, band());
+        let foot = doc.add_part(PartKind::Footer, band());
+        doc.last_section.headers.default = Some(head);
+        doc.last_section.footers.default = Some(foot);
+        let job = json!({"customMarginsCm":{"top":2.54,"bottom":2.54,"left":2.54,"right":2.54}});
+        let count = |doc| Session::new(doc).print_layout_for(&job, false).unwrap().pages.len();
+        let minimum = count(doc.clone());
+        doc.last_section.margin_top = -36.0;
+        doc.last_section.margin_bottom = -36.0;
+        let session = Session::new(doc);
+        let printed = session.print_document(&job).unwrap();
+        assert_eq!((printed.last_section.margin_top, printed.last_section.margin_bottom), (-72.0, -72.0));
+        assert!(session.print_layout_for(&job, false).unwrap().pages.len() < minimum);
+    }
+
+    #[test]
+    fn custom_print_margins_repaginate_both_outputs_without_editing() {
+        let s = Session::new(wordcraft_doc::Document::from_text(&"line\n".repeat(120)));
+        let before = (s.rev(), s.dirty, serde_json::to_value(&s.doc).unwrap());
+        let job = json!({"customMarginsCm":{"top":8,"bottom":8,"left":1.75,"right":1.5}});
+        let count = s.print_pdf(&job).unwrap().1.chosen;
+        assert!(count > s.print_pdf(&json!({})).unwrap().1.chosen);
+        assert_eq!(s.print_job_pdf(&job).unwrap().1.chosen, count);
+        assert_eq!((s.rev(), s.dirty, serde_json::to_value(&s.doc).unwrap()), before);
+    }
+
+    #[test]
+    fn custom_print_margins_keep_columns_inside_the_text_area() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("two columns"));
+        s.run("layout.columns", &json!({"preset":"left"})).unwrap();
+        let job = |left: f64| json!({"customMarginsCm":{"top":2.54,"bottom":2.54,"left":left,"right":1.0}});
+        for rtl in [false, true] {
+            s.doc.last_section.rtl = rtl;
+            assert!(s.print_document(&job(10.0)).is_err());
+            assert!(s.print_document(&job(1.0)).is_ok());
+        }
+        s.run("layout.columns", &json!({"count":2})).unwrap();
+        assert!(s.print_document(&job(10.0)).is_ok());
+    }
+
+    #[test]
+    fn custom_print_margins_check_earlier_sections_and_gutters() {
+        let mut doc = wordcraft_doc::Document::from_text("first\nsecond");
+        let mut small = doc.last_section.clone();
+        small.page_w = 144.0;
+        small.gutter = 36.0;
+        let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(&mut doc.body[0]) else { panic!("paragraph") };
+        p.section = Some(Box::new(small));
+        let s = Session::new(doc);
+        for m in [json!({"top":1,"bottom":1,"left":1.5,"right":1.5}), json!({"top":-1,"bottom":1,"left":1,"right":1}), json!({"top":1})] {
+            assert!(s.print_job_pdf(&json!({"customMarginsCm":m})).is_err());
+        }
+        let output = s.print_document(&json!({"customMarginsCm":{"top":1,"bottom":1,"left":1,"right":1}})).unwrap();
+        assert!(output.sections().iter().all(|(_, s)| (s.margin_left - 72.0 / 2.54).abs() < 0.01));
+    }
 
     #[test]
     fn ranges_parse_and_hostile_ones_are_errors() {

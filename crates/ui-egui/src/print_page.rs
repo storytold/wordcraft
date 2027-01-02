@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use wordcraft_layout::DocLayout;
 
 use crate::WordApp;
+use wordcraft_engine::print::PrintMargins;
 
 /// The Print page's settings. Not saved with the document or the UI state.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +47,8 @@ pub struct PrintSettings {
     pub paper: String,
     /// Physical grid size or booklet binding, independent of document page setup.
     pub pages_per_sheet: String,
+    /// Centimetres for this print draft only. None uses each section's own settings.
+    pub margins: Option<PrintMargins>,
 }
 
 impl Default for PrintSettings {
@@ -61,6 +64,7 @@ impl Default for PrintSettings {
             orientation: "auto".into(),
             paper: NO_SCALING.into(),
             pages_per_sheet: "1".into(),
+            margins: None,
         }
     }
 }
@@ -76,6 +80,9 @@ impl PrintSettings {
             "orientation": self.orientation,
             "pagesPerSheet": self.pages_per_sheet.parse::<u32>().map_or_else(|_| json!(self.pages_per_sheet), |n| json!(n)),
         });
+        if let Some(margins) = self.margins {
+            v["customMarginsCm"] = json!(margins);
+        }
         if self.range == "custom" {
             v["pages"] = json!(self.pages);
         }
@@ -176,25 +183,33 @@ fn markup_key(app: &WordApp) -> MarkupKey {
 /// (#6282: Save As and Rename change them without an edit), the numeral mode (#6265: it changes
 /// the display without an edit or a revision), and the font database generation the app has seen
 /// (#6283: `WordApp::watch_fonts` moves it when fonts are added or removed).
-type LayoutKey = (u64, u64, MarkupKey, wordcraft_layout::NumeralMode, (String, String), u64);
+type LayoutKey = (u64, u64, MarkupKey, wordcraft_layout::NumeralMode, (String, String), u64, Option<[u64; 4]>);
 
 /// The [`LayoutKey`] now.
 fn layout_key(app: &WordApp) -> LayoutKey {
-    (app.session.document_id(), app.session.rev(), markup_key(app), app.session.view.numeral, app.session.resolved_filenames(), app.font_generation)
+    (
+        app.session.document_id(),
+        app.session.rev(),
+        markup_key(app),
+        app.session.view.numeral,
+        app.session.resolved_filenames(),
+        app.font_generation,
+        app.print.settings.margins.map(|m| [m.top, m.bottom, m.left, m.right].map(f64::to_bits)),
+    )
 }
 
 /// The output layout, kept in `cache` while what it is made from ([`LayoutKey`]) is unchanged.
 // lean: keyed on the app's own inputs until the engine has an export/layout generation (#6282, #6283).
-fn layout_of(app: &WordApp, cache: &mut Option<(LayoutKey, Arc<DocLayout>)>) -> Arc<DocLayout> {
+fn layout_of(app: &WordApp, cache: &mut Option<(LayoutKey, Arc<DocLayout>)>) -> Option<Arc<DocLayout>> {
     let key = layout_key(app);
     if let Some((k, l)) = cache
         && *k == key
     {
-        return l.clone();
+        return Some(l.clone());
     }
-    let l = app.session.print_layout(app.session.prefs.print_markup);
+    let l = app.session.print_layout_for(&app.print.settings.params(), app.session.prefs.print_markup).ok()?;
     *cache = Some((key, l.clone()));
-    l
+    Some(l)
 }
 
 /// How the preview draws a page: tracked changes marked as the print job marks them, headers and
@@ -234,9 +249,10 @@ fn unlabelled_choice(ui: &mut Ui, label: &str, salt: &str, current: &mut String,
 /// The Print page: settings on the left, the preview on the right.
 pub fn show(app: &mut WordApp, ui: &mut Ui) {
     let mut cache = app.print.layout.take();
+    let margins = app.print.settings.margins;
     let lay = layout_of(app, &mut cache);
     app.print.layout = cache;
-    let total = lay.pages.len();
+    let total = lay.as_ref().map_or(0, |layout| layout.pages.len());
     app.print.settings.preview = app.print.settings.preview.min(total.saturating_sub(1));
     let chooses = app.services.print.as_ref().is_some_and(|spool| spool.chooses_printer());
     let can_print = app.services.print.is_some();
@@ -272,7 +288,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
             // Shown here, so the next opening needn't repeat it.
             app.print.said = result(&message).then_some(generation);
         }
-        let ready = !chooses || (app.printing.ready() && app.properties_error().is_none());
+        let ready = print_ready(app, chooses, lay.is_some());
         // The row takes the page, so the preview beside the settings column fills the room left (production: the
         // preview takes the page's height beside a 380 pt column).
         Row::new().fill().gap(Gap::Section).show(ui, |ui, _| {
@@ -286,8 +302,12 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
                 .scroll(Scroll::vertical())
                 .label(Label::from(tl!("Print").to_owned()))
                 .gap(Gap::Stack)
-                .show(ui, |ui, _| settings(app, ui, &lay, hide_message, chooses, can_print, ready));
-            preview::show(app, ui, &lay);
+                .show(ui, |ui, _| settings(app, ui, lay.as_deref(), hide_message, chooses, can_print, ready));
+            if let Some(lay) = &lay
+                && app.print.settings.margins == margins
+            {
+                preview::show(app, ui, lay);
+            }
         });
     });
 }
@@ -295,22 +315,33 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
 /// Enter on the Print page: prints with the page's settings when a job can start. The File page's key scope
 /// routes the key here while nothing has focus; a focused control takes Enter itself.
 pub(crate) fn print_requested(app: &mut WordApp, _ctx: &egui::Context) {
-    let chooses = app.services.print.as_ref().is_some_and(|spool| spool.chooses_printer());
-    let can_print = app.services.print.is_some();
-    if can_print && (!chooses || (app.printing.ready() && app.properties_error().is_none())) {
-        let params = app.print.settings.params();
-        let _ = app.run("ui.print", params);
+    let Some(spool) = app.services.print.as_ref() else { return };
+    let chooses = spool.chooses_printer();
+    let mut cache = app.print.layout.take();
+    let valid = layout_of(app, &mut cache).is_some();
+    app.print.layout = cache;
+    if !valid {
+        app.status(tl!("Reduce the print margins to leave room for text in every section.").to_owned());
+    } else if print_ready(app, chooses, valid) {
+        submit_print(app);
+    }
+}
+
+fn print_ready(app: &WordApp, chooses: bool, valid: bool) -> bool {
+    valid && (!chooses || (app.printing.ready() && app.properties_error().is_none()))
+}
+
+fn submit_print(app: &mut WordApp) {
+    if let Err(error) = app.run("ui.print", app.print.settings.params()) {
+        app.status(error.to_string());
     }
 }
 
 /// The settings column: the page's action first, the printer controls, the choices and the export formats.
-fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: bool, chooses: bool, can_print: bool, ready: bool) {
-    let total = lay.pages.len();
-    let current = app.session.current_pages(lay);
+fn settings(app: &mut WordApp, ui: &mut Ui, lay: Option<&DocLayout>, hide_message: bool, chooses: bool, can_print: bool, ready: bool) {
     // #2958: as in Word, the page's action leads the settings, in the accent of a dialog's primary button.
     if can_print && clicked(&Button::new(tl!("Print")).variant(Variant::PRIMARY).enabled(ready).id_salt("print").show(ui)) {
-        let params = app.print.settings.params();
-        let _ = app.run("ui.print", params);
+        submit_print(app);
     }
     if chooses {
         if let Some(discover) = app.services.print.as_ref().map(|spool| spool.discoverer()) {
@@ -342,7 +373,7 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
         Text::new(tl!("Save a copy in another format. Printing goes through a PDF you can print from any viewer.")).show(ui);
     }
     crate::printing::update_papers(app, false, Some(ui.ctx()));
-    if clicked(&Button::new(tl!("Save these pages as PDF…")).id_salt("save-pdf").sizing(Sizing::FillWidth).show(ui)) {
+    if clicked(&Button::new(tl!("Save these pages as PDF…")).enabled(lay.is_some()).id_salt("save-pdf").sizing(Sizing::FillWidth).show(ui)) {
         app.print_pdf_dialog();
     }
 
@@ -407,16 +438,27 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
     }
     choice(ui, tl!("Scale to paper size"), "print_paper", &mut sheet.paper, &papers);
 
-    match wordcraft_engine::print::plan(&app.print.settings.params(), total, current) {
-        Ok(plan) => {
-            let msg =
-                crate::i18n::fmt(tl!("{count} of {total} pages will print"), &[("count", &plan.chosen.to_string()), ("total", &total.to_string())]);
-            // Production's count is dim, a note under the choices rather than one of them.
-            Text::new(msg).shade(Shade::Muted).show(ui);
+    if margin_controls(ui, sheet, &app.session) {
+        sheet.preview = 0;
+        ui.ctx().request_repaint();
+    } else if let Some(lay) = lay {
+        let total = lay.pages.len();
+        let current = app.session.current_pages(lay);
+        match wordcraft_engine::print::plan(&app.print.settings.params(), total, current) {
+            Ok(plan) => {
+                let msg = crate::i18n::fmt(
+                    tl!("{count} of {total} pages will print"),
+                    &[("count", &plan.chosen.to_string()), ("total", &total.to_string())],
+                );
+                // Production's count is dim, a note under the choices rather than one of them.
+                Text::new(msg).shade(Shade::Muted).show(ui);
+            }
+            Err(e) => {
+                Text::new(e.to_string()).tone(Tone::Bad).show(ui);
+            }
         }
-        Err(e) => {
-            Text::new(e.to_string()).tone(Tone::Bad).show(ui);
-        }
+    } else {
+        Text::new(tl!("Reduce the print margins to leave room for text in every section.")).tone(Tone::Bad).show(ui);
     }
     // A rule sets the export formats apart from the print settings, as production's.
     Divider::horizontal().show(ui);
@@ -424,6 +466,42 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
         Text::new(tl!("Or save a copy in another format:")).show(ui);
     }
     export_formats(app, ui);
+}
+
+/// Keep the full text width for fixed columns. Only quantize a value when the user edits it.
+fn section_print_margins(session: &wordcraft_engine::Session) -> PrintMargins {
+    let section = wordcraft_engine::cmd::page::sect(session);
+    let cm = |points: f32| f64::from(points.abs()) * 2.54 / 72.0;
+    PrintMargins { top: cm(section.margin_top), bottom: cm(section.margin_bottom), left: cm(section.margin_left), right: cm(section.margin_right) }
+}
+
+/// Keep the four measurements out of the way until the user overrides the document.
+fn margin_controls(ui: &mut Ui, settings: &mut PrintSettings, session: &wordcraft_engine::Session) -> bool {
+    let before = settings.margins;
+    let toggle = Checkbox::new(Bind::given(before.is_some())).label(tl!("Custom print margins")).id_salt("print_margins").show(ui);
+    if let Some(&enabled) = toggle.value() {
+        settings.margins = enabled.then(|| section_print_margins(session));
+    }
+    if let Some(m) = &mut settings.margins {
+        Text::new(tl!("Applies to all sections for printing only.")).shade(Shade::Muted).show(ui);
+        for (id, label, value) in [
+            ("print_top", tl!("Top (cm)"), &mut m.top),
+            ("print_bottom", tl!("Bottom (cm)"), &mut m.bottom),
+            ("print_left", tl!("Left (cm)"), &mut m.left),
+            ("print_right", tl!("Right (cm)"), &mut m.right),
+        ] {
+            Field::new(label).id_salt(id).layout(FieldLayout::Above).show(ui, |ui, _| {
+                let field = NumberField::new(label, Bind::given(Some(*value)))
+                    .range(0.0..=f64::from(wordcraft_engine::cmd::page::MAX_PAGE_SIDE) * 2.54 / 72.0)
+                    .step(0.01)
+                    .commit_decimals(2);
+                if let Some(n) = field.show(ui).value().copied().flatten() {
+                    *value = n;
+                }
+            });
+        }
+    }
+    before != settings.margins
 }
 
 /// The Collate copies check box.
@@ -522,9 +600,9 @@ mod tests {
         let mut previous = None;
         for markup in [false, true, false] {
             app.session.run("file.printMarkup", &json!({"value": markup})).unwrap();
-            let layout = layout_of(&app, &mut cache);
+            let layout = layout_of(&app, &mut cache).unwrap();
             assert_eq!(layout.pages[0].markup > 0.0, markup);
-            assert!(Arc::ptr_eq(&layout, &layout_of(&app, &mut cache)), "unchanged layout is reused");
+            assert!(Arc::ptr_eq(&layout, &layout_of(&app, &mut cache).unwrap()), "unchanged layout is reused");
             let revision = preview::inputs(&app);
             assert_eq!(revision, preview::inputs(&app));
             if let Some((old_layout, old_revision)) = previous.take() {
@@ -548,8 +626,8 @@ mod tests {
         let mut previous = None;
         for mode in ["arabic", "hindi", "arabic"] {
             app.session.run("view.numeral", &json!({ "value": mode })).unwrap();
-            let layout = layout_of(&app, &mut cache);
-            assert!(Arc::ptr_eq(&layout, &layout_of(&app, &mut cache)), "unchanged layout is reused");
+            let layout = layout_of(&app, &mut cache).unwrap();
+            assert!(Arc::ptr_eq(&layout, &layout_of(&app, &mut cache).unwrap()), "unchanged layout is reused");
             let revision = preview::inputs(&app);
             assert_eq!(revision, preview::inputs(&app));
             if let Some((old_layout, old_revision)) = previous.take() {
@@ -598,13 +676,13 @@ mod tests {
                 })
                 .collect()
         };
-        let before = layout_of(&app, &mut cache);
+        let before = layout_of(&app, &mut cache).unwrap();
         assert_eq!(shown(&before), app.session.resolved_filenames().0, "the untitled document's name");
         let revision = preview::inputs(&app);
         let rev = app.session.rev();
         app.session.run("file.rename", &json!({"name": "Quarterly report"})).unwrap();
         assert_eq!(app.session.rev(), rev, "renaming is no edit");
-        let after = layout_of(&app, &mut cache);
+        let after = layout_of(&app, &mut cache).unwrap();
         assert_eq!(shown(&after), "Quarterly report");
         assert_ne!(preview::inputs(&app), revision);
     }
@@ -615,14 +693,14 @@ mod tests {
     fn preview_follows_the_fonts() {
         let (mut app, _) = synthetic_app();
         let mut cache = None;
-        let before = layout_of(&app, &mut cache);
+        let before = layout_of(&app, &mut cache).unwrap();
         let revision = preview::inputs(&app);
         // What `watch_fonts` records when a font is added: not the shared database itself, which
         // tests running alongside change.
         app.font_generation = app.font_generation.wrapping_add(1);
-        let after = layout_of(&app, &mut cache);
+        let after = layout_of(&app, &mut cache).unwrap();
         assert!(!Arc::ptr_eq(&before, &after), "laid out again with the new fonts");
-        assert!(Arc::ptr_eq(&after, &layout_of(&app, &mut cache)), "and kept while the fonts stay");
+        assert!(Arc::ptr_eq(&after, &layout_of(&app, &mut cache).unwrap()), "and kept while the fonts stay");
         assert_ne!(preview::inputs(&app), revision);
     }
 
@@ -669,6 +747,41 @@ mod tests {
         assert!(sparse > 0 && dense > sparse * 2, "{dense} {sparse}");
     }
 
+    /// Rounding 72.2 pt up to 2.55 cm would leave less room than the two fixed columns need.
+    #[test]
+    fn custom_print_margins_preserve_fixed_columns_when_enabled() {
+        let mut doc = wordcraft_doc::Document::from_text("Two columns");
+        doc.last_section.margin_left = 72.2;
+        doc.last_section.margin_right = 72.2;
+        let mut session = wordcraft_engine::Session::new(doc);
+        session.run("layout.columns", &json!({"preset":"left"})).unwrap();
+        let mut app = crate::WordApp::new(session, Default::default());
+        app.print.settings.margins = Some(section_print_margins(&app.session));
+        let preview = layout_of(&app, &mut None).expect("unchanged margins must still fit");
+        let params = app.print.pdf_params("").unwrap();
+        assert_eq!(app.session.print_pdf(&params).unwrap().1.chosen, preview.pages.len());
+    }
+
+    /// Changing or resetting margins refreshes the preview without accepting partial edits.
+    #[test]
+    fn custom_print_margins_refresh_preview_and_reset_atomically() {
+        let doc = wordcraft_doc::Document::from_text(&"line\n".repeat(120));
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+        let mut cache = None;
+        let original = layout_of(&app, &mut cache).unwrap();
+        let change = json!({"customMarginsCm":{"top":8,"bottom":8,"left":1.75,"right":1.5}});
+        app.run("ui.printPage", change).unwrap();
+        let preview = layout_of(&app, &mut cache).unwrap();
+        assert!(preview.pages.len() > original.pages.len());
+        let params = app.print.pdf_params("").unwrap();
+        assert_eq!(preview.pages.len(), app.session.print_pdf(&params).unwrap().1.chosen);
+        let before = app.print.settings.clone();
+        assert!(app.run("ui.printPage", json!({"range":"current","customMarginsCm":{"left":99}})).is_err());
+        assert_eq!(app.print.settings, before);
+        app.run("ui.printPage", json!({"customMarginsCm":null})).unwrap();
+        assert_eq!(layout_of(&app, &mut cache).unwrap().pages.len(), original.pages.len());
+    }
+
     /// The preview pages as the print job does (#5269 review): without Print Markup tracked
     /// deletions take no space, whatever Track Changes Options mark them with.
     #[test]
@@ -682,7 +795,7 @@ mod tests {
         app.run("text.insert", json!({"text": "Kept"})).unwrap();
         // The preview is the printed page: headers and footers draw at full strength (#6267).
         assert!(!preview_options(&app).display.dim_header);
-        let mut pages = |app: &crate::WordApp| (layout_of(app, &mut cache).pages.len(), app.session.print_pdf(&json!({})).unwrap().1.chosen);
+        let mut pages = |app: &crate::WordApp| (layout_of(app, &mut cache).unwrap().pages.len(), app.session.print_pdf(&json!({})).unwrap().1.chosen);
         app.run("file.printMarkup", json!({"value": true})).unwrap();
         let (marked, job) = pages(&app);
         assert!(marked > 1 && marked == job, "{marked} vs {job}");
@@ -708,7 +821,7 @@ mod tests {
         let (long, short) = (app(&long.join("\n")), app("One line"));
         assert_eq!(long.session.rev(), short.session.rev(), "the test needs equal revisions");
         let mut cache = None;
-        assert!(layout_of(&long, &mut cache).pages.len() > 1);
-        assert_eq!(layout_of(&short, &mut cache).pages.len(), 1);
+        assert!(layout_of(&long, &mut cache).unwrap().pages.len() > 1);
+        assert_eq!(layout_of(&short, &mut cache).unwrap().pages.len(), 1);
     }
 }
