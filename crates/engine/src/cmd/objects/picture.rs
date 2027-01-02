@@ -437,7 +437,8 @@ pub(super) fn reset(s: &mut Session, _: &Value) -> CmdResult {
     })
 }
 
-pub(super) fn recolor(img: image::DynamicImage, mode: &str, sat: f32) -> image::DynamicImage {
+/// Apply the same colour transform to a full bitmap or a ribbon thumbnail.
+pub fn recolor(img: image::DynamicImage, mode: &str, sat: f32) -> image::DynamicImage {
     let mut rgba = img.to_rgba8();
     for px in rgba.pixels_mut() {
         let [r, g, b, a] = px.0;

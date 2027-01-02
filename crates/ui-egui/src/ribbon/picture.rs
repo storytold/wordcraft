@@ -4,7 +4,9 @@ use craft::ui::buttons::{Arrangement, Button, ToggleButton};
 use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Divider, Text};
 use craft::ui::layout_components::{Row, Stack};
+use craft::ui::list::ThumbAspect;
 use craft::ui::menu::MenuItem;
+use craft::ui::primitives::FacePaint;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::runtime::env::UnitKind;
 use craft::ui::style::TypeRole;
@@ -18,6 +20,77 @@ use super::shape::alt_text_group;
 use super::{WordApp, json};
 use crate::colors::Target;
 use crate::undo_marks::apply_edits;
+
+const COLORS: [(&str, &str, u16); 9] = [
+    ("Full Saturation 100%", "saturation", 100),
+    ("Muted 50%", "saturation", 50),
+    ("Gray 0%", "saturation", 0),
+    ("Vivid 200%", "saturation", 200),
+    ("Grayscale", "grayscale", 100),
+    ("Sepia", "sepia", 100),
+    ("Washout", "washout", 100),
+    ("Black and White", "blackAndWhite", 100),
+    ("Blue Tint", "tint", 100),
+];
+
+/// Like picture.color, start with the pre-edit bitmap. Sample the first picture of a mixed selection.
+/// Opening a menu must not spend the full editing budget or repeatedly decode a refused image.
+fn color_samples<'a>(app: &'a mut WordApp, ctx: &egui::Context) -> &'a [FacePaint] {
+    use wordcraft_doc::para::InlineObject;
+    use wordcraft_engine::cmd::objects::{recolor, target_objects};
+    let s = &app.session;
+    let pictures = target_objects(s, |o| matches!(o, InlineObject::Image { .. }));
+    let Some((pos, InlineObject::Image { media, fx, crop, float, w, h, .. })) = pictures.first() else { return &[] };
+    let base = s.originals.get(media).unwrap_or(media);
+    let key = crate::previews::picture_key(&(
+        s.document_id(),
+        s.rev(),
+        pos,
+        base,
+        fx,
+        crop.map(f32::to_bits),
+        float.flip_h,
+        float.flip_v,
+        w.to_bits(),
+        h.to_bits(),
+    ));
+    let cache = &mut app.previews.picture_colors;
+    if cache.as_ref().is_none_or(|(k, _)| *k != key) {
+        let image = s.doc.media.get(base).and_then(|bytes| wordcraft_geom::picture::decode_for_drawing(bytes, 64 << 20, 8192).ok());
+        let mut faces = Vec::new();
+        if let Some(image) = image {
+            let thumb = image.thumbnail(96, 96);
+            let [x, y, width, height] = wordcraft_layout::crop_window(*crop).map(|v| v as f32);
+            let mut uv = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height));
+            if float.flip_h {
+                std::mem::swap(&mut uv.min.x, &mut uv.max.x);
+            }
+            if float.flip_v {
+                std::mem::swap(&mut uv.min.y, &mut uv.max.y);
+            }
+            let size = egui::vec2(w.max(1.0), h.max(1.0));
+            for (index, (_, mode, sat)) in COLORS.into_iter().enumerate() {
+                let mut rgba = recolor(thumb.clone(), mode, f32::from(sat)).into_rgba8();
+                if mode != "washout" {
+                    fx.apply_rgba(&mut rgba);
+                }
+                if fx.opacity() < 1.0 {
+                    for pixel in rgba.pixels_mut() {
+                        pixel[3] = (f32::from(pixel[3]) * fx.opacity()).round() as u8;
+                    }
+                }
+                let pixels = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+                let texture = ctx.load_texture("picture-color", pixels, egui::TextureOptions::LINEAR);
+                faces.push(FacePaint::new(crate::previews::picture_key(&(key, index)), move |cx, rect| {
+                    let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                    cx.picture(texture.id(), egui::Rect::from_center_size(rect.center(), size * scale), uv, 0.0);
+                }));
+            }
+        }
+        *cache = Some((key, faces));
+    }
+    cache.as_ref().map_or(&[], |(_, samples)| samples.as_slice())
+}
 
 /// Fills the Picture Format tab's Adjust, Picture Styles, Accessibility (Alt Text), Arrange and Size groups.
 pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
@@ -43,12 +116,17 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             },
         );
         menu_button(ui, stacked("Color", "pictureColor", "Saturation and recolor"), tl!("Color"), Some("picture.color"), |ui, _| {
-            for (l, v) in [("Full Saturation 100%", 100.0), ("Muted 50%", 50.0), ("Gray 0%", 0.0), ("Vivid 200%", 200.0)] {
-                MenuItem::command(CommandRef::with_params("picture.color", json!({"mode": "saturation", "saturation": v}))).label(tl!(l)).show(ui);
-            }
-            Divider::horizontal().show(ui);
-            for (l, m) in [("Grayscale", "grayscale"), ("Sepia", "sepia"), ("Washout", "washout")] {
-                MenuItem::command(CommandRef::with_params("picture.color", json!({"mode": m}))).label(tl!(l)).show(ui);
+            let samples = color_samples(app, ui.ctx());
+            for (index, (label, mode, saturation)) in COLORS.into_iter().enumerate() {
+                if mode == "grayscale" {
+                    Divider::horizontal().show(ui);
+                }
+                let params = json!({"mode": mode, "saturation": saturation});
+                let mut row = MenuItem::command(CommandRef::with_params("picture.color", params)).label(tl!(label));
+                if let Some(sample) = samples.get(index) {
+                    row = row.sample(ThumbAspect::new(2, 1), sample.clone());
+                }
+                row.show(ui);
             }
         });
         let icon_color = Button::new(tl!("Icon Color"))

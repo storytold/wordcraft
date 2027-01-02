@@ -24,6 +24,8 @@ use crate::WordApp;
 /// The font list and the style-sheet fingerprint the previews are keyed by.
 #[derive(Default)]
 pub struct Previews {
+    /// At most one picture's Color menu. An empty set caches a refused preview too.
+    pub(crate) picture_colors: Option<(u64, Vec<craft::ui::primitives::FacePaint>)>,
     /// The font list, for the interface language it was made in.
     families: Option<(&'static str, Vec<String>)>,
     font_gen: u64,
