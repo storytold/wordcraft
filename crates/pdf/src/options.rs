@@ -21,6 +21,8 @@ impl From<WriteError> for PdfError {
 pub struct PdfOptions {
     /// Physical sheet layout used only by printing.
     pub imposition: imposition::Imposition,
+    /// Direction in which to fill a multi-page grid.
+    pub page_order: imposition::PageOrder,
     /// Repeat complete sheet plans (padding never spills into another copy).
     pub sheet_copies: u32,
     /// Collate physical sheet sides when repeating a print job.
@@ -98,6 +100,7 @@ impl Default for PdfOptions {
     fn default() -> Self {
         PdfOptions {
             imposition: Default::default(),
+            page_order: Default::default(),
             sheet_copies: 1,
             sheet_collate: true,
             pages: None,

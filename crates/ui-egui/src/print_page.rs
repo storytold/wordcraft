@@ -46,6 +46,8 @@ pub struct PrintSettings {
     pub paper: String,
     /// Physical grid size or booklet binding, independent of document page setup.
     pub pages_per_sheet: String,
+    /// Remember the last grid direction while switching to one page or booklet binding.
+    pub page_order: String,
 }
 
 impl Default for PrintSettings {
@@ -61,11 +63,16 @@ impl Default for PrintSettings {
             orientation: "auto".into(),
             paper: NO_SCALING.into(),
             pages_per_sheet: "1".into(),
+            page_order: "across".into(),
         }
     }
 }
 
 impl PrintSettings {
+    pub(crate) fn has_grid(&self) -> bool {
+        self.pages_per_sheet != "1" && !self.pages_per_sheet.starts_with("booklet")
+    }
+
     /// The params of `ui.print` and `file.printPdf` for these settings.
     pub fn params(&self) -> Value {
         let mut v = json!({
@@ -76,6 +83,9 @@ impl PrintSettings {
             "orientation": self.orientation,
             "pagesPerSheet": self.pages_per_sheet.parse::<u32>().map_or_else(|_| json!(self.pages_per_sheet), |n| json!(n)),
         });
+        if self.has_grid() {
+            v["pageOrder"] = json!(self.page_order);
+        }
         if self.range == "custom" {
             v["pages"] = json!(self.pages);
         }
@@ -150,6 +160,12 @@ pub(crate) const PARITIES: [(&str, &str); 3] = [("all", "All pages in the range"
 /// The Scale to paper size choice that keeps each page's own size.
 pub(crate) const NO_SCALING: &str = "none";
 pub(crate) const ORIENTATIONS: [(&str, &str); 3] = [("auto", "Auto orientation"), ("portrait", "Portrait"), ("landscape", "Landscape")];
+pub(crate) const PAGE_ORDERS: [(&str, &str); 4] = [
+    ("across", "Left to right, then down"),
+    ("acrossRtl", "Right to left, then down"),
+    ("down", "Down, then left to right"),
+    ("downRtl", "Down, then right to left"),
+];
 /// The Pages per sheet choices: grids and the two booklet bindings.
 pub(crate) const PAGES_PER_SHEET: [(&str, &str); 8] = [
     ("1", "1"),
@@ -391,6 +407,9 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
         choice(ui, tl!("Orientation"), "print_orientation", &mut sheet.orientation, &ORIENTATIONS);
     }
     choice(ui, tl!("Pages per sheet"), "print_pages_per_sheet", &mut sheet.pages_per_sheet, &PAGES_PER_SHEET);
+    if sheet.has_grid() {
+        choice(ui, tl!("Page order"), "print_page_order", &mut sheet.page_order, &PAGE_ORDERS);
+    }
     if sheet.pages_per_sheet.starts_with("booklet") {
         Text::new(tl!("Booklets: duplex on the short edge. Blank pages are added at the end.")).show(ui);
     }

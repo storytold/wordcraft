@@ -2,7 +2,7 @@
 pub use craft::print::ui::{Destination, Discover, Duplex, Feedback, Printer, Settings, State};
 use serde_json::{Value, json};
 
-use crate::print_page::{NO_SCALING, ORIENTATIONS, PAGES_PER_SHEET, PARITIES, PrintPage, RANGES};
+use crate::print_page::{NO_SCALING, ORIENTATIONS, PAGE_ORDERS, PAGES_PER_SHEET, PARITIES, PrintPage, RANGES};
 
 mod papers;
 #[cfg(any(windows, unix))]
@@ -16,13 +16,13 @@ pub fn commands(app: &crate::WordApp) -> Vec<Value> {
         Some(_) => true,
         None => false,
     };
-    let submit_params = "pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; copies?: integer 1..999; collate?: bool; orientation?: auto|portrait|landscape; paper?: none|Layout › Size name|form ID from ui.printPage. Scales the output and keeps the document’s size. Native uses the selected printer, duplex and grayscale from ui.printSettings; omitted copies/collation use current settings. Browser printing opens its dialog. Submits only when explicitly executed.";
+    let submit_params = "pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; pageOrder?: across|acrossRtl|down|downRtl (grids only); range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; copies?: integer 1..999; collate?: bool; orientation?: auto|portrait|landscape; paper?: none|Layout › Size name|form ID from ui.printPage. Scales the output and keeps the document’s size. Native uses the selected printer, duplex and grayscale from ui.printSettings; omitted copies/collation use current settings. Browser printing opens its dialog. Submits only when explicitly executed.";
     vec![
         json!({"id":"ui.printSettings", "label":"Print settings", "location":"File › Print", "shortcut":null,
             "params":"printer?: discovered name; copies?: integer 1..999; duplex?: printerDefault|off|longEdge|shortEdge|null; grayscale?: bool; refresh?: bool. Empty params inspect printer/copies/duplex/grayscale, printers, busy/discovering/ready and status/detail. Updates are atomic; refresh discovers only on native hosts. Never submits or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printPage", "label":"Print page settings", "location":"File › Print", "shortcut":null,
-            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name|form ID from printerPapers; preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect, including the selected printer’s available forms. Updates are atomic. Never prints or opens a dialog.",
+            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; pageOrder?: across|acrossRtl|down|downRtl (grids only); paper?: none|Layout › Size name|form ID from printerPapers; preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect, including the selected printer’s available forms. Updates are atomic. Never prints or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printSubmit", "label":"Submit print job", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
         json!({"id":"ui.print", "label":"Print (alias of ui.printSubmit)", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
@@ -110,9 +110,9 @@ fn one_of<'a>(object: &'a serde_json::Map<String, Value>, key: &str, ids: impl I
 /// Never prints or opens a dialog. Paper discovery runs on a separate worker.
 pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Value, String> {
     let object = params.as_object().ok_or("print page settings must be an object")?;
-    const KEYS: [&str; 8] = ["range", "pages", "parity", "orientation", "pagesPerSheet", "paper", "preview", "zoom"];
+    const KEYS: [&str; 9] = ["range", "pages", "parity", "orientation", "pagesPerSheet", "pageOrder", "paper", "preview", "zoom"];
     if object.keys().any(|key| !KEYS.contains(&key.as_str())) {
-        return Err("unknown print page setting; use range, pages, parity, orientation, pagesPerSheet, paper, preview or zoom".into());
+        return Err("unknown print page setting; use range, pages, parity, orientation, pagesPerSheet, pageOrder, paper, preview or zoom".into());
     }
     update_papers(app, false, None);
     let mut next = app.print.settings.clone();
@@ -132,6 +132,12 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
             Some(text) if PAGES_PER_SHEET.iter().any(|(id, _)| *id == text) => next.pages_per_sheet = text,
             _ => return Err("pagesPerSheet must be 1, 2, 4, 6, 9, 16, booklet or bookletReverse".into()),
         }
+    }
+    if let Some(order) = one_of(object, "pageOrder", PAGE_ORDERS.iter().map(|(id, _)| *id))? {
+        if !next.has_grid() {
+            return Err("pageOrder requires a multi-page grid".into());
+        }
+        next.page_order = order;
     }
     if let Some(value) = object.get("paper") {
         let queue = printer_name(&app.printing.settings);
@@ -166,7 +172,7 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
     let settings = &app.print.settings;
     Ok(json!({
         "range": settings.range, "pages": settings.pages, "parity": settings.parity, "orientation": settings.orientation,
-        "pagesPerSheet": settings.pages_per_sheet, "paper": settings.paper, "preview": settings.preview,
+        "pagesPerSheet": settings.pages_per_sheet, "pageOrder": settings.has_grid().then_some(&settings.page_order), "paper": settings.paper, "preview": settings.preview,
         "printerPapers": app.print.papers.forms.iter().map(|(id, form)| json!({"id": id, "name": form.name, "size": form.size})).collect::<Vec<_>>(),
         "zoom": if app.print.view.fit { Value::Null } else { json!(app.print.view.transform.scale) },
     }))
