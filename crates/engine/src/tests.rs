@@ -16234,6 +16234,7 @@ fn outline_leading_content_stays_hidden_across_expand_and_collapse() {
     // Expanding, collapsing and toggling a heading must not reveal the leading image, table or caption.
     s.sel = crate::Selection::caret(Pos::body(3, 0));
     run(&mut s, "outline.expand", json!({}));
+    assert_eq!(run(&mut s, "outline.state", json!({}))["hideLeading"], json!(true));
     assert_eq!(outline_shown(&mut s), vec![3, 4, 5]);
     assert_eq!(laid_out_blocks(&mut s), vec![3, 4, 5]);
     run(&mut s, "outline.collapse", json!({}));

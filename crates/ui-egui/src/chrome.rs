@@ -453,6 +453,7 @@ impl WordApp {
         v.hide_ink.hash(&mut h);
         v.design_mode.hash(&mut h);
         v.outline.show_level.hash(&mut h);
+        v.outline.hide_leading.hash(&mut h);
         v.outline.first_line_only.hash(&mut h);
         v.outline.hide_formatting.hash(&mut h);
         v.read_column_width.map(f32::to_bits).hash(&mut h);

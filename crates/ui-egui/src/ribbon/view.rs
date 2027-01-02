@@ -240,7 +240,9 @@ pub(super) fn outlining(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 IconButton::command(IconId::new("outlineDown"), CommandRef::new("outline.moveDown")).show(ui);
                 IconButton::command(IconId::new("outlineExpand"), CommandRef::new("outline.expand")).show(ui);
                 IconButton::command(IconId::new("outlineCollapse"), CommandRef::new("outline.collapse")).show(ui);
-                let pick = Select::new(tl!("Show Level").to_string(), Bind::given(o.show_level), &shown).show(ui);
+                let shown_level = if o.hide_leading { BODY } else { o.show_level };
+                let pick =
+                    Select::new(tl!("Show Level").to_string(), Bind::given(shown_level), &shown).placeholder(tl!("Show Level").to_string()).show(ui);
                 if let Some(&l) = pick.events.committed() {
                     let l = if l == 0 { json!("all") } else { json!(l) };
                     let _ = app.run("outline.showLevel", json!({ "level": l }));

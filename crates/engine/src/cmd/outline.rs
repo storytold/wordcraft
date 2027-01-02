@@ -187,6 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "showLevel": s.view.outline.show_level,
                 "firstLineOnly": s.view.outline.first_line_only,
                 "showFormatting": !s.view.outline.hide_formatting,
+                "hideLeading": s.view.outline.hide_leading,
             }))
         })
         .pure(),
