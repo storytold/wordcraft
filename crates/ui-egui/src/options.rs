@@ -177,11 +177,7 @@ impl Strings {
         let numerals = [NumeralMode::Arabic, NumeralMode::Hindi, NumeralMode::Context, NumeralMode::System]
             .iter()
             .map(|m| {
-                let label = if crate::i18n::current().code() == "pl" {
-                    crate::i18n::tc("numerals", m.label())
-                } else {
-                    tl!(m.label())
-                };
+                let label = if crate::i18n::current().code() == "pl" { crate::i18n::tc("numerals", m.label()) } else { tl!(m.label()) };
                 (id_of(m), label.to_string())
             })
             .collect();

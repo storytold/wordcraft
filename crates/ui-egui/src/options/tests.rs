@@ -1031,32 +1031,16 @@ fn polish_numeral_labels_keep_context_and_ids() {
     assert_eq!(crate::i18n::current().code(), "pl");
 
     let labels = super::Strings::build(h.state_mut(), 1.0).numerals;
-    let expected = [
-        ("arabic", "Arabskie"),
-        ("hindi", "Arabsko-indyjskie"),
-        ("context", "Kontekstowe"),
-        ("system", "Systemowe"),
-    ];
+    let expected = [("arabic", "Arabskie"), ("hindi", "Arabsko-indyjskie"), ("context", "Kontekstowe"), ("system", "Systemowe")];
 
-    assert_eq!(
-        labels.iter().map(|(id, label)| (id.as_str(), label.as_str())).collect::<Vec<_>>(),
-        expected.to_vec()
-    );
+    assert_eq!(labels.iter().map(|(id, label)| (id.as_str(), label.as_str())).collect::<Vec<_>>(), expected.to_vec());
 
     h.state_mut().run("ui.language", json!({"value": "en"})).unwrap();
     crate::test_harness::frames(&mut h, 2);
     assert_eq!(crate::i18n::current().code(), "en");
 
     let labels = super::Strings::build(h.state_mut(), 1.0).numerals;
-    let expected = [
-        ("arabic", "Arabic"),
-        ("hindi", "Hindi"),
-        ("context", "Context"),
-        ("system", "System"),
-    ];
+    let expected = [("arabic", "Arabic"), ("hindi", "Hindi"), ("context", "Context"), ("system", "System")];
 
-    assert_eq!(
-        labels.iter().map(|(id, label)| (id.as_str(), label.as_str())).collect::<Vec<_>>(),
-        expected.to_vec()
-    );
+    assert_eq!(labels.iter().map(|(id, label)| (id.as_str(), label.as_str())).collect::<Vec<_>>(), expected.to_vec());
 }
