@@ -25,6 +25,15 @@ pub fn specs() -> Vec<CommandSpec> {
     const INSERT: &str = r#"{"title"?: string, "tag"?: string}"#;
     const LIST: &str = r#"{"title"?: string, "tag"?: string, "items"?: [string | {"display": string, "value"?: string}]}"#;
     vec![
+        CommandSpec::new("developer.lockSelection", "Lock Selected Text", LOC, lock_selection)
+            .params(r#"{} — lock a clause or whole paragraphs against editing and deletion. Unlock through developer.properties."#)
+            .when(|s| {
+                if s.sel.is_collapsed() || s.column.is_some() || s.cell_range().is_some() {
+                    Some("select text or complete paragraphs")
+                } else if s.doc.settings.track_changes {
+                    Some("turn off Track Changes before locking selected text")
+                } else { None }
+            }),
         CommandSpec::new("developer.richText", "Rich Text Content Control", LOC, |s, v| insert(s, v, ControlKind::RichText)).params(INSERT),
         CommandSpec::new("developer.plainText", "Plain Text Content Control", LOC, |s, v| insert(s, v, ControlKind::Text { multi_line: false }))
             .params(INSERT),
@@ -511,6 +520,51 @@ pub fn restore_placeholder(s: &mut Session) -> Result<(), CmdError> {
 // ---------------------------------------------------------------------------------------------
 // Insert
 
+fn wrap_inline(s: &mut Session, ctl: ContentControl, a: &Pos, b: &Pos, base: &CharProps) -> CmdResult {
+    s.doc.insert_object(b, InlineObject::ControlEnd, base)?;
+    s.doc.insert_object(a, InlineObject::ControlStart { control: Box::new(ctl) }, base)?;
+    let w = OBJ.len_utf8();
+    s.sel = Selection { anchor: Pos { off: a.off + w, ..a.clone() }, focus: Pos { off: b.off + w, ..b.clone() } };
+    sel_result(s)
+}
+
+/// Wrap exactly the selected text. The ordinary Rich Text insertion is allowed
+/// to expand a selection to whole paragraphs, which would lock unrelated text.
+fn lock_selection(s: &mut Session, _: &Value) -> CmdResult {
+    let (a, mut b) = s.sel.ordered();
+    let invalid = || CmdError::Disabled("select text in one paragraph or complete paragraphs in the same container".into());
+    if a.story != b.story || a.path.parent() != b.path.parent() || a == b {
+        return Err(invalid());
+    }
+    // A selection ending at the next paragraph's start excludes that paragraph.
+    if a.path != b.path && b.off == 0 {
+        b.path = b.path.with_last(b.path.last().checked_sub(1).ok_or_else(invalid)?);
+        b.off = s.doc.para_at(&b).ok_or_else(invalid)?.len();
+    }
+    if a >= b || (a.path != b.path && (a.off != 0 || b.off != s.doc.para_at(&b).ok_or_else(invalid)?.len())) {
+        return Err(invalid());
+    }
+    if s.doc.control_at(&a).is_some() {
+        return Err(CmdError::Disabled("the selection is already inside a content control".into()));
+    }
+    for i in a.path.last()..=b.path.last() {
+        let p = s.doc.para(a.story, &a.path.with_last(i)).ok_or_else(invalid)?;
+        let from = if i == a.path.last() { a.off } else { 0 };
+        let to = if i == b.path.last() { b.off } else { p.len() };
+        if p.text.get(from..to).ok_or_else(invalid)?.contains(OBJ) || (i != b.path.last() && p.section.is_some()) {
+            return Err(CmdError::Disabled("select text without objects, control markers or section breaks".into()));
+        }
+    }
+    let mut ctl = ContentControl::new(ControlKind::RichText);
+    ctl.id = Some(new_id(s));
+    ctl.lock = ControlLock::SdtContentLocked;
+    if a.path != b.path || (a.off == 0 && b.off == s.doc.para_at(&b).ok_or_else(invalid)?.len()) {
+        return insert_block(s, ctl, &a, &b);
+    }
+    let base = content_props(&s.doc, s.doc.para_at(&a).ok_or_else(invalid)?.props_of_char(a.off));
+    wrap_inline(s, ctl, &a, &b, &base)
+}
+
 fn insert(s: &mut Session, v: &Value, kind: ControlKind) -> CmdResult {
     let mut ctl = ContentControl::new(kind);
     ctl.id = Some(new_id(s));
@@ -551,12 +605,7 @@ fn insert(s: &mut Session, v: &Value, kind: ControlKind) -> CmdResult {
     let wraps = a != b && a.path == b.path && matches!(ctl.kind, ControlKind::RichText | ControlKind::Text { .. } | ControlKind::Picture);
     let base = s.doc.para_at(&a).map(|p| content_props(&s.doc, &p.props_of_char(a.off).clone())).unwrap_or_default();
     if wraps {
-        s.doc.insert_object(&b, InlineObject::ControlEnd, &base)?;
-        let start = a.clone();
-        s.doc.insert_object(&start, InlineObject::ControlStart { control: Box::new(ctl) }, &base)?;
-        let w = OBJ.len_utf8();
-        s.sel = Selection { anchor: Pos { off: a.off + w, ..a.clone() }, focus: Pos { off: b.off + w, ..b.clone() } };
-        return sel_result(s);
+        return wrap_inline(s, ctl, &a, &b, &base);
     }
     let at = delete_selection(s)?;
     let at = s.doc.typing_pos(&at);
@@ -947,6 +996,65 @@ mod editing_tests {
     }
     fn info(s: &mut Session) -> serde_json::Value {
         run(s, "developer.control", json!({}))
+    }
+
+    #[test]
+    fn lock_selection_protects_only_the_clause_and_survives_reopen() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Before 固定 after"));
+        run(&mut s, "select.text", json!({"text":"固定"}));
+        let before = s.doc.clone();
+        run(&mut s, "developer.lockSelection", json!({}));
+        assert_eq!(s.selected_text(), "固定");
+        assert!(s.run("text.insert", &json!({"text":"changed"})).is_err());
+        let mut reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+        run(&mut reopened, "select.all", json!({}));
+        assert!(reopened.run("text.delete", &json!({})).is_err());
+        run(&mut reopened, "caret.docEnd", json!({}));
+        run(&mut reopened, "text.insert", json!({"text":"!"}));
+        assert_eq!(text(&reopened), "Before 固定 after!");
+        run(&mut reopened, "select.text", json!({"text":"固定"}));
+        run(&mut reopened, "developer.properties", json!({"lockEdit":false,"lockDelete":false}));
+        assert!(reopened.doc.control_ranges(StoryRef::Body)[0].control.lock.can_edit());
+    }
+
+    #[test]
+    fn lock_selection_refuses_existing_controls_tracking_and_protected_forms() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("A clause here"));
+        run(&mut s, "select.text", json!({"text":"clause"}));
+        s.doc.settings.protection = Some("forms".into());
+        assert!(s.run("developer.lockSelection", &json!({})).is_err());
+        s.doc.settings.protection = None;
+        s.doc.settings.track_changes = true;
+        assert!(s.run("developer.lockSelection", &json!({})).is_err());
+        s.doc.settings.track_changes = false;
+        run(&mut s, "developer.richText", json!({}));
+        let before = s.doc.clone();
+        assert!(s.run("developer.lockSelection", &json!({})).is_err());
+        run(&mut s, "select.all", json!({}));
+        assert!(s.run("developer.lockSelection", &json!({})).is_err());
+        assert_eq!(s.doc, before);
+    }
+
+    #[test]
+    fn lock_selection_never_extends_a_block_into_unselected_text() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("One\nTwo\nThree"));
+        let before = s.doc.clone();
+        for (start, end) in [(Pos::body(0, 1), Pos::body(1, 3)), (Pos::body(0, 0), Pos::body(1, 1))] {
+            s.sel = crate::Selection { anchor: start, focus: end };
+            assert!(s.run("developer.lockSelection", &json!({})).is_err());
+            assert_eq!(s.doc, before);
+        }
+        s.sel = crate::Selection { anchor: Pos::body(2, 0), focus: Pos::body(0, 0) };
+        run(&mut s, "developer.lockSelection", json!({}));
+        let ctl = info(&mut s);
+        assert_eq!(ctl["text"], "One\nTwo");
+        assert_eq!(ctl["lockEdit"], true);
+        assert_eq!(ctl["lockDelete"], true);
+        run(&mut s, "select.text", json!({"text":"Three"}));
+        run(&mut s, "text.insert", json!({"text":"Last"}));
+        assert_eq!(text(&s), "One\nTwo\nLast");
     }
 
     /// A form from German Word names its placeholder style `Platzhaltertext` ("Placeholder Text"),

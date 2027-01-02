@@ -221,8 +221,9 @@ fn remove_exceptions(s: &mut Session, all: bool) -> Result<(), CmdError> {
 }
 
 /// The Developer tab's commands that insert a content control.
-const CONTROL_INSERTS: [&str; 9] = [
+const CONTROL_INSERTS: [&str; 10] = [
     "developer.richText",
+    "developer.lockSelection",
     "developer.plainText",
     "developer.picture",
     "developer.buildingBlock",

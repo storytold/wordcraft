@@ -1,0 +1,1 @@
+- 2026-12-31 · Developer › Lock Selected Text wraps a clause or complete paragraphs in a rich text control with edit and delete locks. Use Properties to unlock, or call `developer.lockSelection` and `developer.properties` (#10328).
