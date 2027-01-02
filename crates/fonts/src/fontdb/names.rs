@@ -173,8 +173,8 @@ pub(super) fn file_face_names(path: &std::path::Path) -> Vec<Found> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct TableReader {
     file: std::fs::File,
-    /// Each face's table records (tag, checksum, offset, length), for the faces whose table
-    /// directory could be read.
+    /// Each face's table records (tag, checksum, offset, length), by its index in the file: none
+    /// for a face whose table directory can't be read.
     pub(super) faces: Vec<Vec<[u8; 16]>>,
 }
 
@@ -185,9 +185,13 @@ impl TableReader {
 
     /// Open the font file at `path` and read its table directories; `None` when it can't be read.
     pub(super) fn open(path: &std::path::Path) -> Option<TableReader> {
-        let file = std::fs::File::open(path).ok()?;
+        let file = super::user::catalog::open(path).ok()?;
         let mut reader = TableReader { file, faces: Vec::new() };
         let head = reader.read_at(0, 12)?;
+        // WOFF and WOFF2 have a directory of their own, which would be misread below.
+        if head.starts_with(b"wOF") {
+            return None;
+        }
         // A collection lists where each face's table directory starts.
         let starts: Vec<u32> = if head.starts_with(b"ttcf") {
             let n = be32(&head, 8).unwrap_or(0).min(Self::MAX_FACES) as usize;
@@ -196,9 +200,8 @@ impl TableReader {
             vec![0]
         };
         for start in starts {
-            if let Some(records) = reader.directory(start) {
-                reader.faces.push(records);
-            }
+            let records = reader.directory(start).unwrap_or_default();
+            reader.faces.push(records);
         }
         Some(reader)
     }
@@ -409,21 +412,13 @@ pub(super) fn make_face(
     legacy_family: String,
     coords: Vec<([u8; 4], f32)>,
 ) -> Option<FontFace> {
-    let data: &[u8] = match &bytes {
-        FontBytes::Static(b) => b,
-        FontBytes::Owned(v) => v.as_slice(),
-    };
+    let data: &[u8] = bytes.data();
     let f = skrifa::FontRef::from_index(data, index).ok()?;
     let settings: Vec<(skrifa::Tag, f32)> = coords.iter().map(|(t, v)| (skrifa::Tag::new(t), *v)).collect();
     let location = if coords.is_empty() { Location::default() } else { f.axes().location(settings.iter().copied()) };
     let m = f.metrics(Size::unscaled(), &location);
     let a = f.attributes();
-    let source: harfrust::font::Source = match &bytes {
-        FontBytes::Static(b) => (*b).into(),
-        FontBytes::Owned(v) => (v.clone() as Arc<dyn AsRef<[u8]> + Send + Sync>).into(),
-    };
-    let hb = harfrust::Font::new(source, index)?;
-    let hb = if coords.is_empty() { hb } else { hb.instance_builder().variations(coords.iter().map(|(t, v)| (harfrust::Tag::new(t), *v))).build() };
+    let hb = bytes.hb(index, &coords)?;
     let axis = |tag: &[u8; 4]| coords.iter().find(|(t, _)| t == tag).map(|(_, v)| *v);
     // Old releases of heavy faces (Arial Black in the core fonts) claim weight 400 where current
     // ones say 900, which Word doesn't embolden: a family named for its weight is that heavy.
@@ -449,12 +444,16 @@ pub(super) fn make_face(
         cap_height: m.cap_height.map(|v| v as f64).filter(|v| *v > 0.0).unwrap_or(m.ascent as f64 * 0.72),
         x_height: m.x_height.map(|v| v as f64).filter(|v| *v > 0.0).unwrap_or(m.ascent as f64 * 0.5),
         avg_char_width: avg_char_width(&f, upem),
-        hb,
+        hb: Some(hb).into(),
         coords,
-        location,
+        location: location.into(),
+        #[cfg(not(target_arch = "wasm32"))]
+        described: None,
         bytes,
         index,
         bmp: std::sync::OnceLock::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        ranges: std::sync::OnceLock::new(),
         outline_hinter: std::sync::OnceLock::new(),
         glyph_styles: std::sync::OnceLock::new(),
         hint_draws: Default::default(),

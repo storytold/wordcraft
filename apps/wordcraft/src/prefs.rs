@@ -217,7 +217,7 @@ mod tests {
             assert_eq!(catalog.family("JetBrains Mono").as_deref(), Some("JetBrains Mono"));
             assert!(db.install_font(file, bytes).is_err(), "duplicates are still refused");
         }
-        assert_eq!(std::fs::read_dir(&font_dir).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&font_dir).unwrap().count(), 3, "the two fonts and their catalogue");
         drop(refresh);
 
         let restarted_db = FontDb::with_font_dirs(Vec::new());

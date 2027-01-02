@@ -203,7 +203,11 @@ fn shape_dir(
     around: ShapeContext<'_>,
 ) -> Vec<ShapedGlyph> {
     let mut out = Vec::with_capacity(text.len());
-    let sf = ShaperFont::new(&face.hb);
+    let Some(hb) = face.hb() else {
+        cmap_glyphs(face, text, 0, map, &mut out);
+        return out;
+    };
+    let sf = ShaperFont::new(hb);
     // One script per shaping call: the shaper picks its script engine (Myanmar, Khmer,
     // Indic, USE reordering…) from the run's script, so "Hi မြန်မာ" in one face must not be
     // shaped as Latin. Runs come in text order; right-to-left callers regroup by cluster.
@@ -291,14 +295,15 @@ fn shape_plan(face: &FontFace, buf: &Buffer, features: &[Feature]) -> Option<std
     if direction == Direction::Invalid {
         return None;
     }
-    let key = ShapePlanKey::new(&face.hb, script, direction).language(language).features(features);
+    let hb = face.hb()?;
+    let key = ShapePlanKey::new(hb, script, direction).language(language).features(features);
     let of = PlanFace::of(face);
     SHAPE_PLANS.with(|cell| {
         let mut plans = cell.try_borrow_mut().ok()?;
         if let Some((_, plan)) = plans.iter().find(|(f, plan)| *f == of && key.matches(plan)) {
             return Some(plan.clone());
         }
-        let plan = std::rc::Rc::new(ShapePlan::new(&face.hb, direction, script, language, features));
+        let plan = std::rc::Rc::new(ShapePlan::new(hb, direction, script, language, features));
         if plans.len() >= MAX_SHAPE_PLANS {
             plans.remove(0);
         }
@@ -367,7 +372,7 @@ mod tests {
             buf.push_str(text);
             buf.guess_segment_properties();
             buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
-            if harfrust::shape(&ShaperFont::new(&face.hb), &mut buf, ShapeOptions::new().features(features)).is_err() {
+            if harfrust::shape(&ShaperFont::new(face.hb().unwrap()), &mut buf, ShapeOptions::new().features(features)).is_err() {
                 return Vec::new();
             }
             buf.glyph_infos().iter().zip(buf.glyph_positions()).map(|(i, p)| (i.glyph_id, i.cluster, p.x_advance, p.x_offset, p.y_offset)).collect()
@@ -403,7 +408,7 @@ mod tests {
             buf.push_str("office");
             buf.guess_segment_properties();
             buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
-            if harfrust::shape(&ShaperFont::new(&face.hb), &mut buf, ShapeOptions::new().features(features)).is_err() {
+            if harfrust::shape(&ShaperFont::new(face.hb().unwrap()), &mut buf, ShapeOptions::new().features(features)).is_err() {
                 return Vec::new();
             }
             buf.glyph_infos().iter().zip(buf.glyph_positions()).map(|(i, p)| (i.glyph_id, p.x_advance)).collect()
