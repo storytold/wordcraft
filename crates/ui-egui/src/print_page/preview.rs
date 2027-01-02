@@ -265,6 +265,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
                     .range(1.0..=total as f64)
                     .step(1.0)
                     .whole_only(true)
+                    .commit_typed(true)
                     .select_on_focus()
                     .show(ui);
                 if let Some(number) = field.value().copied().flatten() {

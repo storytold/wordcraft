@@ -570,8 +570,10 @@ fn print_preview_jumps_to_a_numbered_sheet() {
         h.run_steps(2);
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.run_steps(2);
+        let before = page_of(h.state_mut())["preview"].clone();
         h.get_by_label("Sheet number").type_text(typed);
         h.run_steps(2);
+        assert_eq!(page_of(h.state_mut())["preview"], before, "typing must not change sheets before Enter");
         h.key_press(egui::Key::Enter);
         h.run_steps(4);
         let settings = page_of(h.state_mut());
