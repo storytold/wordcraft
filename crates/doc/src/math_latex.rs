@@ -127,6 +127,48 @@ struct Lp {
     depth: usize,
 }
 
+/// An item in a parsed sequence: a single node or a `{…}` group whose boundary is kept until
+/// scripts and `nary_operands` consume it.
+enum SeqItem {
+    Node(MNode),
+    Group(Arg),
+}
+
+fn attach_script(out: &mut Vec<SeqItem>, sup: bool, s: Arg) {
+    let deep = match out.last() {
+        Some(SeqItem::Node(n)) => too_deep(n),
+        Some(SeqItem::Group(g)) => any_too_deep(g),
+        None => false,
+    };
+    if deep {
+        // Too deep to wrap (`x^1^1^1…`): the operator is dropped, the script kept.
+        out.extend(s.into_iter().map(SeqItem::Node));
+        return;
+    }
+    let node = match out.pop() {
+        Some(SeqItem::Node(n)) => script(Some(n), sup, s),
+        Some(SeqItem::Group(base)) => {
+            if sup {
+                MNode::Script { kind: ScriptKind::Sup, base, sub: Vec::new(), sup: s }
+            } else {
+                MNode::Script { kind: ScriptKind::Sub, base, sub: s, sup: Vec::new() }
+            }
+        }
+        None => script(None, sup, s),
+    };
+    out.push(SeqItem::Node(node));
+}
+
+fn is_nary_stop(node: &MNode) -> bool {
+    matches!(
+        node,
+        MNode::Run(r)
+            if r.text.chars().next().is_some_and(|c| {
+                matches!(math_class(c), crate::math::MClass::Rel | crate::math::MClass::Bin | crate::math::MClass::Punct) || c == '&'
+            })
+    )
+}
+
 impl Lp {
     fn peek(&self) -> Option<&Tok> {
         self.t.get(self.i)
@@ -135,44 +177,52 @@ impl Lp {
     /// A sequence up to `}` (in a group), `&`, `\\`, `\right`, `\middle` or `\end`.
     fn seq(&mut self, in_group: bool) -> Arg {
         self.depth += 1;
-        let mut out: Arg = Vec::new();
+        let mut out: Vec<SeqItem> = Vec::new();
         if self.depth > MAX_DEPTH {
             self.i = self.t.len();
             self.depth -= 1;
-            return out;
+            return Vec::new();
         }
         while let Some(tok) = self.peek().cloned() {
             match tok {
                 Tok::Close if in_group => break,
                 Tok::Close | Tok::Amp | Tok::Row => break,
                 Tok::Cmd(ref c) if matches!(c.as_str(), "right" | "middle" | "end") => break,
+                Tok::Open => {
+                    self.i += 1;
+                    let mut g = self.seq(true);
+                    if self.peek() == Some(&Tok::Close) {
+                        self.i += 1;
+                    }
+                    if matches!(g.as_slice(), [MNode::Nary { e, .. }] if e.is_empty())
+                        && let Some(n) = g.pop()
+                    {
+                        out.push(SeqItem::Node(n));
+                    } else {
+                        out.push(SeqItem::Group(g));
+                    }
+                }
                 Tok::Sup | Tok::Sub => {
                     self.i += 1;
                     let s = self.arg();
-                    if out.last().is_some_and(too_deep) {
-                        // Too deep to wrap (`x^1^1^1…`): the operator is dropped, the script kept.
-                        out.extend(s);
-                    } else {
-                        let base = out.pop();
-                        out.push(script(base, tok == Tok::Sup, s));
-                    }
+                    attach_script(&mut out, tok == Tok::Sup, s);
                 }
                 Tok::Cmd(ref c) if c == "limits" || c == "nolimits" || c == "displaystyle" || c == "textstyle" => {
                     self.i += 1;
                     if c == "nolimits"
-                        && let Some(MNode::Nary { lim_loc, .. }) = out.last_mut()
+                        && let Some(SeqItem::Node(MNode::Nary { lim_loc, .. })) = out.last_mut()
                     {
                         *lim_loc = Some(crate::math::LimLoc::SubSup);
                     }
                     if c == "limits"
-                        && let Some(MNode::Nary { lim_loc, .. }) = out.last_mut()
+                        && let Some(SeqItem::Node(MNode::Nary { lim_loc, .. })) = out.last_mut()
                     {
                         *lim_loc = Some(crate::math::LimLoc::UndOvr);
                     }
                 }
                 _ => {
                     let a = self.atom();
-                    out.extend(a);
+                    out.extend(a.into_iter().map(SeqItem::Node));
                 }
             }
         }
@@ -699,19 +749,17 @@ fn script(base: Option<MNode>, sup: bool, s: Arg) -> MNode {
 /// Big operators without an operand take the atoms after them up to a relation or binary operator.
 /// `depth` is how deep the operators already sit; past [`WRAP_DEPTH`] they stay without operand
 /// (`\sum\sum\sum…` must not nest once per operator).
-fn nary_operands(a: Arg, depth: usize) -> Arg {
-    let mut out: Arg = Vec::with_capacity(a.len());
-    let mut it = a.into_iter().peekable();
-    while let Some(n) = it.next() {
-        match n {
-            MNode::Nary { chr, lim_loc, grow, sub_hide, sup_hide, sub, sup, e } if e.is_empty() && depth < WRAP_DEPTH => {
+fn nary_operands(items: Vec<SeqItem>, depth: usize) -> Arg {
+    let mut out: Arg = Vec::with_capacity(items.len());
+    let mut it = items.into_iter().peekable();
+    while let Some(item) = it.next() {
+        match item {
+            SeqItem::Node(MNode::Nary { chr, lim_loc, grow, sub_hide, sup_hide, sub, sup, e }) if e.is_empty() && depth < WRAP_DEPTH => {
                 let mut body = Vec::new();
                 while let Some(next) = it.peek() {
                     let stop = match next {
-                        MNode::Run(r) => r.text.chars().next().is_some_and(|c| {
-                            matches!(math_class(c), crate::math::MClass::Rel | crate::math::MClass::Bin | crate::math::MClass::Punct) || c == '&'
-                        }),
-                        _ => false,
+                        SeqItem::Node(n) => is_nary_stop(n),
+                        SeqItem::Group(g) => !body.is_empty() && matches!(g.as_slice(), [n] if is_nary_stop(n)),
                     };
                     if stop {
                         break;
@@ -729,7 +777,8 @@ fn nary_operands(a: Arg, depth: usize) -> Arg {
                     out.push(MNode::Nary { chr, lim_loc, grow, sub_hide, sup_hide, sub, sup, e: body });
                 }
             }
-            other => out.push(other),
+            SeqItem::Node(other) => out.push(other),
+            SeqItem::Group(g) => out.extend(g),
         }
     }
     out
@@ -1180,6 +1229,128 @@ mod tests {
             let tex = to_latex(&n);
             assert_eq!(tex, cmd);
         }
+    }
+
+    #[test]
+    fn braced_group_preserves_script_base_and_nary_operand() {
+        fn has_delim(nodes: &[MNode]) -> bool {
+            nodes.iter().any(|n| match n {
+                MNode::Delim { .. } => true,
+                MNode::Frac { num, den, .. } => has_delim(num) || has_delim(den),
+                MNode::Script { base, sub, sup, .. } => has_delim(base) || has_delim(sub) || has_delim(sup),
+                MNode::Rad { deg, e, .. } => has_delim(deg) || has_delim(e),
+                MNode::Nary { sub, sup, e, .. } => has_delim(sub) || has_delim(sup) || has_delim(e),
+                MNode::Func { name, e } => has_delim(name) || has_delim(e),
+                MNode::Lim { e, lim, .. } => has_delim(e) || has_delim(lim),
+                MNode::Acc { e, .. }
+                | MNode::Bar { e, .. }
+                | MNode::BorderBox { e, .. }
+                | MNode::Boxed { e }
+                | MNode::GroupChr { e, .. }
+                | MNode::Phant { e, .. } => has_delim(e),
+                MNode::EqArr { rows } => rows.iter().any(|r| has_delim(r)),
+                MNode::Matrix { rows, .. } => rows.iter().flatten().any(|c| has_delim(c)),
+                MNode::Run(_) => false,
+            })
+        }
+
+        // Braced script bases stay whole without introducing a visible Delim wrapper.
+        for (input, expected_tex, expected_lin) in [
+            (r"{a+b}^2", r"{a+b}^{2}", "〖a+b〗^2"),
+            (r"{a+b}_i", r"{a+b}_{i}", "〖a+b〗_i"),
+            (r"{a+b}_i^2", r"{a+b}_{i}^{2}", "〖a+b〗_i^2"),
+            (r"{x}^2", r"{x}^{2}", "x^2"),
+            (r"{ab}^2", r"{ab}^{2}", "ab^2"),
+            (r"{}^2", r"{}^{2}", "〖〗^2"),
+            (r"{{a+b}}^2", r"{a+b}^{2}", "〖a+b〗^2"),
+            (r"{{a+b}^2}^3", r"{{a+b}^{2}}^{3}", "〖〖a+b〗^2〗^3"),
+        ] {
+            let nodes = parse_latex(input);
+            assert!(!has_delim(&nodes), "{input} should not add Delim: {nodes:#?}");
+            assert_eq!(to_latex(&nodes), expected_tex, "{input} -> {nodes:#?}");
+            assert_eq!(parse_latex(&to_latex(&nodes)), nodes, "{input} LaTeX round-trip");
+            let lin = crate::math::to_linear(&nodes);
+            assert_eq!(lin, expected_lin, "{input} linear");
+            assert!(!lin.contains('(') && !lin.contains(')'), "{input} linear gained parens: {lin}");
+        }
+        assert_eq!(parse_latex(r"{x}^2"), parse_latex(r"x^2"));
+        assert_eq!(parse_latex(r"{{a+b}}^2"), parse_latex(r"{a+b}^2"));
+
+        let empty_after = parse_latex(r"a{}^2");
+        assert_eq!(empty_after.len(), 2, "{empty_after:#?}");
+        assert!(matches!(&empty_after[1], MNode::Script { kind: ScriptKind::Sup, base, .. } if base.is_empty()), "{empty_after:#?}");
+        assert_eq!(parse_latex(&to_latex(&empty_after)), empty_after);
+
+        // Explicit braces around a scripted base keep the outer script separate (`{x_i}^2`),
+        // whereas a braced bare n-ary operator still receives its limits and operand.
+        let nested_script = parse_latex(r"{x_i}^2");
+        assert!(
+            matches!(&nested_script[..], [MNode::Script { kind: ScriptKind::Sup, base, .. }] if matches!(base.as_slice(), [MNode::Script { kind: ScriptKind::Sub, .. }])),
+            "{nested_script:#?}"
+        );
+        assert_eq!(to_latex(&nested_script), r"{{x}_{i}}^{2}");
+        assert_eq!(parse_latex(&to_latex(&nested_script)), nested_script);
+
+        assert_eq!(parse_latex(r"{\sum}_{i}^{n} x"), parse_latex(r"\sum_{i}^{n} x"));
+        assert_eq!(parse_latex(r"{\int}_0^1 f dx"), parse_latex(r"\int_0^1 f dx"));
+
+        // Braced n-ary operands stay intact across internal `+` and round-trip through `to_latex`.
+        for (input, expected_tex, expected_lin) in [
+            (r"\sum_{i=1}^{n} {a_i+b_i}", r"\sum_{i=1}^{n} {{a}_{i}+{b}_{i}}", "∑_(i=1)^n▒(a_i+b_i)"),
+            (r"\int {f+g} dx", r"\int {f+gdx}", "∫▒(f+gdx)"),
+            (r"\prod_{i=1}^{n} {a_i+1}", r"\prod_{i=1}^{n} {{a}_{i}+1}", "∏_(i=1)^n▒(a_i+1)"),
+            (r"\sum_i {\sum_j {a+b} + c}", r"\sum_{i} {\sum_{j} {a+b}+c}", "∑_i▒(∑_j▒(a+b)+c)"),
+        ] {
+            let nodes = parse_latex(input);
+            assert_eq!(nodes.len(), 1, "{input} -> {nodes:#?}");
+            assert!(!has_delim(&nodes), "{input} should not add Delim: {nodes:#?}");
+            assert_eq!(to_latex(&nodes), expected_tex, "{input} -> {nodes:#?}");
+            assert_eq!(parse_latex(&to_latex(&nodes)), nodes, "{input} LaTeX round-trip");
+            assert_eq!(crate::math::to_linear(&nodes), expected_lin, "{input} linear");
+            assert_eq!(crate::math::parse_linear(&crate::math::to_linear(&nodes)), nodes, "{input} linear round-trip");
+        }
+
+        // Single-run stopping braces (`{=}`, `{+}`) still end a non-empty n-ary operand, while
+        // a leading `{+}` (empty operand) and multi-token groups (`{+b}`) stay inside.
+        let braced_eq = parse_latex(r"\sum_i x {=} y");
+        assert_eq!(braced_eq, parse_latex(r"\sum_i x = y"));
+        let braced_plus = parse_latex(r"\sum_i a{+}b + c");
+        assert_eq!(braced_plus.len(), 2, "{braced_plus:#?}");
+        assert!(matches!(&braced_plus[0], MNode::Nary { e, .. } if to_latex(e) == "a"), "{braced_plus:#?}");
+        assert!(matches!(&braced_plus[1], MNode::Run(r) if r.text == "+b+c"), "{braced_plus:#?}");
+
+        let leading_plus = parse_latex(r"\sum_i {+}x = y");
+        assert_eq!(leading_plus.len(), 2, "{leading_plus:#?}");
+        assert!(matches!(&leading_plus[0], MNode::Nary { e, .. } if to_latex(e) == "+x"), "{leading_plus:#?}");
+        assert!(matches!(&leading_plus[1], MNode::Run(r) if r.text == "=y"), "{leading_plus:#?}");
+        assert_eq!(parse_latex(&to_latex(&leading_plus)), leading_plus);
+
+        let multi_op = parse_latex(r"\sum_i a{+b} + c");
+        assert_eq!(multi_op.len(), 2, "{multi_op:#?}");
+        assert!(matches!(&multi_op[0], MNode::Nary { e, .. } if to_latex(e) == "a+b"), "{multi_op:#?}");
+        assert!(matches!(&multi_op[1], MNode::Run(r) if r.text == "+c"), "{multi_op:#?}");
+        assert_eq!(parse_latex(&to_latex(&multi_op)), multi_op);
+
+        // Additional contexts around braced groups.
+        assert_eq!(to_latex(&parse_latex(r"\frac{{a+b}^2}{c}")), r"\frac{{a+b}^{2}}{c}");
+        assert_eq!(to_latex(&parse_latex(r"\overset{n}{{a+b}}^2")), r"{\overset{n}{a+b}}^{2}");
+        assert_eq!(to_latex(&parse_latex(r"{a+b}'")), "a+b'");
+        assert_eq!(to_latex(&parse_latex(r"{a \over b}^2")), r"{a/b}^{2}");
+        assert!(matches!(&parse_latex(r"\sin {a+b}^2")[..], [MNode::Func { .. }]));
+
+        // Counter-checks: plain groups without script/n-ary stay flat, and bare `+` still ends `\sum`.
+        for (grouped, flat) in [(r"{a+b}", "a+b"), (r"{a}{b}", "ab"), (r"a{+}b", "a+b"), (r"{\bf x}", r"\mathbf{x}")] {
+            let nodes = parse_latex(grouped);
+            assert_eq!(nodes, parse_latex(flat), "{grouped} vs {flat}");
+            assert!(!has_delim(&nodes), "{grouped} -> {nodes:#?}");
+            assert_eq!(parse_latex(&to_latex(&nodes)), nodes, "{grouped} round-trip");
+        }
+
+        let bare_stop = parse_latex(r"\sum_i x + y");
+        assert_eq!(bare_stop.len(), 2, "{bare_stop:#?}");
+        assert!(matches!(&bare_stop[0], MNode::Nary { e, .. } if to_latex(e) == "x"), "{bare_stop:#?}");
+        assert!(matches!(&bare_stop[1], MNode::Run(r) if r.text == "+y"), "{bare_stop:#?}");
+        assert_eq!(parse_latex(&to_latex(&bare_stop)), bare_stop);
     }
 
     #[test]
