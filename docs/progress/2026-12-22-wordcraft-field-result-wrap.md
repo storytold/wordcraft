@@ -1,0 +1,1 @@
+- 2026-12-22 · A field result too long for its line (a long file name in a header cell, say) goes on to the next line inside its column or cell, as the same text typed does, instead of running over what is beside it.
