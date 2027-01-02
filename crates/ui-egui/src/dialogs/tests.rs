@@ -190,6 +190,21 @@ fn paste_special_dialog_keeps_the_clipboard_ownership_result() {
     assert_eq!(form["payload"].get("text").and_then(Value::as_str), Some("Bold"));
 }
 
+/// An external snapshot without text must not offer or paste the private fragment's text; its
+/// captured HTML stays on offer.
+#[test]
+fn paste_special_dialog_does_not_offer_stale_private_text() {
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::from_text("private")), crate::Services::default());
+    a.run("select.all", json!({})).unwrap();
+    a.run("edit.copy", json!({})).unwrap();
+    assert!(a.session.clipboard.is_some());
+    let form = super::paste_special::PasteSpecialForm::read(&a, &json!({"html": "<p>web</p>", "privateClipboard": false}));
+    let form = serde_json::to_value(&form).unwrap();
+    assert_eq!(form["formats"], json!(["html"]));
+    let form = super::paste_special::PasteSpecialForm::read(&a, &json!({"privateClipboard": false}));
+    assert_eq!(serde_json::to_value(&form).unwrap()["formats"], json!([]));
+}
+
 /// #3931: hovering Insert › Table's grid asks the page for a preview of that table (rows by
 /// columns) and changes nothing; leaving the grid drops it; a click inserts the table with no
 /// preview left over for the page to show on top of it.

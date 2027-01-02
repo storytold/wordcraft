@@ -1056,7 +1056,8 @@ fn highlighter_highlights_same_range_drag_and_ignores_header_band_click() {
 
     // Single-clicking the header band keeps the body selection intact and does not highlight it.
     let page = h.state_mut().session.layout().pages[0].clone();
-    let (x, top) = (page.body.x + 20.0, page.body.y / 2.0);
+    // At the end of the band: the formatting bar over the selection covers its start.
+    let (x, top) = (page.body.x + page.body.w - 20.0, page.body.y / 2.0);
     assert!(h.state_mut().session.layout().header_footer_zone(0, top).is_some());
     let header = page_to_screen(h.state_mut(), 0, x, top).expect("header band on screen");
     assert!(h.state().canvas.view_rect().expect("canvas view").contains(header));
