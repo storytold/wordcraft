@@ -200,6 +200,21 @@ fn pane_harness(app: crate::WordApp) -> egui_kittest::Harness<'static, crate::Wo
     h
 }
 
+#[test]
+fn style_inspector_list_details_follow_the_caret() {
+    use egui_kittest::kittest::Queryable;
+    use serde_json::json;
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("List item\nOrdinary")), Default::default());
+    app.run("list.define", json!({"levels":[{"format":"decimal","start":4,"alignedAt":6,"indentAt":24}]})).unwrap();
+    app.run("styles.inspector", json!({"value":true})).unwrap();
+    let mut h = pane_harness(app);
+    assert!(h.query_by_label_contains("Defined start 4").is_some());
+    assert!(h.query_by_label_contains("Hanging indent 18 pt").is_some());
+    h.state_mut().run("caret.set", json!({"pos":wordcraft_doc::Pos::body(1,0)})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Defined start").is_none());
+}
+
 /// Every pane's body fits a pane at its narrowest body width: button rows wrap and fields narrow. Restrict
 /// Editing shows its style list and password fields.
 #[test]

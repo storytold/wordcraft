@@ -39,6 +39,7 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
                 clear = Some("paragraphFormatting");
             }
         });
+        list_details(ui, &para["list"]);
         GroupBox::new(tl!("Characters").to_owned(), None).show(ui, |ui, _| {
             let (txt, empty) = match &cstyle_shown {
                 Some(n) => (n.clone(), false),
@@ -67,6 +68,54 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
         let _ = app.run("styles.inspectorClear", json!({"level": level}));
         app.canvas.focus_page(&ctx);
     }
+}
+
+/// These are list settings. Neither the defined start nor a list-wide override is the
+/// running number of this particular item.
+fn list_details(ui: &mut Ui, list: &Value) {
+    use crate::i18n::fmt;
+    let (Some(num), Some(level)) = (list["num"].as_u64(), list["level"].as_u64()) else { return };
+    GroupBox::new(tl!("List numbering").to_owned(), None).show(ui, |ui, _| {
+        let line = |ui: &mut Ui, text: String| {
+            Text::new(text).show(ui);
+        };
+        line(ui, fmt(tl!("List {id} · Level {n}"), &[("id", &num.to_string()), ("n", &(level + 1).to_string())]));
+        line(ui, if list["source"] == "style" { tl!("From paragraph style") } else { tl!("Direct numbering") }.to_string());
+        if let Some(id) = list["abstractId"].as_u64() {
+            line(ui, fmt(tl!("Definition {id}"), &[("id", &id.to_string())]));
+        }
+        let def = &list["definition"];
+        if def.is_null() {
+            line(ui, tl!("List definition unavailable").to_string());
+            return;
+        }
+        if def["format"] != "bullet" {
+            if let Some(start) = def["start"].as_u64() {
+                line(ui, fmt(tl!("Defined start {n}"), &[("n", &start.to_string())]));
+            }
+            if let Some(start) = list["startOverride"].as_u64() {
+                line(ui, fmt(tl!("Start override {n}"), &[("n", &start.to_string())]));
+            }
+            if level > 0 {
+                let after = def["restartAfter"].as_u64().unwrap_or(level);
+                line(
+                    ui,
+                    if after == 0 {
+                        tl!("Never restart after a level").to_string()
+                    } else {
+                        fmt(tl!("Restart after level {n}"), &[("n", &after.to_string())])
+                    },
+                );
+            }
+            if list["restartAfterSectionBreak"] == true {
+                line(ui, tl!("Restart after section break").to_string());
+            }
+        }
+        if let (Some(indent), Some(aligned)) = (def["indentAt"].as_f64(), def["alignedAt"].as_f64()) {
+            line(ui, fmt(tl!("Text indent {n} pt"), &[("n", &trim_num(indent))]));
+            line(ui, fmt(tl!("Hanging indent {n} pt"), &[("n", &trim_num(indent - aligned))]));
+        }
+    });
 }
 
 /// One level: a muted caption, its value (faint when `none`, which stands for no value), and a clear button

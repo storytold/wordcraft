@@ -14,7 +14,7 @@ pub const LEVELS: [&str; 4] = ["paragraphStyle", "paragraphFormatting", "charact
 
 /// Direct character properties that aren't formatting (links, revisions, proofing, direction).
 const CHAR_SKIP: [&str; 8] = ["style", "link", "ins", "del", "fmtChange", "lang", "noProof", "rtl"];
-/// Direct paragraph properties the inspector doesn't list (lists have their own UI).
+/// Properties outside the direct-formatting list. Numbering has its own read-only section.
 const PARA_SKIP: [&str; 4] = ["style", "numbering", "numChange", "fmtChange"];
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -30,7 +30,9 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"value"?: bool (show/hide the pane)}"#)
         .key("Shift+F1")
         .pure(),
-        CommandSpec::new("styles.inspect", "Inspect Styles at Selection", "Home › Styles › Style Inspector", |s, _| Ok(inspect(s))).pure(),
+        CommandSpec::new("styles.inspect", "Inspect Styles at Selection", "Home › Styles › Style Inspector", |s, _| Ok(inspect(s)))
+            .params("{} — paragraph.list gives the list ID, zero-based level and definition at the selection start, or null outside lists")
+            .pure(),
         CommandSpec::new("styles.inspectorClear", "Clear Formatting Level", "Home › Styles › Style Inspector", clear)
             .params(r#"{"level": "paragraphStyle|paragraphFormatting|characterStyle|characterFormatting"}"#),
     ]
@@ -77,6 +79,27 @@ fn style_name(s: &Session, id: &str) -> String {
     s.doc.styles.get(id).map(|st| st.name.clone()).unwrap_or_else(|| id.to_string())
 }
 
+/// Inspect the definition without walking the story or advancing its counters. A new list
+/// can share an abstract definition while overriding the start for this level (#851).
+fn list_info(s: &Session, pp: &ParaProps) -> Option<Value> {
+    let n = s.doc.styles.resolve_para(pp).numbering.filter(|n| n.num != 0)?;
+    let numbering = &s.doc.numbering;
+    let list = numbering.num(n.num);
+    let base = numbering.abstract_of(n.num);
+    let level = n.level.min(8);
+    let start = list.and_then(|l| l.start_overrides.iter().find(|(i, _)| *i == level).map(|(_, start)| *start));
+    let definition = base.and_then(|_| numbering.level(n.num, level)).map(super::lists::level_json);
+    Some(json!({
+        "num": n.num,
+        "level": level,
+        "source": if pp.numbering.is_some() { "direct" } else { "style" },
+        "abstractId": list.map(|l| l.abstract_id),
+        "definition": definition,
+        "startOverride": start,
+        "restartAfterSectionBreak": base.map(|a| a.restart_after_section_break),
+    }))
+}
+
 /// What the Style Inspector shows, as JSON.
 pub fn inspect(s: &Session) -> Value {
     let pp = para_props(s);
@@ -103,6 +126,7 @@ pub fn inspect(s: &Session) -> Value {
             "style": pstyle,
             "styleName": style_name(s, &pstyle),
             "direct": pdiff,
+            "list": list_info(s, &pp),
         },
         "character": {
             "style": cstyle,
