@@ -104,6 +104,8 @@ pub(crate) struct BackstageState {
     pub(crate) focus_on_launch: bool,
     /// Why the last attempt to open a recent document failed.
     pub(crate) open_error: Option<String>,
+    /// Why the last removal from or clear of the Recent list isn't saved, until a save works.
+    pub(crate) recent_save_error: Option<String>,
     /// File › Open's live notice when Browse failed before the first document.
     pub(crate) browse_error: Option<String>,
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
@@ -119,7 +121,8 @@ pub(crate) struct BackstageState {
 }
 
 impl BackstageState {
-    /// Forgets every error message, so none comes back when File is opened next time.
+    /// Forgets every error message that is news only while File is open, so none comes back when File
+    /// is opened next time. The Recent list's warning stays until a save works (`home::error_lines`).
     pub(crate) fn clear_errors(&mut self) {
         self.open_error = None;
         self.browse_error = None;
