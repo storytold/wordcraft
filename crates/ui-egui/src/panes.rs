@@ -56,6 +56,17 @@ pub enum Pane {
     RestrictEditing,
     Proofing,
     Comments,
+    /// The embedding program's own pane ([`HostPane`]).
+    Host,
+}
+
+/// A side pane drawn by the program that embeds the editor. It shows while [`WordApp::host_pane`] holds it, and docks,
+/// floats, resizes and closes as the editor's own panes do.
+#[derive(Clone, Copy)]
+pub struct HostPane {
+    /// Shown in the title bar, already in the interface language.
+    pub title: &'static str,
+    pub body: fn(&mut WordApp, &mut Ui),
 }
 
 impl Pane {
@@ -72,6 +83,7 @@ impl Pane {
             Self::RestrictEditing => "Restrict Editing",
             Self::Proofing => "Proofing",
             Self::Comments => "Comments",
+            Self::Host => "Side Pane",
         }
     }
 
@@ -90,6 +102,7 @@ impl Pane {
             Self::RestrictEditing => (PaneEdge::End, 270.0),
             Self::Proofing => (PaneEdge::End, 400.0),
             Self::Comments => (PaneEdge::End, 290.0),
+            Self::Host => (PaneEdge::End, 320.0),
         }
     }
 
@@ -123,10 +136,11 @@ impl Pane {
             Self::RestrictEditing => "restrictEditing",
             Self::Proofing => "proofing",
             Self::Comments => "comments",
+            Self::Host => "host",
         }
     }
 
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::SmartArtText,
         Self::Navigation,
         Self::Clipboard,
@@ -138,6 +152,7 @@ impl Pane {
         Self::RestrictEditing,
         Self::Proofing,
         Self::Comments,
+        Self::Host,
     ];
 
     fn from_key(key: &str) -> Option<Self> {
@@ -156,7 +171,7 @@ impl Pane {
             Self::AltText => Some("view.altTextPane"),
             Self::FormatShape => Some("view.formatShapePane"),
             Self::Comments => Some("view.commentsPane"),
-            Self::RestrictEditing | Self::Proofing => None,
+            Self::RestrictEditing | Self::Proofing | Self::Host => None,
         }
     }
 }
@@ -175,12 +190,23 @@ fn pane_body(app: &mut WordApp, ui: &mut Ui, pane: Pane) {
         Pane::RestrictEditing => crate::restrict_pane::show(app, ui),
         Pane::Proofing => crate::proofing_pane::show(app, ui),
         Pane::Comments => comments(app, ui),
+        Pane::Host => {
+            if let Some(host) = app.host_pane {
+                (host.body)(app, ui);
+            }
+        }
     }
 }
 
 impl PaneContent<Pane> for Content<'_, '_> {
     fn spec(&self, pane: &Pane) -> PaneSpec {
-        pane.spec(&self.size)
+        let mut spec = pane.spec(&self.size);
+        if *pane == Pane::Host
+            && let Some(host) = self.app.borrow().host_pane
+        {
+            spec.title = host.title.to_owned().into();
+        }
+        spec
     }
 
     fn state(&self, pane: &Pane) -> Option<PaneState> {
