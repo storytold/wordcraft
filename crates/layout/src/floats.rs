@@ -855,20 +855,106 @@ pub(crate) struct ObjectPlacement<'a> {
     pub depth: usize,
 }
 
+/// Where the paragraph preceding floating objects went across a row or note break.
+#[derive(Clone, Copy)]
+pub(crate) enum SplitAnchor {
+    Stays,
+    Moves(f32),
+    Split { start: usize, top: f32 },
+}
+
+impl SplitAnchor {
+    /// Translation for the entire drawing, hit frame and text box, if they move.
+    pub(crate) fn translation(&self, object: &FrontObject, in_front_origin: Option<f32>) -> Option<f32> {
+        match *self {
+            Self::Stays => None,
+            Self::Moves(dy) => Some(dy),
+            Self::Split { start, top } if object.off >= start => in_front_origin.map(|origin_y| top - origin_y),
+            Self::Split { .. } => None,
+        }
+    }
+}
+
+/// One floating object above the text. Its drawing, hit frame and any text box
+/// contents occupy consecutive items and must move together, including at a page break.
+#[derive(Clone)]
+pub(crate) struct FrontObject {
+    pub(crate) items: std::ops::Range<usize>,
+    /// Explicit relativeHeight, or zero for an object following the preceding ones.
+    pub(crate) z: u32,
+    /// Byte offset of the anchor in the paragraph preceding this group.
+    pub(crate) off: usize,
+}
+
+impl FrontObject {
+    pub(crate) fn shifted(&self, by: usize) -> Self {
+        self.at_index(self.items.start + by)
+    }
+
+    pub(crate) fn at_index(&self, start: usize) -> Self {
+        Self { items: start..start + self.items.len(), ..*self }
+    }
+
+    /// Paragraph origin of an In Front of Text group (shifted by `base` into `items`).
+    /// Only In Front of Text can follow a late anchor without reflow: a wrapping object
+    /// must stay with the space reserved for it on the first page.
+    pub(crate) fn in_front_origin(&self, items: &[Placed], base: usize) -> Option<f32> {
+        let range = self.items.start.checked_sub(base)?..self.items.end.checked_sub(base)?;
+        items.get(range)?.iter().find_map(|item| match item {
+            Placed::Object { wrap: Wrap::InFrontOfText, origin, .. } => Some(origin.y),
+            _ => None,
+        })
+    }
+
+    /// Append one item of a group to the chosen fragment of a row or note. The
+    /// first item records the whole range relative to the fragment's new start.
+    pub(crate) fn split_item(
+        &self,
+        index: usize,
+        mut item: Placed,
+        move_by: Option<f32>,
+        head: (&mut Vec<Placed>, &mut Vec<Self>),
+        tail: (&mut Vec<Placed>, &mut Vec<Self>),
+    ) {
+        let (items, front) = if let Some(dy) = move_by {
+            item.translate(0.0, dy);
+            tail
+        } else {
+            head
+        };
+        if index == self.items.start {
+            front.push(self.at_index(items.len()));
+        }
+        items.push(item);
+    }
+
+    /// Index of the group containing `index`. Ranges are disjoint and in item order until the page is complete.
+    pub(crate) fn index_at(objects: &[Self], index: usize) -> Option<usize> {
+        let i = objects.partition_point(|f| f.items.end <= index);
+        objects.get(i).is_some_and(|f| f.items.contains(&index)).then_some(i)
+    }
+
+    /// Ranges are disjoint and in item order until the page is complete.
+    pub(crate) fn at(objects: &[Self], index: usize) -> Option<&Self> {
+        Self::index_at(objects, index).and_then(|i| objects.get(i))
+    }
+}
+
 /// The pictures, shapes and text boxes in lines `l0..l1` of paragraph `p` (story `story`, at
 /// `path`), whose lines start at (x, y): floating ones drawn, every one's area (hit testing,
 /// selection) and text boxes' text. Floating rects come from `floats` (by object index) or are
-/// worked out from `at`. Returns what goes behind the text, and what goes in front.
-pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed>, Vec<Placed>) {
+/// worked out from `at`. Returns the items behind and in front of the text,
+/// and the ranges in the latter to raise above the whole page.
+pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed>, Vec<Placed>, Vec<FrontObject>) {
     let ObjectPlacement { story, path, p, pl, lines: (l0, l1), origin: (x, y), at, floats, depth } = *req;
     // Each object's items (behind the text, in front), with its stacking order: drawn lowest
     // first once all are placed, as Word stacks floating objects by `relativeHeight`, not by
     // their order in the paragraph. Inline objects and objects without one keep their order.
-    let mut stack: Vec<(u32, Vec<Placed>, Vec<Placed>)> = Vec::new();
+    let mut stack = Vec::new();
     // The highest order so far: an object without one (inserted here) stacks above the objects
     // before it, as the writer gives it the next order up on save.
     let mut z_top = 0u32;
-    let Some(fl) = pl.lines.get(l0) else { return (Vec::new(), Vec::new()) };
+    let Some(fl) = pl.lines.get(l0) else { return (Vec::new(), Vec::new(), Vec::new()) };
     // Objects left out of the layout (hidden, or deleted in the final text) aren't placed.
     let left_out = left_out_objects(ctx.doc, p, at.table_chr, ctx.opts.show_hidden, ctx.hide_deleted);
     // The paragraph's first piece draws its floating objects, whichever of its lines holds the
@@ -998,17 +1084,21 @@ pub(crate) fn place_objects(ctx: &mut Ctx, req: &ObjectPlacement) -> (Vec<Placed
             } else {
                 z_top
             };
-            stack.push((z, behind, front));
+            let raised = (floating && float.wrap != Wrap::BehindText).then_some((float.z, c.start));
+            stack.push((z, behind, front, raised));
         }
     }
     // Stable: equal orders (none given) keep the paragraph's order.
-    stack.sort_by_key(|(z, _, _)| *z);
-    let (mut behind, mut front) = (Vec::new(), Vec::new());
-    for (_, b, f) in stack {
+    stack.sort_by_key(|(z, ..)| *z);
+    let (mut behind, mut front, mut raised) = (Vec::new(), Vec::new(), Vec::new());
+    for (_, b, f, order) in stack {
         behind.extend(b);
+        if let Some((z, off)) = order {
+            raised.push(FrontObject { items: front.len()..front.len() + f.len(), z, off });
+        }
         front.extend(f);
     }
-    (behind, front)
+    (behind, front, raised)
 }
 
 /// The wrap areas for a paragraph laid out against `rel` (relative to its top) whose lines from the
