@@ -133,6 +133,120 @@ fn spaces_punctuation_hangul_and_latin_alone_get_nothing() {
     }
 }
 
+/// Word adds no automatic space, on either side, beside an ideograph whose run names an installed
+/// East Asian font without ideographs, even though a substituted face draws it (#6591: 0.00 pt
+/// with `w:eastAsia="Times New Roman"`). A font that isn't installed keeps the space.
+#[test]
+fn an_east_asian_font_without_ideographs_turns_it_off() {
+    crate::test_fonts();
+    let with = |latin: Option<&str>, asian: &str| {
+        let mut d = Document::from_text("法院94年A字");
+        let p = para0(&mut d);
+        let len = p.text.len();
+        p.format(0, len, &|c: &mut CharProps| {
+            c.font = latin.map(str::to_string);
+            c.font_ea = Some(asian.to_string());
+        })
+        .unwrap();
+        d
+    };
+    // Source Serif 4 is installed for the tests and has no ideographs.
+    for d in [with(None, "Source Serif 4"), with(Some("Source Serif 4"), "Source Serif 4")] {
+        assert!(gaps(&d).iter().all(|g| *g == 0.0), "{:?}", gaps(&d));
+    }
+    let d = with(None, "No Such East Asian Font 6591");
+    let q = quarter(&d);
+    // The room after each Latin character follows the face that draws it, as without a
+    // `w:eastAsia` font at all (#6583).
+    assert_eq!(gaps(&d), [0.0, q, 0.0, after(&d, 7), q, after(&d, 11), 0.0], "a font that isn't installed");
+}
+
+/// A `w:eastAsiaTheme` slot on a style or run takes precedence over an inherited named East Asian
+/// font (`w:eastAsia`) without ideographs: Word draws the ideographs in the theme face instead, so
+/// it still keeps the automatic space unless the theme slot itself names an installed font without
+/// ideographs. Conversely, a named `w:eastAsia` on a run replaces an inherited theme slot.
+#[test]
+fn east_asian_theme_slot_overrides_inherited_named_font() {
+    crate::test_fonts();
+    use wordcraft_doc::props::ThemeFont;
+
+    // Base default names an installed font without ideographs (`Source Serif 4`).
+    // A style or run setting `minorEastAsia` overrides it: with no non-CJK `a:ea` face, spaces stay.
+    let mut d = Document::from_text("法院94年A字");
+    Arc::make_mut(&mut d.styles).default_chr.font_ea = Some("Source Serif 4".to_string());
+    let len = para0(&mut d).text.len();
+    para0(&mut d).format(0, len, &|c: &mut CharProps| c.font_ea_theme = Some(ThemeFont::MinorEastAsia)).unwrap();
+    let q = quarter(&d);
+    assert_eq!(gaps(&d), [0.0, q, 0.0, after(&d, 7), q, after(&d, 11), 0.0], "theme slot overrides inherited font_ea");
+
+    // When the theme's `a:ea` face (in `wordcraft:theme.fonts`) itself is an installed font without
+    // ideographs, the space is suppressed.
+    let mut themed_no_cjk = d.clone();
+    themed_no_cjk.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(b"minor\tface\tea\tSource Serif 4\n".to_vec()));
+    assert!(gaps(&themed_no_cjk).iter().all(|g| *g == 0.0), "theme a:ea without ideographs: {:?}", gaps(&themed_no_cjk));
+
+    // A Latin theme slot (`minorHAnsi`) resolves to `settings.minor_font`: if installed and lacking
+    // ideographs, it also suppresses the space.
+    let mut latin_slot = d.clone();
+    latin_slot.settings.minor_font = "Source Serif 4".to_string();
+    para0(&mut latin_slot).format(0, len, &|c: &mut CharProps| c.font_ea_theme = Some(ThemeFont::MinorHAnsi)).unwrap();
+    assert!(gaps(&latin_slot).iter().all(|g| *g == 0.0), "Latin theme slot without ideographs: {:?}", gaps(&latin_slot));
+
+    // A named `w:eastAsia` without `w:eastAsiaTheme` on a run overrides an inherited theme slot.
+    let mut overridden = Document::from_text("法院94年A字");
+    Arc::make_mut(&mut overridden.styles).default_chr.font_ea_theme = Some(ThemeFont::MinorEastAsia);
+    para0(&mut overridden).format(0, len, &|c: &mut CharProps| c.font_ea = Some("Source Serif 4".to_string())).unwrap();
+    assert!(gaps(&overridden).iter().all(|g| *g == 0.0), "named font_ea overrides inherited theme slot: {:?}", gaps(&overridden));
+}
+
+#[test]
+fn east_asian_theme_script_fonts_follow_the_theme_language() {
+    crate::test_fonts();
+    use wordcraft_doc::props::ThemeFont;
+
+    for script in ["Hans", "Hant", "Jpan", "Hang"] {
+        for (scheme, slot) in [("major", ThemeFont::MajorEastAsia), ("minor", ThemeFont::MinorEastAsia)] {
+            let mut d = Document::from_text("漢A漢");
+            Arc::make_mut(&mut d.styles).default_chr.font_ea = Some("宋体".into());
+            para0(&mut d).format(0, 7, &|c: &mut CharProps| c.font_ea_theme = Some(slot)).unwrap();
+            d.settings.theme_ea_script = Some(script.into());
+            d.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(format!("{scheme}\tface\tea\tSource Serif 4\n").into_bytes()));
+            let main = gaps(&d);
+            assert!(main.iter().all(|g| *g == 0.0));
+            // The same installed face without ideographs suppresses spacing when selected by script.
+            d.passthrough.insert(
+                "wordcraft:theme.fonts".into(),
+                Arc::new(format!("{scheme}\tface\tea\t\n{scheme}\tscript\t{script}\tSource Serif 4\n").into_bytes()),
+            );
+            assert_eq!(gaps(&d), main, "{scheme}: {script}");
+
+            // A nonempty main face takes precedence over the script entry.
+            d.passthrough.insert(
+                "wordcraft:theme.fonts".into(),
+                Arc::new(format!("{scheme}\tscript\t{script}\tSource Serif 4\n{scheme}\tface\tea\tMissing CJK Face 8749\n").into_bytes()),
+            );
+            assert!(gaps(&d).iter().any(|g| *g > 0.0), "{scheme}: main face wins");
+        }
+    }
+
+    // Changing `theme_ea_script` invalidates a reused `LayoutCache`.
+    let mut d = Document::from_text("漢A漢");
+    Arc::make_mut(&mut d.styles).default_chr.font_ea = Some("宋体".into());
+    para0(&mut d).format(0, 7, &|c: &mut CharProps| c.font_ea_theme = Some(ThemeFont::MinorEastAsia)).unwrap();
+    d.passthrough.insert("wordcraft:theme.fonts".into(), Arc::new(b"minor\tface\tea\t\nminor\tscript\tJpan\tSource Serif 4\n".to_vec()));
+    d.settings.theme_ea_script = Some("Jpan".into());
+    let mut cache = LayoutCache::new();
+    let jpan = first_para(&layout(&d, &mut cache, &LayoutOptions::default()));
+    d.settings.theme_ea_script = Some("Hans".into());
+    let hans = first_para(&layout(&d, &mut cache, &LayoutOptions::default()));
+    assert!(!Arc::ptr_eq(&jpan, &hans), "changing theme_ea_script invalidates LayoutCache");
+    let advs = |p: &ParaLayout| p.clusters.iter().map(|c| (c.adv * 100.0).round() / 100.0).collect::<Vec<f32>>();
+    let fresh_hans = first_para(&lay(&d));
+    assert_eq!(advs(&hans), advs(&fresh_hans));
+    let total = |p: &ParaLayout| p.clusters.iter().map(|c| c.adv).sum::<f32>();
+    assert!(total(&hans) > total(&jpan), "updated theme_ea_script restores autospace");
+}
+
 #[test]
 fn a_field_result_is_classed_by_the_text_it_shows() {
     crate::test_fonts();
@@ -151,20 +265,32 @@ fn a_field_result_is_classed_by_the_text_it_shows() {
 }
 
 #[test]
-fn a_character_grid_the_paragraph_snaps_to_turns_it_off() {
+fn a_snap_to_chars_grid_the_paragraph_snaps_to_turns_it_off() {
     crate::test_fonts();
-    let with = |kind: DocGridType, snap: bool| {
-        let mut d = Document::from_text("法院94年");
-        d.last_section.doc_grid = Some(DocGrid { kind, line_pitch: 18.0, char_space: 0 });
-        para0(&mut d).props.snap_to_grid = Some(snap);
-        d
-    };
-    let d = with(DocGridType::LinesAndChars, true);
+    let d = with_grid(DocGridType::SnapToChars, true);
     assert!(gaps(&d).iter().all(|g| *g == 0.0), "{:?}", gaps(&d));
     // A line grid alone, or a paragraph that doesn't snap, keeps it.
-    for d in [with(DocGridType::Lines, true), with(DocGridType::LinesAndChars, false)] {
+    for d in [with_grid(DocGridType::Lines, true), with_grid(DocGridType::SnapToChars, false)] {
         assert_eq!(gaps(&d), [0.0, quarter(&d), 0.0, after(&d, 7), 0.0]);
     }
+}
+
+/// Measured in Word (#6584): on a `linesAndChars` grid every character stands where it does on a
+/// line grid, the automatic space included. Only `snapToChars` drops it.
+#[test]
+fn a_lines_and_chars_grid_keeps_it() {
+    crate::test_fonts();
+    for snap in [true, false] {
+        let d = with_grid(DocGridType::LinesAndChars, snap);
+        assert_eq!(gaps(&d), [0.0, quarter(&d), 0.0, after(&d, 7), 0.0], "snap_to_grid {snap}");
+    }
+}
+
+fn with_grid(kind: DocGridType, snap: bool) -> Document {
+    let mut d = Document::from_text("法院94年");
+    d.last_section.doc_grid = Some(DocGrid { kind, line_pitch: 18.0, char_space: 0 });
+    para0(&mut d).props.snap_to_grid = Some(snap);
+    d
 }
 
 #[test]

@@ -179,6 +179,47 @@ fn drag_floating_picture(wrap: &str, header: bool, preselect: bool) {
     assert!(moved.is_some_and(|after| (after.x - before.x).abs() > 1.0 || (after.y - before.y).abs() > 1.0), "{wrap}: {before:?} -> {moved:?}");
 }
 
+/// With a Behind Text picture selected, a shape in front of the text over it is drawn on top, so
+/// a click on the shape selects the shape, not the selected picture under it.
+#[test]
+fn a_click_on_a_shape_over_a_selected_behind_picture_selects_the_shape() {
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    a.run("text.insert", json!({"text": "The picture sits behind these lines of text. ".repeat(10)})).unwrap();
+    let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img).clone(), image::ImageFormat::Png).unwrap();
+    a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 160})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "behindText"})).unwrap();
+    a.run("arrange.bounds", json!({"page": 0, "x": 120, "y": 100})).unwrap();
+    let picture = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    // The shape anchored after the picture, leaving its place.
+    let end = Pos { off: picture.off + wordcraft_doc::para::OBJ.len_utf8(), ..picture.clone() };
+    a.run("select.range", json!({"anchor": end, "focus": end})).unwrap();
+    a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "inFrontOfText"})).unwrap();
+    a.run("arrange.bounds", json!({"width": 60, "height": 40, "page": 0, "x": 160, "y": 120})).unwrap();
+    let shape = wordcraft_engine::cmd::objects::selected(&a.session).unwrap().0;
+    a.run("select.range", json!({"anchor": picture, "focus": end})).unwrap();
+    let rect = |a: &mut WordApp, pos: &Pos| a.session.layout().object(pos, 0).unwrap().rect;
+    let (p, s) = (rect(&mut a, &picture), rect(&mut a, &shape));
+    let (x, y) = (s.x + s.w / 2.0, s.y + s.h / 2.0);
+    assert!(p.contains(wordcraft_geom::Point::new(x, y)), "the shape lies over the picture: {p:?} {s:?}");
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+    let picked = |h: &H| wordcraft_engine::cmd::objects::object_selection(&h.state().session).map(|(p, _)| p);
+    assert_eq!(picked(&h), Some(picture), "the picture is selected first");
+    let at = page_to_screen(h.state_mut(), 0, x, y).expect("the page is on screen");
+    press(&mut h, at, egui::PointerButton::Primary);
+    assert_eq!(picked(&h), Some(shape), "a click on the shape drawn over the selected picture selects the shape");
+}
+
 /// 0.5 cm in points.
 const HALF_CM: f32 = 72.0 * 0.5 / 2.54;
 
@@ -266,7 +307,7 @@ fn table_gridlines_skip_edges_a_border_draws() {
 fn a_bordered_table_shows_no_gridlines() {
     let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
     a.run("insert.table", json!({"rows": 2, "cols": 3})).unwrap();
-    assert!(a.session.view.table_gridlines, "View Gridlines is on by default");
+    a.run("table.viewGridlines", json!({"value": true})).unwrap();
     let segs = |a: &mut WordApp| gridline_segments(&a.session.layout().pages[0], true, None).len();
     assert_eq!(segs(&mut a), 0);
     a.run("table.borders", json!({"kind": "none"})).unwrap();
@@ -589,4 +630,30 @@ fn header_picture_click(footer: bool, x: f32, y: f32, band: Option<(f32, f32)>, 
     assert_eq!(picked(&h), selects.then(|| pos.clone()), "a right-click picks the picture only where a click does ({x}, {y})");
     h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
     h.app_frame();
+}
+
+/// Editing a header draws its boundaries (dropped by the craft port, #7101): on every page that
+/// shows it, the header's at the top of the body above the footer's at its bottom; none in the body.
+#[test]
+fn header_editing_draws_boundaries_on_the_pages_showing_it() {
+    use crate::canvas::hf_boundary::boundaries;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("insert.pageBreak", json!({})).unwrap();
+    let found = |a: &mut WordApp| {
+        let layout = a.session.layout();
+        (boundaries(a, &layout, 0..layout.pages.len()), layout)
+    };
+    assert!(found(&mut a).0.is_empty(), "no boundaries while the body is edited");
+    a.run("insert.editHeader", json!({})).unwrap();
+    let (on_pages, layout) = found(&mut a);
+    assert!(layout.pages.len() > 1);
+    for (page, shown) in layout.pages.iter().enumerate() {
+        let on: Vec<_> = on_pages.iter().filter(|b| b.page == page).collect();
+        let header = on.iter().find(|b| b.header).expect("a header boundary on every page");
+        let footer = on.iter().find(|b| !b.header).expect("a footer boundary on every page");
+        assert!(header.y < footer.y, "the header's boundary is above the footer's on page {page}");
+        assert!(header.y <= shown.body.y + 0.5 && footer.y >= shown.body.bottom() - 0.5, "the boundaries enclose the body on page {page}");
+    }
+    a.run("insert.closeHeader", json!({})).unwrap();
+    assert!(found(&mut a).0.is_empty(), "closing the header takes the boundaries away");
 }

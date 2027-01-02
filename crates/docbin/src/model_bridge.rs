@@ -224,7 +224,7 @@ mod tests {
         let table = document.body[1].as_table().expect("table block");
         assert_eq!(table.rows[0].cells[0].blocks[0].as_para().map(|p| p.text.as_str()), Some("nested cell"));
         assert_eq!(document.parts[&12].blocks[0].as_para().map(|p| p.text.as_str()), Some("part story"));
-        assert_eq!(document.settings.compat_mode, 11);
+        assert_eq!(document.settings.compat_mode, Some(11));
         assert!(Arc::ptr_eq(document.media.get("image1.png").expect("moved media"), &image));
         assert!(document.fit_state.is_none());
     }

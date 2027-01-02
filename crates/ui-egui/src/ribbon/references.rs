@@ -109,7 +109,9 @@ pub(super) fn references(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 .label(crate::tl!("Manage Sources"))
                 .icon(IconId::new("sources"))
                 .show(ui);
-            let label = crate::i18n::fmt(crate::tl!("Style: {style}"), &[("style", &current)]);
+            // The button shows the style's name; the stored name stays the engine's identifier.
+            let shown = crate::tl!(&current);
+            let label = crate::i18n::fmt(crate::tl!("Style: {style}"), &[("style", shown)]);
             menu_button(
                 ui,
                 Button::new(label).icon(crate::icons::spec("styles")).tooltip(crate::tl!("Citation Style")),
@@ -139,7 +141,12 @@ pub(super) fn references(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
             for (key, label, tip, id) in [
                 ("tableOfFigures", "Insert Table of Figures", "Insert Table of Figures", "references.tableOfFigures"),
-                ("update", "Update Table", "Update Table of Figures", "references.updateFigures"),
+                (
+                    "update",
+                    "Update Generated Lists",
+                    "Refreshes generated caption lists for Figures, Tables, and Equations, plus the Bibliography, Index, and Table of Authorities. Heading-based Tables of Contents are updated separately.",
+                    "references.updateFigures",
+                ),
                 ("crossRef", "Cross-reference", "Cross-reference", "insert.crossReference"),
             ] {
                 Button::command(CommandRef::with_params(id, json!({})))

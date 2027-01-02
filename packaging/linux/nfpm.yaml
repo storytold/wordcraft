@@ -92,6 +92,23 @@ contents:
     dst: /usr/share/doc/${NFPM_NAME}/
     type: tree
 
+  # wordcraft-cli's man pages and shell completions (package.sh writes them; the nightly's are renamed for its command).
+  - src: ${STAGE}/usr/share/man/man1/${NFPM_CLI}*.1
+    dst: /usr/share/man/man1/
+  - src: ${STAGE}/usr/share/bash-completion/completions/${NFPM_CLI}
+    dst: /usr/share/bash-completion/completions/${NFPM_CLI}
+  - src: ${STAGE}/usr/share/zsh/site-functions/_${NFPM_CLI}
+    dst: /usr/share/zsh/site-functions/_${NFPM_CLI}
+  - src: ${STAGE}/usr/share/fish/vendor_completions.d/${NFPM_CLI}.fish
+    dst: /usr/share/fish/vendor_completions.d/${NFPM_CLI}.fish
+
+  # Debian's zsh reads vendor-completions, not /usr/share/zsh/site-functions as Fedora's and
+  # openSUSE's do (its debian/rules sets --enable-additional-fpath).
+  - src: /usr/share/zsh/site-functions/_${NFPM_CLI}
+    dst: /usr/share/zsh/vendor-completions/_${NFPM_CLI}
+    type: symlink
+    packager: deb
+
 scripts:
   postinstall: packaging/linux/postinst.sh
   postremove: packaging/linux/postinst.sh

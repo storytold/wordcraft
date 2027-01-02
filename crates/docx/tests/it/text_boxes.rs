@@ -3,7 +3,7 @@
 //! (DrawingML WordprocessingML drawing) and §21.1.2.1.1 (`bodyPr`).
 
 use wordcraft_doc::para::ShapeKind;
-use wordcraft_doc::props::{TextVert, VAlign};
+use wordcraft_doc::props::{TextDirection, TextVert, VAlign};
 use wordcraft_doc::{Document, InlineObject, PartKind, TextBody, para_block};
 
 fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -284,4 +284,28 @@ fn text_box_in_a_linked_nested_group_survives_pruning() {
     assert_eq!(boxes(&d).len(), 1, "the nested box lost its story");
     let xml = document_xml(&wordcraft_docx::write(&d).unwrap());
     assert!(xml.contains("Inside"), "{xml}");
+}
+
+/// #9942: the shared model keeps left-to-right vertical text (`tbLrV`, `mongolianVert`) apart from
+/// right to left. Until WordCraft lays it out, a file with it still opens, and the cell, the
+/// section and the text box turn as WordCraft's vertical text does.
+#[test]
+fn left_to_right_vertical_text_still_opens() {
+    let cell = r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/><w:textDirection w:val="tbLrV"/></w:tcPr><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#;
+    let text_box =
+        wsp(r#"<wps:txbx><w:txbxContent><w:p><w:r><w:t>Text</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr vert="mongolianVert"/>"#);
+    let section = r#"<w:sectPr><w:textDirection w:val="tbLrV"/></w:sectPr>"#;
+    let root = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#;
+    let doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{cell}{text_box}{section}</w:body></w:document>"#
+    );
+    let d = wordcraft_docx::read(&zip(&[("_rels/.rels", root.as_bytes()), ("word/document.xml", doc.as_bytes())]))
+        .expect("left-to-right vertical text opens");
+    let cell = d.body[0].as_table().expect("table").rows[0].cells[0].props.text_direction;
+    assert_eq!(cell, TextDirection::Down, "the cell stays vertical");
+    let section = d.sections().last().map(|(_, s)| s.text_direction);
+    assert_eq!(section, Some(TextDirection::Down), "the section stays vertical");
+    let got = boxes(&d);
+    assert_eq!(got.len(), 1, "the box is read");
+    assert_eq!(d.parts.get(&got[0]).unwrap().body.vert, TextVert::Vert, "the box stays vertical");
 }

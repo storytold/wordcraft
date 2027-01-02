@@ -14,6 +14,7 @@ def main() -> int:
         ("word_plist_suite", "macos/nightly_plist_tests.py"),
         ("word_release_dispatch_suite", "nightly-release-tests.py"),
         ("word_mac_sign_suite", "macos/nightly_sign_tests.py"),
+        ("word_cache_prune_suite", "cache-prune-tests.py"),
     ):
         spec = importlib.util.spec_from_file_location(name, here / relative)
         module = importlib.util.module_from_spec(spec)

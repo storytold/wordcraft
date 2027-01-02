@@ -6,7 +6,8 @@
 //!
 //! The search reads a story as text with a paragraph mark (`\r`, [`PARA_MARK`]) between
 //! paragraphs when the pattern can match one, so `^p` finds paragraph ends; a paragraph that ends
-//! a section ends with [`SECT_MARK`] instead (`^b`).
+//! a section ends with [`SECT_MARK`] instead (`^b`). Regular expressions use a newline between
+//! sibling paragraphs and search each section separately.
 
 use regex::escape;
 
@@ -144,7 +145,7 @@ pub fn compile(query: &str, o: &Opts) -> Result<Compiled, String> {
         return Err(format!("the Find what text is longer than {MAX_PATTERN} characters"));
     }
     let (pat, spans) = if o.regex {
-        (query.to_string(), false)
+        (query.to_string(), true)
     } else if o.literal {
         (escape(query), false)
     } else if o.wildcards {
@@ -538,7 +539,9 @@ pub fn expand(pieces: &[Piece], found: &str, group: &dyn Fn(usize) -> Option<Str
             Piece::Lit(t) => out.push_str(t),
             Piece::Found => out.push_str(&as_inserted(found)),
             Piece::Group(n) => out.push_str(&as_inserted(&group(*n).unwrap_or_default())),
-            Piece::Clip => out.push_str(&clip.replace("\r\n", "\r").replace('\n', "\r")),
+            // The clipboard's new lines are paragraph marks and its vertical tabs manual line breaks;
+            // Replace with reads `\r` and `\n` for them.
+            Piece::Clip => out.push_str(&clip.replace("\r\n", "\r").replace('\n', "\r").replace('\u{B}', "\n")),
             Piece::Named(_) => {}
             Piece::Quote(q) => {
                 let curly = match quotes {
@@ -588,6 +591,12 @@ mod tests {
 
     fn curled(with: &str, o: &Opts, before: Option<char>) -> String {
         expand(&parse_replace(with, o), "", &|_| None, "", Quotes::Smart { before })
+    }
+
+    #[test]
+    fn the_clipboard_in_replace_with_keeps_paragraph_marks_and_line_breaks_apart() {
+        let rep = expand(&parse_replace("^c", &Opts::default()), "", &|_| None, "a\u{B}b\nc\r\nd", Quotes::Straight);
+        assert_eq!(rep, "a\nb\rc\rd");
     }
 
     #[test]

@@ -1,0 +1,1 @@
+- 2026-12-10 · A truncated final character now appears as a replacement character when opening UTF-32 text. Readiness estimates unchanged.

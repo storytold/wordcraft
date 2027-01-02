@@ -80,6 +80,7 @@ fn corrupt_glossary_document_notes_are_not_laundered_by_vacuous_main_both_orders
         // The main owner is vacuous, including its source-local relationship scope.
         d.remove("word/_rels/document.xml.rels");
         glossary(&mut d, NOTE);
+        d.link_package("glossaryDocument", GLOSSARY);
         if with_notes {
             notes(&mut d, "word/glossary", 1);
             d.set("word/glossary/_rels/document.xml.rels", rels_xml(&edge("fn", "footnotes", "footnotes.xml")));
