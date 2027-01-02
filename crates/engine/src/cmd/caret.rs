@@ -503,7 +503,7 @@ fn word_left(s: &mut Session, p: &Pos) -> Pos {
             return Pos { off: para.word_start(p.off), ..p.clone() };
         }
     }
-    step_to_neighbor(s, p, true, false)
+    step_to_neighbor(s, p, true, !s.view.show_markup)
 }
 
 fn word_right(s: &mut Session, p: &Pos) -> Pos {
@@ -517,7 +517,7 @@ fn word_right(s: &mut Session, p: &Pos) -> Pos {
             return Pos { off: para.word_end(p.off), ..p.clone() };
         }
     }
-    step_to_neighbor(s, p, false, false)
+    step_to_neighbor(s, p, false, !s.view.show_markup)
 }
 
 fn para_up(s: &mut Session, p: &Pos) -> Pos {
