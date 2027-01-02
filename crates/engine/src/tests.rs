@@ -12194,6 +12194,185 @@ fn update_to_match_emits_wanted_tab_stop_when_nearby_clear_would_remove_match() 
 }
 
 #[test]
+fn update_to_match_numbered_style_applies_equal_selected_layout_indent() {
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::styles::{Style, StyleKind};
+    use wordcraft_doc::{ParaProps, Path};
+
+    let layout_indents = |s: &mut Session, para_idx: usize| {
+        let l = s.layout();
+        let rp = l.para_props_at(&Pos::body(para_idx, 0), 0).expect("laid out paragraph");
+        (rp.indent_left, rp.indent_first)
+    };
+    let set_level_indent = |doc: &mut wordcraft_doc::Document, list_ref: NumRef, indent: f32, hanging: f32| {
+        let abs_id = doc.numbering.nums.iter().find(|n| n.id == list_ref.num).expect("num").abstract_id;
+        let abs = Arc::make_mut(&mut doc.numbering).abstracts.iter_mut().find(|a| a.id == abs_id).expect("abstract");
+        let lvl = &mut abs.levels[list_ref.level as usize];
+        lvl.indent = indent;
+        lvl.hanging = hanging;
+    };
+
+    // 1. OwnList based on ListParagraph (36 pt), list level at 18 pt, unnumbered selection with
+    //    36 pt left indent: after updating OwnList to match, layout must stay at 36 pt (in-memory
+    //    and across DOCX round-trip) rather than snapping to the list level's 18 pt.
+    let mut s1 = s();
+    run(&mut s1, "document.setText", json!({"text": "Item\nPlain"}));
+    run(&mut s1, "caret.docStart", json!({}));
+    run(&mut s1, "para.bullets", json!({}));
+    let list_ref1 = s1.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.expect("bullet numbering");
+    set_level_indent(&mut s1.doc, list_ref1, 18.0, 9.0);
+    Arc::make_mut(&mut s1.doc.styles).upsert(Style {
+        id: "OwnList".into(),
+        name: "Own List".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("ListParagraph".into()),
+        para: ParaProps { numbering: Some(list_ref1), ..Default::default() },
+        ..Default::default()
+    });
+    let p0 = s1.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props = ParaProps { style: Some("OwnList".into()), ..Default::default() };
+    p0.touch();
+    assert_eq!(layout_indents(&mut s1, 0), (18.0, -9.0), "OwnList starts at list level indent 18 pt");
+    run(&mut s1, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut s1, "para.set", json!({"props": {"indentLeft": 36.0}}));
+    assert!((layout_indents(&mut s1, 1).0 - 36.0).abs() < 0.05, "unnumbered selection starts at 36 pt");
+    run(&mut s1, "styles.updateToMatch", json!({"style": "OwnList"}));
+    let after1 = layout_indents(&mut s1, 1);
+    assert!((after1.0 - 36.0).abs() < 0.05, "in-memory: selected paragraph must stay at 36 pt, got {after1:?}");
+    assert!((layout_indents(&mut s1, 0).0 - 36.0).abs() < 0.05, "in-memory: OwnList paragraph must move to 36 pt");
+    let reopened1 = wordcraft_docx::read(&wordcraft_docx::write(&s1.doc).unwrap()).unwrap();
+    let mut rs1 = Session::new(reopened1);
+    let rt1 = layout_indents(&mut rs1, 1);
+    assert!((rt1.0 - 36.0).abs() < 0.05, "docx-roundtrip: OwnList paragraph must stay at 36 pt, got {rt1:?}");
+
+    // 2. First-line indent equal to inherited base while list level has a different hanging indent.
+    let mut s2 = s();
+    run(&mut s2, "document.setText", json!({"text": "Item\nPlain"}));
+    run(&mut s2, "caret.docStart", json!({}));
+    run(&mut s2, "para.bullets", json!({}));
+    let list_ref2 = s2.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.expect("bullet numbering");
+    set_level_indent(&mut s2.doc, list_ref2, 36.0, 9.0);
+    Arc::make_mut(&mut s2.doc.styles).upsert(Style {
+        id: "BaseFirst".into(),
+        name: "Base First".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: ParaProps { indent_first: Some(-18.0), ..Default::default() },
+        ..Default::default()
+    });
+    Arc::make_mut(&mut s2.doc.styles).upsert(Style {
+        id: "OwnListFirst".into(),
+        name: "Own List First".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("BaseFirst".into()),
+        para: ParaProps { numbering: Some(list_ref2), ..Default::default() },
+        ..Default::default()
+    });
+    let p0 = s2.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props = ParaProps { style: Some("OwnListFirst".into()), ..Default::default() };
+    p0.touch();
+    assert_eq!(layout_indents(&mut s2, 0), (36.0, -9.0), "OwnListFirst starts at list level hanging -9 pt");
+    run(&mut s2, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut s2, "para.set", json!({"props": {"indentFirst": -18.0}}));
+    run(&mut s2, "styles.updateToMatch", json!({"style": "OwnListFirst"}));
+    let after2 = layout_indents(&mut s2, 1);
+    assert!((after2.1 - -18.0).abs() < 0.05, "selected paragraph must keep -18 pt first-line indent, got {after2:?}");
+
+    // 3. Counter-case: updating OwnList from one of its own list paragraphs (bold, no direct
+    //    indent) must keep the list level's 18 pt indent instead of adopting ListParagraph's 36 pt.
+    let mut s3 = s();
+    run(&mut s3, "document.setText", json!({"text": "Item"}));
+    run(&mut s3, "caret.docStart", json!({}));
+    run(&mut s3, "para.bullets", json!({}));
+    let list_ref3 = s3.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.expect("bullet numbering");
+    set_level_indent(&mut s3.doc, list_ref3, 18.0, 9.0);
+    Arc::make_mut(&mut s3.doc.styles).upsert(Style {
+        id: "OwnList".into(),
+        name: "Own List".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("ListParagraph".into()),
+        para: ParaProps { numbering: Some(list_ref3), ..Default::default() },
+        ..Default::default()
+    });
+    let p0 = s3.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props = ParaProps { style: Some("OwnList".into()), ..Default::default() };
+    p0.touch();
+    assert_eq!(layout_indents(&mut s3, 0), (18.0, -9.0));
+    run(&mut s3, "select.all", json!({}));
+    run(&mut s3, "format.bold", json!({}));
+    run(&mut s3, "styles.updateToMatch", json!({"style": "OwnList"}));
+    assert_eq!(s3.doc.styles.get("OwnList").unwrap().chr.bold, Some(true));
+    assert_eq!(layout_indents(&mut s3, 0), (18.0, -9.0), "own listed paragraph must keep list level indent 18 pt");
+    assert_eq!(s3.doc.styles.indents_over_list("OwnList"), (false, false));
+
+    // 4. Counter-case: paragraph with OwnList and explicit list opt-out (`num: 0`, no direct
+    //    indent, laid out at 0 pt) must not write ListParagraph's unused 36 pt onto OwnList.
+    let mut s4 = s();
+    run(&mut s4, "document.setText", json!({"text": "Item\nUnlisted"}));
+    run(&mut s4, "caret.docStart", json!({}));
+    run(&mut s4, "para.bullets", json!({}));
+    let list_ref4 = s4.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.expect("bullet numbering");
+    set_level_indent(&mut s4.doc, list_ref4, 18.0, 9.0);
+    Arc::make_mut(&mut s4.doc.styles).upsert(Style {
+        id: "OwnList".into(),
+        name: "Own List".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("ListParagraph".into()),
+        para: ParaProps { numbering: Some(list_ref4), ..Default::default() },
+        ..Default::default()
+    });
+    let p0 = s4.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props = ParaProps { style: Some("OwnList".into()), ..Default::default() };
+    p0.touch();
+    let p1 = s4.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    p1.props = ParaProps { style: Some("OwnList".into()), numbering: Some(NumRef { num: 0, level: 0 }), ..Default::default() };
+    p1.touch();
+    assert_eq!(layout_indents(&mut s4, 0), (18.0, -9.0));
+    assert_eq!(layout_indents(&mut s4, 1), (0.0, 0.0));
+    run(&mut s4, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut s4, "styles.updateToMatch", json!({"style": "OwnList"}));
+    assert_eq!(layout_indents(&mut s4, 0), (18.0, -9.0), "num=0 opt-out selection must not apply unused ListParagraph 36 pt to OwnList");
+    assert_eq!(s4.doc.styles.indents_over_list("OwnList"), (false, false));
+
+    // 5. Equal inherited and selected character-unit indent on an unnumbered paragraph.
+    let mut s5 = s();
+    run(&mut s5, "document.setText", json!({"text": "Item\nCharIndented"}));
+    run(&mut s5, "caret.docStart", json!({}));
+    run(&mut s5, "para.bullets", json!({}));
+    let list_ref5 = s5.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.expect("bullet numbering");
+    set_level_indent(&mut s5.doc, list_ref5, 18.0, 9.0);
+    Arc::make_mut(&mut s5.doc.styles).upsert(Style {
+        id: "CharBase".into(),
+        name: "Char Base".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: ParaProps { indent_left_chars: Some(2.0), ..Default::default() },
+        ..Default::default()
+    });
+    Arc::make_mut(&mut s5.doc.styles).upsert(Style {
+        id: "OwnListChar".into(),
+        name: "Own List Char".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("CharBase".into()),
+        para: ParaProps { numbering: Some(list_ref5), ..Default::default() },
+        ..Default::default()
+    });
+    let p0 = s5.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props = ParaProps { style: Some("OwnListChar".into()), ..Default::default() };
+    p0.touch();
+    let p1 = s5.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    p1.props = ParaProps { style: Some("CharBase".into()), ..Default::default() };
+    p1.touch();
+    let char_sel_left = layout_indents(&mut s5, 1).0;
+    assert!(char_sel_left > 20.0, "CharBase selection layout left indent: {char_sel_left}");
+    assert_eq!(layout_indents(&mut s5, 0), (18.0, -9.0));
+    run(&mut s5, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut s5, "styles.updateToMatch", json!({"style": "OwnListChar"}));
+    let after5 = layout_indents(&mut s5, 1);
+    assert!((after5.0 - char_sel_left).abs() < 0.05, "selected paragraph must keep char-unit indent {char_sel_left}, got {after5:?}");
+}
+
+#[test]
 fn styles_apply_rejected_on_protected_document() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Hello"}));

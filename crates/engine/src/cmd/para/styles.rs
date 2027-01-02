@@ -608,6 +608,30 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
             }
             neutral_para(k, bv)
         })?;
+        // When the target style's list level would win over an inherited indent (`!cancel_*`),
+        // `retarget` skips writing an indent that happens to equal the parent chain's value,
+        // leaving the list level in charge. Copy the selection's wanted indent explicitly whenever
+        // the selection's own layout indent wasn't overridden by a list (or list opt-out `num: 0`).
+        let sel_list_overrides = para.props.numbering.is_some() || want_p.numbering.is_some_and(|n| n.num != 0);
+        let (sel_left, sel_first) = if para.props.numbering.is_some() { (false, false) } else { sheet.indents_over_list(&para_style) };
+        let sel_own_left = para.props.indent_left.is_some() || para.props.indent_left_chars.is_some_and(|c| c != 0.0);
+        let sel_own_first = para.props.indent_first.is_some() || para.props.indent_first_chars.is_some_and(|c| c != 0.0);
+        if !cancel_left && (!sel_list_overrides || sel_own_left || sel_left) {
+            if pp.indent_left.is_none() {
+                pp.indent_left = want_p.indent_left;
+            }
+            if pp.indent_left.is_none() && pp.indent_left_chars.is_none_or(|c| c == 0.0) && want_p.indent_left_chars.is_some_and(|c| c != 0.0) {
+                pp.indent_left_chars = want_p.indent_left_chars;
+            }
+        }
+        if !cancel_first && (!sel_list_overrides || sel_own_first || sel_first) {
+            if pp.indent_first.is_none() {
+                pp.indent_first = want_p.indent_first;
+            }
+            if pp.indent_first.is_none() && pp.indent_first_chars.is_none_or(|c| c == 0.0) && want_p.indent_first_chars.is_some_and(|c| c != 0.0) {
+                pp.indent_first_chars = want_p.indent_first_chars;
+            }
+        }
         let have_stops = sheet.resolve_para(&ParaProps { style: Some(id.clone()), ..Default::default() }).tabs;
         let want_stops = sheet.resolve_para(&para.props).tabs;
         if have_stops != want_stops {
