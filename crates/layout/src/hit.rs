@@ -663,7 +663,7 @@ impl DocLayout {
     }
 
     /// Pieces of a paragraph: (page, item index).
-    fn pieces(&self, story: StoryRef, path: &Path, page_hint: usize) -> Vec<(usize, &Placed)> {
+    pub(crate) fn pieces(&self, story: StoryRef, path: &Path, page_hint: usize) -> Vec<(usize, &Placed)> {
         if story == StoryRef::Body {
             return self
                 .index
