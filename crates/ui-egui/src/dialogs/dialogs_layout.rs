@@ -66,10 +66,13 @@ pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
             let form = SplitCellsForm::read(app)?;
             open_form(app, parent, form)
         }
-        "textToTable" => {
-            let form = TextToTableForm::read(app)?;
-            open_form(app, parent, form)
-        }
+        "textToTable" => match TextToTableForm::read(app) {
+            Ok(form) => open_form(app, parent, form),
+            Err(error) => {
+                app.status(error.to_string());
+                return None;
+            }
+        },
         "tableToText" => {
             let form = TableToTextForm::read(app)?;
             open_form(app, parent, form)

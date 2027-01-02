@@ -1107,3 +1107,17 @@ fn page_numbers_dialog_edits_start_at_and_updates_footer() {
     assert_eq!(h.state().session.doc.last_section.page_num_start, None, "clicking Continue overrides focused Start at blur commit");
     assert_eq!(footer_shown(h.state_mut(), 1), "2");
 }
+
+/// A section break prevents Convert Text to Table and shows the engine's reason in the status bar.
+#[test]
+fn text_to_table_across_a_section_break_reports_in_the_status_bar() {
+    let mut a = app();
+    assert!(open(&mut a, "textToTable", &json!({}), None).is_some(), "opens within one section");
+    a.session.doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section =
+        Some(Box::new(wordcraft_doc::section::SectionProps { page_w: 432.0, page_h: 648.0, ..Default::default() }));
+    a.run("select.all", json!({})).unwrap();
+    assert!(open(&mut a, "textToTable", &json!({}), None).is_none(), "does not open across a section break");
+    let status = a.status_message().expect("the refusal is reported");
+    let message = status.text.as_str();
+    assert!(message.contains("section break"), "{message}");
+}
