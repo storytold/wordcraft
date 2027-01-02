@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"value"?: bool} (true: the section's columns run right to left; without a value it toggles)"#),
         CommandSpec::new("layout.textDirection", "Text Direction", "Layout › Page Setup", text_direction).params(
-            r#"{"value"?: "horizontal|down|up"} (also lrTb|tbRl|btLr; down: rotate all text 90°, lines top to bottom stacking right to left; up: 270°; default: the next after the current). In a table cell it turns the selected cells, in a text box the box; anywhere else the section(s) of the selection"#,
+            r#"{"value"?: "horizontal|down|up"} (also lrTb|tbRl|btLr; down: rotate all text 90°, lines top to bottom stacking right to left; up: 270°; default: the next after the current). In a table cell it turns the selected cells, in a text box the box; anywhere else the section(s) of the selection. Turning a single-row cell to vertical sets an automatic row to at least 2 cm, keeping any larger stored height"#,
         ),
         CommandSpec::new("layout.differentFirstPage", "Different First Page", "Header & Footer › Options", |s, v| {
             let on = p::bool(v, "value").unwrap_or(!sect(s).title_page);
@@ -372,6 +372,8 @@ fn text_direction(s: &mut Session, v: &Value) -> CmdResult {
     };
     let dir = dir.unwrap_or(text_direction_at(s).next());
     if s.sel.focus.path.cell().is_some() {
+        // Calling the table command directly skips its check for restricted formatting.
+        super::protect::check_before(s, "table.textDirection", v)?;
         return super::table::text_direction(s, &json!({"value": dir.ooxml()}));
     }
     if super::objects::text_box_target(s).is_some() {
