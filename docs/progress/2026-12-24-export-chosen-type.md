@@ -1,0 +1,1 @@
+- 2026-12-24 · File › Export writes the type that was chosen when the typed name has another extension, or none.

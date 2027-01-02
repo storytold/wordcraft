@@ -1331,6 +1331,33 @@ fn export_writes_a_copy_and_keeps_the_documents_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The type chosen in File › Export is the type written, whatever extension the name was typed with, and a file the
+/// dialog didn't ask about is never replaced.
+#[test]
+fn export_writes_the_chosen_type_under_any_typed_name() {
+    let dir = scratch("export-typed-name");
+    let export = |ext: &str, typed: &str| {
+        let (mut a, _) = async_app();
+        a.run("text.insert", json!({"text": "body"})).unwrap();
+        a.finish_pick(AfterPick::Export { ext: ext.into() }, Some(dir.join(typed).to_string_lossy().into_owned()))
+    };
+    for (ext, typed, written) in [
+        ("html", "report.pdf", "report.html"),
+        ("rtf", "plain", "plain.rtf"),
+        ("odt", "notes.v2", "notes.v2.odt"),
+        ("md", "notes.markdown", "notes.markdown"),
+        ("docx", "macros.docm", "macros.docm"),
+    ] {
+        export(ext, typed).unwrap();
+        assert_eq!(saved_text(&dir.join(written)).trim(), "body", "{typed} as {ext}");
+        assert!(typed == written || !dir.join(typed).exists(), "{typed} as {ext}");
+    }
+    std::fs::write(dir.join("kept.html"), "mine").unwrap();
+    assert!(export("html", "kept.pdf").is_err());
+    assert_eq!(std::fs::read(dir.join("kept.html")).unwrap(), b"mine");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #10291: the format buttons deliver copies through the browser's save service, even when
 /// the export has the same format as the open document.
 #[test]

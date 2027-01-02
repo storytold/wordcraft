@@ -474,7 +474,7 @@ pub(crate) fn export_name(name: &str, format: &str) -> String {
     // A dotfile name (`.docx`) has no extension for `Path::extension`, which the engine's save also
     // reads, so it is a stem and gets one (`.docx.xml`); a bare extension would be refused.
     match path.extension().and_then(|e| e.to_str()) {
-        Some(e) if e.eq_ignore_ascii_case(want) => name.to_string(),
+        Some(e) if e.eq_ignore_ascii_case(want) || (want == "md" && e.eq_ignore_ascii_case("markdown")) => name.to_string(),
         Some(e) if is_document_ext(e) => path.with_extension(want).to_string_lossy().into_owned(),
         // `a.` has an empty extension: its dot is dropped before the type's is added.
         _ => format!("{}.{want}", name.trim_end_matches('.')),
