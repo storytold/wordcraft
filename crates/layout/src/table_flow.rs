@@ -762,7 +762,7 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
         );
         let saved_notes = pb.notes.len();
         let saved_bottom = pb.bottom;
-        let saved_counters = ctx.counters.clone();
+        let (saved_counters, saved_eq_count) = (ctx.counters.clone(), ctx.eq_count);
         for row in &tl.rows {
             table_notes(ctx, pb, &row.items);
         }
@@ -778,7 +778,7 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
         if attempt == 0 && moves && !pb.at_top() {
             pb.notes.truncate(saved_notes);
             pb.bottom = saved_bottom;
-            ctx.counters = saved_counters;
+            (ctx.counters, ctx.eq_count) = (saved_counters, saved_eq_count);
             pb.advance(block, body_top);
             // The retry lays the cell footnotes out on the page the table moved to.
             ctx.fields.page = pb.number;
