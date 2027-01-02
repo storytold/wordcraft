@@ -10,7 +10,7 @@ use wordcraft_doc::{Block, Document, Paragraph, Path, Pos, Source, StoryRef};
 
 use super::references::FieldCode;
 use super::{delete_selection, sel_result};
-use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
+use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 
 mod cross_refs;
 mod generated;

@@ -2,8 +2,9 @@ use super::PartKind;
 use super::header_footer::shown_or_create_hf_part;
 use super::{
     Align, Block, CharProps, CmdError, CmdResult, InlineObject, Paragraph, Rgb, Selection, Session, StoryRef, TabAlign, TabStop, TextColor, Value,
-    delete_selection, json, p, para_block, sel_result, type_text, type_text_with_lang,
+    json, p, para_block, sel_result, type_text, type_text_with_lang,
 };
+use crate::cmd::insert_inline_field;
 use std::collections::BTreeSet;
 
 fn story_has_page_field(doc: &wordcraft_doc::Document, story: StoryRef, except: Option<usize>) -> bool {
@@ -66,16 +67,6 @@ fn copy_page_number_results(to: &mut Paragraph, from: &Paragraph) {
             result.clone_from(cached);
         }
     }
-}
-
-/// Insert one field at the caret, tracking its object marker separately from any text it replaces.
-fn insert_inline_field(s: &mut Session, field: InlineObject, mut props: CharProps) -> Result<(), CmdError> {
-    let at = delete_selection(s)?;
-    props.ins = s.doc.settings.track_changes.then(|| crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Insert));
-    props.del = None;
-    props.fmt_change = None;
-    s.sel = Selection::caret(s.doc.insert_object(&at, field, &props)?);
-    Ok(())
 }
 
 pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {

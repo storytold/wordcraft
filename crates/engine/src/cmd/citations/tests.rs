@@ -556,6 +556,74 @@ fn fields(s: &Session) -> Vec<(String, String)> {
 }
 
 #[test]
+fn tracking_a_cross_reference_keeps_its_bookmark_separate_from_the_field() {
+    for protected in [false, true] {
+        let mut s = Session::new(Document::from_text("Kilns\nSee here."));
+        s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+        if protected {
+            s.run("review.restrict", &json!({"mode": "trackedChanges"})).unwrap();
+        } else {
+            s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        }
+        s.run("select.text", &json!({"text": "here"})).unwrap();
+        s.run("insert.crossReference", &json!({"to": "heading", "target": "Kilns"})).unwrap();
+        let name = s.doc.bookmarks()[0].0.clone();
+        let mut reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+        if protected {
+            reopened.run("review.restrict", &json!({"stop": true})).unwrap();
+        }
+        let mut accepted = Session::new(reopened.doc.clone());
+        accepted.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(accepted.doc.plain_text(StoryRef::Body), "Kilns\nSee Kilns.");
+        assert_eq!(fields(&accepted), [(format!("REF {name} \\h"), "Kilns".into())]);
+        assert_eq!(crate::cmd::references::bookmark_text(&accepted.doc, &name).as_deref(), Some("Kilns"));
+        reopened.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(reopened.doc.plain_text(StoryRef::Body), "Kilns\nSee here.");
+        assert!(fields(&reopened).is_empty());
+    }
+}
+
+#[test]
+fn tracking_a_cross_reference_in_its_target_paragraph_keeps_the_field_at_the_caret() {
+    // The new bookmark marks go in before the caret moves: replace text before the bookmark's start
+    // boundary, inside the bookmark, and past its end (`number` stops it at the colon).
+    for (text, selected, show, inside) in
+        [("Kilns here", "Kilns", "text", false), ("Kilns here", "here", "text", true), ("Kilns: here", "here", "number", false)]
+    {
+        for protected in [false, true] {
+            let mut s = Session::new(Document::from_text(text));
+            s.run("styles.apply", &json!({"style": "Heading 1"})).unwrap();
+            if protected {
+                s.run("review.restrict", &json!({"mode": "trackedChanges"})).unwrap();
+            } else {
+                s.run("review.trackChanges", &json!({"value": true})).unwrap();
+            }
+            s.run("select.text", &json!({"text": selected})).unwrap();
+            s.run("insert.crossReference", &json!({"to": "heading", "target": "Kilns", "show": show})).unwrap();
+            let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+            let offset = |want: fn(&InlineObject) -> bool| p.objects_with_offsets().find(|(_, o)| want(o)).map(|(off, _)| off).unwrap();
+            let field = offset(|o| matches!(o, InlineObject::Field { .. }));
+            let start = offset(|o| matches!(o, InlineObject::BookmarkStart { .. }));
+            let end = offset(|o| matches!(o, InlineObject::BookmarkEnd { .. }));
+            let before = p.text[..field].replace(wordcraft_doc::para::OBJ, "");
+            assert_eq!(before, text[..text.find(selected).unwrap()], "the field is at the caret: {:?}", p.text);
+            assert_eq!(start < field && field < end, inside, "the field's side of the bookmark: {:?}", p.text);
+            let changes = s.run("review.changes", &json!({})).unwrap();
+            assert!(
+                changes.as_array().unwrap().iter().any(|c| c["kind"] == "insert" && c["start"]["off"] == field),
+                "the field is a tracked insertion: {changes}"
+            );
+            if protected {
+                s.run("review.restrict", &json!({"stop": true})).unwrap();
+            }
+            s.run("review.rejectAll", &json!({})).unwrap();
+            assert_eq!(s.doc.plain_text(StoryRef::Body), text);
+            assert!(fields(&s).is_empty());
+        }
+    }
+}
+
+#[test]
 fn cross_references_point_at_real_bookmarks() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Kilns\nSee here."));
     s.run("caret.docStart", &json!({})).unwrap();

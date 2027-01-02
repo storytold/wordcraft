@@ -8,7 +8,7 @@ use wordcraft_doc::section::{SectionProps, SectionStart};
 use wordcraft_doc::{Block, Blocks, Document, Paragraph, Part, PartKind, Pos, StoryRef, Table, para_block};
 
 use super::references::{field_arg, field_words, quoted};
-use super::{delete_selection, sel_result};
+use super::{insert_inline_field, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
 mod filter;
@@ -229,10 +229,8 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn insert_field(s: &mut Session, instr: &str, placeholder: &str) -> CmdResult {
-    let props = s.typing_props();
-    let at = delete_selection(s)?;
-    let end = s.doc.insert_object(
-        &at,
+    insert_inline_field(
+        s,
         InlineObject::Field {
             instr: instr.to_string(),
             result: placeholder.to_string(),
@@ -241,9 +239,8 @@ fn insert_field(s: &mut Session, instr: &str, placeholder: &str) -> CmdResult {
             code: false,
             form: String::new(),
         },
-        &props,
+        s.typing_props(),
     )?;
-    s.sel = Selection::caret(end);
     refresh(s);
     sel_result(s)
 }
