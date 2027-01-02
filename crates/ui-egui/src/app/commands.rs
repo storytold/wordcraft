@@ -435,6 +435,9 @@ impl WordApp {
         let composing_before = !self.canvas.ime_preedit.is_empty();
         let old_path = self.session.path.clone();
         let stroke_history_keeps_view = self.stroke_history_keeps_view(id, &params);
+        let revision = self.session.rev();
+        let selection = self.session.sel.clone();
+        let page = self.session.page_hint;
         let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
         // Only the engine's no-content result can fall back. Protection and insertion failures
         // still report their own error, and the empty paste did not create an undo step.
@@ -492,8 +495,13 @@ impl WordApp {
         if let Ok(v) = &r {
             self.keep_web_font(id, &params, v);
             self.refresh_user_fonts(id, v);
+            let changed = self.session.rev() != revision
+                || self.session.document_id() != document
+                || self.session.sel != selection
+                || self.session.page_hint != page;
+            self.scroll_after_command(id, changed, stroke_history_keeps_view);
         }
-        self.after_command(id, r.is_ok() && stroke_history_keeps_view);
+        self.after_command(id);
         panes::after_comment_command(self, id, r.is_ok());
         if let Err(e) = &r {
             self.status(e.clone());
@@ -619,16 +627,13 @@ impl WordApp {
         }
     }
 
-    fn after_command(&mut self, id: &str, history_keeps_view: bool) {
-        self.canvas.glide.restart(craft::platform::clock::monotonic_ms());
-        if id == "view.outline" {
-            self.ui.nav_tab = "headings".into();
-        }
-        if matches!(id, "view.readColumnWidth" | "view.readTextSize" | "view.readLineSpacing") {
-            self.canvas.read_force_reflow = true;
-        }
-        if id == "view.readMode" {
-            self.canvas.read_first_visible = None;
+    fn scroll_after_command(&mut self, id: &str, changed: bool, history_keeps_view: bool) {
+        // A host can poll commands while the reader is pages away from the caret.
+        // A query must neither request a scroll nor cancel one queued by an earlier edit.
+        // Navigation can deliberately return to the same position, e.g. Ctrl+Home.
+        let navigate = id.starts_with("caret.") || id.starts_with("select.") || matches!(id, "edit.goto" | "edit.findNext" | "edit.findPrevious");
+        if !changed && !navigate && !self.canvas.keep_view && !history_keeps_view {
+            return;
         }
         // Drawing leaves the caret where it was: following it would pull the view off the ink.
         // Pointer gestures using `run_keep_view` also keep the view in place. A caret in an empty
@@ -659,7 +664,7 @@ impl WordApp {
                 | "file.options"
                 | "object.saveEmbedded"
         );
-        if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
+        if (!self.session.sel.is_collapsed() && self.session.selects_whole_story())
             || id == "select.all"
             || self.canvas.keep_view
             || history_keeps_view
@@ -667,6 +672,19 @@ impl WordApp {
             self.canvas.scroll_to_caret = false;
         } else if !file_keeps_view && !["ui.", "view.", "document.", "format.state", "draw."].iter().any(|p| id.starts_with(p)) {
             self.canvas.scroll_to_caret = true;
+        }
+    }
+
+    fn after_command(&mut self, id: &str) {
+        self.canvas.glide.restart(craft::platform::clock::monotonic_ms());
+        if id == "view.outline" {
+            self.ui.nav_tab = "headings".into();
+        }
+        if matches!(id, "view.readColumnWidth" | "view.readTextSize" | "view.readLineSpacing") {
+            self.canvas.read_force_reflow = true;
+        }
+        if id == "view.readMode" {
+            self.canvas.read_first_visible = None;
         }
         // A command that changes nothing and only asks for its dialog (Font Dialog, Zoom, Page Setup…) opens it for a
         // script too, as production did: the dialog is what the script asked for. A command that changes the document

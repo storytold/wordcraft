@@ -4963,6 +4963,48 @@ fn single_stroke_history_compares_caret_positions_across_a_shared_paragraph() {
     }
 }
 
+/// A host polling the undo list while the reader is on another page must not
+/// bring the caret back into view. A later edit should still reveal it.
+#[test]
+fn command_queries_and_refusals_leave_the_reader_on_the_same_page() {
+    let mut a = app();
+    a.ui.animations = crate::theme::Animations::Off;
+    a.run("text.insert", json!({"text": "First page\u{000C}Second page\u{000C}Last page"})).unwrap();
+    a.run("caret.docStart", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1100.0, 750.0)).build_eframe(|_| a);
+    h.run_steps(6);
+    h.state_mut().canvas.view.offset.1 = 900.0;
+    h.run_steps(6);
+    let reading = h.state().canvas.view.offset.1;
+    assert!(reading > 500.0, "the reader scrolled away from the caret");
+
+    for (id, params) in [
+        ("edit.undoHistory", json!({})),
+        ("edit.advancedFind", json!({"text": "First", "highlight": false})),
+        ("review.wordCount", json!({})),
+        ("font.list", json!({})),
+        ("table.properties", json!({})),
+    ] {
+        let result = h.state_mut().execute(id, params);
+        assert_eq!(result.is_err(), id == "table.properties", "{id} returned {result:?}");
+        h.run_steps(4);
+        assert!((h.state().canvas.view.offset.1 - reading).abs() < 1.0, "{id} moved the view");
+    }
+    h.state_mut().execute("text.insert", json!({"text": "A"})).unwrap();
+    h.state_mut().execute("edit.undoHistory", json!({})).unwrap();
+    h.run_steps(6);
+    assert!(h.state().canvas.view.offset.1 < reading, "a query must not cancel an edit's pending scroll");
+
+    h.state_mut().execute("caret.docStart", json!({})).unwrap();
+    h.run_steps(4);
+    h.state_mut().canvas.view.offset.1 = reading;
+    h.run_steps(4);
+    assert!((h.state().canvas.view.offset.1 - reading).abs() < 1.0);
+    h.state_mut().execute("caret.docStart", json!({})).unwrap();
+    h.run_steps(6);
+    assert!(h.state().canvas.view.offset.1 < reading, "explicit navigation reveals even an unmoved caret");
+}
+
 /// #3864: Save (Ctrl+S, the Save button) jumped the view back to the caret, pages away from
 /// where the user was reading. Saving, exporting, printing and the document's properties move
 /// neither the caret nor the text, so the view stays, as in Word; opening another document
