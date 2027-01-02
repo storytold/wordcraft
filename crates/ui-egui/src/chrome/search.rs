@@ -8,9 +8,9 @@ use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, Props as _, Show as _, TooltipSpec};
 use craft::ui::menu::search::{HelpEntry, SearchIndex, SearchWords, Synonyms};
 use craft::ui::patterns::panels::{CommandPalette, PaletteFace};
-use craft::ui::runtime::env::{Env, EnvView, Label, WordTemplate};
+use craft::ui::runtime::env::{Env, EnvView, Label, WordTemplate, with_env};
 use craft::ui::runtime::inspect;
-use craft::ui::style::FieldLook;
+use craft::ui::style::{FieldLook, ModalBackdrop};
 use egui::Ui;
 use serde_json::json;
 
@@ -84,38 +84,66 @@ pub(crate) fn is_open(app: &WordApp) -> bool {
     app.chrome.search
 }
 
-/// Shows the search field, and its results while it is open, as the inspected region the keytips badge; returns the
-/// rect it took. `compact` (a narrow window, #5886) shows the magnifier alone, and the search opens as a box over
-/// the window, since the bar has no room for the field.
-pub(super) fn show(app: &mut WordApp, ui: &mut Ui, compact: bool) -> egui::Rect {
+/// Read mode has its own toolbar; in full screen the strip can be hidden.
+pub(crate) fn in_strip(app: &WordApp) -> bool {
+    app.chrome.integrated_frame && !app.session.view.read_mode && app.screen_mode() == craft::ui::shell::ScreenMode::Standard
+}
+
+/// The ribbon button and its replacement in the title bar open the same palette.
+pub(crate) fn command() -> CommandRef {
+    CommandRef::with_params("ui.dialog", json!({"name": "commands"}))
+}
+
+/// Shows Search and returns the space its field or magnifier takes in the bar. When the button is on
+/// the ribbon, the centred palette takes no space in the title bar.
+pub(super) fn show(app: &mut WordApp, ui: &mut Ui, magnifier: bool) -> Option<egui::Rect> {
     // There in every pass the field runs: the palette opens inside its own `show`, so the entries are there before
     // it knows. They and their index are kept between passes ([`SearchCache`]).
     let kept = app.search_cache.take();
     let suggested: Vec<CommandRef> = crate::dialogs::SEARCH_SUGGESTIONS.iter().map(|id| CommandRef::new(*id)).collect();
     let mut open = app.chrome.search;
     let name = tl!("Search commands and help").to_string();
+    let strip = in_strip(app);
     let commands: &WordApp = app;
     let ((rect, out, cache), _) = inspect::record(ui, crate::keytips::search_region(), |ui| {
         let mut rect = None;
-        if compact {
-            let button = IconButton::new(IconId::new("wordcraft.search")).label(name.clone()).tooltip(TooltipSpec::new(name.clone())).show(ui);
-            if button.response.clicked() {
-                open = true;
-            }
+        if magnifier {
+            let button = IconButton::new(IconId::new("wordcraft.search")).label(name.clone()).tooltip(TooltipSpec::new(name.clone()));
+            let button = if strip {
+                // The command runs after a click returns focus to the page. For keyboard activation,
+                // keep the button a focus stop through the palette's closing pass. The modal still blocks presses.
+                with_env(
+                    ui,
+                    |env| {
+                        env.values.set(ModalBackdrop::Clear);
+                    },
+                    |ui| button.command(command()).show(ui),
+                )
+            } else {
+                let button = button.show(ui);
+                if button.response.clicked() {
+                    open = true;
+                }
+                button
+            };
             rect = Some(button.response.rect);
         }
         let env = Env::of(ui);
         let view = env.view();
         let cache = SearchCache::for_pass(kept, commands, &view);
+        let face = if magnifier || strip { PaletteFace::Dialog } else { PaletteFace::InPlace };
         let out = CommandPalette::new(name.clone(), &cache.entries, &cache.index, Bind::bound(&mut open))
             .popup_min_width(SEARCH_POPUP_MIN_WIDTH)
-            .face(if compact { PaletteFace::Dialog } else { PaletteFace::InPlace })
+            .face(face)
             .look(FieldLook::Quiet)
             .placeholder(Label::from(name.clone()))
             .suggested((Label::from(tl!("Suggested").to_string()), suggested))
             .fallback(WordTemplate::new(tl!("Find “{text}” in the document")))
             .show(ui);
-        (rect.unwrap_or(out.response.rect), out, cache)
+        if face == PaletteFace::InPlace {
+            rect = Some(out.response.rect);
+        }
+        (rect, out, cache)
     });
     app.search_cache = Some(cache);
     app.chrome.search = open;
