@@ -311,7 +311,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "table.borders",
                 // The painter restyles the whole table, whatever cells are selected.
                 &json!({
-                    "kind": p::str(v, "kind").unwrap_or("all"),
+                    // Passed as given: `table.borders` defaults a missing kind and refuses a non-string one.
+                    "kind": v.get("kind"),
                     "applyTo": "table",
                     "width": p::f32(v, "width").unwrap_or(0.5),
                     "color": p::str(v, "color"),

@@ -129,5 +129,9 @@ fn a_border_kind_that_cannot_be_drawn_is_refused_and_changes_nothing() {
         assert!(s.run("table.borders", &json!({"kind": kind})).is_err(), "`{kind}` is refused on selected cells too");
         s.sel = Selection::caret(Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 0]), 0));
     }
+    for params in [json!({"kind": 3}), json!({"kind": "all", "applyTo": 1}), json!({"kind": "all", "applyTo": ["table"]})] {
+        assert!(s.run("table.borders", &params).is_err(), "{params} is refused, not read as the default");
+    }
+    assert!(s.run("table.borderPainter", &json!({"kind": 3})).is_err(), "the painter refuses a non-string kind too");
     assert_eq!(s.doc.body, before);
 }

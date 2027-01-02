@@ -314,6 +314,12 @@ const BORDER_KINDS: [&str; 10] = ["all", "outside", "inside", "insideH", "inside
 /// caret it goes on the whole table. `applyTo` picks one outright: `"cells"` with only a caret
 /// borders the caret's cell, `"table"` sets the table's own borders whatever is selected.
 pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
+    // A value that is not a string is a mistake, not a request for the default.
+    for key in ["kind", "applyTo"] {
+        if v.get(key).is_some_and(|x| !x.is_null() && !x.is_string()) {
+            return Err(CmdError::Params(format!("`{key}` must be a string")));
+        }
+    }
     let kind = p::str(v, "kind").unwrap_or("all");
     if matches!(kind, "diagonalDown" | "diagonalUp") {
         // No diagonal lines in the document model or the DOCX codec yet: say so, don't pretend.
