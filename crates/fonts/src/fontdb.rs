@@ -24,7 +24,9 @@ mod fallback_data;
 mod lookup;
 mod names;
 
-use face::{BUNDLED, FontBytes};
+#[cfg(any(test, feature = "test-support"))]
+use face::BUNDLED;
+use face::FontBytes;
 pub use face::{FALLBACK_FAMILY, FaceRef, FontFace, UnscaledMetrics, bundled, bundled_inter};
 #[cfg(test)]
 use fallback_data::{Coverage, RUN_FALLBACK_CACHE_CHARS, SYS_FALLBACK_MAX_FILE, file_coverage, ranges_hold};
@@ -150,7 +152,7 @@ impl FontDb {
     pub fn with_font_dirs(font_dirs: Vec<std::path::PathBuf>) -> Self {
         let others = crate::CRAFT_FONTS.iter().filter(|f| !f.scripts.contains(&"Jpan"));
         let craft = crate::japanese_document_fonts().into_iter().chain(others).map(|f| f.bytes);
-        Self::with_static_fonts(font_dirs, BUNDLED.iter().copied().chain(craft))
+        Self::with_static_fonts(font_dirs, bundled().iter().copied().chain(craft))
     }
 
     fn with_static_fonts(font_dirs: Vec<std::path::PathBuf>, fonts: impl Iterator<Item = &'static [u8]>) -> Self {

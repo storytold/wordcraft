@@ -282,6 +282,20 @@ covers every target starting with it (`wordcraft*=debug`). The logger is
 `cargo xtask ci` runs formatting, clippy, ~800 tests, the asset-attribution check, the layering
 check and the wasm build. Contributor and agent instructions: [AGENTS.md](AGENTS.md).
 
+### Using installed fonts in a library build
+
+Frontends that install their own fonts can build the engine with
+`cargo build -p wordcraft-engine --no-default-features`. Set `default-features = false` on
+each direct dependency on `wordcraft-engine`, `wordcraft-pdf`, `wordcraft-render`,
+`wordcraft-layout` and `wordcraft-fonts`. Cargo combines features across dependency paths,
+so one default-enabled dependency can turn `bundled-fonts` back on.
+
+With bundling off, the font library omits the repository fonts and optional
+`CRAFT_FONTS_DIR` input. Native builds look up installed families. A host without
+installed fonts can use `FontDb::add_font` before layout. Until it does, a lookup in
+an empty database returns a face with empty data and no character coverage. Shaping
+reports missing glyphs. Use `FontFace::shaper_font()` to check for a usable shaper.
+
 ## Roadmap
 
 WordCraft is in **alpha**. It has commands for 97% of the ribbon and menu features in its feature catalog

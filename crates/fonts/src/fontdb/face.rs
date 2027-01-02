@@ -7,22 +7,40 @@ use super::{
 /// The family used when a requested family is unknown (the UI sans).
 pub const FALLBACK_FAMILY: &str = "Source Sans 3";
 
-/// The bundled fonts (OFL), as font file bytes. Japanese fonts are not bundled: they come from
-/// the optional craft-fonts build input ([`crate::japanese_document_fonts`]).
+/// The bundled OFL font bytes. Empty without the default `bundled-fonts` feature.
+/// See [`crate::japanese_document_fonts`] for the optional Japanese fonts.
 pub fn bundled() -> &'static [&'static [u8]] {
-    BUNDLED
+    #[cfg(any(test, feature = "bundled-fonts"))]
+    {
+        BUNDLED
+    }
+    #[cfg(not(any(test, feature = "bundled-fonts")))]
+    {
+        &[]
+    }
 }
 
 /// The bundled Inter Regular and SemiBold, each with its style name: the same bytes as in [`bundled`], so a caller
 /// adds no second copy to the binary. The interface draws with them behind the suite's Inter, which is cut to Latin,
 /// Greek and Cyrillic.
+#[cfg(any(test, feature = "bundled-fonts"))]
 pub fn bundled_inter() -> [(&'static str, &'static [u8]); 2] {
     [("Regular", INTER_REGULAR), ("SemiBold", INTER_SEMIBOLD)]
 }
 
+/// No interface faces are embedded when bundling is disabled.
+#[cfg(not(any(test, feature = "bundled-fonts")))]
+pub fn bundled_inter() -> [(&'static str, &'static [u8]); 0] {
+    []
+}
+
+// The isolated test database uses these fixtures independently of the application.
+#[cfg(any(test, feature = "bundled-fonts", feature = "test-support"))]
 static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+#[cfg(any(test, feature = "bundled-fonts", feature = "test-support"))]
 static INTER_SEMIBOLD: &[u8] = include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf");
 
+#[cfg(any(test, feature = "bundled-fonts", feature = "test-support"))]
 pub(super) static BUNDLED: &[&[u8]] = &[
     include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSans3-Semibold.ttf"),
@@ -86,7 +104,10 @@ pub struct FontFace {
     /// Latin text is half of it (see `wordcraft_layout::para::grid::auto_space`).
     pub avg_char_width: f64,
     /// The shaper's view of the face, at the named instance's location for variable fonts.
+    #[cfg(any(test, feature = "bundled-fonts"))]
     pub hb: harfrust::Font,
+    #[cfg(not(any(test, feature = "bundled-fonts")))]
+    pub(super) hb: Option<harfrust::Font>,
     /// Variable fonts: the named instance's axis settings (user units; empty = default instance)
     /// and the normalised location.
     pub coords: Vec<([u8; 4], f32)>,
@@ -199,6 +220,18 @@ impl std::fmt::Debug for FontFace {
 }
 
 impl FontFace {
+    /// The shaper's font, absent only when no font could be loaded.
+    pub fn shaper_font(&self) -> Option<&harfrust::Font> {
+        #[cfg(any(test, feature = "bundled-fonts"))]
+        {
+            Some(&self.hb)
+        }
+        #[cfg(not(any(test, feature = "bundled-fonts")))]
+        {
+            self.hb.as_ref()
+        }
+    }
+
     pub fn data(&self) -> &[u8] {
         match &self.bytes {
             FontBytes::Static(b) => b,

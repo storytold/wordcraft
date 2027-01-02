@@ -9,6 +9,9 @@ description = "WordCraft engine: session, selection, undo, the command registry 
 workspace = true
 
 [features]
+default = ["bundled-fonts"]
+bundled-fonts = ["wordcraft-fonts/bundled-fonts", "wordcraft-layout/bundled-fonts", "wordcraft-render/bundled-fonts", "wordcraft-pdf/bundled-fonts"]
+
 # Front-end producer tests need to simulate a globally exhausted IME revision allocator. It only
 # ever makes receipt classification fail closed. Never enable this for a production build; the
 # UI's dev-dependencies enable it for its tests.
@@ -73,6 +76,7 @@ winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"]
 winapi-util = "0.1.11"
 
 [dev-dependencies]
+wordcraft-fonts = { workspace = true, features = ["bundled-fonts"] }
 wordcraft-doc = { workspace = true, features = ["test-support"] }
 wordcraft-formats = { workspace = true, features = ["test-support"] }
 encoding_rs = { workspace = true }

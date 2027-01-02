@@ -1,6 +1,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::face::HINT_STRIKE;
-use super::face::{BUNDLED, FALLBACK_FAMILY, FontBytes, FontFace, NEXT_ID};
+#[cfg(any(test, feature = "bundled-fonts"))]
+use super::face::{BUNDLED, FALLBACK_FAMILY};
+use super::face::{FontBytes, FontFace, NEXT_ID};
 use super::{Arc, FileRef, Location, MetadataProvider, Ordering, Size, StringId};
 
 /// Is `f` an East Asian (Chinese, Japanese or Korean) font: do its OS/2 code pages say so
@@ -388,6 +390,7 @@ pub(super) fn enumerate_faces(data: &[u8], limit: usize) -> Vec<Found> {
 }
 
 /// The compiled-in Source Sans 3 Regular, for a database that somehow has no faces at all.
+#[cfg(any(test, feature = "bundled-fonts"))]
 pub(crate) fn last_resort_face() -> Arc<FontFace> {
     static FACE: std::sync::OnceLock<Arc<FontFace>> = std::sync::OnceLock::new();
     FACE.get_or_init(|| {
@@ -399,6 +402,48 @@ pub(crate) fn last_resort_face() -> Arc<FontFace> {
         Arc::new(face)
     })
     .clone()
+}
+
+/// No bundled or installed font. Keep layout and caret stops usable with half-em
+/// missing glyphs, without registering a fictitious family or claiming coverage.
+#[cfg(not(any(test, feature = "bundled-fonts")))]
+pub(crate) fn last_resort_face() -> Arc<FontFace> {
+    static MISSING: std::sync::OnceLock<Arc<FontFace>> = std::sync::OnceLock::new();
+    MISSING
+        .get_or_init(|| {
+            log::warn!("No usable font found. Text will have missing glyphs until a font is loaded.");
+            Arc::new(FontFace {
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                family: String::new(),
+                style: String::new(),
+                legacy_family: String::new(),
+                local_names: Vec::new(),
+                full_name: None,
+                postscript: None,
+                weight: 400.0,
+                italic: false,
+                upem: 1000.0,
+                ascent: 800.0,
+                descent: 200.0,
+                cap_height: 700.0,
+                x_height: 500.0,
+                avg_char_width: 500.0,
+                hb: None,
+                coords: Vec::new(),
+                location: Location::default(),
+                bytes: FontBytes::Static(&[]),
+                index: 0,
+                bmp: Default::default(),
+                outline_hinter: Default::default(),
+                glyph_styles: Default::default(),
+                hint_draws: Default::default(),
+                hint_slow: Default::default(),
+                hinting_off: Default::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                hint_strike: HINT_STRIKE,
+            })
+        })
+        .clone()
 }
 
 pub(super) fn make_face(
@@ -449,7 +494,10 @@ pub(super) fn make_face(
         cap_height: m.cap_height.map(|v| v as f64).filter(|v| *v > 0.0).unwrap_or(m.ascent as f64 * 0.72),
         x_height: m.x_height.map(|v| v as f64).filter(|v| *v > 0.0).unwrap_or(m.ascent as f64 * 0.5),
         avg_char_width: avg_char_width(&f, upem),
+        #[cfg(any(test, feature = "bundled-fonts"))]
         hb,
+        #[cfg(not(any(test, feature = "bundled-fonts")))]
+        hb: Some(hb),
         coords,
         location,
         bytes,

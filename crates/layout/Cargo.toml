@@ -8,6 +8,10 @@ description = "WordCraft layout: shaping, line breaking, tabs, lists, tables, pa
 [lints]
 workspace = true
 
+[features]
+default = ["bundled-fonts"]
+bundled-fonts = ["wordcraft-fonts/bundled-fonts"]
+
 [dependencies]
 wordcraft-geom = { workspace = true, features = ["image"] }
 wordcraft-doc = { workspace = true }

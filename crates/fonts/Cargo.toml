@@ -9,6 +9,9 @@ description = "WordCraft fonts: font database (bundled OFL + system), metrics, g
 workspace = true
 
 [features]
+default = ["bundled-fonts"]
+bundled-fonts = []
+
 # Opt-in test harness support; enabling this alone never changes the application database.
 test-support = []
 

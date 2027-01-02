@@ -563,7 +563,7 @@ impl FontDb {
     }
 
     /// Forget cached fallback choices and tell watchers ([`FontDb::generation`]).
-    fn fonts_changed(&self) {
+    pub(super) fn fonts_changed(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.clear_fallback_caches();
     }
