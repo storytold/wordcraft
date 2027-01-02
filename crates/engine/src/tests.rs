@@ -11768,6 +11768,26 @@ fn column_selection_from_points() {
 }
 
 #[test]
+fn style_inspector_traces_pagination_through_base_styles_and_direct_overrides() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Title\u{c}more"));
+    run(&mut s, "styles.modify", json!({"style":"Normal","para":{"pageBreakBefore":true}}));
+    run(&mut s, "para.heading1", json!({}));
+    let before = run(&mut s, "styles.inspect", json!({}));
+    let page = &before["paragraph"]["pagination"];
+    assert_eq!(page["manualBreaks"], 1);
+    assert_eq!(page["pageBreakBefore"]["value"], true);
+    assert_eq!(page["pageBreakBefore"]["style"], "Normal");
+    assert_eq!(page["keepNext"]["style"], "Heading1");
+    run(&mut s, "para.pageBreakBefore", json!({"value":false}));
+    let after = run(&mut s, "styles.inspect", json!({}));
+    let changed = &after["paragraph"]["pagination"];
+    assert_eq!(changed["pageBreakBefore"], json!({"source":"direct","value":false}));
+    assert_eq!(changed["keepNext"], page["keepNext"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "styles.inspect", json!({}))["paragraph"]["pagination"], *page);
+}
+
+#[test]
 fn style_inspector_reports_and_clears_levels() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Chapter one"}));
