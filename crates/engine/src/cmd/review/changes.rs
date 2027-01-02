@@ -78,6 +78,11 @@ fn resolve_para(
         return Ok(None);
     }
     let prefix_len = para.len();
+    let empty = para.is_empty();
+    let section_break = para.section.is_some() && story == StoryRef::Body && path.0.len() == 1;
+    if section_break {
+        crate::cmd::resolve_split_start(s, path, ins, accept);
+    }
     // An inserted paragraph mark that is rejected, or a deleted one that is accepted, goes away:
     // the next paragraph joins this one (the split is undone). A paragraph left empty goes away
     // whole, so the next one keeps its own style and numbering, as in Word. The end mark of a
@@ -86,12 +91,12 @@ fn resolve_para(
     // carries a section break goes whole too: its section joins the following one, as when the
     // break is deleted (#5667). Joining instead gave the next paragraph its properties.
     if resolution.removes(ins.is_some(), del) {
-        let sectioned = story == StoryRef::Body
-            && path.0.len() == 1
-            && s.doc.para(story, path).is_some_and(|p| p.is_empty() && p.section.is_some())
-            && crate::cmd::has_next_para(s, story, path);
-        if sectioned {
-            s.doc.remove_section_break(path.last());
+        if section_break && s.doc.body.get(path.last().saturating_add(1)).is_some() {
+            // A table cannot be joined to the paragraph. Remove only the break
+            // and keep the paragraph separating it from preceding content.
+            if empty || !crate::cmd::has_next_para(s, story, path) {
+                s.doc.remove_section_break(path.last());
+            }
         }
         if crate::cmd::remove_empty_para(s, story, path)? {
             return Ok(Some(0));

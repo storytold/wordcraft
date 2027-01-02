@@ -393,6 +393,9 @@ pub(crate) fn track_delete_as(s: &mut Session, a: &Pos, b: &Pos, rid: u32) -> Re
             if del.is_none() {
                 let own = ins.and_then(|i| s.doc.revisions.get(i as usize)).is_some_and(|rv| rv.author == author);
                 if own {
+                    if a.story == StoryRef::Body && path.depth() == 0 && s.doc.para(a.story, path).is_some_and(|p| p.section.is_some()) {
+                        resolve_split_start(s, path, ins, false);
+                    }
                     join_next_para(s, a.story, path)?;
                 } else {
                     let p = s.doc.para_mut(a.story, path)?;
@@ -654,18 +657,37 @@ fn split_para_as(s: &mut Session, at: &Pos, enter: bool) -> Result<Pos, CmdError
             p.mark = CharProps::default();
         }
     }
+    track_split(s, at, &new, mark_revs)?;
+    Ok(new)
+}
+
+/// Resolve only the start change created by this split, never an unrelated
+/// formatting revision or the source section's start from a tracked paste.
+fn resolve_split_start(s: &mut Session, path: &wordcraft_doc::Path, ins: Option<u32>, accept: bool) {
+    let Some(rev) = ins else { return };
+    let following = s.doc.section_mut(path.last().saturating_add(1));
+    if let Some(change) = &following.fmt_change
+        && change.rev == rev
+    {
+        if !accept {
+            following.start = change.old.start;
+        }
+        following.fmt_change = None;
+    }
+}
+
+/// Record the inserted mark of a paragraph split, including a section break.
+/// The following paragraph keeps the original mark's revisions, not those
+/// of the text at the split point.
+fn track_split(s: &mut Session, at: &Pos, new: &Pos, mark_revs: (Option<u32>, Option<u32>)) -> Result<(), CmdError> {
     if s.doc.settings.track_changes {
         let rid = new_revision(s, RevisionKind::Insert);
         let p = s.doc.para_mut(at.story, &at.path)?;
-        // The split adds a new mark, not the deletion of the original mark it copied.
         (p.mark.ins, p.mark.del) = (Some(rid), None);
-        // The paragraph after the split ends with the original mark: it keeps that mark's
-        // revisions, never those of the text at the split point (which would credit the split
-        // to the author who inserted that text).
         let t = s.doc.para_mut(new.story, &new.path)?;
         (t.mark.ins, t.mark.del) = mark_revs;
     }
-    Ok(new)
+    Ok(())
 }
 
 /// ISO-8601 timestamp (UTC, seconds) for `secs` since the Unix epoch.

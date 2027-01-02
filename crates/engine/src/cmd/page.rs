@@ -813,6 +813,7 @@ fn breaks(s: &mut Session, v: &Value) -> CmdResult {
     // new section (after) takes them too and starts as requested.
     s.sel = Selection::caret(at.clone());
     let cur = sect(s);
+    let mark_revs = s.doc.para_at(&at).map(|p| (p.mark.ins, p.mark.del)).unwrap_or_default();
     let new = match s.doc.split_paragraph(&at) {
         Ok(p) => p,
         Err(e) => {
@@ -820,12 +821,23 @@ fn breaks(s: &mut Session, v: &Value) -> CmdResult {
             return Err(e.into());
         }
     };
+    super::track_split(s, &at, &new, mark_revs)?;
     let ended = at.path.clone();
     let para = s.doc.para_mut(at.story, &ended)?;
     let mut props = cur;
     // The start type belongs to the section that begins after the break.
     let next_block = new.path.last();
     para.section = Some(Box::new(props.clone()));
+    // A split changes the following section's start. Keep its previous value
+    // with that section, linked to the inserted mark. Pasting a section mark
+    // never changes the destination's start and creates no such revision.
+    if let Some(rev) = para.mark.ins
+        && props.start != start
+        && props.fmt_change.is_none()
+    {
+        let old = SectionProps { headers: Default::default(), footers: Default::default(), ..props.clone() };
+        props.fmt_change = wordcraft_doc::props::PropChange::boxed(rev, old);
+    }
     props.start = start;
     *s.doc.section_mut(next_block) = props;
     // The selection keeps its text, which now starts the new section.
