@@ -21243,6 +21243,38 @@ fn table_style_para_is_used_by_selection_para_set_props_indent_and_outdent() {
     run(&mut s, "para.indent", json!({}));
     assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props.indent_left, Some(72.0));
 
+    // Outdent from the table style's indent alone: the paragraph has no direct indent.
+    let focus = s.sel.focus.clone();
+    s.doc.para_mut(focus.story, &focus.path).unwrap().props.indent_left = None;
+    Arc::make_mut(&mut s.doc.styles).styles.iter_mut().find(|x| x.id == "TableRtlIndent").unwrap().para.indent_left = Some(72.0);
     run(&mut s, "para.outdent", json!({}));
     assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props.indent_left, Some(36.0));
+}
+
+#[test]
+fn align_resolves_each_selected_paragraphs_direction_with_its_table_style() {
+    for (name, params) in [("para.align", json!({"value": "left"})), ("para.alignLeft", json!({}))] {
+        let mut s = s();
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+        run(&mut s, "text.insert", json!({"text": "cell"}));
+        let (tp, _, _) = s.sel.focus.path.cell().unwrap();
+        let mut style = s.doc.styles.get("TableGrid").unwrap().clone();
+        style.id = "TableRtl".into();
+        style.name = "Table Rtl".into();
+        style.builtin = false;
+        style.para.bidi = Some(true);
+        Arc::make_mut(&mut s.doc.styles).styles.push(style);
+        s.doc.table_mut(StoryRef::Body, &tp).unwrap().props.style = Some("TableRtl".into());
+        let cell = s.sel.focus.clone();
+        let body = wordcraft_doc::Path(vec![if tp.0[0] == 0 { 1 } else { 0 }]);
+        assert!(s.doc.para(StoryRef::Body, &body).is_some(), "a body paragraph beside the table");
+
+        s.sel = crate::Selection::caret(wordcraft_doc::Pos { story: StoryRef::Body, path: body.clone(), off: 0 });
+        run(&mut s, "text.insert", json!({"text": "body"}));
+        s.sel = crate::Selection { anchor: cell.clone(), focus: s.sel.focus.clone() };
+        assert_eq!(crate::cmd::selected_paths(&s).len(), 2);
+        run(&mut s, name, params);
+        assert_eq!(s.doc.para(StoryRef::Body, &body).unwrap().props.align, Some(wordcraft_doc::Align::Left), "{name}: body paragraph");
+        assert_eq!(s.doc.para_at(&cell).unwrap().props.align, Some(wordcraft_doc::Align::Right), "{name}: table paragraph");
+    }
 }

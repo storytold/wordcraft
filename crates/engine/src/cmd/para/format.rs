@@ -68,6 +68,20 @@ pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
     sel_result(s)
 }
 
+/// Like `fmt`, with each selected paragraph's resolved direction (its own, its style's or its
+/// table style's) given to `f` as `rtl`.
+fn fmt_dir(s: &mut Session, f: &dyn Fn(&mut ParaProps, bool)) -> CmdResult {
+    let story = s.sel.focus.story;
+    for path in crate::cmd::selected_paths(s) {
+        let Some(para) = s.doc.para(story, &path) else { continue };
+        let rtl = resolve_para(&s.doc, story, &path, &para.props).bidi;
+        let para = s.doc.para_mut(story, &path)?;
+        f(&mut para.props, rtl);
+        para.touch();
+    }
+    sel_result(s)
+}
+
 /// `a` is the alignment as seen on the page (the buttons): in a right-to-left paragraph
 /// Align Left is its end edge.
 pub(super) fn align(s: &mut Session, a: Align) -> CmdResult {
@@ -75,17 +89,12 @@ pub(super) fn align(s: &mut Session, a: Align) -> CmdResult {
     // Clicking the active alignment again returns to the start edge (Word).
     let logical = a.visual(r.bidi);
     let target = if r.align == logical && logical != Align::Left { None } else { Some(a) };
-    let focus_rtl = r.bidi;
-    fmt(s, &|p| {
-        let rtl = p.bidi.unwrap_or(focus_rtl);
-        p.align = Some(target.map_or(Align::Left, |a| a.visual(rtl)));
-    })
+    fmt_dir(s, &|p, rtl| p.align = Some(target.map_or(Align::Left, |a| a.visual(rtl))))
 }
 
 /// Set the alignment as seen on the page in every selected paragraph, in its own direction.
 pub(super) fn set_align(s: &mut Session, a: Align) -> CmdResult {
-    let focus_rtl = cur(s).bidi;
-    fmt(s, &|p| p.align = Some(a.visual(p.bidi.unwrap_or(focus_rtl))))
+    fmt_dir(s, &|p, rtl| p.align = Some(a.visual(rtl)))
 }
 
 /// Paragraph reading order (Word's Right-to-Left / Left-to-Right Text Direction buttons). Only
