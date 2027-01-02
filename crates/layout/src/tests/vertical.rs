@@ -427,6 +427,51 @@ fn tate_chu_yoko_keeps_a_multi_glyph_cluster_in_one_slot() {
     assert_eq!(drawn, 1, "the cluster is drawn in one slot, its text once: {marks:?}");
 }
 
+/// Under [`display::DeleteMark::Hash`], every slot of a `vert` run draws `'#'`, so each slot is
+/// centred using `'#'`'s own advance rather than the replaced character's original advance.
+#[test]
+fn tate_chu_yoko_hash_delete_mark_centres_with_hash_advance() {
+    let text = "iW";
+    let mut d = Document::from_text(text);
+    d.last_section.text_direction = TextDirection::Down;
+    d.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Ana", ""));
+    d.para_mut(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .format(0, text.len(), &|c: &mut CharProps| {
+            c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+            c.del = Some(0);
+        })
+        .unwrap();
+    let l = lay(&d);
+    let pl = para_of(&l, 0);
+    let st = &pl.styles[pl.clusters[0].style as usize];
+    let hash_gid = st.face.glyph_for('#');
+    let hash_adv = st.face.advance(hash_gid) as f32 * st.size / st.face.upem.max(1.0) as f32;
+
+    let mut opts = display::DisplayOptions { markup: true, ..Default::default() };
+    opts.revisions.delete_mark = display::DeleteMark::Hash;
+    let draws = display::page_display(&d, &l.pages[0], &opts);
+    let mut pens = Vec::new();
+    for draw in &draws {
+        let display::Draw::Turned { items, .. } = draw else { continue };
+        for it in items {
+            let display::Draw::Rotated { cx, items, .. } = it else { continue };
+            for i in items {
+                if let display::Draw::Glyphs { text, glyphs, .. } = i {
+                    assert_eq!(glyphs.len(), 1, "one glyph per slot for {text:?}");
+                    assert_eq!(glyphs[0].0, hash_gid, "deleted vert glyph shows as '#' for {text:?}");
+                    pens.push((text.clone(), glyphs[0].1, *cx));
+                }
+            }
+        }
+    }
+    assert_eq!(pens.len(), 2, "both deleted characters drawn as '#': {pens:?}");
+    for (ch, pen_x, cx) in &pens {
+        let centred = 2.0 * (cx - pen_x);
+        assert!((centred - hash_adv).abs() < 0.05, "{ch}: centred advance {centred} vs hash advance {hash_adv}");
+    }
+}
+
 #[test]
 fn headers_stay_horizontal_and_a_vertical_section_starts_a_page() {
     crate::test_fonts();
