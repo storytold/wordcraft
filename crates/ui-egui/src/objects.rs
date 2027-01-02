@@ -1240,9 +1240,14 @@ fn commit_box(app: &mut WordApp, o: &ObjectHit, pp: &PlacedPage, view: &CanvasVi
     if same(r.x, o.rect.x) && same(r.y, o.rect.y) && same(r.w, o.rect.w) && same(r.h, o.rect.h) {
         return;
     }
-    // A chart or SmartArt takes a new size, never a new place.
+    // A chart or diagram can resize from either side without enabling a body drag.
     if size_only(app, o) {
-        let _ = app.run("picture.size", json!({"width": r.w, "height": r.h, "lockAspect": false}));
+        let mut size = json!({"width": r.w, "height": r.h, "lockAspect": false});
+        if o.floating() && movable(app, o) {
+            size["keepRight"] = json!(!same(r.x, o.rect.x) && same(r.right(), o.rect.right()));
+            size["keepBottom"] = json!(!same(r.y, o.rect.y) && same(r.bottom(), o.rect.bottom()));
+        }
+        let _ = app.run("picture.size", size);
     } else if o.floating() && movable(app, o) {
         let _ = app.run("arrange.bounds", json!({"width": r.w, "height": r.h, "page": o.page, "x": r.x, "y": r.y}));
     } else {
