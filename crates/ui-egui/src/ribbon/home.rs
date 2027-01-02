@@ -193,6 +193,33 @@ fn ribbon_group(key: &'static str, title: &str, icon: &'static str, launcher: Op
     }
 }
 
+/// The smallest and largest line spacing multiple among the selected paragraphs (the caret's paragraph
+/// when nothing is selected): `None` when any of them has a height in points (At least, Exactly).
+/// Each paragraph is resolved as layout does, with its table's style, so a cell shows the spacing its
+/// text has. A preset is current when both ends are within 0.005 of it (`line_multiple_is`), so every
+/// paragraph is compared with the preset itself and the tolerance is not applied twice.
+fn line_multiple_range(s: &wordcraft_engine::Session) -> Option<(f32, f32)> {
+    use wordcraft_doc::props::LineSpacing;
+    let story = s.sel.focus.story;
+    let of = |path: &wordcraft_doc::Path| {
+        let para = s.doc.para(story, path)?;
+        Some(wordcraft_engine::cmd::para::resolve_at(&s.doc, story, path, &para.props).line_spacing)
+    };
+    let mut each = wordcraft_engine::cmd::selected_paths(s).into_iter().filter_map(|path| of(&path));
+    let first = each.next().or_else(|| of(&s.sel.focus.path))?;
+    let LineSpacing::Multiple(first) = first else { return None };
+    each.try_fold((first, first), |(lo, hi), other| match other {
+        LineSpacing::Multiple(m) => Some((lo.min(m), hi.max(m))),
+        _ => None,
+    })
+}
+
+/// Whether every paragraph of `range` (from `line_multiple_range`) has the preset `v`: within 0.005
+/// (half the last digit a preset shows), so 1.16 is not 1.15.
+fn line_multiple_is(range: Option<(f32, f32)>, v: f64) -> bool {
+    range.is_some_and(|(lo, hi)| [lo, hi].iter().all(|m| (f64::from(*m) - v).abs() < 0.005))
+}
+
 /// The Format Painter button. A click arms it for one use (outlined); a double-click keeps
 /// it on across several uses (selected look), like Word. Esc or another click turns it off.
 fn format_painter_button(ui: &mut Ui, app: &mut WordApp) {
@@ -798,8 +825,14 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                         .icon(IconId::new("lineSpacing"))
                         .tooltip(tl!("Line and Paragraph Spacing").to_string());
                     menu_button(ui, face, tl!("Line and Paragraph Spacing").to_string(), Some("para.lineSpacing"), |ui, _| {
+                        // Read when the menu is open, not on every ribbon pass: it visits each selected paragraph.
+                        let current = line_multiple_range(&app.session);
                         for v in [1.0, 1.15, 1.5, 2.0, 2.5, 3.0] {
-                            MenuItem::command(CommandRef::with_params("para.lineSpacing", json!({"value": v}))).label(format!("{v}")).show(ui);
+                            let on = line_multiple_is(current, v);
+                            MenuItem::command(CommandRef::with_params("para.lineSpacing", json!({"value": v})))
+                                .label(format!("{v}"))
+                                .check(on)
+                                .show(ui);
                         }
                         Divider::horizontal().show(ui);
                         for (label, id) in [

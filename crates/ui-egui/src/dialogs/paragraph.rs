@@ -10,7 +10,7 @@ use craft::text::ui::character::{
 use craft::ui::dialog::DialogId;
 use craft::ui::runtime::env::Label;
 use serde_json::{Map, Value, json};
-use wordcraft_doc::props::{Align, LineSpacing as DocSpacing, ParaProps};
+use wordcraft_doc::props::{Align, LineSpacing as DocSpacing};
 use wordcraft_doc::resolve::ResolvedPara;
 
 use super::host::{DialogHooks, Keyed, Settle, open_with};
@@ -59,13 +59,17 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
 }
 
 /// The selected paragraphs as the dialog shows them: a field every paragraph shares is `Some`, the rest `None`
-/// (the field starts empty and OK leaves it as each paragraph has it).
+/// (the field starts empty and OK leaves it as each paragraph has it). Each paragraph is resolved as layout does,
+/// with its table's style, so a cell shows the spacing its text has.
 pub(super) fn read(app: &WordApp) -> Option<ParagraphFormat> {
     let s = &app.session;
     let story = s.sel.focus.story;
-    let of = |props: &ParaProps| format_of(&s.doc.styles.resolve_para(props));
-    let mut each = wordcraft_engine::cmd::selected_paths(s).into_iter().filter_map(|path| s.doc.para(story, &path)).map(|p| of(&p.props));
-    let first = each.next().or_else(|| s.doc.para_at(&s.sel.focus).map(|p| of(&p.props)))?;
+    let of = |path: &wordcraft_doc::Path| {
+        let para = s.doc.para(story, path)?;
+        Some(format_of(&wordcraft_engine::cmd::para::resolve_at(&s.doc, story, path, &para.props)))
+    };
+    let mut each = wordcraft_engine::cmd::selected_paths(s).into_iter().filter_map(|path| of(&path));
+    let first = each.next().or_else(|| of(&s.sel.focus.path))?;
     Some(each.fold(first, |shared, other| intersect(shared, &other)))
 }
 
