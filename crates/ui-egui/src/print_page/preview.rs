@@ -100,6 +100,20 @@ fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i6
     }
 }
 
+/// Map the body of each occupied page into the zoomed sheet, including the
+/// space around pages fitted into slots of a different aspect ratio.
+fn margin_rects<'a>(lay: &'a DocLayout, sheet: &'a wordcraft_engine::print::Sheet, picture: Rect) -> impl Iterator<Item = Rect> + 'a {
+    let scale = picture.size() / egui::vec2(sheet.width, sheet.height);
+    sheet.slots.iter().filter_map(move |slot| {
+        let pg = lay.pages.get(slot.page)?;
+        let k = (slot.width / pg.w).min(slot.height / pg.h);
+        let origin = egui::vec2(slot.x + (slot.width - pg.w * k) / 2.0, slot.y + (slot.height - pg.h * k) / 2.0);
+        let at = |x, y| picture.min + (origin + egui::vec2(x, y) * k) * scale;
+        let rect = Rect::from_min_max(at(pg.body.x, pg.body.y), at(pg.body.right(), pg.body.bottom()));
+        (rect.is_finite() && rect.is_positive()).then_some(rect)
+    })
+}
+
 /// Width of the sheet outline in logical points, space permitting.
 const EDGE_WIDTH: f32 = 1.0;
 /// Fit inside the plot frame with room for the stroke and its antialiasing.
@@ -183,9 +197,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     let total = sheets.len();
     let page = app.print.settings.preview.min(total.saturating_sub(1));
     app.print.settings.preview = page;
-    if sheets.get(page).is_none() {
-        return;
-    }
+    let Some(sheet) = sheets.get(page) else { return };
     let ctx = ui.ctx().clone();
     let room = ui.available_size();
     // The sheet is drawn for the pane at fit; zoomed in, it is stretched, up to the store's limit.
@@ -220,7 +232,18 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
         let ready = matches!(shown, PreviewState::Ready(_));
         let pane = PreviewPane::state(label.clone(), shown, &pane_view)
             .sizing(Sizing::Fill)
-            .overlay(|draw, _, picture| paint_sheet_edge(draw, picture))
+            .overlay(|draw, _, picture| {
+                paint_sheet_edge(draw, picture);
+                if app.print.margin_guides {
+                    let link = draw.painter.ctx().global_style().visuals.hyperlink_color;
+                    let paper = app.session.doc.settings.page_color.map_or(Color32::WHITE, |wordcraft_doc::Rgb(r, g, b)| Color32::from_rgb(r, g, b));
+                    let stroke = Stroke::new(EDGE_WIDTH, guide_color(link, paper));
+                    for rect in margin_rects(lay, sheet, picture) {
+                        let path = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
+                        draw.painter.extend(Shape::dashed_line(&path, stroke, 4.0, 3.0));
+                    }
+                }
+            })
             .show(ui);
         // Stack gives the well its final height after accounting for the bar below it.
         let measured = pane.response.rect.size();
@@ -268,6 +291,29 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     if let Some(next) = step {
         app.print.settings.preview = next;
     }
+}
+
+fn guide_color(link: Color32, paper: Color32) -> Color32 {
+    if contrast_ratio(link, paper) >= 3.0 {
+        link
+    } else if contrast_ratio(Color32::BLACK, paper) >= contrast_ratio(Color32::WHITE, paper) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+    let luminance = |c: Color32| {
+        let lin = |u: u8| {
+            let srgb = f64::from(u) / 255.0;
+            if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 #[cfg(test)]
@@ -332,6 +378,29 @@ mod tests {
         assert!(image.pixels[h / 2 * w..(h / 2 + 1) * w].iter().all(|&pixel| pixel == Color32::from_rgb(200, 10, 20)));
     }
 
+    #[test]
+    fn preview_margin_guides_follow_occupied_slots_without_changing_print_output() {
+        let mut app = WordApp::new(Session::new(preview_document(None)), crate::Services::default());
+        app.run("ui.printPage", json!({"pagesPerSheet": 2})).unwrap();
+        let before = app.print.settings.params();
+        assert!(app.run("ui.printPage", json!({"marginGuides": "yes", "pagesPerSheet": 4})).is_err());
+        assert!(!app.print.margin_guides);
+        let state = app.run("ui.printPage", json!({"marginGuides": true})).unwrap();
+        assert_eq!(state["marginGuides"], true);
+        assert_eq!(app.print.settings.params(), before);
+        let lay = app.session.print_layout(false);
+        let sheets = wordcraft_engine::print::sheets(&before, &lay, app.session.current_pages(&lay)).unwrap();
+        let picture = Rect::from_min_size(pos2(20.0, 40.0), egui::vec2(192.0, 144.0));
+        let guides = margin_rects(&lay, &sheets[0], picture).collect::<Vec<_>>();
+        assert_eq!(guides.len(), 1);
+        // A 72 × 96 page fills the 96-point width of the left slot. Its scaled
+        // height is 128, leaving 8 points above and below the page.
+        let inset = 8.0 * (96.0 / 72.0);
+        let expected = Rect::from_min_size(picture.min + egui::vec2(0.0, 8.0), egui::vec2(96.0, 128.0)).shrink(inset);
+        assert!(guides[0].min.distance(expected.min) < 0.01);
+        assert!(guides[0].max.distance(expected.max) < 0.01);
+    }
+
     fn sheet_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], found: &mut Vec<(&'a egui::Shape, Rect)>) {
         fn collect<'a>(shape: &'a egui::Shape, clip: Rect, found: &mut Vec<(&'a egui::Shape, Rect)>) {
             if let egui::Shape::Vec(children) = shape {
@@ -389,6 +458,10 @@ mod tests {
         h.state_mut().run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
         h.run_steps(6);
         assert_eq!(h.state().root_env().resolved(&h.ctx).mode, mode);
+        let link = h.ctx.global_style().visuals.hyperlink_color;
+        for paper in [Color32::WHITE, Color32::BLACK, link] {
+            assert!(contrast_ratio(guide_color(link, paper), paper) >= 3.0, "{theme} margin guide on {paper:?}");
+        }
         let fit_scale = h.state().print.view.transform.scale;
         assert!(h.state().print.view.fit);
 
@@ -612,18 +685,5 @@ mod tests {
                 assert!(sheet_edge_bands(clip.shrink(4.0), clip, scale).is_none(), "ample room keeps the ordinary stroke");
             }
         }
-    }
-
-    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
-        let luminance = |c: Color32| {
-            let lin = |u: u8| {
-                let srgb = f64::from(u) / 255.0;
-                if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-        };
-        let (la, lb) = (luminance(a), luminance(b));
-        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-        (hi + 0.05) / (lo + 0.05)
     }
 }

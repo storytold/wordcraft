@@ -520,6 +520,29 @@ fn native_booklet_uses_landscape_sheets_without_multiplying_copies() {
     assert!(job.options.contains(&("orientation-requested".into(), "4".into())));
 }
 
+/// The labelled preview switch changes only the on-screen guides.
+#[test]
+fn print_margin_guides_toggle_from_the_settings_panel() {
+    use egui_kittest::kittest::{By, Queryable};
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), Services::default());
+    app.ui.language = "en".into();
+    app.run("file.print", json!({})).unwrap();
+    let mut h = crate::harness::builder().with_size(egui::vec2(1440.0, 1000.0)).with_pixels_per_point(1.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    before_frames(&mut h, 4);
+    assert_eq!(page_of(h.state_mut())["marginGuides"], false);
+    for visible in [true, false] {
+        h.get(By::new().role(egui::accesskit::Role::CheckBox).label("Show margins in preview")).click();
+        h.run_steps(3);
+        assert_eq!(page_of(h.state_mut())["marginGuides"], visible);
+    }
+}
+
 /// The booklet choice changes both the submitted parameters and the physical preview's sheet count.
 #[test]
 fn print_booklet_choice_updates_sheet_preview() {

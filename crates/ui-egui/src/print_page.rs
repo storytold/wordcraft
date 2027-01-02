@@ -95,6 +95,8 @@ impl PrintSettings {
 pub struct PrintPage {
     /// What gets printed.
     pub settings: PrintSettings,
+    /// Display body bounds in the preview only.
+    pub(crate) margin_guides: bool,
     pub(crate) papers: crate::printing::QueuePapers,
     /// Settings accepted in the selected queue's driver for this print draft.
     pub(crate) driver_properties: crate::printing::DriverProperties,
@@ -133,6 +135,7 @@ impl Default for PrintPage {
     fn default() -> Self {
         PrintPage {
             settings: PrintSettings::default(),
+            margin_guides: false,
             papers: Default::default(),
             driver_properties: Default::default(),
             said: None,
@@ -393,6 +396,10 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
     choice(ui, tl!("Pages per sheet"), "print_pages_per_sheet", &mut sheet.pages_per_sheet, &PAGES_PER_SHEET);
     if sheet.pages_per_sheet.starts_with("booklet") {
         Text::new(tl!("Booklets: duplex on the short edge. Blank pages are added at the end.")).show(ui);
+    }
+    let guides = Checkbox::new(Bind::given(print.margin_guides)).label(tl!("Show margins in preview")).id_salt("print_margin_guides").show(ui);
+    if let Some(&visible) = guides.value() {
+        print.margin_guides = visible;
     }
     // Word: Pages per sheet › Scale to paper size. Only the printout changes.
     let mut papers = vec![(NO_SCALING, "No Scaling")];

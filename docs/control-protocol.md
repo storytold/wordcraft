@@ -346,6 +346,9 @@ such as `Letter`, `Legal`, `A4`) is Scale to paper size (#2108): every page is s
 paper and centred, and native jobs ask the spooler for that `media`; the document's page size is
 unchanged. `file.printPdf` takes it too; an unknown paper submits no job.
 
+Use `ui.printPage {"marginGuides":true}` to outline the body of each page in the
+preview. Guides start off and never appear on paper or in the saved PDF.
+
 `engine.commands {"search":"print"}` lists the engine print commands and the app-owned
 `ui.printSettings`, `ui.printSubmit`, and legacy `ui.print` alias, with current enablement
 and their parameter documentation. Search is case-insensitive across IDs, labels, locations
