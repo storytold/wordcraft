@@ -71,9 +71,14 @@ pub(crate) fn cell_text(c: &wordcraft_doc::Cell) -> String {
     c.blocks.iter().filter_map(|b| b.as_para().map(|p| p.plain_text())).collect::<Vec<_>>().join("\n")
 }
 
-/// The language of a cell's text: that of its first paragraph with text.
+/// A cell's live text (tracked-deleted runs omitted), for sorting.
+pub(super) fn cell_live_text(c: &wordcraft_doc::Cell) -> String {
+    c.blocks.iter().filter_map(|b| b.as_para().map(crate::cmd::live_text)).collect::<Vec<_>>().join("\n")
+}
+
+/// The language of a cell's text: that of its first paragraph with live text.
 pub(super) fn cell_lang(doc: &wordcraft_doc::Document, c: &wordcraft_doc::Cell) -> Option<String> {
-    c.blocks.iter().filter_map(|b| b.as_para()).find(|p| !p.plain_text().trim().is_empty()).and_then(|p| crate::cmd::para_lang(doc, p))
+    c.blocks.iter().filter_map(|b| b.as_para()).find(|p| !crate::cmd::live_text(p).trim().is_empty()).and_then(|p| crate::cmd::live_para_lang(doc, p))
 }
 
 /// The grid columns cell `c` of row `r` covers (first, last).

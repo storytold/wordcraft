@@ -203,7 +203,7 @@ pub(super) fn sort(s: &mut Session, v: &Value) -> CmdResult {
     if i1 > i0 && b.off == 0 {
         i1 -= 1;
     }
-    let lang = s.doc.para(a.story, &a.path).and_then(|p| crate::cmd::para_lang(&s.doc, p)).or_else(|| crate::cmd::default_lang(s));
+    let lang = s.doc.para(a.story, &a.path).and_then(|p| crate::cmd::live_para_lang(&s.doc, p)).or_else(|| crate::cmd::default_lang(s));
     let bl = s.doc.container_mut(a.story, &a.path)?;
     let Some(slice) = bl.get_mut(i0..=i1) else { return Err(CmdError::Failed("bad range".into())) };
     if slice.iter().any(|b| !matches!(**b, Block::Para(_))) {
@@ -245,7 +245,7 @@ pub(super) fn sort(s: &mut Session, v: &Value) -> CmdResult {
         None
     };
     let mut keyed: Vec<_> =
-        slice.iter().map(|b| (natural_key(&b.as_para().map(|p| p.plain_text()).unwrap_or_default(), lang.as_deref()), b.clone())).collect();
+        slice.iter().map(|b| (natural_key(&b.as_para().map(crate::cmd::live_text).unwrap_or_default(), lang.as_deref()), b.clone())).collect();
     keyed.sort_by(|(x, _), (y, _)| {
         let o = natural_cmp(x, y);
         if desc { o.reverse() } else { o }

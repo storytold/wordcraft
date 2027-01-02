@@ -192,3 +192,80 @@ fn paragraph_sort_keeps_local_controls_and_enclosing_controls() {
         assert_eq!(text(&enclosing), "Outside\nAlpha\nZulu\nTail");
     }
 }
+
+#[test]
+fn paragraph_sort_ignores_tracked_deleted_text_and_keeps_revisions() {
+    use wordcraft_doc::Pos;
+
+    let live_paras = |s: &Session| -> Vec<String> {
+        s.doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .map(|p| p.run_ranges().filter(|(_, c)| c.del.is_none()).filter_map(|(r, _)| p.text.get(r)).collect())
+            .collect()
+    };
+
+    // 1. Tracked deletion at the start of a word flips sort order: deleting "Z" from "Zebra"
+    // leaves live text "ebra", which sorts before "Mid" (ascending) and before "Alpha" (descending).
+    for (initial, descending, expected, rejected_expected) in
+        [("Mid\nZebra", false, vec!["ebra", "Mid"], "Zebra\nMid"), ("Alpha\nZebra", true, vec!["ebra", "Alpha"], "Zebra\nAlpha")]
+    {
+        let mut s = Session::new(Document::from_text(initial));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        s.sel = crate::Selection { anchor: Pos::body(1, 0), focus: Pos::body(1, 1) };
+        run(&mut s, "text.delete", json!({}));
+        let before = s.doc.clone();
+        let depth = s.undo_depth();
+
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "para.sort", json!({"descending": descending}));
+        assert_eq!(live_paras(&s), expected, "descending={descending}");
+        assert_eq!(s.undo_depth(), depth + 1, "one Undo step");
+
+        let mut accepted = Session::new(s.doc.clone());
+        run(&mut accepted, "review.acceptAll", json!({}));
+        assert_eq!(text(&accepted), expected.join("\n"));
+
+        let mut rejected = Session::new(s.doc.clone());
+        run(&mut rejected, "review.rejectAll", json!({}));
+        assert_eq!(text(&rejected), rejected_expected);
+
+        assert!(s.undo());
+        assert_eq!(s.doc, before);
+    }
+
+    // 2. Natural-number tracked edit: "Item 900" -> "Item 100" sorts before "Item 200".
+    let mut s = Session::new(Document::from_text("Item 200\nItem 900"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    s.sel = crate::Selection { anchor: Pos::body(1, 5), focus: Pos::body(1, 8) };
+    run(&mut s, "text.insert", json!({"text": "100"}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.sort", json!({}));
+    assert_eq!(live_paras(&s), vec!["Item 100", "Item 200"]);
+}
+
+#[test]
+fn paragraph_sort_reads_language_from_live_run_ignoring_tracked_deletion() {
+    use wordcraft_doc::Pos;
+
+    // In Swedish (sv-SE), "ödla" sorts after "zebra"; in English (en-US), "ödla" sorts before "zebra".
+    // A tracked-deleted en-US prefix on paragraph 0 must not hide the live sv-SE run.
+    let mut s = Session::new(Document::from_text("xödla\nzebra"));
+    let p0 = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.format(0, 1, &|c| c.lang = Some("en-US".into())).unwrap();
+    let p0_len = p0.len();
+    p0.format(1, p0_len, &|c| c.lang = Some("sv-SE".into())).unwrap();
+    let p1 = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let p1_len = p1.len();
+    p1.format(0, p1_len, &|c| c.lang = Some("sv-SE".into())).unwrap();
+
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 1) };
+    run(&mut s, "text.delete", json!({}));
+
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.sort", json!({}));
+    let live: Vec<String> = s.doc.body.iter().filter_map(|b| b.as_para().map(crate::cmd::live_text)).collect();
+    assert_eq!(live, vec!["zebra", "ödla"], "Swedish collation puts ödla after zebra despite deleted en-US prefix");
+}
