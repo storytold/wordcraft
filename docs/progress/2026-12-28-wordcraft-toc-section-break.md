@@ -1,0 +1,1 @@
+- 2026-12-28 · Update Table keeps the section break on the last paragraph of a table of contents, so the pages before it keep their page setup, headers and footers.

@@ -7906,6 +7906,220 @@ fn toc_in_columns_with_localized_styles_keeps_its_layout_through_update_table() 
     assert_eq!(titles(&s), 0, "{}", text(&s));
 }
 
+/// The paragraph an imported TOC ends in also ends the cover's section. Update Table keeps the
+/// break, on the last entry, so the section doesn't lose its page setup, headers and footers.
+#[test]
+fn updating_a_toc_keeps_the_section_break_it_ends_in() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let p = |st: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{st}"/></w:pPr>{inner}</w:p>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-1" \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let sect = r#"<w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/></w:sectPr>"#;
+    let body = [
+        p("TOCHeading", &t("Contents")),
+        p("TOC1", &format!("{begin}{}", t("Chapter One\t2"))),
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/>{sect}</w:pPr><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#),
+        p("Heading1", &t("Chapter One")),
+        p("Heading1", &t("Chapter Two")),
+        r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#.to_string(),
+    ]
+    .concat();
+    let styles = [
+        style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""),
+        style_xml("TOCHeading", "TOC Heading", "", ""),
+        style_xml("TOC1", "toc 1", "", ""),
+    ]
+    .concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    let story = s.doc.add_part(
+        wordcraft_doc::PartKind::Header,
+        vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Header", Default::default()))],
+    );
+    let holder = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.section.is_some())).unwrap();
+    let cover = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(holder)).unwrap().section.as_mut().unwrap();
+    (cover.headers.default, cover.footers.first) = (Some(story), Some(story));
+    let (headers, footers) = (cover.headers, cover.footers);
+    let read = s.doc.clone();
+    // The second update starts from the engine's own table, and the third again from the file's:
+    // the button for a new table refreshes the one there. The last two replace the table.
+    for (i, (command, params)) in [
+        ("references.updateToc", json!({})),
+        ("references.updateToc", json!({})),
+        ("references.toc", json!({})),
+        ("references.toc", json!({"title": "Contents"})),
+        ("references.toc", json!({"title": "Contents"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 2 || i == 4 {
+            s = Session::new(read.clone());
+        }
+        run(&mut s, command, params);
+        let sections = s.doc.sections();
+        assert_eq!(sections.len(), 2, "{i}: {}", text(&s));
+        assert!(sections[0].1.page_w > sections[0].1.page_h);
+        assert_eq!((&sections[0].1.headers, &sections[0].1.footers), (&headers, &footers));
+        let breaks: Vec<String> = s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.section.is_some()).map(|p| p.plain_text()).collect();
+        assert_eq!(breaks.len(), 1);
+        assert!(breaks[0].starts_with("Chapter Two"), "{breaks:?}");
+        // The page numbers are at the right margin of the cover, not of the narrower page after it.
+        let width = sections[0].1.text_width();
+        let entry = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.section.is_some()).unwrap();
+        let right = entry.props.tabs.as_ref().unwrap().last().unwrap().pos;
+        assert!((right - width).abs() < 1.0, "{right}, {width}");
+    }
+}
+
+/// What the break changes after it is right in the new entries: lists that start over there, and
+/// the pages' number format. With no headings left the break waits after the field.
+#[test]
+fn updating_a_toc_numbers_its_entries_as_after_the_break() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-1" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let heading = |s: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>{}</w:p>"#, t(s));
+    let body = [
+        heading("Before"),
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/><w:sectPr/></w:pPr>{begin}{}<w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#, t("Old\t2")),
+        heading("One"),
+        heading("Two"),
+        r#"<w:sectPr><w:pgNumType w:fmt="lowerRoman"/></w:sectPr>"#.to_string(),
+    ]
+    .concat();
+    let styles = [style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""), style_xml("TOC1", "toc 1", "", "")].concat();
+    for restart in [true, false] {
+        let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+        let numbering = std::sync::Arc::make_mut(&mut s.doc.numbering);
+        let num = numbering.add_list(wordcraft_doc::ListKind::Numbered);
+        let list = numbering.nums.iter().find(|n| n.id == num).unwrap().abstract_id;
+        numbering.abstracts.iter_mut().find(|a| a.id == list).unwrap().restart_after_section_break = restart;
+        // Plain paragraphs are numbered too, but the table's own aren't.
+        let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+        for (id, num) in [("Normal", num), ("TOC1", 0)] {
+            styles.styles.iter_mut().find(|s| s.id == id).unwrap().para.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+        }
+        let headings = |s: &mut Session, style: Option<&str>| {
+            for i in 0..s.doc.body.len() {
+                let p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap();
+                if ["Before", "One", "Two"].contains(&p.plain_text().as_str()) {
+                    p.props.style = style.map(str::to_owned);
+                    p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level: 0 });
+                }
+            }
+        };
+        let entries = |s: &Session| -> Vec<String> {
+            let own = |p: &&wordcraft_doc::Paragraph| p.props.style.as_deref() == Some("TOC1") && p.objects.is_empty();
+            s.doc.body.iter().filter_map(|b| b.as_para()).filter(own).map(|p| p.plain_text()).collect()
+        };
+        let expected = if restart { ["1.\tBefore\t1", "1.\tOne\tii", "2.\tTwo\tii"] } else { ["1.\tBefore\t1", "2.\tOne\tii", "3.\tTwo\tii"] };
+        headings(&mut s, Some("Heading1"));
+        for _ in 0..2 {
+            run(&mut s, "references.updateToc", json!({}));
+            assert_eq!(entries(&s), expected);
+        }
+        headings(&mut s, None);
+        run(&mut s, "references.updateToc", json!({}));
+        assert_eq!((entries(&s), s.doc.sections().len()), (vec![String::new()], 2));
+        headings(&mut s, Some("Heading1"));
+        run(&mut s, "references.updateToc", json!({}));
+        assert_eq!((entries(&s), s.doc.sections().len()), (expected.map(str::to_owned).to_vec(), 2));
+    }
+}
+
+/// Text after the table's end in the same paragraph is the writer's, not an entry.
+#[test]
+fn updating_a_toc_keeps_the_text_after_its_end() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-1" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let body = [
+        format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/><w:sectPr/></w:pPr>{begin}{}<w:r><w:fldChar w:fldCharType="end"/></w:r>{}</w:p>"#,
+            t("Old\t2"),
+            t("Trailing")
+        ),
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>{}</w:p>"#, t("One")),
+        "<w:sectPr/>".to_string(),
+    ]
+    .concat();
+    let styles = [style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""), style_xml("TOC1", "toc 1", "", "")].concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    // Styled as the table's title, which isn't an entry either, it stays so.
+    let mut titled = s.doc.clone();
+    titled.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("TOCHeading".into());
+    let mut titled = Session::new(titled);
+    run(&mut titled, "references.updateToc", json!({}));
+    let style = titled.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.plain_text() == "Trailing").unwrap().props.style.clone();
+    assert_eq!(style.as_deref(), Some("TOCHeading"));
+    for _ in 0..2 {
+        run(&mut s, "references.updateToc", json!({}));
+        let kept: Vec<_> = s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.plain_text() == "Trailing").collect();
+        assert_eq!(kept.len(), 1, "{}", text(&s));
+        assert!(kept[0].section.is_some());
+    }
+}
+
+/// A table that ends at the start of the next paragraph leaves that paragraph as it was.
+#[test]
+fn updating_a_toc_keeps_the_formatting_of_the_paragraph_it_ends_in() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-1" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let body = [
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/></w:pPr>{begin}{}</w:p>"#, t("Old\t2")),
+        format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Quoted"/><w:jc w:val="center"/></w:pPr><w:r><w:fldChar w:fldCharType="end"/></w:r>{}</w:p>"#,
+            t("After")
+        ),
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>{}</w:p>"#, t("One")),
+        "<w:sectPr/>".to_string(),
+    ]
+    .concat();
+    let styles = [
+        style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""),
+        style_xml("TOC1", "toc 1", "", ""),
+        style_xml("Quoted", "Quoted", "", ""),
+    ]
+    .concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    for _ in 0..2 {
+        run(&mut s, "references.updateToc", json!({}));
+        let after = s.doc.body.iter().filter_map(|b| b.as_para()).find(|p| p.plain_text() == "After").unwrap();
+        assert!(text(&s).contains("One\t1") && !text(&s).contains("Old"), "the table is updated: {}", text(&s));
+        assert_eq!((after.props.style.as_deref(), after.props.align), (Some("Quoted"), Some(wordcraft_doc::props::Align::Center)));
+    }
+}
+
+/// A table of contents holding two breaks with nothing above it: the one it ends in is kept once,
+/// after the entries, and the page numbers are those of the pages the headings end up on.
+#[test]
+fn updating_a_toc_with_two_section_breaks_keeps_the_last_one_once() {
+    let t = |s: &str| format!(r#"<w:r><w:t xml:space="preserve">{s}</w:t></w:r>"#);
+    let sect = |w: u32| format!(r#"<w:sectPr><w:pgSz w:w="{w}" w:h="11906" w:orient="landscape"/></w:sectPr>"#);
+    let entry = |sect: &str, inner: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="TOC1"/>{sect}</w:pPr>{inner}</w:p>"#);
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \o "1-1" \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    let heading = |s: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>{}</w:p>"#, t(s));
+    let body = [
+        entry(&sect(15000), &format!("{begin}{}", t("Chapter One\t2"))),
+        entry(&sect(16838), r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#),
+        heading("Chapter One"),
+        heading("Chapter Two"),
+        r#"<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr>"#.to_string(),
+    ]
+    .concat();
+    let styles = [style_xml("Heading1", "heading 1", r#"<w:outlineLvl w:val="0"/>"#, ""), style_xml("TOC1", "toc 1", "", "")].concat();
+    let mut s = Session::new(wordcraft_docx::read(&docx_with_styles(&body, &styles)).unwrap());
+    for _ in 0..2 {
+        run(&mut s, "references.updateToc", json!({}));
+        let sections = s.doc.sections();
+        assert_eq!(sections.len(), 2, "{}", text(&s));
+        assert!((sections[0].1.page_w - 841.9).abs() < 0.1, "the break the table ended in: {}", sections[0].1.page_w);
+        let last = s.doc.body.iter().position(|b| b.as_para().is_some_and(|p| p.section.is_some())).unwrap();
+        let entry = s.doc.body[last].as_para().unwrap();
+        assert!(entry.plain_text().starts_with("Chapter Two"), "{}", text(&s));
+        let page =
+            entry.objects.iter().find_map(|o| if let wordcraft_doc::InlineObject::Field { result, .. } = o { Some(result.as_str()) } else { None });
+        assert_eq!(page, Some("2"), "the headings start on the page after the break");
+    }
+}
+
 /// #4041: Word's TOC over entries in columns (#3889): its control holds the TOC Heading title in a
 /// one-column section, a blank paragraph ending that section, and the entries in a continuous
 /// two-column section. `title_style` is the title paragraph's style. Update Table has run.
