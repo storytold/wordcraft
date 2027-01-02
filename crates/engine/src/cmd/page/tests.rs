@@ -925,3 +925,55 @@ fn exact_margins_survive_margins_and_orientation() {
     sides.sort_by(f32::total_cmp);
     assert_eq!(sides, [40.0, 60.0], "the exact margins' sizes go to the sides");
 }
+
+#[test]
+fn keep_the_last_word_whole_across_layout_manual_suggestions_and_docx() {
+    if crate::tests::no_language_data("keep_the_last_word_whole_across_layout_manual_suggestions_and_docx") {
+        return;
+    }
+    let points = |s: &mut Session| {
+        let layout = s.layout();
+        let para = layout.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                wordcraft_layout::Placed::Lines { para, .. } => Some(para),
+                _ => None,
+            })
+            .unwrap();
+        para.hyph_after.iter().map(|&i| para.clusters[i as usize].end).collect::<Vec<_>>()
+    };
+    let text = "extraordinarily extraordinarily.”  ";
+    let last = text.rfind("extraordinarily").unwrap();
+    let mut s = Session::new(wordcraft_doc::Document::from_text(text));
+    s.run("layout.hyphenation", &json!({"value": true})).unwrap();
+    let before = points(&mut s);
+    assert!(before.iter().any(|&p| p > last));
+    s.run("layout.hyphenation", &json!({"lastWord": false})).unwrap();
+    assert!(s.doc.settings.auto_hyphenation);
+    let kept = points(&mut s);
+    assert!(!kept.is_empty() && kept.iter().all(|&p| p < last), "{kept:?}");
+    let mut reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    assert_eq!(points(&mut reopened), kept);
+    reopened.run("layout.hyphenation", &json!({"lastWord": true})).unwrap();
+    assert_eq!(points(&mut reopened), before);
+    assert!(reopened.doc.custom_props.is_empty(), "restoring the default drops the override");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(points(&mut s), before);
+
+    let mut d = wordcraft_doc::Document::from_text("extraordinarily ex\u{ad}traordinarily.");
+    d.settings.auto_hyphenation = true;
+    let mut explicit = Session::new(d);
+    explicit.run("layout.hyphenation", &json!({"lastWord": false})).unwrap();
+    assert!(points(&mut explicit).contains(&(last + "ex\u{ad}".len())), "explicit break stays available");
+
+    let text = "Another extraordinarily! hidden";
+    let mut d = wordcraft_doc::Document::from_text(text);
+    d.format_range(&Pos::body(0, text.find(" hidden").unwrap()), &Pos::body(0, text.len()), &|p| p.hidden = Some(true)).unwrap();
+    d.last_section.page_w = d.last_section.margin_left + d.last_section.margin_right + 95.0;
+    let mut manual = Session::new(d);
+    let next = |s: &mut Session| s.run("layout.manualHyphenation", &json!({})).unwrap();
+    assert_eq!(next(&mut manual)["word"], "extraordinarily");
+    manual.run("layout.hyphenation", &json!({"lastWord": false})).unwrap();
+    assert_eq!(next(&mut manual)["done"], true);
+}

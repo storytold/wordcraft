@@ -26,6 +26,8 @@ pub(crate) enum Pass {
 /// Walk state while paginating.
 pub(crate) struct Ctx<'a> {
     pub(crate) doc: &'a Document,
+    /// Read the custom property once per pass, not once per paragraph.
+    pub(crate) hyphenate_last_word: bool,
     pub(crate) numbering: wordcraft_doc::numbering::NumberingIndex<'a>,
     pub(crate) cache: &'a mut LayoutCache,
     pub(crate) opts: &'a LayoutOptions,
@@ -275,6 +277,7 @@ impl Ctx<'_> {
         (p.props.space_before_lines, p.props.space_after_lines) = (Some(0.0), Some(0.0));
         let env = para::ParaEnv {
             doc: self.doc,
+            hyphenate_last_word: self.hyphenate_last_word,
             width: 60.0,
             label: None,
             fields: &self.fields,
@@ -567,6 +570,7 @@ impl Ctx<'_> {
         let ParaEnvInput { width, label, table, exclusions, space_before, eq_number, typing_word, fitted, joined } = input;
         para::ParaEnv {
             doc: self.doc,
+            hyphenate_last_word: self.hyphenate_last_word,
             width,
             label,
             fields: &self.fields,
@@ -647,6 +651,7 @@ mod tests {
         let mut cache = LayoutCache::new();
         let mut ctx = Ctx {
             doc: &doc,
+            hyphenate_last_word: doc.hyphenate_last_word(),
             numbering: wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering),
             cache: &mut cache,
             opts: &opts,

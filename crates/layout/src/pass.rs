@@ -79,6 +79,7 @@ fn new_ctx<'a>(
     });
     Ctx {
         doc,
+        hyphenate_last_word: doc.hyphenate_last_word(),
         numbering: wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering),
         cache,
         opts,

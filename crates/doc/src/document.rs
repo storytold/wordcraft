@@ -1093,6 +1093,21 @@ impl Document {
         key
     }
 
+    /// DOCX has no standard last-word switch. Store only the opt-out as a custom property.
+    const HYPHENATE_LAST_WORD: &str = "WordCraft.Hyphenation.LastWord";
+
+    pub fn hyphenate_last_word(&self) -> bool {
+        !self.custom_prop(Self::HYPHENATE_LAST_WORD).is_some_and(|v| v.eq_ignore_ascii_case("false"))
+    }
+
+    pub fn set_hyphenate_last_word(&mut self, allow: bool) {
+        if allow {
+            self.remove_custom_prop(Self::HYPHENATE_LAST_WORD);
+        } else {
+            self.set_custom_prop(Self::HYPHENATE_LAST_WORD, "false");
+        }
+    }
+
     /// The value of a custom property (names compare case-insensitively, as in Word).
     pub fn custom_prop(&self, name: &str) -> Option<&str> {
         self.custom_props.iter().find(|p| p.name.eq_ignore_ascii_case(name)).map(|p| p.value.as_str())

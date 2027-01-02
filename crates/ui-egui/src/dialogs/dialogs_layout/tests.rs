@@ -41,10 +41,12 @@ fn line_numbers_and_hyphenation_options_apply() {
     a.run("ui.dialog", json!({"name": "hyphenation"})).unwrap();
     let mut h: HyphenationForm = form(&mut a);
     assert!(!h.auto && h.caps && h.limit == 0);
-    (h.auto, h.caps, h.limit) = (true, false, 2);
+    assert!(h.last_word);
+    (h.auto, h.caps, h.limit, h.last_word) = (true, false, 2, false);
     a.run("layout.hyphenation", h.params()).unwrap();
     let s = &a.session.doc.settings;
     assert!(s.auto_hyphenation && !s.hyphenate_caps && s.consecutive_hyphen_limit == 2);
+    assert!(!HyphenationForm::read(&a).last_word);
     assert!((s.hyphenation_zone - 18.0).abs() < 0.01, "zone untouched: {}", s.hyphenation_zone);
 }
 

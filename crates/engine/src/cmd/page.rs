@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"value"?: "none|continuous|restartPage|restartSection", "start"?: 1-32767, "countBy"?: 1-100, "distance"?: pt (0 = auto)}"#,
         ),
         CommandSpec::new("layout.hyphenation", "Hyphenation", "Layout › Page Setup", hyphenation)
-            .params(r#"{"value"?: bool (automatic; toggles when nothing is given), "zone"?: pt, "caps"?: bool (hyphenate words in capitals), "limit"?: n (consecutive hyphens, 0 = no limit)}"#),
+            .params(r#"{"value"?: bool (automatic; toggles when nothing is given), "zone"?: pt, "caps"?: bool (hyphenate words in capitals), "lastWord"?: bool (allow the final word of a paragraph, default true), "limit"?: n (consecutive hyphens, 0 = no limit)}"#),
         CommandSpec::new("layout.manualHyphenation", "Manual Hyphenation", "Layout › Page Setup › Hyphenation", manual_hyphenation)
             .params(r#"{"from"?: Pos (default: the caret)} → the next word at a line end that could be hyphenated: {"word", "pos", "points": [char index], "suggest": char index} or {"done": true}"#)
             .pure(),
@@ -144,8 +144,12 @@ fn line_numbers(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Hyphenation: automatic on or off, and its options (Hyphenation Options).
 fn hyphenation(s: &mut Session, v: &Value) -> CmdResult {
+    if let Some(value) = v.get("lastWord").filter(|x| !x.is_null()) {
+        let allow = value.as_bool().ok_or_else(|| CmdError::Params("lastWord must be a boolean".into()))?;
+        s.doc.set_hyphenate_last_word(allow);
+    }
     let st = &mut s.doc.settings;
-    let options = ["zone", "caps", "limit"].iter().any(|k| v.get(*k).is_some_and(|x| !x.is_null()));
+    let options = ["zone", "caps", "limit", "lastWord"].iter().any(|k| v.get(*k).is_some_and(|x| !x.is_null()));
     match p::bool(v, "value") {
         Some(on) => st.auto_hyphenation = on,
         None if !options => st.auto_hyphenation = !st.auto_hyphenation,
@@ -160,7 +164,12 @@ fn hyphenation(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(n) = p::u64(v, "limit") {
         st.consecutive_hyphen_limit = n.min(32_767) as u32;
     }
-    Ok(json!({"value": st.auto_hyphenation, "zone": st.hyphenation_zone, "caps": st.hyphenate_caps, "limit": st.consecutive_hyphen_limit}))
+    let mut out = json!({"value": st.auto_hyphenation, "zone": st.hyphenation_zone, "caps": st.hyphenate_caps, "limit": st.consecutive_hyphen_limit});
+    let last = s.doc.hyphenate_last_word();
+    if !last || v.get("lastWord").is_some() {
+        out["lastWord"] = json!(last);
+    }
+    Ok(out)
 }
 
 /// Manual hyphenation: the next word after `from` that starts a line after a line wrapped at a
@@ -174,6 +183,7 @@ fn manual_hyphenation(s: &mut Session, v: &Value) -> CmdResult {
     };
     let lim = wordcraft_proof::hyphen::Limits::default();
     let caps = s.doc.settings.hyphenate_caps;
+    let last_word = s.doc.hyphenate_last_word();
     let layout = s.layout();
     let mut best: Option<(Pos, Value)> = None;
     for page in &layout.pages {
@@ -183,6 +193,20 @@ fn manual_hyphenation(s: &mut Session, v: &Value) -> CmdResult {
                 continue;
             }
             let Some(text) = s.doc.para_at(&Pos { story: *story, path: path.clone(), off: 0 }).map(|p| p.text.clone()) else { continue };
+            // Match automatic layout: punctuation and hidden text after the
+            // last visible word do not make that word eligible again.
+            let last = if last_word {
+                None
+            } else {
+                para.clusters
+                    .iter()
+                    .rev()
+                    .find(|c| {
+                        c.kind == wordcraft_layout::para::ClKind::Text
+                            && text.get(c.start..c.end).is_some_and(|t| t.chars().any(char::is_alphanumeric))
+                    })
+                    .map(|c| c.start)
+            };
             for li in (*l0).max(1)..*l1 {
                 let (Some(prev), Some(line)) = (para.lines.get(li - 1), para.lines.get(li)) else { continue };
                 if prev.end != wordcraft_layout::LineEnd::Wrap || prev.hyphen.is_some() {
@@ -197,6 +221,7 @@ fn manual_hyphenation(s: &mut Session, v: &Value) -> CmdResult {
                 let Some(word) = rest.get(..len) else { continue };
                 // A word with an optional hyphen already breaks where its author said.
                 if rest.get(len..).is_some_and(|r| r.starts_with('\u{ad}'))
+                    || last.is_some_and(|end| line.start + len > end)
                     || word.chars().count() < lim.min_word
                     || (!caps && word.chars().all(char::is_uppercase))
                 {

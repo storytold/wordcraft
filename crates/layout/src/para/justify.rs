@@ -96,12 +96,16 @@ pub(super) fn hyphenation_points(
     pl: &ParaLayout,
     auto: bool,
     caps: bool,
+    last_word: bool,
     runs: &[ProofRun],
 ) -> Vec<u32> {
     let mut bytes: Vec<usize> = text.char_indices().filter(|(_, c)| *c == SOFT_HYPHEN).map(|(i, c)| i + c.len_utf8()).collect();
     // Vietnamese words are single syllables and never take a hyphen: no automatic hyphenation in
     // a Vietnamese paragraph, nor in a word written with a Vietnamese-only letter (`Nguyễn`).
     if auto && !wordcraft_proof::vi::looks_vietnamese(text) {
+        // The last word can be followed by closing quotes, punctuation and spaces.
+        // Look back once through the displayed text. Explicit soft hyphens above still count.
+        let last = if last_word { None } else { text.rfind(char::is_alphanumeric) };
         let lim = wordcraft_proof::hyphen::Limits::default();
         let mut start: Option<usize> = None;
         for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
@@ -112,7 +116,8 @@ pub(super) fn hyphenation_points(
                     // The patterns are for Latin-script languages: never hyphenate Persian/Arabic words.
                     // Words in capitals (`NASA`, `README`) only when the document allows it.
                     let all_caps = |w: &str| w.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase);
-                    if let Some(w) = text.get(a..i)
+                    if last.is_none_or(|end| i <= end)
+                        && let Some(w) = text.get(a..i)
                         && w.chars().count() >= lim.min_word
                         && !w.chars().any(wordcraft_fonts::is_rtl)
                         && !wordcraft_proof::vi::is_vietnamese_word(w)
