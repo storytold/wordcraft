@@ -235,7 +235,9 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
             .overlay(|draw, _, picture| {
                 paint_sheet_edge(draw, picture);
                 if app.print.margin_guides {
-                    let stroke = Stroke::new(EDGE_WIDTH, draw.painter.ctx().global_style().visuals.hyperlink_color);
+                    let link = draw.painter.ctx().global_style().visuals.hyperlink_color;
+                    let paper = app.session.doc.settings.page_color.map_or(Color32::WHITE, |wordcraft_doc::Rgb(r, g, b)| Color32::from_rgb(r, g, b));
+                    let stroke = Stroke::new(EDGE_WIDTH, guide_color(link, paper));
                     for rect in margin_rects(lay, sheet, picture) {
                         let path = [rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()];
                         draw.painter.extend(Shape::dashed_line(&path, stroke, 4.0, 3.0));
@@ -289,6 +291,29 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     if let Some(next) = step {
         app.print.settings.preview = next;
     }
+}
+
+fn guide_color(link: Color32, paper: Color32) -> Color32 {
+    if contrast_ratio(link, paper) >= 3.0 {
+        link
+    } else if contrast_ratio(Color32::BLACK, paper) >= contrast_ratio(Color32::WHITE, paper) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+    let luminance = |c: Color32| {
+        let lin = |u: u8| {
+            let srgb = f64::from(u) / 255.0;
+            if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (la, lb) = (luminance(a), luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 #[cfg(test)]
@@ -433,6 +458,10 @@ mod tests {
         h.state_mut().run("ui.backstage", json!({"value": true, "page": "print"})).unwrap();
         h.run_steps(6);
         assert_eq!(h.state().root_env().resolved(&h.ctx).mode, mode);
+        let link = h.ctx.global_style().visuals.hyperlink_color;
+        for paper in [Color32::WHITE, Color32::BLACK, link] {
+            assert!(contrast_ratio(guide_color(link, paper), paper) >= 3.0, "{theme} margin guide on {paper:?}");
+        }
         let fit_scale = h.state().print.view.transform.scale;
         assert!(h.state().print.view.fit);
 
@@ -656,18 +685,5 @@ mod tests {
                 assert!(sheet_edge_bands(clip.shrink(4.0), clip, scale).is_none(), "ample room keeps the ordinary stroke");
             }
         }
-    }
-
-    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
-        let luminance = |c: Color32| {
-            let lin = |u: u8| {
-                let srgb = f64::from(u) / 255.0;
-                if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-        };
-        let (la, lb) = (luminance(a), luminance(b));
-        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-        (hi + 0.05) / (lo + 0.05)
     }
 }
