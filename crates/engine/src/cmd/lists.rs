@@ -619,6 +619,22 @@ mod tests {
         assert!(s.run("list.define", &json!({})).is_err());
     }
 
+    #[test]
+    fn upper_letter_parenthesis_preset_round_trips_through_docx() {
+        let mut s = Session::new(Document::new());
+        for (i, t) in ["One", "Two", "Three"].iter().enumerate() {
+            if i > 0 {
+                s.run("text.newParagraph", &json!({})).unwrap();
+            }
+            s.run("text.insert", &json!({"text": t})).unwrap();
+        }
+        s.run("select.all", &json!({})).unwrap();
+        s.run("para.numbering", &json!({"kind": "upperLetterParen"})).unwrap();
+        assert_eq!(labels(&mut s), ["A)", "B)", "C)"]);
+        let back = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        assert_eq!(labels(&mut Session::new(back)), ["A)", "B)", "C)"]);
+    }
+
     /// Each body paragraph's number as laid out (`None`: no number), and its style.
     fn numbered(s: &mut Session) -> Vec<(Option<String>, String)> {
         let l = s.layout();

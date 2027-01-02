@@ -176,6 +176,8 @@ pub enum ListKind {
     NumberedParen,
     /// I. A. 1.
     Outline,
+    /// A) B) C)
+    UpperLetterParen,
     /// A. B. C.
     UpperLetter,
     /// a) b) c)
@@ -195,6 +197,7 @@ impl ListKind {
             "numbered" | "number" => ListKind::Numbered,
             "numberedParen" => ListKind::NumberedParen,
             "outline" => ListKind::Outline,
+            "upperLetterParen" => ListKind::UpperLetterParen,
             "upperLetter" => ListKind::UpperLetter,
             "lowerLetter" => ListKind::LowerLetter,
             "lowerLetterDot" => ListKind::LowerLetterDot,
@@ -250,6 +253,7 @@ pub fn levels_for(kind: ListKind) -> Vec<Level> {
                 ListKind::BulletChar(c) => bullet_level(i, if i == 0 { c } else { default_bullet(i) }),
                 ListKind::Numbered => lvl(cyc(NumFormat::Decimal, NumFormat::LowerLetter, NumFormat::LowerRoman), format!("%{n}.")),
                 ListKind::NumberedParen => lvl(cyc(NumFormat::Decimal, NumFormat::LowerLetter, NumFormat::LowerRoman), format!("%{n})")),
+                ListKind::UpperLetterParen => lvl(cyc(NumFormat::UpperLetter, NumFormat::LowerLetter, NumFormat::LowerRoman), format!("%{n})")),
                 ListKind::UpperLetter => lvl(cyc(NumFormat::UpperLetter, NumFormat::LowerLetter, NumFormat::LowerRoman), format!("%{n}.")),
                 ListKind::LowerLetter => lvl(cyc(NumFormat::LowerLetter, NumFormat::LowerRoman, NumFormat::Decimal), format!("%{n})")),
                 ListKind::LowerLetterDot => lvl(cyc(NumFormat::LowerLetter, NumFormat::LowerRoman, NumFormat::Decimal), format!("%{n}.")),
