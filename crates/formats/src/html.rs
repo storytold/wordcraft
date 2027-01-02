@@ -1,6 +1,6 @@
 //! HTML import and export via `craft-html`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use wordcraft_doc::para::{InlineObject, Paragraph};
@@ -38,24 +38,31 @@ pub(crate) fn html_model(doc: &Document) -> Result<craft_wordmodel::Document, St
         shared.media.iter_mut().filter(|(_, bytes)| picture::guess_format(bytes).is_some_and(|f| f.to_mime_type() == "image/tiff")).collect();
     if !tiffs.is_empty() {
         // A picture the writer leaves out (a hidden or deleted run, a hidden drawing) is not
-        // converted. Which objects of a paragraph that is are worked out once per paragraph,
-        // and only when it holds a TIFF still to convert.
-        let mut left_out: Option<(*const Paragraph, Vec<bool>)> = None;
+        // converted, and neither is anything in the text box of an object it leaves out: the
+        // walk is told not to go in. Which objects of a paragraph are left out is worked out
+        // once per paragraph (kept for the whole walk, as the walk returns to a paragraph
+        // after each text box), and only for a paragraph the walk has a use for it in.
+        let mut left_out: HashMap<*const Paragraph, Vec<bool>> = HashMap::new();
         doc.objects_in_reading_order_at(&mut |para, k| {
-            if let Some(InlineObject::Image { media, .. }) = para.objects.get(k)
-                && tiffs.contains_key(media)
+            // Every TIFF has been dealt with: nothing below can need converting.
+            if tiffs.is_empty() {
+                return false;
+            }
+            let Some(object) = para.objects.get(k) else { return true };
+            let pending = matches!(object, InlineObject::Image { media, .. } if tiffs.contains_key(media));
+            if !pending && object.text_boxes().is_empty() {
+                return true;
+            }
+            let skip = left_out.entry(para).or_insert_with(|| left_out_flags(para)).get(k).copied().unwrap_or(false);
+            if skip {
+                return false;
+            }
+            if let InlineObject::Image { media, .. } = object
+                && let Some(bytes) = tiffs.remove(media)
+                && let Ok(image) = picture::decode(bytes, MAX_DECODED_BYTES)
+                && let Ok(png) = picture::encode_png(&image)
             {
-                if left_out.as_ref().is_none_or(|(seen, _)| !std::ptr::eq(*seen, para)) {
-                    left_out = Some((para, left_out_flags(para)));
-                }
-                let skip = left_out.as_ref().and_then(|(_, flags)| flags.get(k)).copied().unwrap_or(false);
-                if !skip
-                    && let Some(bytes) = tiffs.remove(media)
-                    && let Ok(image) = picture::decode(bytes, MAX_DECODED_BYTES)
-                    && let Ok(png) = picture::encode_png(&image)
-                {
-                    *bytes = Arc::new(png);
-                }
+                *bytes = Arc::new(png);
             }
             true
         });
