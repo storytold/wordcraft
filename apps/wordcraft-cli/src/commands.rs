@@ -545,6 +545,9 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
         if to_pdf {
             params["metricFontNotices"] = json!(true);
         }
+        if a.form_fields {
+            params["formFields"] = json!(true);
+        }
         // `convert` writes a separate file and never re-saves the input, so an output that can't carry the password
         // (pdf, html, txt) is a copy and stays plain, as the help says; one that can is still written with it.
         if s.password.is_some() && !wordcraft_engine::io::can_encrypt(&o) {
