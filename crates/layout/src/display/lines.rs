@@ -361,7 +361,8 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
     if !run.glyphs.is_empty() {
         if ctx.down && rc.vert {
             // 縦中横: the run across the line, upright (see [`tate_chu_yoko`]).
-            let at = placement(ctx, start, end);
+            let mut at = placement(ctx, start, end);
+            at.base -= st.shift;
             out.extend(tate_chu_yoko(&paint, run, at));
         } else {
             out.push(paint.glyphs(run.glyphs, run.text, run.ranges));

@@ -427,6 +427,66 @@ fn tate_chu_yoko_keeps_a_multi_glyph_cluster_in_one_slot() {
     assert_eq!(drawn, 1, "the cluster is drawn in one slot, its text once: {marks:?}");
 }
 
+/// A `vert` run with superscript, subscript, or raised/lowered `w:position` shifts across the
+/// vertical line by `st.shift`, matching its underline and strikethrough rather than snapping back
+/// to the unshifted baseline.
+#[test]
+fn tate_chu_yoko_preserves_baseline_shift() {
+    use wordcraft_doc::props::VertAlign;
+    let measure = |f: &dyn Fn(&mut CharProps)| -> (f32, f32, f32, f32, f32) {
+        let mut d = Document::from_text("12");
+        d.last_section.text_direction = TextDirection::Down;
+        d.para_mut(StoryRef::Body, &Path::top(0))
+            .unwrap()
+            .format(0, 2, &|c: &mut CharProps| {
+                c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+                c.underline = Some(Underline::Single);
+                f(c);
+            })
+            .unwrap();
+        let l = lay(&d);
+        let pl = para_of(&l, 0);
+        let st = &pl.styles[pl.clusters[0].style as usize];
+        let line = pl.lines.first().expect("one line");
+        let base = line.baseline - line.top;
+        let draws = display::page_display(&d, &l.pages[0], &Default::default());
+        let turned = draws.iter().find_map(|x| match x {
+            display::Draw::Turned { items, .. } => Some(items),
+            _ => None,
+        });
+        let cys: Vec<f32> = turned
+            .into_iter()
+            .flatten()
+            .filter_map(|it| match it {
+                display::Draw::Rotated { cy, items, .. } if items.iter().any(|g| matches!(g, display::Draw::Glyphs { .. })) => Some(*cy),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cys.len(), 2, "two upright digits");
+        let uy = turned
+            .into_iter()
+            .flatten()
+            .find_map(|it| match it {
+                display::Draw::Line { y0, .. } => Some(*y0),
+                _ => None,
+            })
+            .expect("underline");
+        (base, st.size, st.shift, (cys[0] + cys[1]) / 2.0, uy)
+    };
+    let cases: [(&str, &dyn Fn(&mut CharProps)); 3] = [
+        ("superscript", &|c| c.vert_align = Some(VertAlign::Superscript)),
+        ("subscript", &|c| c.vert_align = Some(VertAlign::Subscript)),
+        ("raised position", &|c| c.position = Some(4.0)),
+    ];
+    for (name, f) in cases {
+        let (base, size, shift, mid_cy, uy) = measure(f);
+        assert!(shift.abs() > 0.5, "{name}: non-zero shift {shift}");
+        let expected_cy = base - shift - size * 0.38;
+        assert!((mid_cy - expected_cy).abs() < 0.01, "{name}: mid_cy={mid_cy} expected={expected_cy} (base={base}, shift={shift}, size={size})");
+        assert!((uy - (base - shift + size * 0.12)).abs() < 0.01, "{name}: underline follows shift");
+    }
+}
+
 #[test]
 fn headers_stay_horizontal_and_a_vertical_section_starts_a_page() {
     crate::test_fonts();
