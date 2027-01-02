@@ -12,8 +12,10 @@ const PICTURE_BUDGET: usize = 1 << 30;
 
 /// Does `bytes` look like a MIME message (an `.mht` file)?
 pub fn is_mht(bytes: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(bytes.get(..bytes.len().min(4096)).unwrap_or(bytes)).to_ascii_lowercase();
-    head.starts_with("mime-version:") || head.starts_with("content-type: multipart/") || head.contains("\ncontent-type: multipart/related")
+    let head = bytes.get(..bytes.len().min(16_384)).unwrap_or(bytes);
+    let (headers, _) = craft_mime::split_headers(head, false, &craft_mime::Limits::DEFAULT);
+    headers.get("mime-version").is_some()
+        || headers.get("content-type").is_some_and(|v| v.get(..10).is_some_and(|p| p.eq_ignore_ascii_case("multipart/")))
 }
 
 /// Import an MHT file.
@@ -44,9 +46,23 @@ pub fn import_on(bytes: &[u8], page: &SectionProps) -> Result<Document, String> 
     let msg = craft_mime::parse(bytes, &craft_mime::Limits::DEFAULT);
     let mut leaves = Vec::new();
     collect_leaves(&msg.root, &mut leaves);
-    let root = craft_mime::start_part(&msg.root)
-        .or_else(|| leaves.iter().copied().find(|p| matches!(p.declared_media_type(), Some("text/html" | "application/xhtml+xml"))));
-    let Some(root) = root else {
+    let is_html = |p: &Part| matches!(p.declared_media_type(), Some("text/html" | "application/xhtml+xml"));
+    let root = if let Some(start) = craft_mime::start_part(&msg.root) {
+        match start.declared_media_type() {
+            Some("text/html" | "application/xhtml+xml") => start,
+            Some("text/plain") | None => {
+                if let Some(cs) = start.content_type.get("charset")
+                    && let Some(decoded) = crate::txt::decode_as(part_bytes(start), cs)
+                {
+                    return Ok(crate::txt::import_on(decoded.as_bytes(), page));
+                }
+                return Ok(crate::txt::import_on(part_bytes(start), page));
+            }
+            Some(other) => return Err(format!("MHT start part has unsupported media type `{other}`")),
+        }
+    } else if let Some(html) = leaves.iter().copied().find(|p| is_html(p)) {
+        html
+    } else {
         let text = leaves.iter().copied().find(|p| p.declared_media_type().unwrap_or("text/plain") == "text/plain").map(part_bytes).unwrap_or(&[]);
         return Ok(crate::txt::import_on(text, page));
     };
@@ -118,5 +134,24 @@ mod tests {
         assert!(first.is_some());
         assert!(pictures.load("a.png").is_none(), "6 more bytes do not fit in the 4 left");
         drop(first);
+    }
+
+    #[test]
+    fn is_mht_recognizes_mime_headers_across_lines_and_folded_content_type() {
+        assert!(is_mht(b"From: sender@example.com\r\nMIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nhi"));
+        assert!(is_mht(b"Subject: Archive\r\nContent-Type:\r\n\tmultipart/mixed; boundary=\"b\"\r\n\r\n--b--"));
+        assert!(is_mht(b"Content-Type:\t  multipart/alternative; boundary=\"b\"\r\n\r\n--b--"));
+        assert!(!is_mht(b"Plain text\r\n\r\nMIME-Version: 1.0\r\n"));
+    }
+
+    #[test]
+    fn import_on_respects_non_html_start_part_media_type() {
+        let plain_start = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"; start=\"<txt>\"\r\n\r\n--b\r\nContent-Type: text/plain\r\nContent-ID: <txt>\r\n\r\nPlain <b>literal</b>\r\n--b\r\nContent-Type: text/html\r\nContent-ID: <doc>\r\n\r\n<p>Other HTML</p>\r\n--b--\r\n";
+        let doc = import(plain_start).unwrap();
+        let text: String = doc.body.iter().filter_map(|b| b.as_para().map(|p| p.plain_text())).collect::<Vec<_>>().join("\n");
+        assert_eq!(text, "Plain <b>literal</b>");
+
+        let bin_start = b"MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"b\"; start=\"<pic>\"\r\n\r\n--b\r\nContent-Type: image/png\r\nContent-ID: <pic>\r\n\r\nPNGDATA\r\n--b--\r\n";
+        assert!(import(bin_start).is_err(), "binary start part must not parse as HTML");
     }
 }
