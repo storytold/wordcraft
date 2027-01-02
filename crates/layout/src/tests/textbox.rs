@@ -374,7 +374,7 @@ fn a_warped_text_box_in_a_group_is_drawn_bent() {
             float,
             ch_w: 240.0,
             ch_h: 100.0,
-            children: vec![GroupChild { x: 20.0, y: 20.0, obj: member }],
+            children: vec![GroupChild::new(20.0, 20.0, member)],
             canvas: None,
         };
         d.insert_object(&Pos::body(0, 0), group, &Default::default()).unwrap();

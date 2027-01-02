@@ -563,7 +563,7 @@ fn a_header_row_holding_a_canvas_repeats_within_the_budget() {
         float: Float { wrap: Wrap::InFrontOfText, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 5.0, y: 5.0, ..Default::default() },
         ch_w: 40.0,
         ch_h: 40.0,
-        children: (0..800).map(|_| GroupChild { x: 1.0, y: 1.0, obj: member.clone() }).collect(),
+        children: (0..800).map(|_| GroupChild::new(1.0, 1.0, member.clone())).collect(),
         canvas: Some(CanvasStyle { fill: None, stroke: None, stroke_width: 0.0 }),
     };
     let mut t = Table::new(2001, 1, 468.0);

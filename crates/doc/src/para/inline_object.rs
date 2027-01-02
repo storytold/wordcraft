@@ -218,6 +218,15 @@ pub struct GroupChild {
     pub x: f32,
     pub y: f32,
     pub obj: InlineObject,
+    /// This member's hyperlink target, independent of the group's own link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+impl GroupChild {
+    pub fn new(x: f32, y: f32, obj: InlineObject) -> Self {
+        Self { x, y, obj, link: None }
+    }
 }
 
 /// Most members a group keeps (hostile files).

@@ -347,17 +347,19 @@ pub(super) fn object_ref(s: &Session, v: &Value) -> Result<Pos, CmdError> {
 /// A group's members as it shows them in its frame `[x, y, w, h]`: each member's unturned frame
 /// and the turn it is drawn with (its own inside the group's). The group's turn, about its
 /// centre, moves each member's centre. Empty for anything but a group.
-pub(super) fn shown_members(group: &InlineObject, [x, y, w, h]: [f32; 4]) -> Vec<([f32; 4], Spin, &InlineObject)> {
+pub(super) fn shown_members(group: &InlineObject, [x, y, w, h]: [f32; 4]) -> Vec<([f32; 4], Spin, &wordcraft_doc::para::GroupChild)> {
+    let InlineObject::Group { children, .. } = group else { return Vec::new() };
     let outer = group.frame().map(|(_, _, f)| f.spin()).unwrap_or_default();
     let [x, y, w, h] = [x, y, w, h].map(wordcraft_geom::finite);
     let (gx, gy) = (x + w / 2.0, y + h / 2.0);
     group
-        .group_rects(x, y, w, h)
+        .member_rects(x, y, w, h)
         .into_iter()
-        .map(|([mx, my, mw, mh], c)| {
-            let own = c.frame().map(|(_, _, f)| f.spin()).unwrap_or_default();
+        .filter_map(|(i, [mx, my, mw, mh])| {
+            let c = children.get(i)?;
+            let own = c.obj.frame().map(|(_, _, f)| f.spin()).unwrap_or_default();
             let (cx, cy) = outer.apply(gx, gy, mx + mw / 2.0, my + mh / 2.0);
-            ([cx - mw / 2.0, cy - mh / 2.0, mw, mh], own.within(outer), c)
+            Some(([cx - mw / 2.0, cy - mh / 2.0, mw, mh], own.within(outer), c))
         })
         .collect()
 }

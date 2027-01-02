@@ -188,7 +188,7 @@ fn existing_page_field_in_grouped_text_boxes_is_preserved() {
             float: Default::default(),
             ch_w: 144.0,
             ch_h: 72.0,
-            children: vec![GroupChild { x: 0.0, y: 0.0, obj: anchor.clone() }],
+            children: vec![GroupChild::new(0.0, 0.0, anchor.clone())],
             canvas: None,
         };
         let before = s.doc.clone();

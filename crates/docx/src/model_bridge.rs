@@ -156,9 +156,9 @@ fn group_children_from_shared(
             wordcraft_doc::para::InlineObject::Group { w, h, ch_w, ch_h, children, .. } => {
                 let (kx, ky) = (if ch_w > 0.0 { w / ch_w } else { 1.0 }, if ch_h > 0.0 { h / ch_h } else { 1.0 });
                 // `children` is already flat: the recursion converted the nested group first.
-                out.extend(children.into_iter().map(|m| wordcraft_doc::para::GroupChild { x: x + m.x * kx, y: y + m.y * ky, obj: m.obj }));
+                out.extend(children.into_iter().map(|m| wordcraft_doc::para::GroupChild { x: x + m.x * kx, y: y + m.y * ky, ..m }));
             }
-            obj => out.push(wordcraft_doc::para::GroupChild { x, y, obj }),
+            obj => out.push(wordcraft_doc::para::GroupChild { x, y, obj, link: c.link }),
         }
     }
     Ok(out)
@@ -387,7 +387,7 @@ fn object_value_to_shared(source: &wordcraft_doc::para::InlineObject) -> Result<
 }
 
 fn group_child_value_to_shared(source: &wordcraft_doc::para::GroupChild) -> Result<craft_wordmodel::para::GroupChild, DocxError> {
-    Ok(craft_wordmodel::para::GroupChild { link: None, x: source.x, y: source.y, obj: object_value_to_shared(&source.obj)? })
+    Ok(craft_wordmodel::para::GroupChild { link: source.link.clone(), x: source.x, y: source.y, obj: object_value_to_shared(&source.obj)? })
 }
 
 fn table_value_to_shared(source: &wordcraft_doc::table::Table) -> Result<craft_wordmodel::table::Table, DocxError> {
