@@ -9264,6 +9264,7 @@ dependencies = [
 name = "wordcraft-web"
 version = "0.22.0"
 dependencies = [
+ "base64 0.23.1",
  "craft",
  "eframe",
  "egui",

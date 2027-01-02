@@ -9,6 +9,7 @@
 //! Preferences (theme, interface size, editing options…) are kept by the settings store in
 //! `localStorage` (`prefs`).
 //! URL flags: `?webgl` forces WebGL2; `?sample` opens the sample document.
+//! `?doc=` opens a small public base64-encoded DOCX in a same-origin iframe.
 //! `?host=parent` (inside an `<iframe>`) talks to a same-origin parent page instead: it sends the
 //! document to open and stores what WordCraft saves (`host`). A page can also host WordCraft in
 //! its own document (no iframe) with `data-host="page"` on the canvas, talking over DOM

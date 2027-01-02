@@ -84,6 +84,15 @@ Local test: `python3 -m http.server 8765` inside the folder, then open http://lo
   downloads) are blocked.
 - Don't send `X-Frame-Options: DENY` or a `frame-ancestors` CSP that excludes the embedding page.
 
+For a **small public DOCX** in a same-origin iframe, append `?doc=<base64>` to the
+iframe URL. Use URL-safe base64 with or without padding, or percent-encode standard
+base64 (especially `+` as `%2B`). The file opens as `Document.docx` in place of
+the sample. Save still downloads a copy. Both host bridges ignore this parameter.
+
+URLs can appear in browser history and server logs. Use the parent bridge for private
+or larger files. The app accepts at most 1 MiB of base64 text (768 KiB of DOCX bytes).
+A browser, proxy or server may impose a much shorter URL limit.
+
 ## The parent bridge (`?host=parent`)
 
 A page framing WordCraft in a **same-origin** iframe can add `?host=parent` to the iframe's URL

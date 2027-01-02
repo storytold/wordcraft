@@ -49,7 +49,7 @@ pub fn start() {
         let app_bridge = bridge.clone();
         let dirty = Rc::new(Cell::new(false));
         let mut options = eframe::WebOptions::default();
-        if query().contains("webgl")
+        if query_param("webgl").is_some()
             && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
         {
             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
@@ -117,8 +117,10 @@ pub fn start() {
 
                     let (intake, sender) = FileIntake::new(Wake::new(waker(&ctx)));
 
-                    // In host mode the parent sends the document to edit; no sample meanwhile.
-                    let sample = app_bridge.is_none() && query().contains("sample");
+                    // frameElement is absent outside a frame or across origins.
+                    let framed = web_sys::window().and_then(|w| w.frame_element().ok().flatten()).is_some();
+                    let inline = crate::page_params::initial_document(app_bridge.is_some(), framed, query_param("doc").as_deref());
+                    let sample = app_bridge.is_none() && matches!(inline, Ok(None)) && query_param("sample").is_some();
                     // A blank document is made below, once the preferences and the Normal template are in.
                     let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::doc::Document::new() };
                     let mut session = Session::new(doc);
@@ -144,6 +146,18 @@ pub fn start() {
                     // No document to show: start on File › Home, as the desktop app does (#766).
                     if !sample {
                         app.start_screen();
+                    }
+                    match inline {
+                        Ok(Some(bytes)) => {
+                            sender.dropped(vec![DroppedFile {
+                                path: None,
+                                name: "Document.docx".into(),
+                                bytes: Some(Arc::from(bytes)),
+                                handle: None,
+                            }]);
+                        }
+                        Ok(None) => {}
+                        Err(error) => messages.borrow_mut().push(wordcraft_ui_egui::i18n::t(error).to_string()),
                     }
                     // The host's name for the user signs this visit's work, but isn't stored as the
                     // browser's own preference, which a visit outside the host would restore.
