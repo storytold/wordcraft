@@ -84,14 +84,52 @@ fn comment_export_discovery_scales_with_unrelated_markers() {
 fn a_quote_stops_growing_at_its_limit_whatever_follows() {
     let mut quote = (String::new(), 0);
     for _ in 0..(MAX_QUOTE * 3) {
+        push_quote(&mut quote, 'x');
         push_quote(&mut quote, ' ');
     }
     assert_eq!(quote.0.chars().count(), MAX_QUOTE + 1, "one past the limit is kept for the cut");
-    assert_eq!(quote.1, MAX_QUOTE + 1, "the kept length is the text's");
+    assert_eq!(quote.1, quote.0.chars().count(), "the kept length is the text's");
     let mut wide = (String::new(), 0);
     for _ in 0..(MAX_QUOTE * 3) {
         push_quote(&mut wide, 'é');
     }
     assert_eq!(wide.0.chars().count(), MAX_QUOTE + 1);
     assert_eq!(wide.1, MAX_QUOTE + 1);
+}
+
+fn quote_of(paras: Vec<String>) -> String {
+    let mut doc = Document::new();
+    comment(&mut doc, 1, "Ada", None, "Note");
+    let last = paras.len() - 1;
+    doc.body = paras
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let (text, objects) = match (i, i == last) {
+                (0, true) => (format!("{OBJ}{t}{OBJ}"), vec![InlineObject::CommentStart { id: 1 }, InlineObject::CommentEnd { id: 1 }]),
+                (0, false) => (format!("{OBJ}{t}"), vec![InlineObject::CommentStart { id: 1 }]),
+                (_, true) => (format!("{t}{OBJ}"), vec![InlineObject::CommentEnd { id: 1 }]),
+                _ => (t, vec![]),
+            };
+            para_block(paragraph(text, objects))
+        })
+        .collect();
+    notes(&doc).remove(0).quote
+}
+
+#[test]
+fn empty_paragraphs_do_not_use_up_the_quote_limit() {
+    let mut paras = vec![String::new(); MAX_QUOTE * 2];
+    paras.push("after".into());
+    assert_eq!(quote_of(paras), "after");
+}
+
+#[test]
+fn a_cut_quote_always_ends_with_the_ellipsis() {
+    let word = "a".repeat(MAX_QUOTE - 1);
+    // Whitespace that is collapsed must not make the cut quote look complete.
+    let quote = quote_of(vec![format!("{word}  "), " more".into()]);
+    assert_eq!(quote, format!("{word} …"));
+    let exact = quote_of(vec![format!("{word}a  "), " ".into()]);
+    assert_eq!(exact, format!("{word}a"), "a quote of exactly the limit is not cut");
 }
