@@ -91,8 +91,12 @@ pub fn save(ext: &str, doc: &Document, opts: &crate::io::ExportOptions) -> Optio
         "xml" => Some(wordcraft_docx::write_flat(doc).map_err(|e| e.to_string())),
         "png" => Some(render_png(doc, 0, 2.0, opts)),
         "pdf" => Some(export_pdf(doc, opts, |_| {})),
-        "htm" | "html" | "xhtml" | "rtf" => {
-            let with_pictures = with_chart_pictures(doc);
+        "htm" | "html" | "xhtml" | "rtf" | "epub" => {
+            let mut with_pictures = with_chart_pictures(doc);
+            // A book states when it was last changed: now, for a document never saved.
+            if ext == "epub" && with_pictures.core.modified.is_empty() {
+                with_pictures.core.modified = crate::cmd::saved_iso();
+            }
             wordcraft_formats::export_with(ext, &with_pictures, &wordcraft_formats::ExportOptions { comments: opts.markup && opts.comments })
         }
         other => wordcraft_formats::export_with(other, doc, &wordcraft_formats::ExportOptions { comments: opts.markup && opts.comments }),

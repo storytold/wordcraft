@@ -450,6 +450,7 @@ pub(crate) const EXPORT_FORMATS: &[(&str, &str)] = &[
     ("Web page (*.html)", "html"),
     ("Markdown (*.md)", "md"),
     ("LaTeX (*.tex)", "tex"),
+    ("EPUB e-book (*.epub)", "epub"),
     ("Plain text (*.txt)", "txt"),
     ("Page image (*.png)", "png"),
 ];

@@ -23,7 +23,7 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum Command {
-    /// Convert between formats (docx, doc [read], pdf, odt, rtf, html, md, tex, txt, json, png, xml)
+    /// Convert between formats (docx, doc [read], pdf, odt, rtf, html, md, tex, epub [write], txt, json, png, xml)
     ///
     /// `--update-fields` refreshes unlocked fields before saving (if protection blocks updates, they are skipped with a
     /// warning). An .xml file is a Word XML Document (Flat OPC), or with `--format wordml2003` a Word 2003 XML Document.

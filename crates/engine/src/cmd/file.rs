@@ -422,10 +422,15 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         }
     };
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
+    // An e-book leaves out what a book has no place for, so it can't be the document's own file: a file opened under
+    // such a name keeps what it holds.
+    if crate::io::ext_of(&path.to_string_lossy()) == "epub" && s.path.as_deref().is_some_and(|open| is_open_file(open, &path)) {
+        return Err(CmdError::Params("The open file can't be replaced by an e-book, which doesn't keep everything in the document. Save it as a Word document, or export the e-book under another name.".into()));
+    }
     let radio_warning = radio_export_warning(&s.doc, &path.to_string_lossy(), v).map_err(CmdError::Params)?;
     if radio_warning.is_some() {
         crate::file_access::check_write(&path.to_string_lossy()).map_err(CmdError::Params)?;
-        if p::bool(v, "ifUnchanged") == Some(true) || s.path.as_deref().is_some_and(|open| radio_copy_is_open_file(open, &path)) {
+        if p::bool(v, "ifUnchanged") == Some(true) || s.path.as_deref().is_some_and(|open| is_open_file(open, &path)) {
             return Err(CmdError::Params("Export the radio choices to a separate file.".into()));
         }
     }
@@ -490,6 +495,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let exact = super::md_source::text_to_save(s, &path, opts.markup);
     let rewritten = exact.is_none() && !s.md_file.is_empty() && super::md_source::is_markdown_file(&path);
     let doc = copy.as_ref().unwrap_or(&s.doc);
+    let warning = radio_warning.or_else(|| book_warning(doc, &path.to_string_lossy()));
     let mut metric_font_notices = None;
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
     // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
@@ -541,7 +547,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     }
     let stamp = written.map_err(CmdError::Failed)?;
     let mut result = json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted});
-    if let Some(warning) = radio_warning {
+    if let Some(warning) = warning {
         result["warning"] = json!(warning);
     }
     if let Some(notices) = metric_font_notices {
@@ -596,7 +602,7 @@ fn save_as(s: &mut Session, v: &Value) -> CmdResult {
     save(s, v)
 }
 
-fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
+fn is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
     if open == output {
         return true;
     }
@@ -630,6 +636,13 @@ pub fn radio_export_warning(doc: &wordcraft_doc::Document, name: &str, params: &
         return Err(format!("{what} cannot keep editable radio groups. {advice}"));
     }
     Ok(Some("Radio choices in the Word copy are locked labels. Save as ODT to keep editable groups."))
+}
+
+/// What to say about an e-book that is written, but not as its author will have meant it.
+pub fn book_warning(doc: &wordcraft_doc::Document, name: &str) -> Option<&'static str> {
+    (crate::io::ext_of(name) == "epub" && wordcraft_formats::epub::is_one_long_chapter(doc)).then_some(
+        "The e-book was written as one long chapter. To split it, give each chapter's title the Heading 1 style or start each chapter with a page break, then export again.",
+    )
 }
 
 /// How a copy is written: Print Markup from the command's `markup`, else the File › Print

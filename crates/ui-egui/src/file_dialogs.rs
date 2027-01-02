@@ -561,7 +561,12 @@ impl WordApp {
                 };
                 match &r {
                     Ok(result) if result.get("pendingSave").is_some() => self.clear_export_error(),
-                    Ok(_) => self.export_finished(&path),
+                    Ok(result) => {
+                        self.export_finished(&path);
+                        if let Some(warning) = result.get("warning").and_then(Value::as_str) {
+                            self.warn_export(tl!(warning).to_string());
+                        }
+                    }
                     Err(e) => {
                         self.fail_export(e.clone());
                     }
@@ -683,6 +688,13 @@ impl WordApp {
         error
     }
 
+    /// The export is written, but something about it is worth knowing: said in the same places as a failure.
+    fn warn_export(&mut self, warning: String) {
+        self.status_long(warning.clone());
+        self.export_error = warning.clone();
+        crate::announce::say(self, warning);
+    }
+
     fn clear_export_error(&mut self) {
         self.export_error.clear();
     }
@@ -692,9 +704,14 @@ impl WordApp {
         self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &interface_path(path))]));
     }
 
-    pub(crate) fn settle_browser_export(&mut self, name: &str, picked: Picked) {
+    pub(crate) fn settle_browser_export(&mut self, name: &str, picked: Picked, warning: Option<&'static str>) {
         match picked {
-            Picked::Saved { .. } | Picked::Downloaded(_) => self.export_finished(name),
+            Picked::Saved { .. } | Picked::Downloaded(_) => {
+                self.export_finished(name);
+                if let Some(warning) = warning {
+                    self.warn_export(tl!(warning).to_string());
+                }
+            }
             Picked::Failed(error) | Picked::Unavailable(error) => {
                 self.fail_export(crate::i18n::fmt(tl!("Couldn't download {name}: {error}"), &[("name", name), ("error", &error)]));
             }
@@ -842,6 +859,7 @@ impl WordApp {
                 written_rev: None,
                 undo_stamp: None,
                 embedded_file: true,
+                warning: None,
             });
             self.status(crate::i18n::fmt(tl!("Downloading {name}"), &[("name", &name)]));
             return;
