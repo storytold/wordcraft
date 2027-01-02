@@ -67,6 +67,32 @@ fn clicking_a_recent_row_opens_its_document_from_home_and_open() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// #8810: exercise both kinds of file service response with a PDF generated here.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn import_pdf_images_opens_picked_paths_and_bytes_as_unsaved_documents() {
+    let dir = personal_dir("pdf-pictures");
+    let path = dir.join("source.pdf");
+    let mut source = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("On the page"));
+    source.run("file.exportPdf", &json!({"path":path})).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    for files in [
+        ScriptedFiles::answering([Picked::Paths(vec![path.clone()])]),
+        ScriptedFiles::answering([Picked::Contents(vec![("source.pdf".into(), bytes.clone())])]).in_browser(),
+    ] {
+        let mut h = file_page(app_with_files(&Arc::new(files)), "open");
+        h.get_by_label("Open PDF as Pictures…").click();
+        h.run_steps(6);
+        let app = h.state();
+        assert!(!app.ui.backstage);
+        assert!(app.session.dirty && app.session.path.is_none());
+        assert_eq!(app.session.doc.media.len(), 1);
+        assert!(app.ui.recent.is_empty());
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// #7338: the browser gives Browse the bytes and a display name. Opening a document and later
 /// commands must never turn that name into a path for Recent.
 #[test]

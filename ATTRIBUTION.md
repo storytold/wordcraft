@@ -470,3 +470,16 @@ The profile picker tests use original CC0-1.0 synthetic TrueType and CFF OpenTyp
 outlines. [The test generator](apps/wordcraft/src/prefs/test_fonts.rs) builds both
 fonts in memory from the same synthetic contour. The generated fonts are used
 only in disposable test profiles.
+
+## PDF page rendering
+
+Opening PDF pages as pictures uses the raster feature of craft-pdf. We use
+Apache-2.0 for each additional package below.
+
+| Package | Version | Declared licence |
+| --- | --- | --- |
+| glifo | 0.1.1 | Apache-2.0 OR MIT |
+| hayro | 0.7.1 | Apache-2.0 OR MIT |
+| pic-scale | 0.7.12 | BSD-3-Clause OR Apache-2.0 |
+| vello_common | 0.0.8, 0.0.9 | Apache-2.0 OR MIT |
+| vello_cpu | 0.0.8 | Apache-2.0 OR MIT |

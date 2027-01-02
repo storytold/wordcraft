@@ -118,6 +118,8 @@ fn embedded_download_name(name: &str, document: Option<&std::path::Path>) -> Str
 pub(crate) enum AfterPick {
     /// Open the picked document from the window showing `document` ([`WordApp::open_file`]).
     OpenDocument { document: u64 },
+    /// Use the selected PDF as the source for a new picture document.
+    PdfImages,
     /// Insert the picked picture, or replace the pending Change Picture target.
     Picture,
     /// Insert the contents of the picked file at the caret.
@@ -245,7 +247,7 @@ impl WordApp {
             self.status(tl!("A file dialog is already open."));
             return Asked::Busy;
         }
-        if matches!(after, AfterPick::OpenDocument { .. }) {
+        if matches!(after, AfterPick::OpenDocument { .. } | AfterPick::PdfImages) {
             // A retry retires the old notice even if the new picker is cancelled.
             self.backstage_state.browse_error = None;
         }
@@ -384,10 +386,19 @@ impl WordApp {
             }
             after => {
                 let (name, bytes) = files.swap_remove(0);
+                if matches!(after, AfterPick::PdfImages) && bytes.len() > wordcraft_engine::io::MAX_PDF_IMPORT_BYTES {
+                    let error = tl!("The PDF is larger than 32 MiB.").to_owned();
+                    self.status(error.clone());
+                    return self.finish_document_pick(&name, Err(error));
+                }
                 let data = base64_encode(&bytes);
                 match after {
                     AfterPick::OpenDocument { .. } => {
                         let r = self.run("file.open", json!({"path": name, "data": data}));
+                        self.finish_document_pick(&name, r)
+                    }
+                    AfterPick::PdfImages => {
+                        let r = self.run("file.importPdfImages", json!({"data": data}));
                         self.finish_document_pick(&name, r)
                     }
                     AfterPick::Picture => self.insert_or_change_picture(json!({"data": data})),
@@ -456,6 +467,11 @@ impl WordApp {
     /// Do what the dialog was for with the picked path (`None`: the user cancelled).
     pub(crate) fn finish_pick(&mut self, after: AfterPick, picked: Option<String>) -> Result<Value, String> {
         match after {
+            AfterPick::PdfImages => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                let r = self.run("file.importPdfImages", json!({"path": path}));
+                self.finish_document_pick(&path, r)
+            }
             AfterPick::OpenDocument { document } => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
                 let r = self.open_file(&path, Some(document));
@@ -878,6 +894,11 @@ impl WordApp {
             Asked::Done(result) => result,
             Asked::Busy => Err(tl!("A file dialog is already open.").to_string()),
         }
+    }
+
+    pub(crate) fn pick_pdf_images(&mut self) {
+        let req = PickRequest::open("pdf").filter(tl!("PDF documents"), &["pdf"]);
+        let _ = self.ask_file(req, AfterPick::PdfImages);
     }
 
     pub(crate) fn open_dialog(&mut self) {
