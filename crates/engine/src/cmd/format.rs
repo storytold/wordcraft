@@ -888,6 +888,10 @@ fn convert_chars(src: &str, mode: &str, para_start: bool, turkic: &[bool]) -> Ve
     for (i, &c) in chars.iter().enumerate() {
         let turkic = turkic.get(i).copied().unwrap_or(false);
         let upper = |c: char| upper_char(c, turkic);
+        // A letter attached to a number (`2nd`, `21st`) continues it rather than starting a word.
+        if c.is_alphabetic() && i.checked_sub(1).and_then(|j| chars.get(j)).is_some_and(char::is_ascii_digit) {
+            up = false;
+        }
         let new = match mode {
             "upper" => upper(c),
             "lower" => lower(i, c),
@@ -1209,6 +1213,12 @@ mod tests {
         assert_eq!(convert("straße", "upper", true), "STRASSE");
         assert_eq!(convert("hello world", "title", false), "Hello World");
         assert_eq!(convert("ΣΟΦΟΣ ΟΔΟΣ", "lower", true), "σοφος οδος");
+    }
+
+    #[test]
+    fn a_letter_attached_to_a_number_does_not_start_a_word() {
+        assert_eq!(convert("the 2ND and 21st of MAY", "title", true), "The 2nd And 21st Of May");
+        assert_eq!(convert("3RD PLACE. 4th place.", "sentence", true), "3rd place. 4th place.");
     }
 
     #[test]
