@@ -1054,6 +1054,14 @@ fn interface_size_accepts_free_number_between_presets() {
     assert_eq!(h.state().ui.interface_size.percent(), Some(110), "free interface size 110% between 100% and 125%");
     let manual_texts = painted_texts(&h.output().shapes);
     assert!(manual_texts.iter().any(|t| t == "110%"), "manual 110% should paint with inline %: {manual_texts:?}");
+    let relative = "Scale interface size with each display";
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, relative).click();
+    options_frames(&mut h, 3);
+    assert_eq!(h.state_mut().run("ui.interfaceSize", json!({})).unwrap()["relativePercent"], 110);
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, relative).click();
+    options_frames(&mut h, 3);
+    assert!(!h.state().ui.interface_size.is_relative());
+    assert_eq!(h.state().ui.interface_size.percent(), Some(110));
 }
 
 #[test]

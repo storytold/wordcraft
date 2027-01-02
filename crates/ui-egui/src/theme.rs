@@ -70,42 +70,57 @@ impl From<Appearance> for String {
 /// and dialogs are drawn, through egui's zoom factor. Document zoom (View › Zoom) is a separate
 /// setting and never changes with it.
 ///
-/// `Auto` (the default) keeps the display scale the system reports. A chosen size is absolute, as in
+/// `Auto` (the default) keeps the display scale the system reports. By default a chosen size is absolute, as in
 /// PhotoCraft and PdfCraft (#822): "100%" is one screen pixel per point whatever the display reports,
 /// so a system that guesses 200 % (a bare window manager on X11, where winit falls back to the
 /// monitor's DPI) doesn't make "100%" draw at 200 %. The display's scale is divided back out in
-/// [`InterfaceSize::zoom_factor`].
+/// [`InterfaceSize::zoom_factor`]. Choosing relative sizing instead applies the percentage
+/// on top of each display's scale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(from = "serde_json::Value", into = "serde_json::Value")]
-pub struct InterfaceSize(Option<u16>);
+pub struct InterfaceSize {
+    percent: Option<u16>,
+    relative: bool,
+}
 
 impl InterfaceSize {
     pub const MIN: u16 = 50;
     pub const MAX: u16 = 300;
     /// Follow the display scale the system reports.
-    pub const AUTO: InterfaceSize = InterfaceSize(None);
+    pub const AUTO: InterfaceSize = InterfaceSize { percent: None, relative: false };
     /// The sizes File › Options offers after Auto, in percent (PhotoCraft's and PdfCraft's).
     pub const PRESETS: [u16; 12] = [75, 80, 85, 90, 95, 100, 125, 150, 175, 200, 250, 300];
 
     /// A chosen size from any number: rounded and clamped to 50–300 %; `None` for NaN or infinity.
     pub fn from_percent(percent: f64) -> Option<InterfaceSize> {
-        percent.is_finite().then(|| InterfaceSize(Some(percent.round().clamp(f64::from(Self::MIN), f64::from(Self::MAX)) as u16)))
+        percent
+            .is_finite()
+            .then(|| InterfaceSize { percent: Some(percent.round().clamp(f64::from(Self::MIN), f64::from(Self::MAX)) as u16), relative: false })
     }
 
     /// The chosen size in percent, or `None` for Auto.
     pub fn percent(self) -> Option<u16> {
-        self.0
+        self.percent
+    }
+
+    pub fn from_relative_percent(percent: f64) -> Option<InterfaceSize> {
+        Self::from_percent(percent).map(|size| Self { relative: true, ..size })
+    }
+
+    pub fn is_relative(self) -> bool {
+        self.relative
     }
 
     pub fn is_auto(self) -> bool {
-        self.0.is_none()
+        self.percent.is_none()
     }
 
     /// The egui zoom factor on a display whose own scale (native pixels per point) is `native`:
-    /// 1.0 for Auto, or the chosen size with the display's scale divided back out.
+    /// only absolute sizes divide the display's scale back out.
     pub fn zoom_factor(self, native: f32) -> f32 {
-        match self.0 {
+        match self.percent {
             None => 1.0,
+            Some(pct) if self.relative => f32::from(pct) / 100.0,
             Some(pct) => f32::from(pct) / 100.0 / usable_scale(native),
         }
     }
@@ -118,7 +133,7 @@ impl InterfaceSize {
     /// [`InterfaceSize::zoom_factor`] on a screen that [`auto_scale_limit`] caps at `limit` pixels
     /// per point: Auto never draws larger than that.
     pub fn zoom_factor_within(self, native: f32, limit: f32) -> f32 {
-        match self.0 {
+        match self.percent {
             None => (limit / usable_scale(native)).min(1.0),
             Some(_) => self.zoom_factor(native),
         }
@@ -165,16 +180,23 @@ pub fn usable_scale(native: f32) -> f32 {
     if native.is_finite() && native > 0.0 { native } else { 1.0 }
 }
 
-/// `"auto"`, or a percentage; anything else reads as Auto rather than discarding the whole `ui.json`.
+/// `"auto"`, a percentage or a relative percentage; anything else reads as Auto rather than discarding the whole `ui.json`.
 impl From<serde_json::Value> for InterfaceSize {
     fn from(v: serde_json::Value) -> Self {
-        v.as_f64().and_then(InterfaceSize::from_percent).unwrap_or_default()
+        v.as_f64()
+            .and_then(InterfaceSize::from_percent)
+            .or_else(|| v.get("relativePercent")?.as_f64().and_then(InterfaceSize::from_relative_percent))
+            .unwrap_or_default()
     }
 }
 
 impl From<InterfaceSize> for serde_json::Value {
     fn from(s: InterfaceSize) -> Self {
-        s.0.map_or_else(|| serde_json::Value::from("auto"), serde_json::Value::from)
+        match s.percent {
+            None => serde_json::Value::from("auto"),
+            Some(pct) if s.relative => serde_json::json!({"relativePercent":pct}),
+            Some(pct) => serde_json::Value::from(pct),
+        }
     }
 }
 
