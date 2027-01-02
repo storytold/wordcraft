@@ -411,6 +411,9 @@ impl WordApp {
             return;
         }
         self.windows.list.close(closing);
+        if let Some(ctx) = &self.ctx {
+            crate::canvas::page_thumbs::clear(ctx, closing.get());
+        }
         self.focus_window(to);
     }
 
@@ -444,6 +447,9 @@ impl WordApp {
         let gone: Vec<WindowId> = self.windows.list.iter().filter(|(id, w)| *id != shown && !session.is_open(w.doc)).map(|(id, _)| id).collect();
         let mut changed = !gone.is_empty();
         for id in gone {
+            if let Some(ctx) = &self.ctx {
+                crate::canvas::page_thumbs::clear(ctx, id.get());
+            }
             self.windows.list.close(id);
         }
         let behind = self.windows.list.active();
