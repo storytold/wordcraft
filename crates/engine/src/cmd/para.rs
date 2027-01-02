@@ -19,7 +19,7 @@ mod tabs_borders;
 mod tools;
 
 pub(super) use format::drop_direct_indents;
-use format::{align, asian_typography, cancel_line_spacing, cur, direction, line_spacing, ls, set_align, set_props, tog};
+use format::{align, asian_typography, cur, direction, line_spacing, ls, set_align, set_props, set_spacing, tog};
 pub use format::{cur as selection_para, fmt, indent, outdent};
 pub use lists::{ListButtons, list_buttons, manage_list, touch_all};
 pub(crate) use lists::{apply_to_list_targets, fmt_list, list_target_paths};
@@ -102,51 +102,25 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("para.double", "Double Spacing", "Home › Paragraph › Line Spacing", |s, _| ls(s, LineSpacing::Multiple(2.0))).key("Mod+2"),
         CommandSpec::new("para.oneAndHalf", "1.5 Line Spacing", "Home › Paragraph › Line Spacing", |s, _| ls(s, LineSpacing::Multiple(1.5))).key("Mod+5"),
         CommandSpec::new("para.spacing", "Paragraph Spacing", "Layout › Paragraph", |s, v| {
-            let (b, a) = (p::f32(v, "before"), p::f32(v, "after"));
-            let (b_auto, a_auto) = (p::bool(v, "beforeAuto"), p::bool(v, "afterAuto"));
-            // A number replaces automatic spacing, as typing one in Word's Paragraph dialog does.
-            let rp = cur(s);
-            let b_auto = b_auto.or((b.is_some() && rp.before_auto).then_some(false));
-            let a_auto = a_auto.or((a.is_some() && rp.after_auto).then_some(false));
-            fmt(s, &|p| {
-                if let Some(x) = b {
-                    p.space_before = Some(x.clamp(0.0, 1584.0));
-                }
-                if let Some(x) = a {
-                    p.space_after = Some(x.clamp(0.0, 1584.0));
-                }
-                if let Some(on) = b_auto {
-                    p.space_before_auto = Some(on);
-                }
-                if let Some(on) = a_auto {
-                    p.space_after_auto = Some(on);
-                }
-            })?;
-            cancel_line_spacing(s, b.is_some(), a.is_some())
+            let points = |key| p::f32(v, key).map(|x| x.clamp(0.0, 1584.0));
+            let spacing = ParaProps {
+                space_before: points("before"),
+                space_after: points("after"),
+                space_before_auto: p::bool(v, "beforeAuto"),
+                space_after_auto: p::bool(v, "afterAuto"),
+                ..Default::default()
+            };
+            set_spacing(s, &spacing)
         })
         .params(r#"{"before"?: pt, "after"?: pt, "beforeAuto"?: bool, "afterAuto"?: bool (automatic, HTML-style spacing: 14 pt)}"#),
         CommandSpec::new("para.addSpaceBefore", "Add Space Before Paragraph", "Home › Paragraph › Line Spacing", |s, _| {
-            let rp = cur(s);
-            let has = rp.space_before > 0.0;
-            fmt(s, &|p| {
-                p.space_before = Some(if has { 0.0 } else { 12.0 });
-                if rp.before_auto {
-                    p.space_before_auto = Some(false);
-                }
-            })?;
-            cancel_line_spacing(s, true, false)
+            let has = cur(s).space_before > 0.0;
+            set_spacing(s, &ParaProps { space_before: Some(if has { 0.0 } else { 12.0 }), ..Default::default() })
         })
         .key("Mod+0"),
         CommandSpec::new("para.removeSpaceAfter", "Remove Space After Paragraph", "Home › Paragraph › Line Spacing", |s, _| {
-            let rp = cur(s);
-            let has = rp.space_after > 0.0;
-            fmt(s, &|p| {
-                p.space_after = Some(if has { 0.0 } else { 8.0 });
-                if rp.after_auto {
-                    p.space_after_auto = Some(false);
-                }
-            })?;
-            cancel_line_spacing(s, false, true)
+            let has = cur(s).space_after > 0.0;
+            set_spacing(s, &ParaProps { space_after: Some(if has { 0.0 } else { 8.0 }), ..Default::default() })
         }),
         // Back to the paragraph style: direct indents, spacing, alignment… go; the style, list
         // membership and drop cap stay. ⌘Q quits on macOS, so Word for Mac uses ⌃Q.

@@ -16716,6 +16716,115 @@ fn spacing_commands_handle_automatic_spacing() {
     assert!(s.run("para.spacing", &json!({"beforeAuto": "yes"})).is_ok(), "junk is ignored, never a panic");
 }
 
+#[test]
+fn remove_space_after_clears_automatic_spacing_across_the_selection() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Pasted\nTyped", "paragraphs": true}));
+    run(&mut s, "para.spacing", json!({"after": 6}));
+    run(&mut s, "select.text", json!({"text": "Pasted"}));
+    run(&mut s, "para.spacing", json!({"beforeAuto": true, "afterAuto": true}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+
+    let spacing = |s: &Session, i: usize| s.doc.styles.resolve_para(&s.doc.body[i].as_para().unwrap().props);
+    assert_eq!(spacing(&s, 0).space_after, 0.0, "the automatic gap before the second paragraph is gone");
+    assert_eq!(spacing(&s, 1).space_after, 0.0);
+    assert!(spacing(&s, 0).before_auto, "space before was not changed");
+
+    run(&mut s, "para.spacing", json!({"before": 3, "after": 6, "afterAuto": true}));
+    for i in 0..2 {
+        let p = spacing(&s, i);
+        assert_eq!(p.space_before, 3.0);
+        assert!(p.after_auto, "explicit Auto still wins");
+    }
+
+    // Auto that the first paragraph only inherits from its style is switched off too.
+    run(&mut s, "para.reset", json!({}));
+    run(&mut s, "select.text", json!({"text": "Pasted"}));
+    let id = run(&mut s, "styles.create", json!({"name": "From the web", "fromSelection": false}))["id"].as_str().unwrap().to_string();
+    run(&mut s, "styles.modify", json!({"style": id, "para": {"spaceBeforeAuto": true, "spaceAfterAuto": true}}));
+    assert!(spacing(&s, 0).after_auto && !spacing(&s, 1).after_auto, "Auto comes from the first paragraph's style");
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+    assert_eq!(spacing(&s, 0).space_after, 0.0, "the style's automatic gap is gone");
+    assert!(spacing(&s, 0).before_auto, "the style's Auto before is kept");
+}
+
+/// The toggles decide between adding and removing space from what the page shows, so with the
+/// paragraph's table style: Table Grid has no space after, and the first click adds it.
+#[test]
+fn spacing_toggles_read_the_spacing_the_table_style_gives() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    assert!(s.sel.focus.path.cell().is_some(), "the caret is in the cell");
+    let shown = |s: &Session| {
+        let (tp, _, _) = s.sel.focus.path.cell().unwrap();
+        let table = s.doc.table(StoryRef::Body, &tp).unwrap();
+        let grid = s.doc.styles.table_style(table.props.style.as_deref().unwrap()).unwrap().para;
+        s.doc.styles.resolve_para_in(&s.doc.para_at(&s.sel.focus).unwrap().props, Some(&grid))
+    };
+    assert_eq!(shown(&s).space_after, 0.0, "Table Grid shows no space after");
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+    assert_eq!(shown(&s).space_after, 8.0, "the first click adds the space");
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+    assert_eq!(shown(&s).space_after, 0.0, "the second click removes it");
+}
+
+#[test]
+fn align_left_keeps_an_ltr_paragraph_left_in_an_rtl_table() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    run(&mut s, "table.newStyle", json!({"name": "RTL table", "para": {"bidi": true}}));
+    let first = s.sel.focus.clone();
+    run(&mut s, "text.insert", json!({"text": "First\nSecond", "paragraphs": true}));
+    let second = Pos { off: 1, ..s.sel.focus.clone() };
+    run(&mut s, "caret.set", json!({"pos": first}));
+    run(&mut s, "styles.create", json!({"name": "LTR", "fromSelection": false}));
+    run(&mut s, "styles.modify", json!({"style": "LTR", "para": {"bidi": false}}));
+
+    run(&mut s, "select.range", json!({"anchor": first, "focus": second}));
+    run(&mut s, "para.align", json!({"value": "left"}));
+    assert_eq!(s.doc.para_at(&first).unwrap().props.align, Some(wordcraft_doc::Align::Left));
+}
+
+#[test]
+fn a_left_aligned_table_header_centres_on_the_first_click() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 2, "cols": 1}));
+    run(&mut s, "text.insert", json!({"text": "Heading"}));
+    run(&mut s, "table.look", json!({"headerRow": true}));
+    run(&mut s, "table.newStyle", json!({"name": "Left header", "para": {"align": "center"}, "firstRow": {"align": "left"}}));
+
+    run(&mut s, "para.alignCenter", json!({}));
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().props.align, Some(wordcraft_doc::Align::Center));
+}
+
+#[test]
+fn selection_ending_just_after_a_table_reads_the_cells_spacing() {
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+    let cell = s.sel.focus.clone();
+    run(&mut s, "text.insert", json!({"text": "Cell"}));
+    run(&mut s, "table.newStyle", json!({"name": "Spaced", "para": {"spaceBeforeLines": 1, "spaceAfterAuto": true}}));
+
+    run(&mut s, "select.range", json!({"anchor": cell, "focus": Pos::body(1, 0)}));
+    let p = cmd::para::selection_para(&s);
+    assert!(p.space_before > 0.0 && p.space_lines[0] > 0.0 && p.after_auto);
+}
+
+#[test]
+fn remove_space_after_closes_the_gaps_of_text_selected_with_a_table() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text": "Text"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 1}));
+
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.removeSpaceAfter", json!({}));
+    let text = s.doc.body[0].as_para().unwrap();
+    assert_eq!(s.doc.styles.resolve_para(&text.props).space_after, 0.0);
+}
+
 /// Spacing in lines (`w:beforeLines`, from WPS Office and East Asian Word files) wins over the
 /// points, so setting the space in points cancels it (`Some(0.0)`, which also beats lines
 /// inherited from the style), as Word does; spacing in lines left alone is kept.
