@@ -104,7 +104,7 @@ fn auto_space_room(st: &StyleRun) -> f32 {
 ///
 /// `ea_lacks(at, c)`: the run at byte `at` names an installed East Asian font that has no glyph
 /// for `c`. Word adds no room beside such a character, though a substituted face draws it (#6591).
-pub(super) fn auto_space(b: &mut Builder, text: &str, de: bool, dn: bool, ea_lacks: impl Fn(usize, char) -> bool) -> Vec<(usize, f32)> {
+pub(super) fn auto_space(b: &mut Builder, text: &str, de: bool, dn: bool, mut ea_lacks: impl FnMut(usize, char) -> bool) -> Vec<(usize, f32)> {
     let mut out = Vec::new();
     if !de && !dn {
         return out;
