@@ -3,7 +3,9 @@
 //! Copy/Cut/Paste and macOS panels keep working (#7712).
 
 use craft::keymap::{Chord, Key, Keymap, Mods};
-use craft::menu::{CommandRef, Gate, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, ModalRules, NativeMenu, Node, mac_layout};
+use craft::menu::{
+    ClipboardKeys, CommandRef, Gate, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, ModalRules, NativeMenu, Node, mac_layout,
+};
 #[cfg(target_os = "macos")]
 use craft::ui::runtime::commands::ClipboardHandle;
 use craft::ui::runtime::windows::KeyEquivalent;
@@ -219,7 +221,9 @@ pub(super) fn install(ctx: &egui::Context, app: &WordApp) -> Option<NativeMenu> 
     let field = field_focused(ctx, app);
     let enabled = edit_enabled_mask(app, field);
     let chords = edit_chords(keymap.as_deref());
-    let mut menu = craft::menu::mac::install(ctx, &layout_in(lang(app), enabled, &chords).bar);
+    // Let Cmd+V reach WordCraft's edit.paste shortcut so its clipboard loader can read rich
+    // formats, just as it does for the ribbon and context-menu Paste commands.
+    let mut menu = craft::menu::mac::install(ctx, &layout_in(lang(app), enabled, &chords).bar).map(|menu| menu.clipboard_keys(ClipboardKeys::Raw));
     if let Some(menu) = &mut menu {
         menu.set_modal_rules(modal_rules(field));
     } else {
