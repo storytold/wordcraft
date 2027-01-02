@@ -12,6 +12,8 @@
 
 > **Selection toolbar update** · 2026-12-12 · A hover that would add or remove a page waits for a click before reflowing the document (#10591).
 
+> **Rulers** · 2026-12-30 · View › Ruler reserves a strip above the text in Draft and Web Layout. Page margins and vertical row handles remain in Print Layout (#9172).
+
 > **Pagination update** · 2026-12-17 · Gap 4 narrowed. A dropped initial now keeps following body paragraphs clear of the letter and its gap (#7934).
 
 > **Comments pane** · 2026-12-18 · Text in a read-only comment card can be copied. Margin balloons retain their existing selection behavior (#11351).
@@ -297,6 +299,7 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 > 2026-12-24 · A failed macro reports the step that stopped it and how many commands completed (#11777).
 
 > 2026-12-20 · Empty unnumbered cell indents no longer compete for AutoFit content width (part of #11535).
+> 2026-12-30 · Added the horizontal ruler in Draft and Web Layout (#9172).
 > 2026-12-20 · New document windows inherit maximization from their predecessor (#11593).
 
 > 2026-12-19 · Insert Table keeps explicit caret font and size on new cells’ paragraph marks; regression covers typing and DOCX reopen (#11536).

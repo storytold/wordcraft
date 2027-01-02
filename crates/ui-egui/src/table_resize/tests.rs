@@ -584,7 +584,7 @@ fn alt_shows_the_column_widths_while_dragging() {
     let (a, b) = (cell_rect(0), cell_rect(1));
     let y = a.y + a.h / 2.0;
     let target = table_resize::resize_target(&layout, &app.session.doc, 0, a.right(), y, 1.0).unwrap();
-    app.canvas.table_resize = Some(ResizeDrag { page: 0, from: (a.right(), y), to: (a.right() + 18.0, y), target, ruler: false });
+    app.canvas.table_resize = Some(ResizeDrag { page: 0, from: (a.right(), y), to: (a.right() + 18.0, y), target, ruler: false, horizontal: false });
     let ctx = egui::Context::default();
     assert!(super::widths(&app, &ctx, &layout, 0).is_empty(), "not without Alt");
     ctx.input_mut(|i| i.modifiers = egui::Modifiers::ALT);

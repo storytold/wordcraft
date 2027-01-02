@@ -20,6 +20,8 @@ Recovery discovery no longer interrupts an explicitly created or opened document
 
 > **Opening local files** · 2026-12-17 · In the browser, use File › Open › Browse to reopen a local document. The desktop app still offers Recent (#7338).
 
+> **Rulers** · 2026-12-30 · View › Ruler shows the horizontal ruler in Draft and Web Layout. Click to set a tab stop or drag an indent marker above the text. Print Layout keeps both rulers. Focus and Outline still hide them (#9172).
+
 > **Window placement update** · 2026-12-11 · New windows keep the previous window’s client size and include its frame when checking whether the next step fits on the monitor (#8943).
 
 > **Export folder update:** 2026-12-11 · Both File › Export choosers start PDF and other exports in the saved document’s folder (#7855).
@@ -191,6 +193,7 @@ View › Macros and the tools.macros command report the failing step by its posi
 
 > 2026-12-24 · A failed macro reports the step that stopped it and how many commands completed (#11777).
 
+> 2026-12-30 · Added the horizontal ruler in Draft and Web Layout (#9172).
 > 2026-12-20 · A new document window opens maximized when its predecessor was maximized (#11593).
 
 > 2026-12-11 · New document windows wrap on each axis independently, using the previous window’s outer dimensions (#8943).

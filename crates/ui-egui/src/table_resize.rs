@@ -47,12 +47,28 @@ pub(crate) struct ResizeDrag {
     /// without it a column border changes only the column on its left (the columns right of it
     /// move along), with it the neighbour makes up the difference.
     ruler: bool,
+    /// Started on the horizontal ruler of Draft or Web Layout (only meaningful with `ruler`), not on a Print page's.
+    horizontal: bool,
 }
 
 impl ResizeDrag {
     /// Started on a ruler marker.
     pub(crate) fn on_ruler(&self) -> bool {
         self.ruler
+    }
+
+    /// Marks the ruler drag in `CanvasState::table_resize` as the Draft or Web Layout ruler's (`ruler_params` builds
+    /// it as a Print page ruler's).
+    pub(crate) fn mark_horizontal(app: &mut WordApp) {
+        if let Some(drag) = app.canvas.table_resize.as_mut().filter(|d| d.ruler) {
+            drag.horizontal = true;
+        }
+    }
+
+    /// Started on a ruler marker that is `horizontal` (Draft and Web Layout's) or a Print page's: the drag can only
+    /// finish while that kind of ruler is drawn.
+    pub(crate) fn on_ruler_kind(&self, horizontal: bool) -> bool {
+        self.ruler && self.horizontal == horizontal
     }
 
     /// Who makes up a column border's move, by the keys held: Ctrl the columns on the
@@ -305,7 +321,7 @@ impl<'a> TableBorders<'a> {
         let Some(placed) = self.pages.iter().find(|placed| placed.page == page).cloned() else { return };
         let from = page_point(&placed, origin);
         target.limit_to_selection(&self.app.session, from.1);
-        self.app.canvas.table_resize = Some(ResizeDrag { page, from, to: from, target, ruler: false });
+        self.app.canvas.table_resize = Some(ResizeDrag { page, from, to: from, target, ruler: false, horizontal: false });
         *cx.press_slot::<Grab>() = Some(Grab { index });
     }
 
@@ -537,7 +553,7 @@ pub(crate) fn ruler_params(
         return None;
     }
     target.limit_to_selection(&app.session, at.1);
-    let drag = ResizeDrag { page, from: at, to, target, ruler: true };
+    let drag = ResizeDrag { page, from: at, to, target, ruler: true, horizontal: false };
     let share = drag.share(mods);
     app.canvas.table_resize = Some(drag);
     Some(json!({
