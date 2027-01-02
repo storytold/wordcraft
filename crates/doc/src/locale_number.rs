@@ -21,7 +21,7 @@ pub fn decimal_separator(lang: Option<&str>) -> char {
 }
 
 const SPACES: &[char] = &[' ', '\u{a0}', '\u{202f}', '\u{2009}'];
-const CURRENCY: &[char] = &['$', '€', '£', '¥', '¢', '₽', '₴', '₺', '₹', '₩', '₪', '₫', '฿', '₱', '₸', '₼', '₾'];
+const CURRENCY: &[char] = &['$', '€', '£', '¥', '¢', '₽', '₴', '₺', '₹', '₩', '₪', '₫', '฿', '₱', '₸', '₼', '₾', '￥', '＄', '￡', '￠', '￦'];
 /// Currency signs spelled with more than one character: the Panamanian balboa (`B/.`).
 const CURRENCY_SYMBOLS: &[&str] = &["B/."];
 
@@ -82,23 +82,33 @@ fn grouped_digits(int: &str, groups: &[char]) -> Option<String> {
 /// currency sign or short currency word is ignored, and so is a trailing `%` (`12 %` is 12, as
 /// table sort reads it). In comma languages a lone `.` that cannot be a group separator (`1.5`)
 /// is read as a decimal point. A trailing separator with no digits after it (`1.`, an ordinal
-/// in a numbered column) is the whole number. A minus may be `-`, `−` or an en dash.
+/// in a numbered column) is the whole number. A minus may be `-`, `－`, `−` or an en dash.
+/// Full-width, Arabic-Indic and Extended Arabic-Indic digits count like ASCII digits.
 pub fn parse_number(s: &str, lang: Option<&str>) -> Option<f64> {
     let dec = decimal_separator(lang);
     let s = s.trim();
-    let s = s.strip_suffix('%').map_or(s, str::trim_end);
+    let s = s.strip_suffix(['%', '％', '٪']).map_or(s, str::trim_end);
     let mut body = strip_currency(s);
     let mut neg = false;
-    if let Some(rest) = body.strip_prefix(['-', '\u{2212}', '\u{2013}']) {
+    if let Some(rest) = body.strip_prefix(['-', '－', '\u{2212}', '\u{2013}']) {
         neg = true;
         body = strip_currency(rest);
-    } else if let Some(rest) = body.strip_prefix('+') {
+    } else if let Some(rest) = body.strip_prefix(['+', '＋']) {
         body = strip_currency(rest);
     }
     if body.is_empty() || body.len() > 400 {
         return None;
     }
+    // Fold digits as in measurement fields, after the size check. Group lengths
+    // below count bytes, so each digit must occupy one byte before validation.
+    let folded;
+    if !body.is_ascii() {
+        // The Arabic decimal mark is unambiguous even when a period groups thousands.
+        folded = body.chars().map(|c| if c == '٫' { dec } else { wordcraft_geom::fold_digit(c) }).collect::<String>();
+        body = &folded;
+    }
     let mut groups: Vec<char> = SPACES.to_vec();
+    groups.push('٬');
     groups.extend(['\'', '\u{2019}']);
     groups.push(if dec == ',' { '.' } else { ',' });
     let (int, frac) = match body.split_once(dec) {
@@ -144,6 +154,27 @@ pub fn format_number(v: f64, lang: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_width_cell_numbers_follow_the_cell_language() {
+        let zh = Some("zh-CN");
+        assert_eq!(parse_number("￥１２，５００．５０", zh), Some(12500.5));
+        assert_eq!(parse_number("－￥１,2５０", Some("ja-JP")), Some(-1250.0));
+        assert_eq!(parse_number("＋１２．５％", zh), Some(12.5));
+        assert_eq!(parse_number("１．２５０，５０", Some("de-DE")), Some(1250.5));
+        assert_eq!(parse_number("１２，３４", zh), None, "incomplete thousands group");
+        assert_eq!(parse_number("１．２．３", zh), None);
+        assert_eq!(parse_number("第１章", zh), None);
+    }
+
+    #[test]
+    fn arabic_and_persian_digits_in_table_cells() {
+        assert_eq!(parse_number("١٬٢٣٤٫٥", Some("ar-EG")), Some(1234.5));
+        assert_eq!(parse_number("−۴۲٫۵", Some("fa-IR")), Some(-42.5));
+        assert_eq!(parse_number("١٢٪", Some("ar-EG")), Some(12.0));
+        assert_eq!(parse_number("١٫٢٣٤", Some("de-DE")), Some(1.234), "the Arabic decimal mark never groups thousands");
+        assert_eq!(parse_number("١٢٬٣٤", Some("ar-EG")), None);
+    }
 
     #[test]
     fn polish_numbers() {

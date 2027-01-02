@@ -119,7 +119,7 @@ impl Unit {
 
 /// Maps the digits and decimal separators of other scripts to their ASCII forms: Arabic-Indic
 /// (`٠`–`٩`, `٫`), Extended Arabic-Indic (`۰`–`۹`) and full-width (`０`–`９`, `．`, `，`).
-fn fold_digit(c: char) -> char {
+pub fn fold_digit(c: char) -> char {
     match c {
         '\u{0660}'..='\u{0669}' => char::from(b'0' + (c as u32 - 0x0660) as u8),
         '\u{06F0}'..='\u{06F9}' => char::from(b'0' + (c as u32 - 0x06F0) as u8),
