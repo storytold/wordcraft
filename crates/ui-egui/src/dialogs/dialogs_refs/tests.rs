@@ -766,3 +766,39 @@ fn the_source_manager_imports_a_word_sources_file() {
     assert!(status.contains("Imported 2 sources"), "{status:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn source_manager_marks_both_shared_dois_and_keeps_the_selected_tag() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = app("");
+    for (tag, doi) in [("A", "10.1234/AB"), ("B", "doi:10.1234/ab"), ("C", "10.1234/c")] {
+        a.run("references.sources", json!({"add": {"tag":tag, "title":"Study", "doi":doi}})).unwrap();
+    }
+    a.run("references.sources", json!({})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    crate::test_harness::frames(&mut h, 4);
+    h.get_by_label("C — Study");
+    h.get_by_label("A — Shared DOI — Study (10.1234/ab)").click();
+    crate::test_harness::frames(&mut h, 3);
+    h.key_press(egui::Key::ArrowDown);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.get_by_label("B — Shared DOI — Study (10.1234/ab)").is_focused());
+    h.get_by_label("Insert Citation").click();
+    crate::test_harness::frames(&mut h, 3);
+    let doc = &h.state().session.doc;
+    assert!(
+        doc.body
+            .iter()
+            .filter_map(|block| block.as_para())
+            .flat_map(|p| &p.objects)
+            .any(|o| matches!(o, InlineObject::Field { instr, .. } if instr.split_whitespace().take(2).eq(["CITATION", "B"])))
+    );
+}

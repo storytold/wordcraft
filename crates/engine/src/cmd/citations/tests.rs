@@ -1208,3 +1208,28 @@ fn heading_page_follows_a_break_inside_a_comment_or_editable_range() {
         }
     }
 }
+
+#[test]
+fn shared_dois_group_tags_without_changing_citations_or_source_data() {
+    let mut s = Session::new(Document::new());
+    for (tag, doi) in [
+        ("RecordB", " DOI: 10.1234/Item.X "),
+        ("Other", "10.1234/Item.Y"),
+        ("RecordA", "https://doi.org/10.1234/item.x"),
+        ("RecordC", "http://dx.doi.org/10.1234/ITEM.X"),
+        ("RecordD", "10.1234/item.x"),
+        ("NoDoi", ""),
+        ("Empty", " "),
+        ("Unknown", "n/a"),
+        ("Missing", "N/A"),
+        ("NoSuffix", "10.1234/"),
+        ("NoSuffixEither", "doi:10.1234/"),
+    ] {
+        s.run("references.sources", &json!({"add":{"tag":tag, "title":"Same title", "doi":doi}})).unwrap();
+    }
+    s.run("references.citation", &json!({"tag":"RecordA"})).unwrap();
+    let before = (s.doc.sources.clone(), s.doc.body.clone(), s.rev(), s.undo_depth());
+    let result = s.run("references.sharedDois", &json!({})).unwrap();
+    assert_eq!(result, json!([{"doi":"10.1234/item.x", "tags":["RecordB", "RecordA", "RecordC", "RecordD"]}]));
+    assert_eq!((s.doc.sources.clone(), s.doc.body.clone(), s.rev(), s.undo_depth()), before);
+}
