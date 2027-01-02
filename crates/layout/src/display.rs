@@ -33,7 +33,7 @@ pub use options::{BalloonMode, ChangeBar, CommentDisplay, DeleteMark, DisplayOpt
 pub(crate) use page::rule_width;
 pub use page::{CHANGE_BAR, ItemDisplay, MOVE_COLOR, object_display, page_display, page_layers, revision_color};
 pub use paint::{Paint, Stroke, paint_for};
-pub use pencil::pencil_lines;
+pub use pencil::{pencil_lines, pencil_lines_until};
 
 #[derive(Clone, Debug)]
 pub enum Draw {

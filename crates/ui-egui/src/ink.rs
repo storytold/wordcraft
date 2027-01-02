@@ -290,7 +290,7 @@ impl CanvasTool for InkCanvasTool<'_> {
         let set = self.app.session.view.draw.settings(d.tool);
         let alpha = (d.tool.alpha() * 255.0).round() as u8;
         let color = screen_ink(crate::canvas::dark_page(self.app), set.color, alpha);
-        paint_ink(draw, pg, &d.pts, set.width, color, d.tool == InkTool::Pencil);
+        paint_ink(draw, pg, &d.pts, f32::INFINITY, set.width, color, d.tool == InkTool::Pencil);
     }
 
     fn cursor(&self, _cx: &ToolContext<'_>) -> Cursor {
@@ -307,8 +307,11 @@ impl CanvasTool for InkCanvasTool<'_> {
 }
 
 /// Draw the live or replayed stroke from the same page coordinates as the saved ink.
-fn paint_ink(draw: &Draw<'_>, pg: &PlacedPage, points: &[[f32; 2]], width: f32, color: Color32, pencil: bool) {
+/// `shown` is how much of `points`' length to draw (Ink Replay), `f32::INFINITY` for all of it.
+/// A pencil stroke cuts its grain from the whole of `points`, so what is shown does not move.
+fn paint_ink(draw: &Draw<'_>, pg: &PlacedPage, points: &[[f32; 2]], shown: f32, width: f32, color: Color32, pencil: bool) {
     let scale = pg.scale as f32;
+    let tap = points.iter().all(|&p| Some(p) == points.first().copied());
     if !pencil && let [only] = points {
         draw.data_fill(&PaintShape::Circle(screen_of(pg, *only), (width * scale).max(1.0) / 2.0), DataColor::new(color));
         return;
@@ -317,11 +320,12 @@ fn paint_ink(draw: &Draw<'_>, pg: &PlacedPage, points: &[[f32; 2]], width: f32, 
         let pts = line.iter().map(|&p| screen_of(pg, p)).collect();
         let stroke = StrokeColor::Data(DataColor::new(color.gamma_multiply(opacity)));
         // Keep the base trace (or a tap) visible at low zoom without thickening the grain.
-        let pixels = if pencil && w < width && line.len() > 2 { w * scale } else { (w * scale).max(1.0) };
+        // Whether it is a tap depends on the stroke's points, never on how many a strand has.
+        let pixels = if pencil && w < width && !tap { w * scale } else { (w * scale).max(1.0) };
         draw.stroke(&PaintShape::Path(pts), DataStrokeWidth::Data(DataWidth::points(pixels)), stroke);
     };
     if pencil {
-        wordcraft_layout::display::pencil_lines(points, width, paint);
+        wordcraft_layout::display::pencil_lines_until(points, shown, width, paint);
     } else {
         paint(points, width, 1.0);
     }
@@ -607,6 +611,7 @@ fn paint_strokes(draw: &Draw<'_>, r: &Replay, pages: &[PlacedPage], t: f32, dark
         let mut left = total * frac;
         for path in &k.paths {
             let mut pts: Vec<_> = path.first().copied().into_iter().collect();
+            let mut shown = f32::INFINITY;
             for w in path.windows(2) {
                 let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
                 let seg = (b[0] - a[0]).hypot(b[1] - a[1]);
@@ -616,12 +621,15 @@ fn paint_strokes(draw: &Draw<'_>, r: &Replay, pages: &[PlacedPage], t: f32, dark
                 } else {
                     let f = if seg > 0.0 { left / seg } else { 0.0 };
                     pts.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
+                    shown = path_len(&pts);
                     left = 0.0;
                     break;
                 }
             }
             if !pts.is_empty() {
-                paint_ink(draw, pg, &pts, k.width, color, k.pencil);
+                // Pencil grain comes from the whole path and is cut at what is shown, so it stays put.
+                let (drawn, shown) = if k.pencil { (path.as_slice(), shown) } else { (pts.as_slice(), f32::INFINITY) };
+                paint_ink(draw, pg, drawn, shown, k.width, color, k.pencil);
             }
             if left <= 0.0 {
                 break;
