@@ -208,12 +208,12 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     let request = ThumbRequest::for_cell(room.max_elem(), ctx.pixels_per_point());
     let state = thumbnails(&ctx).state(&ctx, &SheetSource::new(app, lay, &sheets), &page, &request, Priority::VISIBLE);
     let label = crate::i18n::fmt(tl!("Sheet {page} of {pages}"), &[("page", &(page + 1).to_string()), ("pages", &total.to_string())]);
-    let numbered = app.print.preview_page_numbers && app.print.settings.pages_per_sheet != "1";
+    let numbered = matches!(&state, TextureState::Ready(_)) && app.print.preview_page_numbers && app.print.settings.pages_per_sheet != "1";
     let sheet = &sheets[page];
     let font = egui::TextStyle::Small.resolve(ui.style());
     let pane_label = if numbered && !sheet.slots.is_empty() {
         let numbers = sheet.slots.iter().map(|slot| (slot.page + 1).to_string()).collect::<Vec<_>>().join(", ");
-        format!("{}. {}", label, crate::i18n::fmt(tl!("Pages: {numbers}"), &[("numbers", &numbers)]))
+        crate::i18n::fmt(tl!("{sheet}. Pages: {numbers}"), &[("sheet", &label), ("numbers", &numbers)]).to_string()
     } else {
         label.to_string()
     };
