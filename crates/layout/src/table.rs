@@ -10,9 +10,9 @@ use wordcraft_doc::styles::{PartSet, TablePart, TableStyleProps};
 use wordcraft_doc::{Block, Blocks, Paragraph, Row, StoryRef, Table};
 use wordcraft_geom::Rect;
 
-use crate::boxes::BoxContext;
+use crate::boxes::{BoxContext, border_room};
 use crate::para::{CellText, ClKind, ParaLayout};
-use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
+use crate::{BoxInput, BoxLayout, Ctx, Path, Placed, ViewMode, layout_box};
 
 /// Largest preferred table width, as a share of the text column, that a file can ask for.
 const MAX_WIDTH_SHARE: f32 = 10.0;
@@ -1666,9 +1666,10 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
 /// the part left on the page when all its text fits there, and starts at the top of the cell
 /// otherwise. Each cell's text goes on at the top of the continuation, and the
 /// continuation is as tall as the cell needing the most room, and at least the rest of the row
-/// (a minimum height holds over the pages).
-pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
-    split_row_with(row, cut, false)
+/// (a minimum height holds over the pages). `keeps`: the height of a whole page, for the cells'
+/// paragraphs to hold together where they ask to ([`keep_paras`]), as from Word 2013's layout.
+pub fn split_row(row: &RowLayout, cut: f32, keeps: Option<f32>) -> Option<(RowLayout, RowLayout)> {
+    split_row_with(row, cut, false, keeps)
 }
 
 /// [`split_row`] for the first part of a row on a page that already holds something: `None`
@@ -1677,11 +1678,138 @@ pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
 /// cell holding only a picture taller than the room keeps nothing there; rather than leave the
 /// other cells' text beside an empty cell, the row moves on whole (see `docs/layout-parity.md`,
 /// Tables). Content of a cell aligned below the cut doesn't count.
-pub fn split_row_keeping_cells(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
-    split_row_with(row, cut, true)
+pub fn split_row_keeping_cells(row: &RowLayout, cut: f32, keeps: Option<f32>) -> Option<(RowLayout, RowLayout)> {
+    split_row_with(row, cut, true, keeps)
 }
 
-fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLayout, RowLayout)> {
+/// Keep lines together and keep with next in a cell (`items`) of a row split across pages: a
+/// paragraph that does not fit whole goes on whole, and so does one kept with a paragraph that
+/// goes on whole, if it fits here itself (else it breaks, its last lines going on with the next).
+/// As in the body, what needs more room than a whole `page` gives the cell breaks where the page
+/// ends. Returns whether the cell is left with nothing, for the row to move on (as Word does,
+/// measured in compatibility mode 15). With `stays` the row has nowhere to move to: the cell's
+/// lines then split where they fall, so that something of it always stays. A paragraph with a
+/// drawing anchored in it keeps neither: the drawings split where they fall, away from its text.
+fn keep_paras(items: &[Placed], splits: &mut [usize], depth: usize, page: f32, stays: bool) -> bool {
+    struct Own<'a> {
+        n: u32,
+        para: &'a ParaLayout,
+        keeps: bool,
+        lines: (usize, usize),
+        y: f32,
+        split: &'a mut usize,
+    }
+    // A text box's text is not the cell's own.
+    let Some(Placed::Cell { story: own, .. }) = items.last() else { return false };
+    let drawn: std::collections::HashSet<&Path> =
+        items.iter().filter_map(|it| if let Placed::Object { story, path, .. } = it { (story == own).then_some(path) } else { None }).collect();
+    let before = splits.to_vec();
+    let mut paras = Vec::new();
+    for (it, split) in items.iter().zip(splits.iter_mut()) {
+        if let Placed::Lines { story, path, .. } = it
+            && story == own
+            && path.0.len() == depth
+            && let (Some(&n), Some((para, l0, l1, y))) = (path.0.last(), text_lines(it))
+        {
+            paras.push(Own { n, para, keeps: !drawn.contains(path), lines: (l0, l1), y, split });
+        }
+    }
+    let fits = |top: f32, bottom: Option<f32>| bottom.is_some_and(|b| b - top <= page + 0.01);
+    for chain in paras.chunk_by_mut(|a, b| a.keeps && a.para.rp.keep_next && b.n == a.n + 1) {
+        for p in chain.iter_mut() {
+            let (l0, l1) = p.lines;
+            if p.keeps && p.para.rp.keep_lines && l0 == 0 && *p.split < l1 && fits(p.y, crate::item_bottom(p.y, p.para, l0, l1)) {
+                *p.split = 0;
+            }
+        }
+        // The chain takes its last paragraph's first line along, or all of it.
+        let end = chain.last().and_then(|p| {
+            let (l0, l1) = p.lines;
+            crate::item_bottom(p.y, p.para, l0, if p.keeps && p.para.rp.keep_lines { l1 } else { l0 + 1 })
+        });
+        if !chain.first().is_some_and(|p| fits(p.y, end)) {
+            continue;
+        }
+        let mut moved = false;
+        for p in chain.iter_mut().rev() {
+            if moved && p.lines.0 == 0 && *p.split == p.lines.1 {
+                *p.split = 0;
+            }
+            moved = *p.split == 0;
+        }
+    }
+    let of_cell = |it: &&Placed| matches!(it, Placed::Lines { story, .. } if story == own);
+    let first = items.iter().zip(splits.iter()).filter(|(it, _)| of_cell(it)).find_map(|(it, &split)| text_lines(it).map(|(_, l0, ..)| split == l0));
+    let emptied = first == Some(true) && splits != before;
+    if emptied && stays {
+        splits.copy_from_slice(&before);
+    }
+    emptied && !stays
+}
+
+/// [`keep_paras`] for every cell of a row (`keeps`: the page's height and how deep the row's table's
+/// path is, `None` where nothing is kept together): whether one is left with nothing.
+fn keep_empties_a_cell(row: &RowLayout, cells: &CellItems<'_>, splits: &mut [Vec<usize>], keeps: Option<(f32, usize)>, stays: bool) -> bool {
+    keeps.is_some_and(|(page, depth)| {
+        let mut cells = cells.iter().zip(splits).zip(&row.cells);
+        cells.any(|((items, splits), c)| keep_paras(items, splits, depth + 3, page - c.top - row.bottom, stays))
+    })
+}
+
+/// A cell that widow/orphan control leaves with nothing on this page, though its first line
+/// would fit there, takes the whole row on with it: Word doesn't leave the other cells behind
+/// beside an empty one (observed with synthetic documents). Trailing space alone can move
+/// the last paragraph without deferring the whole row.
+fn widows_empty_a_cell(cells: &CellItems<'_>, splits: &[Vec<usize>], limit: f32) -> bool {
+    let fits = |bottom: f32| bottom <= limit + 0.01;
+    cells.iter().zip(splits).any(|(items, splits)| {
+        let first = items.iter().zip(splits).find_map(|(it, &split)| text_lines(it).map(|t| (t, split)));
+        first.is_some_and(|((para, l0, l1, y), split)| {
+            split == l0
+                && para.rp.widow_control
+                && l1.saturating_sub(l0) > 1
+                && crate::item_bottom(y, para, l0, l1).is_some_and(|bottom| !fits(bottom))
+                && para.lines.get(l0).is_some_and(|l| fits(y + l.height))
+        })
+    })
+}
+
+/// The room the top border of `para`, its lines at `y`, takes above them: none when `next`, the item
+/// after its lines, isn't that border (`push_para`), as in a box begun by the paragraph before.
+fn top_border_room(para: &ParaLayout, y: f32, next: Option<&Placed>) -> f32 {
+    let top = para.rp.borders.and_then(|b| b.top);
+    match next {
+        Some(Placed::Rule { y0, y1, border, .. }) if y0 == y1 && *y0 < y && Some(*border) == top => border_room(top),
+        _ => 0.0,
+    }
+}
+
+/// Which of the items of cell `c` go on whole with their paragraph: its shading comes just before
+/// its lines and its borders just after them (`push_para`). Only the cell's own paragraphs: what
+/// follows a nested cell's last lines, a text box's table's too, are that cell's borders.
+fn moves_with_para(items: &[Placed], splits: &[usize], c: &CellPart) -> Vec<bool> {
+    let Some(Placed::Cell { story: cell, table, .. }) = items.last() else { return vec![false; items.len()] };
+    let moved = |k: usize| {
+        let it = items.get(k)?;
+        let (para, l0, ..) = text_lines(it)?;
+        let own = matches!(it, Placed::Lines { story, path, .. } if story == cell && path.0.len() == table.0.len() + 3);
+        (own && splits.get(k) == Some(&l0)).then_some(para)
+    };
+    let mut borders = false;
+    let with_para = items.iter().enumerate().map(|(k, it)| {
+        if !matches!(it, Placed::Rule { .. }) {
+            borders = moved(k).is_some();
+        }
+        c.content.contains(&(c.items.start + k))
+            && match it {
+                Placed::Fill { color, .. } => moved(k + 1).is_some_and(|para| para.rp.shading == Some(*color)),
+                _ => borders,
+            }
+    });
+    with_para.collect()
+}
+
+fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool, keeps: Option<f32>) -> Option<(RowLayout, RowLayout)> {
     // Also rejects a NaN cut.
     if !(cut > 0.0 && cut < row.height) {
         return None;
@@ -1711,7 +1839,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
         }
         it.turned_bounds().map(|r| r.y)
     };
-    let splits: Vec<Vec<usize>> = cells
+    let mut splits: Vec<Vec<usize>> = cells
         .iter()
         .zip(&ends)
         .map(|(items, end)| {
@@ -1734,21 +1862,8 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 .collect()
         })
         .collect();
-    // A cell that widow/orphan control leaves with nothing on this page, though its first line
-    // would fit there, takes the whole row on with it: Word doesn't leave the other cells behind
-    // beside an empty one (observed with synthetic documents). Trailing space alone can move
-    // the last paragraph without deferring the whole row.
-    for (items, splits) in cells.iter().zip(&splits) {
-        let first = items.iter().zip(splits).find_map(|(it, &split)| text_lines(it).map(|t| (t, split)));
-        if let Some(((para, l0, l1, y), split)) = first
-            && split == l0
-            && para.rp.widow_control
-            && l1.saturating_sub(l0) > 1
-            && crate::item_bottom(y, para, l0, l1).is_some_and(|bottom| !fits(bottom))
-            && para.lines.get(l0).is_some_and(|l| fits(y + l.top - para.lines.get(l0).map_or(0.0, |f| f.top) + l.height))
-        {
-            return None;
-        }
+    if keep_empties_a_cell(row, &cells, &mut splits, keeps.zip(own_depth), !whole_cells) || widows_empty_a_cell(&cells, &splits, limit) {
+        return None;
     }
     align_in_part(row, &mut cells, &splits, &realign, &mut ends, cut);
     // The top of the first thing that moves on in each cell.
@@ -1758,7 +1873,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     let mut kept_cells = vec![false; cells.len()];
     let mut cut_through = vec![false; cells.len()];
     for ((((items, splits), m), kept), through) in cells.iter().zip(&splits).zip(&mut moved).zip(&mut kept_cells).zip(&mut cut_through) {
-        for (it, &split) in items.iter().zip(splits) {
+        for (k, (it, &split)) in items.iter().zip(splits).enumerate() {
             if background(it) {
                 continue;
             }
@@ -1780,7 +1895,7 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                         (split < *l1).then(|| {
                             let Some(l) = para.lines.get(split) else { return *y };
                             runs_over(y + l.top - base, y + l.top - base + l.height);
-                            y + l.top - base
+                            y + l.top - base - if split == *l0 { top_border_room(para, *y, items.get(k + 1)) } else { 0.0 }
                         })
                     }
                     Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } | Placed::Clip { rect, .. } => {
@@ -1836,14 +1951,17 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
         let start = b.len();
         let mut content = start..start;
-        for (index, (it, &split)) in (c.items.start..).zip(items.iter().zip(splits)) {
+        let with_para = moves_with_para(items, splits, c);
+        for ((index, (it, &split)), &with_para) in (c.items.start..).zip(items.iter().zip(splits)).zip(&with_para) {
             record_split_content_boundary(&c.content, &mut content, index, b.len());
+            let from = if with_para { f32::NEG_INFINITY } else { cut };
+            let geo_shift = |bottom: f32| if with_para { shift } else { geo_shift(bottom, shift) };
             // A background picture: the part above the cut stays, and the continuation's area
             // shows the rest of it, from the cut down.
             if let Placed::Clip { rect, spin, items: pictures } = it
                 && background(it)
             {
-                let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
+                let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom()));
                 a.extend(above.map(|rect| Placed::Clip { rect, spin: *spin, items: pictures.clone() }));
                 b.extend(below.map(|r| {
                     let mut pictures = pictures.clone();
@@ -1909,12 +2027,12 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                 // Shading and cell areas: the part above the cut stays, the rest moves up with the
                 // continuation (a nested table's cell below the cut moves whole).
                 Placed::Fill { rect, color } => {
-                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
+                    let (above, below) = split_rect(*rect, from, geo_shift(rect.bottom()));
                     a.extend(above.map(|rect| Placed::Fill { rect, color: *color }));
                     b.extend(below.map(|rect| Placed::Fill { rect, color: *color }));
                 }
                 Placed::Cell { rect, covered, table, row: r, cell, story, clip } => {
-                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
+                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom()));
                     let cell_at =
                         |rect| Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story, clip: *clip };
                     a.extend(above.map(cell_at));
@@ -1929,18 +2047,18 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                         } else if *y0 >= row.height - 0.01 {
                             a.push(Placed::Rule { x0: *x0, y0: cut, x1: *x1, y1: cut, border: *border });
                             b.push(Placed::Rule { x0: *x0, y0: y0 - rest, x1: *x1, y1: y1 - rest, border: *border });
-                        } else if *y0 <= cut {
+                        } else if *y0 <= from {
                             a.push(it.clone());
                         } else {
                             b.push(Placed::Rule { x0: *x0, y0: y0 - shift, x1: *x1, y1: y1 - shift, border: *border });
                         }
                     } else {
                         let (t, bt) = (y0.min(*y1), y0.max(*y1));
-                        if t < cut {
+                        if t < from {
                             a.push(Placed::Rule { x0: *x0, y0: t, x1: *x1, y1: bt.min(cut), border: *border });
                         }
-                        if bt > cut {
-                            let shift = geo_shift(bt, shift);
+                        if bt > from {
+                            let shift = geo_shift(bt);
                             b.push(Placed::Rule { x0: *x0, y0: (t - shift).max(0.0), x1: *x1, y1: bt - shift, border: *border });
                         }
                     }
