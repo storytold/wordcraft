@@ -638,3 +638,20 @@ fn defining_a_list_skips_blank_paragraphs_when_enabled() {
     assert_eq!(listed(&s), [true, false, true]);
     assert_eq!(s.doc.para_at(&Pos::body(1, 0)).and_then(|p| p.props.style.clone()), None);
 }
+
+#[test]
+fn pasted_spacers_do_not_consume_list_numbers_or_lose_their_text() {
+    let source = "one\n  \n\t \ntwo\n\u{00a0}\nthree";
+    let mut s = Session::new(wordcraft_doc::Document::from_text(source));
+    select_all(&mut s);
+    run(&mut s, "para.numbering", json!({}));
+    assert_eq!(listed(&s), [true, false, false, true, true, true]);
+    assert_eq!(list_ids(&s)[0], list_ids(&s)[3]);
+    assert_eq!(text(&s), source);
+    assert!(s.undo());
+    assert_eq!(listed(&s), [false; 6]);
+    select_all(&mut s);
+    run(&mut s, "file.options", json!({"skipBlankListParagraphs":false}));
+    run(&mut s, "para.bullets", json!({}));
+    assert_eq!(listed(&s), [true; 6]);
+}

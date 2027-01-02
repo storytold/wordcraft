@@ -1,0 +1,1 @@
+- 2026-12-31 · Skip blank paragraphs also skips pasted lines containing only spaces or tabs between list items, without deleting their text (#7011).
