@@ -349,6 +349,12 @@ The acceptance test `crates/mcp/src/tests.rs` writes a formatted document using 
 
 ## Character and paragraph properties
 
+Each `styles.manage` row includes the style's own `props` beside its short `format` description.
+The `chr` and `para` objects in `props` use the schemas below. They preserve explicit zero and
+false values and omit inherited properties. Pass them to `styles.modify` to apply those settings
+while keeping other destination properties. Style metadata, the other half of a linked pair and
+conditional table-style parts are outside `props`.
+
 `format.set {"props": CharProps}`, `para.set {"props": ParaProps}`,
 `styles.modify {"style": …, "chr"?: CharProps, "para"?: ParaProps}` and the `para` of
 `table.newStyle` / `table.modifyStyle` take these two objects. Every field is optional: a field
@@ -359,7 +365,9 @@ border, the frame, tab stops, line spacing, and text-effects fill (#9203, #9301)
 can still change a related field (for example `format.set` fills `sizeCs` from `size` when `sizeCs` is
 omitted or null). (An unknown name set to `null` is still ignored, except by `styles.modify`, which
 refuses it.) Lengths are points. A colour is a hex string `"RRGGBB"` or
-`"#RRGGBB"`, or `[r, g, b]` (three numbers 0–255); it reads back as `[r, g, b]` (#865).
+`"#RRGGBB"`, or `[r, g, b]` (three numbers 0–255). `Rgb` values read back as `[r, g, b]` (#865).
+`CharProps.color` uses `TextColor` and reads back as `"Auto"` or `{"Rgb": [r, g, b]}`. Both
+serialized forms are also accepted as input.
 
 ```json
 {"command": "styles.modify", "params": {"style": "Heading1",
@@ -415,6 +423,7 @@ the distance from the text). Missing fields are `none`, 0, no colour and 0, so a
 | `indentFirst` | number | first-line indent, points; negative = hanging |
 | `indentLeftChars`, `indentRightChars`, `indentFirstChars` | number | the same indents in characters; a non-zero value wins over the one in points, 0 cancels an inherited one |
 | `spaceBefore`, `spaceAfter` | number | points |
+| `spaceBeforeAuto`, `spaceAfterAuto` | bool | automatic spacing instead of the corresponding value in points |
 | `lineSpacing` | object | `{"rule": "multiple", "value": 1.15}` (1 = single, 2 = double), `{"rule": "atLeast", "value": pt}`, `{"rule": "exactly", "value": pt}` |
 | `contextualSpacing` | bool | ignore space before/after between paragraphs of the same style |
 | `mirrorIndents` | bool | left and right indents swap on even pages |
@@ -430,6 +439,10 @@ the distance from the text). Missing fields are `none`, 0, no colour and 0, so a
 | `kinsoku`, `wordWrap`, `overflowPunct`, `autoSpaceDE`, `autoSpaceDN`, `snapToGrid` | bool | East Asian typography; unset = on |
 | `topLinePunct` | bool | East Asian typography; unset = off |
 | `numChange`, `fmtChange` | | Track Changes bookkeeping |
+
+An enabled automatic-spacing flag takes precedence over its corresponding `spaceBefore` or
+`spaceAfter` value. To use explicit spacing in a `styles.modify` patch, also set the matching
+`spaceBeforeAuto` or `spaceAfterAuto` flag to `false`.
 
 `para.set` also takes `"onPage": {"align"?: "left|center|right|justify|distribute", "left"?: pt,
 "right"?: pt}`: the alignment and indents as seen on the page, which each selected paragraph turns
