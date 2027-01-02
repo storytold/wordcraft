@@ -6343,3 +6343,502 @@ fn undo_right_after_enter_undoes_only_the_autocorrect() {
     assert_eq!(exact(&s), ["hello", ""]);
     assert_eq!(s.sel.focus, Pos::body(1, 0));
 }
+
+/// Helper: add a header or footer part with `label` and return its part id.
+fn add_hf_part(doc: &mut wordcraft_doc::Document, kind: wordcraft_doc::PartKind, label: &str) -> u32 {
+    doc.add_part(kind, vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(label, wordcraft_doc::CharProps::default()))])
+}
+
+/// Helper: build a two-section document where an empty paragraph carrying section 1 sits either
+/// directly after a table (for Backspace) or directly before a table (for Delete).
+/// Returns `(session, caret_pos, s1_headers, s1_footers, s2_own_header, s2_own_footer)`.
+fn table_adjacent_section_session(
+    before_table: bool,
+    s2_has_own_default: bool,
+) -> (Session, Pos, wordcraft_doc::section::HeaderSet, wordcraft_doc::section::HeaderSet, Option<u32>, Option<u32>) {
+    use wordcraft_doc::PartKind;
+    let mut doc = wordcraft_doc::Document::new();
+    let h_def = add_hf_part(&mut doc, PartKind::Header, "S1 default header");
+    let h_first = add_hf_part(&mut doc, PartKind::Header, "S1 first header");
+    let h_even = add_hf_part(&mut doc, PartKind::Header, "S1 even header");
+    let f_def = add_hf_part(&mut doc, PartKind::Footer, "S1 default footer");
+    let f_first = add_hf_part(&mut doc, PartKind::Footer, "S1 first footer");
+    let f_even = add_hf_part(&mut doc, PartKind::Footer, "S1 even footer");
+    let s1_headers = wordcraft_doc::section::HeaderSet { default: Some(h_def), first: Some(h_first), even: Some(h_even) };
+    let s1_footers = wordcraft_doc::section::HeaderSet { default: Some(f_def), first: Some(f_first), even: Some(f_even) };
+
+    let mut s1 = wordcraft_doc::section::SectionProps {
+        margin_left: 108.0,
+        title_page: false,
+        headers: s1_headers,
+        footers: s1_footers,
+        ..Default::default()
+    };
+    s1.set_landscape(true);
+
+    let (own_h, own_f) = if s2_has_own_default {
+        (Some(add_hf_part(&mut doc, PartKind::Header, "S2 own header")), Some(add_hf_part(&mut doc, PartKind::Footer, "S2 own footer")))
+    } else {
+        (None, None)
+    };
+    doc.last_section = wordcraft_doc::section::SectionProps {
+        margin_left: 54.0,
+        title_page: true,
+        headers: wordcraft_doc::section::HeaderSet { default: own_h, first: None, even: None },
+        footers: wordcraft_doc::section::HeaderSet { default: own_f, first: None, even: None },
+        ..Default::default()
+    };
+
+    let table = wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 468.0));
+    let mut break_para = wordcraft_doc::Paragraph::new();
+    break_para.section = Some(Box::new(s1));
+    let after_para = wordcraft_doc::Paragraph::with_text("Section 2 body", wordcraft_doc::CharProps::default());
+
+    let caret = if before_table {
+        let intro = wordcraft_doc::Paragraph::with_text("Intro", wordcraft_doc::CharProps::default());
+        doc.body = vec![
+            wordcraft_doc::para_block(intro),
+            wordcraft_doc::para_block(break_para),
+            std::sync::Arc::new(table),
+            wordcraft_doc::para_block(after_para),
+        ];
+        Pos::body(1, 0)
+    } else {
+        doc.body = vec![std::sync::Arc::new(table), wordcraft_doc::para_block(break_para), wordcraft_doc::para_block(after_para)];
+        Pos::body(1, 0)
+    };
+    let mut s = Session::new(doc);
+    s.sel = crate::Selection::caret(caret.clone());
+    (s, caret, s1_headers, s1_footers, own_h, own_f)
+}
+
+/// Deleting a section-carrying empty paragraph directly after a table (Backspace) or directly
+/// before a table (Delete) must absorb linked headers and footers (default, first-page, even-page)
+/// into the following section, keep the following section's own headers/footers and page setup
+/// (matching `delete_range` / `remove_section_break`), and round-trip through Undo/Redo.
+#[test]
+fn table_adjacent_empty_para_backspace_and_delete_absorb_section_headers_footers_and_setup() {
+    for (before_table, cmd) in [(false, "text.backspace"), (true, "text.delete")] {
+        for s2_has_own_default in [false, true] {
+            let (mut s, caret, s1_headers, s1_footers, own_h, own_f) = table_adjacent_section_session(before_table, s2_has_own_default);
+            let blocks_before = s.doc.body.len();
+            let mut expected_after = s.doc.last_section.clone();
+            expected_after.headers.default = own_h.or(s1_headers.default);
+            expected_after.headers.first = s1_headers.first;
+            expected_after.headers.even = s1_headers.even;
+            expected_after.footers.default = own_f.or(s1_footers.default);
+            expected_after.footers.first = s1_footers.first;
+            expected_after.footers.even = s1_footers.even;
+
+            // Sanity-check layout header/footer resolution before deleting.
+            let headers_before: Vec<Option<u32>> = s.layout().pages.iter().map(|p| p.header_story).collect();
+            let footers_before: Vec<Option<u32>> = s.layout().pages.iter().map(|p| p.footer_story).collect();
+            assert_eq!(headers_before.len(), 2, "{cmd} own={s2_has_own_default}: two pages before delete");
+            assert_eq!(headers_before[0], s1_headers.default, "{cmd} own={s2_has_own_default}: section 1 header before");
+            assert_eq!(footers_before[0], s1_footers.default, "{cmd} own={s2_has_own_default}: section 1 footer before");
+            // Section 2 has title_page = true, so its first page resolves the linked `first` header/footer from S1.
+            assert_eq!(headers_before[1], s1_headers.first, "{cmd} own={s2_has_own_default}: section 2 linked first header before");
+            assert_eq!(footers_before[1], s1_footers.first, "{cmd} own={s2_has_own_default}: section 2 linked first footer before");
+
+            run(&mut s, cmd, json!({}));
+
+            assert_eq!(s.doc.body.len(), blocks_before - 1, "{cmd} own={s2_has_own_default}: empty paragraph removed");
+            assert_eq!(s.doc.sections().len(), 1, "{cmd} own={s2_has_own_default}: section break removed");
+            assert_eq!(
+                *s.doc.sections()[0].1,
+                expected_after,
+                "{cmd} own={s2_has_own_default}: linked headers/footers absorbed and following section setup kept"
+            );
+            let headers_after: Vec<Option<u32>> = s.layout().pages.iter().map(|p| p.header_story).collect();
+            let footers_after: Vec<Option<u32>> = s.layout().pages.iter().map(|p| p.footer_story).collect();
+            assert_eq!(headers_after, vec![s1_headers.first], "{cmd} own={s2_has_own_default}: layout keeps absorbed header");
+            assert_eq!(footers_after, vec![s1_footers.first], "{cmd} own={s2_has_own_default}: layout keeps absorbed footer");
+
+            // Undo brings back both sections, the empty paragraph, and the original unabsorbed S2.
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc.body.len(), blocks_before, "{cmd} own={s2_has_own_default}: undo restores block");
+            assert_eq!(s.doc.sections().len(), 2, "{cmd} own={s2_has_own_default}: undo restores section break");
+            assert_eq!(s.doc.last_section.headers.default, own_h, "{cmd} own={s2_has_own_default}: undo restores S2 default header");
+            assert_eq!(s.doc.last_section.headers.first, None, "{cmd} own={s2_has_own_default}: undo restores S2 linked first header");
+            assert_eq!(s.doc.last_section.footers.even, None, "{cmd} own={s2_has_own_default}: undo restores S2 linked even footer");
+            assert_eq!(s.sel.focus, caret, "{cmd} own={s2_has_own_default}: undo restores caret");
+
+            // Redo re-applies the deletion and absorption.
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(s.doc.body.len(), blocks_before - 1, "{cmd} own={s2_has_own_default}: redo removes block");
+            assert_eq!(s.doc.sections().len(), 1, "{cmd} own={s2_has_own_default}: redo removes section break");
+            assert_eq!(*s.doc.sections()[0].1, expected_after, "{cmd} own={s2_has_own_default}: redo keeps absorbed headers/footers");
+        }
+    }
+
+    // Repro via commands matching the issue report: insert.table + layout.break(nextPage) +
+    // "Section 2 body" + insert.header("Chapter 1") in section 1 + text.backspace in empty para.
+    let mut s = s();
+    run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "layout.break", json!({"kind": "nextPage"}));
+    run(&mut s, "text.insert", json!({"text": "Section 2 body"}));
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0, 0, 0, 0], "off": 0}}));
+    run(&mut s, "insert.header", json!({"text": "Chapter 1"}));
+    let before_hdrs: Vec<Option<u32>> = s.layout().pages.iter().map(|p| p.header_story).collect();
+    assert_eq!(before_hdrs.len(), 2);
+    assert!(before_hdrs[0].is_some() && before_hdrs[0] == before_hdrs[1], "both pages inherit header before: {before_hdrs:?}");
+    let hdr_id = before_hdrs[0];
+    run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [1], "off": 0}}));
+    run(&mut s, "text.backspace", json!({}));
+    assert_eq!(s.doc.last_section.headers.default, hdr_id, "linked header absorbed into last_section");
+    let after_hdrs: Vec<Option<u32>> = s.layout().pages.iter().map(|p| p.header_story).collect();
+    assert_eq!(after_hdrs, vec![hdr_id], "remaining page keeps the header");
+}
+
+/// With Track Changes on (or trackedChanges protection), Backspace in an empty paragraph directly
+/// after a table followed by a paragraph must record a tracked paragraph-mark deletion instead of
+/// deleting the block untracked: Reject restores it, Accept removes it (absorbing any section break
+/// and keeping the next paragraph's formatting), and Undo/Redo round-trips.
+#[test]
+fn table_adjacent_empty_para_backspace_tracks_revision_reject_and_accept() {
+    for protected in [false, true] {
+        for with_section in [false, true] {
+            let mut doc = wordcraft_doc::Document::new();
+            let hdr_id = if with_section {
+                let id = add_hf_part(&mut doc, wordcraft_doc::PartKind::Header, "Chapter 1");
+                Some(id)
+            } else {
+                None
+            };
+            let table = wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 468.0));
+            let mut empty = wordcraft_doc::Paragraph::new();
+            if let Some(id) = hdr_id {
+                let mut sect = wordcraft_doc::section::SectionProps { margin_left: 108.0, ..Default::default() };
+                sect.headers.default = Some(id);
+                empty.section = Some(Box::new(sect));
+            }
+            let mut after = wordcraft_doc::Paragraph::with_text("Section 2 body", wordcraft_doc::CharProps::default());
+            after.props.style = Some("Heading1".into());
+            doc.last_section.margin_left = 54.0;
+            doc.body = vec![std::sync::Arc::new(table), wordcraft_doc::para_block(empty), wordcraft_doc::para_block(after)];
+            let mut s = Session::new(doc);
+            if protected {
+                run(&mut s, "review.restrict", json!({"mode": "trackedChanges"}));
+            } else {
+                run(&mut s, "review.trackChanges", json!({"value": true}));
+            }
+            s.sel = crate::Selection::caret(Pos::body(1, 0));
+
+            run(&mut s, "text.backspace", json!({}));
+
+            assert_eq!(s.doc.body.len(), 3, "protected={protected} sec={with_section}: paragraph stays as tracked deletion");
+            assert!(
+                s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).is_some_and(|p| p.mark.del.is_some()),
+                "protected={protected} sec={with_section}: paragraph mark carries deletion revision"
+            );
+            assert_eq!(s.sel.focus.path.0, vec![0, 0, 1, 0], "protected={protected} sec={with_section}: caret enters table's last cell");
+            let changes = s.run("review.changes", &json!({})).unwrap();
+            assert_eq!(changes.as_array().map(|a| a.len()), Some(1), "protected={protected} sec={with_section}: one revision recorded");
+
+            // Undo / Redo round-trip.
+            run(&mut s, "edit.undo", json!({}));
+            assert!(
+                s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).is_some_and(|p| p.mark.del.is_none()),
+                "protected={protected} sec={with_section}: undo clears deletion mark"
+            );
+            assert_eq!(s.sel.focus, Pos::body(1, 0));
+            run(&mut s, "edit.redo", json!({}));
+            assert!(
+                s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).is_some_and(|p| p.mark.del.is_some()),
+                "protected={protected} sec={with_section}: redo restores deletion mark"
+            );
+
+            // Reject All restores the paragraph (and section break if present).
+            if !protected {
+                let mut rejected = Session::new(s.doc.clone());
+                run(&mut rejected, "review.rejectAll", json!({}));
+                assert_eq!(rejected.doc.body.len(), 3, "sec={with_section}: reject keeps empty paragraph");
+                assert!(rejected.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).is_some_and(|p| p.mark.del.is_none()));
+                assert_eq!(rejected.doc.sections().len(), if with_section { 2 } else { 1 });
+
+                // Accept All removes the paragraph, absorbs any section break, and keeps Heading1.
+                let mut accepted = Session::new(s.doc.clone());
+                run(&mut accepted, "review.acceptAll", json!({}));
+                assert_eq!(accepted.doc.body.len(), 2, "sec={with_section}: accept removes empty paragraph");
+                let survivor = accepted.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+                assert_eq!(survivor.text, "Section 2 body");
+                assert_eq!(survivor.props.style.as_deref(), Some("Heading1"), "sec={with_section}: next paragraph keeps style");
+                assert_eq!(accepted.doc.sections().len(), 1);
+                assert_eq!(accepted.doc.last_section.headers.default, hdr_id, "sec={with_section}: accept absorbs linked header");
+                assert_eq!(accepted.doc.last_section.margin_left, 54.0, "sec={with_section}: accept keeps following setup");
+
+                // Single-change Accept via Next Change + Accept also works.
+                let mut single = Session::new(s.doc.clone());
+                run(&mut single, "caret.docStart", json!({}));
+                run(&mut single, "review.nextChange", json!({}));
+                run(&mut single, "review.accept", json!({}));
+                assert_eq!(single.doc.body.len(), 2, "sec={with_section}: single accept removes empty paragraph");
+                assert_eq!(single.doc.last_section.headers.default, hdr_id);
+            }
+        }
+    }
+
+    // Own-inserted empty paragraph after a table: Backspace removes it outright (like other
+    // own-inserted paragraph marks) while absorbing any section break and preserving Heading1.
+    let mut doc = wordcraft_doc::Document::new();
+    let hdr_id = add_hf_part(&mut doc, wordcraft_doc::PartKind::Header, "Own header");
+    let table = wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 468.0));
+    let mut empty = wordcraft_doc::Paragraph::new();
+    let mut sect = wordcraft_doc::section::SectionProps::default();
+    sect.headers.default = Some(hdr_id);
+    empty.section = Some(Box::new(sect));
+    doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, "Author", "2027-01-01T00:00:00Z"));
+    empty.mark.ins = Some(0);
+    let mut after = wordcraft_doc::Paragraph::with_text("Body", wordcraft_doc::CharProps::default());
+    after.props.style = Some("Heading1".into());
+    doc.body = vec![std::sync::Arc::new(table), wordcraft_doc::para_block(empty), wordcraft_doc::para_block(after)];
+    let mut s = Session::new(doc);
+    s.author = "Author".into();
+    s.doc.settings.track_changes = true;
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut s, "text.backspace", json!({}));
+    assert_eq!(s.doc.body.len(), 2, "own-inserted empty paragraph is removed directly");
+    assert_eq!(s.doc.last_section.headers.default, Some(hdr_id), "own-inserted section break is absorbed");
+    assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.style.as_deref(), Some("Heading1"));
+}
+
+/// With Track Changes on (or trackedChanges protection), Forward Delete in an empty paragraph
+/// directly before a table — and Backspace in an empty paragraph between two tables — must not
+/// silently delete the block without a revision.
+#[test]
+fn table_adjacent_empty_para_delete_before_table_and_between_tables_do_not_untracked_delete() {
+    for protected in [false, true] {
+        // Empty paragraph before a table (`[Intro, EmptyPara(S1), Table, After]`), Delete.
+        let (mut s, _, s1_headers, _, _, _) = table_adjacent_section_session(true, false);
+        if protected {
+            run(&mut s, "review.restrict", json!({"mode": "trackedChanges"}));
+        } else {
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+        }
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!(s.doc.body.len(), 4, "protected={protected}: Delete before table must not remove block untracked");
+        assert_eq!(s.doc.sections().len(), 2, "protected={protected}: section break preserved");
+        assert_eq!(s.doc.sections()[0].1.headers.default, s1_headers.default);
+
+        // Empty paragraph between two tables (`[Table1, EmptyPara(S1), Table2, After]`), Backspace.
+        let mut doc = wordcraft_doc::Document::new();
+        let hdr_id = add_hf_part(&mut doc, wordcraft_doc::PartKind::Header, "Between");
+        let mut break_para = wordcraft_doc::Paragraph::new();
+        let mut sect = wordcraft_doc::section::SectionProps::default();
+        sect.headers.default = Some(hdr_id);
+        break_para.section = Some(Box::new(sect));
+        doc.body = vec![
+            std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 468.0))),
+            wordcraft_doc::para_block(break_para),
+            std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 468.0))),
+            wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("End", wordcraft_doc::CharProps::default())),
+        ];
+        let mut s = Session::new(doc);
+        if protected {
+            run(&mut s, "review.restrict", json!({"mode": "trackedChanges"}));
+        } else {
+            run(&mut s, "review.trackChanges", json!({"value": true}));
+        }
+        s.sel = crate::Selection::caret(Pos::body(1, 0));
+        run(&mut s, "text.backspace", json!({}));
+        assert_eq!(s.doc.body.len(), 4, "protected={protected}: Backspace between two tables must not remove separator untracked");
+        assert_eq!(s.doc.sections().len(), 2, "protected={protected}: separator section break preserved");
+        assert_eq!(s.sel.focus.path.0, vec![0, 0, 1, 0], "protected={protected}: caret still moves into Table1");
+    }
+}
+
+/// Counter-probes: plain empty paragraphs beside a table without a section break or Track Changes,
+/// nested tables inside a cell (with and without Track Changes), and two consecutive tables.
+#[test]
+fn table_adjacent_empty_para_nested_table_and_non_sectioned_and_two_tables_baseline() {
+    // 1. Non-sectioned, non-tracked Backspace after table & Delete before table remain unchanged.
+    {
+        let mut doc = wordcraft_doc::Document::new();
+        doc.body = vec![
+            std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 468.0))),
+            wordcraft_doc::para_block(wordcraft_doc::Paragraph::new()),
+            wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("After", wordcraft_doc::CharProps::default())),
+        ];
+        let mut s = Session::new(doc);
+        s.sel = crate::Selection::caret(Pos::body(1, 0));
+        run(&mut s, "text.backspace", json!({}));
+        assert_eq!(s.doc.body.len(), 2);
+        assert_eq!(s.sel.focus.path.0, vec![0, 0, 1, 0]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body.len(), 3);
+    }
+    {
+        let mut doc = wordcraft_doc::Document::new();
+        doc.body = vec![
+            wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Intro", wordcraft_doc::CharProps::default())),
+            wordcraft_doc::para_block(wordcraft_doc::Paragraph::new()),
+            std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 468.0))),
+            wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("After", wordcraft_doc::CharProps::default())),
+        ];
+        let mut s = Session::new(doc);
+        s.sel = crate::Selection::caret(Pos::body(1, 0));
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!(s.doc.body.len(), 3);
+        assert_eq!(s.sel.focus.path.0, vec![1, 0, 0, 0]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body.len(), 4);
+    }
+
+    // 2. Nested table inside a cell: Backspace after nested table (tracked and untracked) and
+    // Delete before nested table (tracked and untracked).
+    {
+        let make_nested_after = || {
+            let mut outer = wordcraft_doc::table::Table::new(1, 1, 468.0);
+            outer.rows[0].cells[0].blocks = vec![
+                std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 200.0))),
+                wordcraft_doc::para_block(wordcraft_doc::Paragraph::new()),
+                wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell after", wordcraft_doc::CharProps::default())),
+            ];
+            let mut doc = wordcraft_doc::Document::new();
+            doc.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(outer)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+            let mut s = Session::new(doc);
+            s.sel = crate::Selection::caret(Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 1]), 0));
+            s
+        };
+        let mut s = make_nested_after();
+        run(&mut s, "text.backspace", json!({}));
+        assert_eq!(s.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks.len(), 2, "untracked nested Backspace removes empty para");
+        assert_eq!(s.sel.focus.path.0, vec![0, 0, 0, 0, 0, 1, 0]);
+
+        let mut s = make_nested_after();
+        s.doc.settings.track_changes = true;
+        run(&mut s, "text.backspace", json!({}));
+        let cell_blocks = &s.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks;
+        assert_eq!(cell_blocks.len(), 3, "tracked nested Backspace keeps empty para");
+        assert!(cell_blocks[1].as_para().is_some_and(|p| p.mark.del.is_some()));
+        let mut rej = Session::new(s.doc.clone());
+        run(&mut rej, "review.rejectAll", json!({}));
+        assert_eq!(rej.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks.len(), 3);
+        let mut acc = Session::new(s.doc.clone());
+        run(&mut acc, "review.acceptAll", json!({}));
+        assert_eq!(acc.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks.len(), 2);
+    }
+    {
+        let make_nested_before = || {
+            let mut outer = wordcraft_doc::table::Table::new(1, 1, 468.0);
+            outer.rows[0].cells[0].blocks = vec![
+                wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Cell intro", wordcraft_doc::CharProps::default())),
+                wordcraft_doc::para_block(wordcraft_doc::Paragraph::new()),
+                std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 200.0))),
+                wordcraft_doc::para_block(wordcraft_doc::Paragraph::new()),
+            ];
+            let mut doc = wordcraft_doc::Document::new();
+            doc.body = vec![std::sync::Arc::new(wordcraft_doc::Block::Table(outer)), wordcraft_doc::para_block(wordcraft_doc::Paragraph::new())];
+            let mut s = Session::new(doc);
+            s.sel = crate::Selection::caret(Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 1]), 0));
+            s
+        };
+        let mut s = make_nested_before();
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!(s.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks.len(), 3, "untracked nested Delete removes empty para");
+        assert_eq!(s.sel.focus.path.0, vec![0, 0, 0, 1, 0, 0, 0]);
+
+        let mut s = make_nested_before();
+        s.doc.settings.track_changes = true;
+        run(&mut s, "text.delete", json!({}));
+        assert_eq!(s.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks.len(), 4, "tracked nested Delete does not remove block untracked");
+    }
+
+    // 3. Two consecutive tables separated by an empty paragraph: without Track Changes, removing
+    // the separator leaves two separate Block::Table entries (no new table-merging behaviour),
+    // and still absorbs any section break carried by that separator.
+    for cmd in ["text.backspace", "text.delete"] {
+        let mut doc = wordcraft_doc::Document::new();
+        let hdr_id = add_hf_part(&mut doc, wordcraft_doc::PartKind::Header, "Between tables");
+        let mut sep = wordcraft_doc::Paragraph::new();
+        let mut sect = wordcraft_doc::section::SectionProps::default();
+        sect.headers.default = Some(hdr_id);
+        sep.section = Some(Box::new(sect));
+        doc.body = vec![
+            std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 468.0))),
+            wordcraft_doc::para_block(sep),
+            std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(2, 3, 468.0))),
+            wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("End", wordcraft_doc::CharProps::default())),
+        ];
+        let mut s = Session::new(doc);
+        s.sel = crate::Selection::caret(Pos::body(1, 0));
+        run(&mut s, cmd, json!({}));
+        assert_eq!(s.doc.body.len(), 3, "{cmd}: separator removed");
+        assert_eq!(s.doc.body[0].as_table().map(|t| (t.rows.len(), t.grid.len())), Some((1, 2)), "{cmd}: first table intact, not merged");
+        assert_eq!(s.doc.body[1].as_table().map(|t| (t.rows.len(), t.grid.len())), Some((2, 3)), "{cmd}: second table intact, not merged");
+        assert_eq!(s.doc.sections().len(), 1, "{cmd}: section break removed");
+        assert_eq!(s.doc.last_section.headers.default, Some(hdr_id), "{cmd}: linked header absorbed");
+    }
+}
+
+/// With Track Changes on, Delete before a table and Backspace between two tables must still
+/// remove an empty paragraph that the current author inserted (leaving no revision in
+/// `review.changes`, absorbing any section break and linked header, moving the caret as without
+/// Track Changes, and restoring via one Undo), while leaving a foreign insertion (or already
+/// deleted own insertion) in place.
+#[test]
+fn table_adjacent_empty_para_tracked_own_insertion_removed_foreign_kept() {
+    for (between_tables, cmd, expected_caret) in [(false, "text.delete", vec![1, 0, 0, 0]), (true, "text.backspace", vec![0, 0, 1, 0])] {
+        let make = |ins_author: &str, also_deleted: bool| -> (Session, u32) {
+            let mut doc = wordcraft_doc::Document::new();
+            let hdr_id = add_hf_part(&mut doc, wordcraft_doc::PartKind::Header, "Own sec header");
+            doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Insert, ins_author, "2027-01-02T00:00:00Z"));
+            let mut empty = wordcraft_doc::Paragraph::new();
+            empty.mark.ins = Some(0);
+            if also_deleted {
+                doc.revisions.push(wordcraft_doc::Revision::new(wordcraft_doc::RevisionKind::Delete, "Other", "2027-01-02T00:01:00Z"));
+                empty.mark.del = Some(1);
+            }
+            let mut sect = wordcraft_doc::section::SectionProps::default();
+            sect.headers.default = Some(hdr_id);
+            empty.section = Some(Box::new(sect));
+            let first_block = if between_tables {
+                std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 468.0)))
+            } else {
+                wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Intro", wordcraft_doc::CharProps::default()))
+            };
+            doc.body = vec![
+                first_block,
+                wordcraft_doc::para_block(empty),
+                std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::table::Table::new(1, 2, 468.0))),
+                wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("After", wordcraft_doc::CharProps::default())),
+            ];
+            let mut s = Session::new(doc);
+            s.author = "Author".into();
+            s.doc.settings.track_changes = true;
+            s.sel = crate::Selection::caret(Pos::body(1, 0));
+            (s, hdr_id)
+        };
+
+        // Own insertion: removed directly, no revision left in review.changes, section header absorbed, one Undo restores.
+        let (mut s, hdr_id) = make("Author", false);
+        run(&mut s, cmd, json!({}));
+        assert_eq!(s.doc.body.len(), 3, "{cmd}: own-inserted empty paragraph removed");
+        assert_eq!(s.sel.focus.path.0, expected_caret, "{cmd}: caret matches non-tracked behaviour");
+        let changes = s.run("review.changes", &json!({})).unwrap();
+        assert_eq!(changes.as_array().map(|a| a.len()), Some(0), "{cmd}: no revision left in review.changes");
+        assert_eq!(s.doc.sections().len(), 1, "{cmd}: section break removed");
+        assert_eq!(s.doc.last_section.headers.default, Some(hdr_id), "{cmd}: linked header absorbed");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body.len(), 4, "{cmd}: single Undo restores own-inserted paragraph");
+        assert_eq!(s.doc.sections().len(), 2, "{cmd}: Undo restores section break");
+        assert_eq!(s.doc.last_section.headers.default, None, "{cmd}: Undo restores linked header slot");
+        assert_eq!(s.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().mark.ins, Some(0));
+        assert_eq!(s.sel.focus, Pos::body(1, 0));
+
+        // Foreign insertion: stays in place with its section break and revision intact.
+        let (mut s, hdr_id) = make("Other", false);
+        run(&mut s, cmd, json!({}));
+        assert_eq!(s.doc.body.len(), 4, "{cmd}: foreign-inserted empty paragraph stays");
+        assert_eq!(s.doc.sections().len(), 2, "{cmd}: foreign section break stays");
+        assert_eq!(s.doc.sections()[0].1.headers.default, Some(hdr_id));
+        let changes = s.run("review.changes", &json!({})).unwrap();
+        assert_eq!(changes.as_array().map(|a| a.len()), Some(1), "{cmd}: foreign insertion revision stays");
+
+        // Own insertion that is already marked deleted: stays in place (same rule as track_delete_as).
+        let (mut s, _) = make("Author", true);
+        run(&mut s, cmd, json!({}));
+        assert_eq!(s.doc.body.len(), 4, "{cmd}: already-deleted own insertion stays");
+    }
+}
