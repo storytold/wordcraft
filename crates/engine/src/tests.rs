@@ -14599,6 +14599,33 @@ fn table_cell_text(t: &wordcraft_doc::Table) -> String {
 }
 
 #[test]
+fn insert_column_on_the_visual_side_of_a_merged_cell() {
+    for rtl in [true, false] {
+        let mut s = table_from("A\tB\tC\nX\tY\tZ");
+        run(&mut s, "select.range", json!({"anchor":cell_at(0,0,0),"focus":cell_at(0,0,1)}));
+        run(&mut s, "table.merge", json!({}));
+        run(&mut s, "table.rtl", json!({"value":rtl}));
+        let before = table_texts(&s);
+        for (command, right) in [("table.insertColumnLeft", false), ("table.insertColumnRight", true)] {
+            run(&mut s, "caret.set", json!({"pos":cell_at(0,0,0)}));
+            run(&mut s, command, json!({}));
+            let rows = table_texts(&s);
+            let (_, row, added) = s.sel.focus.path.cell().unwrap();
+            assert!(rows[row][added].is_empty(), "the new cell takes the caret");
+            let old = rows[0].iter().position(|v| v == &before[0][0]).unwrap();
+            let start = Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![0, 0, old as u32, 0]), 0);
+            let layout = s.layout();
+            let x = layout.caret(&s.sel.focus).unwrap().x;
+            let old_x = layout.caret(&start).unwrap().x;
+            assert!(if right { x > old_x } else { x < old_x }, "{command}, rtl={rtl}: {x} relative to {old_x}");
+            assert_eq!(rows[1], if added == 0 { ["", "X", "Y", "Z"] } else { ["X", "Y", "", "Z"] });
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(table_texts(&s), before);
+        }
+    }
+}
+
+#[test]
 fn column_edits_follow_the_grid_across_rows_with_skipped_cells() {
     let mut s = table_from("A\tB\tC\tD\n-\tX\tY\t-");
     let wordcraft_doc::Block::Table(t) = Arc::make_mut(&mut s.doc.body[0]) else { panic!("no table") };
