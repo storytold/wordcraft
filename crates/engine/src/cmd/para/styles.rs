@@ -589,7 +589,21 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
     };
     let chr = retarget(&target.chr, &base_c, &have_c, &want_c, CHAR_KEEP, |k, _| neutral_char(k, &want_c))?;
     let pp = if target.kind == StyleKind::Paragraph {
-        let mut pp = retarget(&target.para, &base_p, &have_p, &want_p, PARA_RETARGET_KEEP, neutral_para)?;
+        // Numbered styles keep the list level's indents unless this style's parent chain already
+        // overrides them over the list; an explicit opt-out (`num == 0`) has no active list.
+        let (cancel_left, cancel_first) = if have_p.numbering.is_none_or(|n| n.num == 0) {
+            (true, true)
+        } else if target.para.numbering.is_some() {
+            (false, false)
+        } else {
+            parent.map_or((false, false), |base| sheet.indents_over_list(base))
+        };
+        let mut pp = retarget(&target.para, &base_p, &have_p, &want_p, PARA_RETARGET_KEEP, |k, bv| {
+            if (!cancel_left && matches!(k, "indentLeft" | "indentLeftChars")) || (!cancel_first && matches!(k, "indentFirst" | "indentFirstChars")) {
+                return None;
+            }
+            neutral_para(k, bv)
+        })?;
         let have_stops = sheet.resolve_para(&ParaProps { style: Some(id.clone()), ..Default::default() }).tabs;
         let want_stops = sheet.resolve_para(&para.props).tabs;
         if have_stops != want_stops {
@@ -708,7 +722,7 @@ fn neutral_para(key: &str, base_val: &Value) -> Option<Value> {
         "borders" => {
             let mut b: Borders = serde_json::from_value(base_val.clone()).ok()?;
             for side in [&mut b.top, &mut b.left, &mut b.bottom, &mut b.right, &mut b.between, &mut b.inside_v] {
-                if side.is_some_and(|s| s.is_visible()) {
+                if side.is_some() {
                     *side = Some(Border::default());
                 }
             }
@@ -730,8 +744,14 @@ fn retarget_tabs(base: &[wordcraft_doc::props::TabStop], want: &[wordcraft_doc::
             list.push(TabStop { pos: b.pos, align: TabAlign::Clear, leader: TabLeader::None });
         }
     }
-    for w in want {
-        if !base_active.iter().any(|b| near(b.pos, w.pos) && b.align == w.align && b.leader == w.leader) {
+    for (i, w) in want.iter().enumerate() {
+        let mut close = base_active.iter().filter(|b| near(b.pos, w.pos));
+        let inherited = close.next().filter(|_| close.next().is_none()).is_some_and(|b| {
+            b.align == w.align
+                && b.leader == w.leader
+                && !want.iter().enumerate().any(|(j, other)| j != i && (near(other.pos, b.pos) || near(other.pos, w.pos)))
+        });
+        if !inherited {
             list.push(*w);
         }
     }

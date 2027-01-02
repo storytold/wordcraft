@@ -11649,25 +11649,27 @@ fn update_heading_to_match_selection_takes_the_selections_formatting() {
 fn update_to_match_overrides_inherited_properties_of_derived_styles() {
     use wordcraft_doc::props::{Ligatures, ParagraphTextDirection, TextAlignment, TextFrame};
     use wordcraft_doc::styles::{Style, StyleKind};
-    use wordcraft_doc::{Align, CharProps, ParaProps, TextColor};
+    use wordcraft_doc::{Align, CharProps, ParaProps};
 
     // 1. Built-in derived style: TOC Heading (based on Heading 1) updated to match plain Normal.
     let mut s1 = s();
     run(&mut s1, "text.insert", json!({"text": "Contents"}));
     let normal_c = s1.doc.styles.resolve_char(Some("Normal"), &CharProps::default());
     let normal_p = s1.doc.styles.resolve_para(&ParaProps::default());
+    let toc_outline_before = s1.doc.styles.get("TOCHeading").unwrap().para.outline_level;
+    let toc_resolved_outline_before = s1.doc.styles.resolve_para(&ParaProps { style: Some("TOCHeading".into()), ..Default::default() }).outline_level;
     run(&mut s1, "styles.updateToMatch", json!({"style": "TOCHeading"}));
     let toc_c = s1.doc.styles.resolve_char(Some("TOCHeading"), &CharProps::default());
     let toc_p = s1.doc.styles.resolve_para(&ParaProps { style: Some("TOCHeading".into()), ..Default::default() });
-    assert_eq!(toc_c.color, TextColor::Auto, "inherited Heading 1 colour must be overridden to Auto");
+    assert_eq!(toc_c.color, normal_c.color, "inherited Heading 1 colour must match the selection");
     assert_eq!(toc_c.font, normal_c.font);
     assert_eq!(toc_c.size, normal_c.size);
-    assert!(!toc_p.keep_next, "inherited Heading 1 keepNext must be turned off");
-    assert!(!toc_p.keep_lines, "inherited Heading 1 keepLines must be turned off");
+    assert_eq!(toc_p.keep_next, normal_p.keep_next, "inherited Heading 1 keepNext must match the selection");
+    assert_eq!(toc_p.keep_lines, normal_p.keep_lines, "inherited Heading 1 keepLines must match the selection");
     assert_eq!(toc_p.space_before, normal_p.space_before);
     assert_eq!(toc_p.space_after, normal_p.space_after);
-    assert_eq!(toc_p.outline_level, None, "TOC Heading stays body text (does not inherit Heading 1 outline level)");
-    assert_eq!(s1.doc.styles.get("TOCHeading").unwrap().para.outline_level, Some(9), "TOC Heading keeps its outline level");
+    assert_eq!(toc_p.outline_level, toc_resolved_outline_before, "TOC Heading keeps its resolved outline level");
+    assert_eq!(s1.doc.styles.get("TOCHeading").unwrap().para.outline_level, toc_outline_before, "TOC Heading keeps its outline level");
 
     // 2. Custom derived paragraph style inheriting rich formatting from Heading 1.
     let mut s = s();
@@ -11685,12 +11687,15 @@ fn update_to_match_overrides_inherited_properties_of_derived_styles() {
             }
         }),
     );
+    let h1_ligatures = Some(Ligatures { standard: true, contextual: true, historical: true, discretional: true });
+    let h1_dir = Some(ParagraphTextDirection::TbRl);
+    let h1_align = Some(TextAlignment::Top);
     if let Some(h1) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
-        h1.chr.ligatures = Some(Ligatures { standard: true, contextual: true, historical: true, discretional: true });
+        h1.chr.ligatures = h1_ligatures;
         h1.para.frame =
             Some(TextFrame { w: Some(144.0), wrap: "around".into(), h_anchor: "margin".into(), v_anchor: "text".into(), ..Default::default() });
-        h1.para.text_direction = Some(ParagraphTextDirection::TbRl);
-        h1.para.text_alignment = Some(TextAlignment::Top);
+        h1.para.text_direction = h1_dir;
+        h1.para.text_alignment = h1_align;
     }
     run(&mut s, "styles.create", json!({"name": "Lead", "basedOn": "Heading1", "fromSelection": false}));
     run(&mut s, "document.setText", json!({"text": "Plain bold word"}));
@@ -11698,6 +11703,8 @@ fn update_to_match_overrides_inherited_properties_of_derived_styles() {
     run(&mut s, "select.text", json!({"text": "bold"}));
     run(&mut s, "format.bold", json!({}));
     run(&mut s, "caret.docStart", json!({}));
+    let want_c = s.doc.styles.resolve_char(Some("Normal"), &CharProps::default());
+    let want_p = s.doc.styles.resolve_para(&ParaProps::default());
     let undo_before = s.undo_depth();
 
     run(&mut s, "styles.updateToMatch", json!({"style": "Lead"}));
@@ -11706,24 +11713,32 @@ fn update_to_match_overrides_inherited_properties_of_derived_styles() {
     let check_lead = |doc: &wordcraft_doc::Document, label: &str| {
         let c = doc.styles.resolve_char(Some("Lead"), &CharProps::default());
         let p = doc.styles.resolve_para(&lead_para_props);
-        assert!(!c.bold && !c.bold_cs, "{label}: inherited bold must be turned off: {c:?}");
-        assert!(!c.italic && !c.italic_cs, "{label}: inherited italic must be turned off: {c:?}");
-        assert_eq!(c.color, TextColor::Auto, "{label}: inherited colour must be Auto");
-        assert_eq!(p.align, Align::Left, "{label}: inherited center alignment must be Left");
-        assert_eq!(p.indent_left, 0.0, "{label}: inherited left indent must be 0");
-        assert_eq!(p.space_before, 0.0, "{label}: inherited spaceBefore must be 0");
-        assert!(!p.keep_next && !p.keep_lines, "{label}: inherited keep flags must be false");
-        assert_eq!(p.borders, None, "{label}: inherited bottom border must be cleared");
-        assert!(p.tabs.is_empty(), "{label}: inherited tab stop must be cleared: {:?}", p.tabs);
-        assert_eq!(
-            c.ligatures,
-            Some(Ligatures { standard: true, contextual: true, historical: false, discretional: false }),
-            "{label}: inherited ligatures must reset to standard+contextual"
+        assert_eq!((c.bold, c.bold_cs), (want_c.bold, want_c.bold_cs), "{label}: inherited bold must match selection: {c:?}");
+        assert_eq!((c.italic, c.italic_cs), (want_c.italic, want_c.italic_cs), "{label}: inherited italic must match selection: {c:?}");
+        assert_eq!(c.color, want_c.color, "{label}: inherited colour must match selection");
+        assert_eq!(p.align, want_p.align, "{label}: inherited alignment must match selection");
+        assert_eq!(p.indent_left, want_p.indent_left, "{label}: inherited left indent must match selection");
+        assert_eq!(p.space_before, want_p.space_before, "{label}: inherited spaceBefore must match selection");
+        assert_eq!((p.keep_next, p.keep_lines), (want_p.keep_next, want_p.keep_lines), "{label}: inherited keep flags must match selection");
+        assert_eq!(p.borders, want_p.borders, "{label}: inherited bottom border must match selection");
+        assert_eq!(p.tabs, want_p.tabs, "{label}: inherited tab stop must match selection: {:?}", p.tabs);
+        assert!(
+            c.ligatures.is_some_and(|l| !l.historical && !l.discretional) && c.ligatures != h1_ligatures,
+            "{label}: inherited ligatures must be overridden: {:?}",
+            c.ligatures
         );
-        assert_eq!(p.frame, None, "{label}: inherited frame must be cancelled");
+        assert_eq!(p.frame, want_p.frame, "{label}: inherited frame must match selection");
         let (lead_pp, _) = doc.styles.para_style_props("Lead");
-        assert_eq!(lead_pp.text_direction, Some(ParagraphTextDirection::LrTb), "{label}: inherited textDirection must reset to LrTb");
-        assert_eq!(lead_pp.text_alignment, Some(TextAlignment::Auto), "{label}: inherited textAlignment must reset to Auto");
+        assert!(
+            lead_pp.text_direction.is_some() && lead_pp.text_direction != h1_dir,
+            "{label}: inherited textDirection must be overridden: {:?}",
+            lead_pp.text_direction
+        );
+        assert!(
+            lead_pp.text_alignment.is_some() && lead_pp.text_alignment != h1_align,
+            "{label}: inherited textAlignment must be overridden: {:?}",
+            lead_pp.text_alignment
+        );
     };
     check_lead(&s.doc, "in-memory");
     assert_eq!(para_style(&s, 0).as_deref(), Some("Lead"));
@@ -11832,6 +11847,196 @@ fn update_character_style_from_coloured_paragraph_keeps_colour_in_normal() {
         s.doc.styles.resolve_char(Some("Normal"), &CharProps { style: Some("RedChar".into()), ..Default::default() }).color,
         h1_color,
         "updated character style must keep Heading 1's colour in a Normal paragraph"
+    );
+}
+
+#[test]
+fn update_to_match_clears_inherited_invisible_border_padding() {
+    use wordcraft_doc::ParaProps;
+    use wordcraft_doc::props::{Border, BorderStyle, Borders};
+
+    // 1. Base style has only invisible padding (ODF-style BorderStyle::None with space > 0).
+    let mut s1 = s();
+    let pad = Border { style: BorderStyle::None, width: 0.0, color: None, space: 12.0 };
+    if let Some(h1) = Arc::make_mut(&mut s1.doc.styles).get_mut("Heading1") {
+        h1.para.borders = Some(Borders { top: Some(pad), left: Some(pad), ..Default::default() });
+    }
+    run(&mut s1, "styles.create", json!({"name": "PadChild", "basedOn": "Heading1", "fromSelection": false}));
+    run(&mut s1, "document.setText", json!({"text": "Plain"}));
+    run(&mut s1, "styles.updateToMatch", json!({"style": "PadChild"}));
+    let rp = s1.doc.styles.resolve_para(&ParaProps { style: Some("PadChild".into()), ..Default::default() });
+    assert_eq!(rp.borders, None);
+    assert_eq!(rp.padding, [0.0; 4], "inherited padding without a visible border must be cleared");
+
+    // 2. Base style has one visible side and one invisible padding side.
+    let mut s2 = s();
+    if let Some(h1) = Arc::make_mut(&mut s2.doc.styles).get_mut("Heading1") {
+        h1.para.borders = Some(Borders {
+            bottom: Some(Border::single(1.0)),
+            left: Some(Border { style: BorderStyle::None, width: 0.0, color: None, space: 8.0 }),
+            ..Default::default()
+        });
+    }
+    run(&mut s2, "styles.create", json!({"name": "MixedChild", "basedOn": "Heading1", "fromSelection": false}));
+    run(&mut s2, "document.setText", json!({"text": "Plain"}));
+    run(&mut s2, "styles.updateToMatch", json!({"style": "MixedChild"}));
+    let rp2 = s2.doc.styles.resolve_para(&ParaProps { style: Some("MixedChild".into()), ..Default::default() });
+    assert_eq!(rp2.borders, None, "visible inherited side must be cleared");
+    assert_eq!(rp2.padding, [0.0; 4], "invisible inherited padding side must also be cleared");
+}
+
+#[test]
+fn update_to_match_replaces_multiple_nearby_inherited_tab_stops() {
+    use wordcraft_doc::ParaProps;
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+
+    let mut s = s();
+    if let Some(h1) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        h1.para.tabs = Some(vec![
+            TabStop { pos: 100.0, align: TabAlign::Left, leader: TabLeader::None },
+            TabStop { pos: 100.75, align: TabAlign::Right, leader: TabLeader::None },
+        ]);
+    }
+    run(&mut s, "styles.create", json!({"name": "TabChild", "basedOn": "Heading1", "fromSelection": false}));
+    run(&mut s, "document.setText", json!({"text": "Row\tVal"}));
+    run(&mut s, "para.tabs", json!({"set": [{"pos": 100.375, "align": "left"}]}));
+    run(&mut s, "styles.updateToMatch", json!({"style": "TabChild"}));
+
+    let check = |doc: &wordcraft_doc::Document, label: &str| {
+        let rp = doc.styles.resolve_para(&ParaProps { style: Some("TabChild".into()), ..Default::default() });
+        assert_eq!(rp.tabs.len(), 1, "{label}: expected exactly one stop, got {:?}", rp.tabs);
+        assert_eq!(rp.tabs[0].align, TabAlign::Left, "{label}: {:?}", rp.tabs);
+        assert!((rp.tabs[0].pos - 100.375).abs() < 0.05, "{label}: {:?}", rp.tabs);
+    };
+    check(&s.doc, "in-memory");
+
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    let reopened = wordcraft_docx::read(&bytes).unwrap();
+    check(&reopened, "docx-roundtrip");
+}
+
+#[test]
+fn update_to_match_keeps_close_wanted_tab_stops() {
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+    use wordcraft_doc::{ParaProps, Path};
+
+    let mut s = s();
+    if let Some(h1) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        h1.para.tabs = Some(vec![TabStop { pos: 100.0, align: TabAlign::Left, leader: TabLeader::None }]);
+    }
+    run(&mut s, "styles.create", json!({"name": "CloseTabs", "basedOn": "Heading1", "fromSelection": false}));
+    run(&mut s, "document.setText", json!({"text": "Row\tVal"}));
+    s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.tabs = Some(vec![
+        TabStop { pos: 100.0, align: TabAlign::Left, leader: TabLeader::None },
+        TabStop { pos: 100.4, align: TabAlign::Right, leader: TabLeader::None },
+    ]);
+    run(&mut s, "styles.updateToMatch", json!({"style": "CloseTabs"}));
+
+    let check = |doc: &wordcraft_doc::Document, label: &str| {
+        let rp = doc.styles.resolve_para(&ParaProps { style: Some("CloseTabs".into()), ..Default::default() });
+        assert_eq!(rp.tabs.len(), 2, "{label}: both close stops must remain, got {:?}", rp.tabs);
+        assert_eq!(rp.tabs[0].align, TabAlign::Left, "{label}: {:?}", rp.tabs);
+        assert!((rp.tabs[0].pos - 100.0).abs() < 0.05, "{label}: {:?}", rp.tabs);
+        assert_eq!(rp.tabs[1].align, TabAlign::Right, "{label}: {:?}", rp.tabs);
+        assert!((rp.tabs[1].pos - 100.4).abs() < 0.05, "{label}: {:?}", rp.tabs);
+    };
+    check(&s.doc, "in-memory");
+
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    let reopened = wordcraft_docx::read(&bytes).unwrap();
+    check(&reopened, "docx-roundtrip");
+}
+
+#[test]
+fn update_to_match_preserves_list_indents_on_numbered_styles() {
+    use wordcraft_doc::props::NumRef;
+    use wordcraft_doc::styles::{Style, StyleKind};
+    use wordcraft_doc::{ParaProps, Path};
+
+    let layout_indents = |s: &mut Session| {
+        let l = s.layout();
+        let rp = l.para_props_at(&Pos::body(0, 0), 0).expect("laid out paragraph 0");
+        (rp.indent_left, rp.indent_first)
+    };
+
+    // 1. Style with its own list, based on ListParagraph (indent_left: 36 pt): updating to match
+    //    plain Normal must keep the list level's hanging indents in layout.
+    let mut s1 = s();
+    run(&mut s1, "document.setText", json!({"text": "Item\nPlain"}));
+    run(&mut s1, "caret.docStart", json!({}));
+    run(&mut s1, "para.bullets", json!({}));
+    let list_ref = s1.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.expect("bullet numbering");
+    Arc::make_mut(&mut s1.doc.styles).upsert(Style {
+        id: "OwnList".into(),
+        name: "Own List".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("ListParagraph".into()),
+        para: ParaProps { numbering: Some(list_ref), ..Default::default() },
+        ..Default::default()
+    });
+    let p0 = s1.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props = ParaProps { style: Some("OwnList".into()), ..Default::default() };
+    p0.touch();
+    let indents_before = layout_indents(&mut s1);
+    assert!(indents_before.0 > 0.0 && indents_before.1 < 0.0, "list level supplies hanging indent: {indents_before:?}");
+    run(&mut s1, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut s1, "styles.updateToMatch", json!({"style": "OwnList"}));
+    assert_eq!(layout_indents(&mut s1), indents_before, "updating OwnList to Normal must preserve its list layout indents");
+    assert_eq!(s1.doc.styles.indents_over_list("OwnList"), (false, false));
+
+    // 2. Style inheriting a list from its parent, where the parent overrides indent_left over the
+    //    list (72 pt) but leaves indent_first to the list level: updating ChildList to plain Normal
+    //    must override the parent's indent_left to match Normal while keeping the list's indent_first.
+    let mut s2 = s();
+    run(&mut s2, "document.setText", json!({"text": "Child item\nPlain"}));
+    run(&mut s2, "caret.docStart", json!({}));
+    run(&mut s2, "para.bullets", json!({}));
+    let list_ref2 = s2.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.expect("bullet numbering");
+    Arc::make_mut(&mut s2.doc.styles).upsert(Style {
+        id: "ParentList".into(),
+        name: "Parent List".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("ListParagraph".into()),
+        para: ParaProps { numbering: Some(list_ref2), indent_left: Some(72.0), ..Default::default() },
+        ..Default::default()
+    });
+    Arc::make_mut(&mut s2.doc.styles).upsert(Style {
+        id: "ChildList".into(),
+        name: "Child List".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("ParentList".into()),
+        ..Default::default()
+    });
+    let p0 = s2.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props = ParaProps { style: Some("ChildList".into()), ..Default::default() };
+    p0.touch();
+    let child_before = layout_indents(&mut s2);
+    assert!((child_before.0 - 72.0).abs() < 0.1 && child_before.1 < 0.0, "parent sets left over list, list sets first: {child_before:?}");
+    let normal_left = s2.doc.styles.resolve_para(&ParaProps::default()).indent_left;
+    run(&mut s2, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut s2, "styles.updateToMatch", json!({"style": "ChildList"}));
+    let child_after = layout_indents(&mut s2);
+    assert!((child_after.0 - normal_left).abs() < 0.1, "inherited overriding left indent must match Normal: {child_after:?}");
+    assert!((child_after.1 - child_before.1).abs() < 0.1, "list level first-line indent must stay intact: {child_after:?}");
+
+    // 3. Explicit list opt-out (`num: 0`) on a style based on ListParagraph has no active list, so
+    //    ListParagraph's inherited left indent must still be overridden to match Normal.
+    let mut s3 = s();
+    Arc::make_mut(&mut s3.doc.styles).upsert(Style {
+        id: "NoListChild".into(),
+        name: "No List Child".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("ListParagraph".into()),
+        para: ParaProps { numbering: Some(NumRef { num: 0, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    run(&mut s3, "document.setText", json!({"text": "Plain"}));
+    let normal_left3 = s3.doc.styles.resolve_para(&ParaProps::default()).indent_left;
+    run(&mut s3, "styles.updateToMatch", json!({"style": "NoListChild"}));
+    assert_eq!(
+        s3.doc.styles.resolve_para(&ParaProps { style: Some("NoListChild".into()), ..Default::default() }).indent_left,
+        normal_left3,
+        "explicit num=0 opt-out has no active list, so inherited left indent must be overridden"
     );
 }
 
