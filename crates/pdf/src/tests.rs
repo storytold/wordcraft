@@ -3919,7 +3919,8 @@ fn structure(d: &Document) -> String {
     use hayro_syntax::object::{Dict, Name, Object};
     fn kids<'a>(dict: &Dict<'a>) -> Vec<Dict<'a>> {
         let all = match dict.get::<Object>(b"K") {
-            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            // `iter::<Dict>` would stop at the first marked-content number.
+            Some(Object::Array(a)) => a.iter::<Object>().filter_map(|k| if let Object::Dict(k) = k { Some(k) } else { None }).collect(),
             Some(Object::Dict(one)) => vec![one],
             _ => Vec::new(),
         };
@@ -5723,5 +5724,171 @@ fn viewer_preferences_update_leaves_unexpected_files_alone() {
     }
     for case in cases {
         assert_eq!(crate::viewer_prefs::display_doc_title(case.clone()), case);
+    }
+}
+
+/// An item of list `num` at `level`.
+fn list_item(text: &str, num: u32, level: u8) -> Paragraph {
+    let mut p = Paragraph::with_text(text, CharProps::default());
+    p.props.numbering = Some(NumRef { num, level });
+    p
+}
+
+/// The uncompressed tagged PDF, to look for attributes in.
+fn raw_tagged(d: &Document) -> String {
+    let opts = PdfOptions { compress: false, tagged: true, ..Default::default() };
+    String::from_utf8_lossy(&export(d, &opts).unwrap()).into_owned()
+}
+
+fn add_numbered_list(d: &mut Document) -> u32 {
+    Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered)
+}
+
+fn plain(text: &str) -> Arc<Block> {
+    para_block(Paragraph::with_text(text, CharProps::default()))
+}
+
+/// #4257: a list is an `L` of `LI`s, each with its number in `Lbl` and its text in `LBody`; a
+/// deeper level is a list in the body of the item before it.
+#[test]
+fn lists_are_tagged_as_lists_with_labels_and_nesting() {
+    let mut d = Document::new();
+    let list = add_numbered_list(&mut d);
+    let items = [("Apples", 0), ("Pears", 0), ("Green pears", 1), ("Plums", 0)];
+    d.body = vec![plain("Before")];
+    d.body.extend(items.map(|(text, level)| para_block(list_item(text, list, level))));
+    d.body.push(plain("After"));
+    assert_eq!(structure(&d), "P L[LI[Lbl LBody] LI[Lbl LBody[L[LI[Lbl LBody]]]] LI[Lbl LBody]] P");
+
+    let raw = raw_tagged(&d).replace("/ListNumbering /", "/ListNumbering/");
+    for numbering in ["Decimal", "LowerAlpha"] {
+        assert_eq!(raw.matches(&format!("/ListNumbering/{numbering}")).count(), 1, "{numbering}");
+    }
+    let text = extract_text(&export(&d, &PdfOptions { tagged: true, ..Default::default() }).unwrap()).concat();
+    let places = ["1.", "Apples", "2.", "Pears", "a.", "Green pears", "3.", "Plums", "After"].map(|w| text.find(w).expect(w));
+    assert!(places.is_sorted(), "numbers and text read in order: {text}");
+}
+
+/// Two lists one right after the other are two `L`s. An item without text, which has no `LBody`,
+/// and blank lines, which aren't read, don't split a list; a paragraph between its items does.
+#[test]
+fn a_list_ends_at_another_list_or_at_other_text() {
+    let mut d = Document::new();
+    let (a, b) = (add_numbered_list(&mut d), add_numbered_list(&mut d));
+    let item = |text: &str, num: u32| para_block(list_item(text, num, 0));
+    d.body = vec![item("One", a), item("", a), plain(""), item("Three", a), item("One", b), plain("Text"), item("Two", b)];
+    assert_eq!(structure(&d), "L[LI[Lbl LBody] LI[Lbl] LI[Lbl LBody]] L[LI[Lbl LBody]] P L[LI[Lbl LBody]]");
+}
+
+/// A picture in an item, in its line or floating, is in the item's body, so the list goes on
+/// after it. A linked one keeps its `Link`.
+#[test]
+fn a_picture_in_a_list_item_stays_in_the_item() {
+    use wordcraft_doc::para::{Float, Wrap};
+    for (wrap, link, figure) in
+        [(Wrap::Inline, None, "Figure"), (Wrap::Square, None, "Figure"), (Wrap::Inline, Some("https://example.invalid/"), "Link[Figure]")]
+    {
+        let mut d = Document::new();
+        let list = add_numbered_list(&mut d);
+        let media = d.add_media(red_right_half_emf(), "emf");
+        let mut pictured = list_item("A red square: ", list, 0);
+        let picture = InlineObject::Image {
+            media,
+            w: 40.0,
+            h: 40.0,
+            alt: "A red square".into(),
+            float: Float { wrap, ..Default::default() },
+            crop: [0.0; 4],
+            fx: Default::default(),
+            ole: None,
+        };
+        let props = CharProps { link: link.map(Into::into), ..Default::default() };
+        pictured.insert_object(pictured.len(), picture, &props).unwrap();
+        d.body = vec![para_block(list_item("First", list, 0)), para_block(pictured), para_block(list_item("Last", list, 0))];
+        assert_eq!(structure(&d), format!("L[LI[Lbl LBody] LI[Lbl LBody[{figure}]] LI[Lbl LBody]]"), "{wrap:?} {link:?}");
+        assert!(raw_tagged(&d).contains("/Alt(A red square)"), "{wrap:?} {link:?}: the picture keeps its alt text");
+    }
+}
+
+/// An item that continues on the next page is one `LI`, and its list one `L`. A link in the
+/// footer is read before the rest, which is then in a list of its own, as a table's rows are.
+#[test]
+fn a_list_goes_on_across_pages() {
+    for (footer, tree) in [
+        (None, "L[LI[Lbl LBody] LI[Lbl LBody] LI[Lbl LBody]]"),
+        (Some("https://example.invalid/"), "L[LI[Lbl LBody] LI[Lbl LBody]] Div[Link] L[LI[LBody] LI[Lbl LBody]] Div[Link]"),
+    ] {
+        let mut d = Document::new();
+        let list = add_numbered_list(&mut d);
+        if let Some(link) = footer {
+            let props = CharProps { link: Some(link.into()), ..Default::default() };
+            let id = d.add_part(wordcraft_doc::PartKind::Footer, vec![para_block(Paragraph::with_text("Site", props))]);
+            d.last_section.footers.default = Some(id);
+        }
+        let long = "word ".repeat(700);
+        d.body = ["First", long.trim_end(), "Last"].map(|text| para_block(list_item(text, list, 0))).to_vec();
+        let pdf = hayro_syntax::Pdf::new(export(&d, &PdfOptions::default()).unwrap()).unwrap();
+        assert_eq!(pdf.pages().len(), 2, "the second item goes over the page break");
+        assert_eq!(structure(&d), tree, "footer link: {footer:?}");
+    }
+}
+
+/// Lists in table cells and text boxes: each cell's or box's items are a list of their own.
+#[test]
+fn lists_in_cells_and_text_boxes_stay_in_them() {
+    let mut d = Document::new();
+    let list = add_numbered_list(&mut d);
+    let item = |text: &str| para_block(list_item(text, list, 0));
+    let part = box_part(&mut d, vec![item("In"), item("Too")]);
+    let mut table = Table::new(1, 2, 400.0);
+    table.rows[0].cells[0].blocks = vec![item("One"), item("Two")];
+    table.rows[0].cells[1].blocks = vec![item("Three")];
+    d.body = vec![Arc::new(Block::Table(table)), anchoring("Text", vec![floating_box(part, wordcraft_doc::para::Wrap::InFrontOfText)])];
+    let (one, two) = ("L[LI[Lbl LBody]]", "L[LI[Lbl LBody] LI[Lbl LBody]]");
+    assert_eq!(structure(&d), format!("Table[TR[TD[{two}] TD[{one}]]] P Sect[{two}]"));
+}
+
+/// In turned cell text (Table Layout › Text Direction) an item's number is apart from its text
+/// too, with and without a link in it.
+#[test]
+fn turned_list_items_keep_their_labels() {
+    for direction in [wordcraft_doc::props::TextDirection::Down, wordcraft_doc::props::TextDirection::Up] {
+        let mut d = Document::new();
+        let list = add_numbered_list(&mut d);
+        let mut linked = list_item("See ", list, 0);
+        let props = CharProps { link: Some("https://example.invalid/".into()), ..Default::default() };
+        linked.insert_text(linked.len(), "site", &props).unwrap();
+        let mut table = Table::new(1, 1, 300.0);
+        table.rows[0].cells[0].blocks = vec![para_block(list_item("One", list, 0)), para_block(linked)];
+        table.rows[0].cells[0].props.text_direction = direction;
+        d.body = vec![Arc::new(Block::Table(table))];
+        assert_eq!(structure(&d), "Table[TR[TD[L[LI[Lbl LBody] LI[Lbl LBody[Link]]]]]]", "{direction:?}");
+    }
+}
+
+/// A numbered heading is a heading, not a list item, and its number is part of it.
+#[test]
+fn a_numbered_heading_is_not_a_list_item() {
+    let mut d = Document::new();
+    let list = add_numbered_list(&mut d);
+    d.body = vec![para_block(list_item("Introduction", list, 0).styled("Heading1")), plain("Text")];
+    assert_eq!(structure(&d), "H1 P");
+}
+
+#[test]
+fn list_numbering_follows_the_number_format() {
+    use wordcraft_doc::section::NumFormat;
+    for (format, want) in [
+        (NumFormat::Bullet, ListNumbering::Disc),
+        (NumFormat::Decimal, ListNumbering::Decimal),
+        (NumFormat::DecimalZero, ListNumbering::Decimal),
+        (NumFormat::LowerRoman, ListNumbering::LowerRoman),
+        (NumFormat::UpperRoman, ListNumbering::UpperRoman),
+        (NumFormat::LowerLetter, ListNumbering::LowerAlpha),
+        (NumFormat::UpperLetter, ListNumbering::UpperAlpha),
+        (NumFormat::Ordinal, ListNumbering::None),
+        (NumFormat::None, ListNumbering::None),
+    ] {
+        assert_eq!(crate::tags::list_numbering(format), want, "{format:?}");
     }
 }

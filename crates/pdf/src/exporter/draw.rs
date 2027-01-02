@@ -77,6 +77,15 @@ fn has_linked_glyphs(draw: &Draw) -> bool {
     }
 }
 
+/// A list item's number or bullet, at any depth.
+pub(super) fn has_list_label(draw: &Draw) -> bool {
+    match draw {
+        Draw::Glyphs { list_label, .. } => *list_label,
+        Draw::Clip { items, .. } | Draw::Rotated { items, .. } | Draw::Turned { items, .. } => items.iter().any(has_list_label),
+        _ => false,
+    }
+}
+
 pub(super) fn has_turned_link(draw: &Draw) -> bool {
     match draw {
         Draw::Turned { items, .. } => items.iter().any(has_linked_glyphs),
@@ -118,11 +127,19 @@ impl Exporter<'_> {
             s.end_tagged();
             self.attach_para_link(idx, id);
         } else {
+            let before = self.tags.get(idx).map_or(0, |e| e.children.len());
             self.draw_glyphs_item(s, d, Some(idx), turn);
+            // A list item's number or bullet is its label, apart from its text.
+            if matches!(d, Draw::Glyphs { list_label: true, .. })
+                && let Some(e) = self.tags.get_mut(idx).filter(|e| e.list.is_some())
+            {
+                e.label.extend(e.children.drain(before..));
+            }
         }
     }
 
-    pub(super) fn draw_linked_turn(&mut self, s: &mut Surface, d: &Draw, idx: usize, clip: Option<&TextClip<'_>>) {
+    /// A turned line drawn piece by piece, so its links and a list item's label are tagged apart.
+    pub(super) fn draw_turn_in_pieces(&mut self, s: &mut Surface, d: &Draw, idx: usize, clip: Option<&TextClip<'_>>) {
         let paragraph = self.opts.tagged.then_some(idx);
         self.draw_in_frame(s, d, Some(TextFrame::new(paragraph, clip)));
     }
