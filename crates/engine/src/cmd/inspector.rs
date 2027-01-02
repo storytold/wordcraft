@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use wordcraft_doc::props::{CharProps, ParaProps};
+use wordcraft_doc::section::SectionStart;
 
 use super::sel_result;
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
@@ -30,7 +31,9 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"value"?: bool (show/hide the pane)}"#)
         .key("Shift+F1")
         .pure(),
-        CommandSpec::new("styles.inspect", "Inspect Styles at Selection", "Home › Styles › Style Inspector", |s, _| Ok(inspect(s))).pure(),
+        CommandSpec::new("styles.inspect", "Inspect Styles at Selection", "Home › Styles › Style Inspector", |s, _| Ok(inspect(s)))
+            .params(r#"{} → paragraph and character formatting. paragraph.sectionBreakBefore and sectionBreakAfter are the adjacent section start types or null."#)
+            .pure(),
         CommandSpec::new("styles.inspectorClear", "Clear Formatting Level", "Home › Styles › Style Inspector", clear)
             .params(r#"{"level": "paragraphStyle|paragraphFormatting|characterStyle|characterFormatting"}"#),
     ]
@@ -77,8 +80,26 @@ fn style_name(s: &Session, id: &str) -> String {
     s.doc.styles.get(id).map(|st| st.name.clone()).unwrap_or_else(|| id.to_string())
 }
 
+/// A break is stored on the paragraph ending a section. Its kind is the
+/// *next* section's start property, stored at the end of that section.
+fn section_breaks(s: &Session) -> (Option<SectionStart>, Option<SectionStart>) {
+    let (a, _) = s.sel.ordered();
+    if a.story != wordcraft_doc::StoryRef::Body || a.path.depth() != 0 {
+        return (None, None);
+    }
+    let body = &s.doc.body;
+    let at = a.path.last();
+    let boundary = |index: usize| {
+        body.get(index)?.as_para()?.section.as_ref()?;
+        let next = body.iter().skip(index + 1).find_map(|b| b.as_para()?.section.as_deref()).unwrap_or(&s.doc.last_section);
+        Some(next.start)
+    };
+    (at.checked_sub(1).and_then(boundary), boundary(at))
+}
+
 /// What the Style Inspector shows, as JSON.
 pub fn inspect(s: &Session) -> Value {
+    let (before, after) = section_breaks(s);
     let pp = para_props(s);
     let pstyle = pp.style.clone().unwrap_or_else(|| "Normal".into());
     let styles = &s.doc.styles;
@@ -103,6 +124,8 @@ pub fn inspect(s: &Session) -> Value {
             "style": pstyle,
             "styleName": style_name(s, &pstyle),
             "direct": pdiff,
+            "sectionBreakBefore": before,
+            "sectionBreakAfter": after,
         },
         "character": {
             "style": cstyle,
