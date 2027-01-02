@@ -126,6 +126,8 @@ pub(crate) fn close_all(app: &mut WordApp, ctx: &Context) {
         app.canvas.focus_pending = true;
         app.canvas.focus_page_after_pass();
         ctx.request_repaint();
+    } else if had_dialogs && !app.pending_byte_opens.is_empty() && !app.modal_open() {
+        ctx.request_repaint();
     }
 }
 

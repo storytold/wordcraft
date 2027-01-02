@@ -236,6 +236,7 @@ impl WordApp {
         updates_ui::run(self);
         crate::dialogs::host::prepare(self);
         let had_dialogs = !self.dialog_host.is_empty();
+        let had_modal = self.modal_open();
         self.dialog_host.run(ui);
         crate::dialogs::host::settle(self, ctx);
         crate::dialogs::chrome::apply_modal_nudge(self, ui);
@@ -246,6 +247,8 @@ impl WordApp {
             self.canvas.focus_page(ctx);
             self.canvas.focus_pending = true;
             self.canvas.focus_page_after_pass();
+            ctx.request_repaint();
+        } else if had_modal && !self.modal_open() && !self.pending_byte_opens.is_empty() {
             ctx.request_repaint();
         }
         self.refocus_after_chrome_click(ctx, regions);

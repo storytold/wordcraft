@@ -10,8 +10,8 @@
 //! - `wordcraft:ready` once the app is running and listening; send a file now. WordCraft reads
 //!   bytes, so it says `file: false` and a host sends `bytes`.
 //! - `wordcraft:open` (from the host): `{ name, bytes }`. It opens like a document picked with
-//!   File › Open or dropped on the window; a file over [`MAX_OPEN_BYTES`] is refused before it is
-//!   copied.
+//!   File › Open; if a modal dialog is open it waits until the dialog closes. A file over
+//!   [`MAX_OPEN_BYTES`] is refused before it is copied.
 //! - `wordcraft:save` (to the host): `{ name, saveAs, bytes }` for every file WordCraft would
 //!   otherwise download. The host stores it and reports failures itself. `saveAs` says whether
 //!   the file becomes the document's file:
@@ -40,7 +40,7 @@ use std::sync::Mutex;
 
 use craft::host::{FileError, Files, PendingPick, PickId, PickRequest, Picked, WriteIntent};
 use craft::platform::browser_files::BrowserFiles;
-use craft::platform::open::{DroppedFile, IntakeSender};
+use craft::platform::open::IntakeSender;
 use craft::web_host::web::{FileData, Host, Message};
 use wordcraft_ui_egui::{Services, WordApp};
 
@@ -107,7 +107,7 @@ impl Bridge {
         self.host.post_save(&name, bytes, None, save_as)
     }
 
-    /// Hear `wordcraft:open` and queue the file like a dropped one.
+    /// Hear `wordcraft:open` and queue the document for the app.
     fn listen(&self, intake: IntakeSender) {
         self.host.listen(move |message| {
             if let Message::Open { name, data } = message {
@@ -117,7 +117,7 @@ impl Bridge {
     }
 }
 
-/// The file an open message carries, queued for the next frame like a dropped file. A host's file
+/// The file an open message carries, queued as an open-bytes request for the app. A host's file
 /// is untrusted input: an oversized one is refused before it is copied into the app's memory (the
 /// data's own length, not the host's claim). The crate has cleaned the name (and cut it to 255
 /// characters); a missing one comes as `None` and becomes `Document.docx`.
@@ -131,8 +131,7 @@ fn deliver_open(intake: &IntakeSender, name: &str, data: &FileData) {
         log::warn!("host file is {} bytes, over the {} MiB host open limit; not opened", data.size(), MAX_OPEN_BYTES >> 20);
         return;
     }
-    let file = DroppedFile { path: None, name, bytes: Some(Arc::from(array.to_vec())), handle: None };
-    intake.dropped(vec![file]);
+    intake.open_bytes(name, Arc::from(array.to_vec()));
 }
 
 /// The files of a hosted page: reads go to the browser's files, but a save goes to the host page,

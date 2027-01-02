@@ -5189,6 +5189,150 @@ fn a_drop_behind_a_modal_dialog_does_nothing() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// #12910: a host `wordcraft:open` (`Intake::Bytes`) received while a modal dialog is open waits
+/// until the dialog closes, preserves the order of multiple files, opens each once without
+/// spinning on repaints while waiting, and still leaves mouse drops behind the modal ignored.
+#[test]
+fn host_open_bytes_waits_for_modal_dialog_then_opens_in_order() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Alpha"})).unwrap();
+    a.session.path = Some("A.docx".into());
+    a.session.dirty = false;
+    let (intake, sender) = FileIntake::new(craft::host::Wake::none());
+    a.services.intake = Some(intake);
+    a.run("ui.dialog", json!({"name": "fontDownload"})).unwrap();
+
+    let b_bytes = wordcraft_engine::io::save_bytes("B.docx", &wordcraft_doc::Document::from_text("Beta")).unwrap();
+    let c_bytes = wordcraft_engine::io::save_bytes("C.docx", &wordcraft_doc::Document::from_text("Gamma")).unwrap();
+    let mouse_bytes = wordcraft_engine::io::save_bytes("mouse.docx", &wordcraft_doc::Document::from_text("Mouse")).unwrap();
+
+    let mut h = harness(a);
+    h.run_steps(4);
+    assert!(h.state().modal_open(), "the modal dialog is open");
+
+    sender.open_bytes("B.docx".into(), std::sync::Arc::from(b_bytes));
+    sender.open_bytes("C.docx".into(), std::sync::Arc::from(c_bytes));
+    sender.dropped(vec![dropped_bytes("mouse.docx", mouse_bytes)]);
+
+    h.run_steps(4);
+    assert!(h.state().modal_open(), "the modal dialog stays open");
+    assert_eq!(h.state().session.documents().len(), 1, "host opens wait while the modal dialog is open");
+    assert!(body_text(h.state()).contains("Alpha"), "the active document stays A.docx while the dialog is open");
+    // Idle while waiting: must not request immediate repaints every frame.
+    let delay = h.output().viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+    assert!(delay > std::time::Duration::ZERO, "waiting behind a modal must not spin repaints: {delay:?}");
+
+    let close = h
+        .query_all_by_role_and_label(Role::Button, "Close")
+        .max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+        .expect("the dialog's Close button");
+    close.click();
+    h.run_steps(4);
+
+    assert!(!h.state().modal_open(), "the modal dialog closed");
+    let names: Vec<String> = h
+        .state()
+        .session
+        .documents()
+        .iter()
+        .filter_map(|d| d.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    assert_eq!(names, vec!["A.docx", "B.docx", "C.docx"], "host files opened in arrival order and the mouse drop stayed ignored");
+    assert!(body_text(h.state()).contains("Gamma"), "the last queued host file is now active");
+
+    h.run_steps(4);
+    assert_eq!(h.state().session.documents().len(), 3, "queued host files open once");
+}
+
+/// #12910: if a queued host file opens a modal prompt (password), later queued host files wait
+/// until that prompt finishes rather than opening underneath it.
+#[test]
+fn host_open_bytes_pauses_when_queued_document_needs_password() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Alpha"})).unwrap();
+    a.session.path = Some("A.docx".into());
+    a.session.dirty = false;
+    let (intake, sender) = FileIntake::new(craft::host::Wake::none());
+    a.services.intake = Some(intake);
+    a.run("ui.dialog", json!({"name": "fontDownload"})).unwrap();
+
+    let locked =
+        wordcraft_engine::io::save_bytes_with("locked.docx", &wordcraft_doc::Document::from_text("Secret"), Some("sesame"), &Default::default())
+            .unwrap();
+    let after = wordcraft_engine::io::save_bytes("after.docx", &wordcraft_doc::Document::from_text("After")).unwrap();
+
+    let mut h = harness(a);
+    h.run_steps(4);
+    sender.open_bytes("locked.docx".into(), std::sync::Arc::from(locked));
+    sender.open_bytes("after.docx".into(), std::sync::Arc::from(after));
+    h.run_steps(3);
+    assert_eq!(h.state().session.documents().len(), 1);
+
+    let close = h
+        .query_all_by_role_and_label(Role::Button, "Close")
+        .max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+        .expect("the dialog's Close button");
+    close.click();
+    h.run_steps(4);
+
+    assert_eq!(prompt(h.state()), Some("password"), "locked.docx asks for its password");
+    assert!(h.state().modal_open(), "the password prompt is modal");
+    assert_eq!(h.state().session.documents().len(), 1, "after.docx waits while the password prompt is open");
+
+    h.get_by_role_and_label(Role::Button, "Cancel").click();
+    h.run_steps(4);
+
+    assert!(!h.state().modal_open(), "the password prompt closed");
+    assert_eq!(h.state().session.documents().len(), 2, "after.docx opened once the password prompt closed");
+    assert!(body_text(h.state()).contains("After"));
+}
+
+/// #12910: closing a modal dialog over an open modeless dialog still wakes the app to open
+/// queued host files without requiring another user event.
+#[test]
+fn host_open_bytes_wakes_when_modal_closes_over_modeless_dialog() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = app();
+    a.run("text.insert", json!({"text": "Alpha"})).unwrap();
+    a.session.path = Some("A.docx".into());
+    a.session.dirty = false;
+    let (intake, sender) = FileIntake::new(craft::host::Wake::none());
+    a.services.intake = Some(intake);
+    a.run("ui.dialog", json!({"name": "find"})).unwrap();
+    a.run("ui.dialog", json!({"name": "fontDownload"})).unwrap();
+
+    let b_bytes = wordcraft_engine::io::save_bytes("B.docx", &wordcraft_doc::Document::from_text("Beta")).unwrap();
+
+    let mut h = harness(a);
+    h.run_steps(4);
+    assert!(h.state().modal_open());
+    assert_eq!(h.state().dialog_host.open_dialogs().len(), 2, "both modeless Find and modal Get the Missing Fonts are open");
+    sender.open_bytes("B.docx".into(), std::sync::Arc::from(b_bytes));
+    h.run_steps(3);
+    assert_eq!(h.state().session.documents().len(), 1, "waits while modal is open");
+
+    let close = h
+        .query_all_by_role_and_label(Role::Button, "Close")
+        .max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y))
+        .expect("the modal's Close button");
+    close.click();
+    // Run until no further repaint is requested: closing the modal while Find is still open
+    // (`!dialog_host.is_empty()`) must schedule the wake itself and open B.docx.
+    h.run();
+
+    assert!(!h.state().modal_open(), "the modal closed");
+    assert_eq!(h.state().session.documents().len(), 2, "B.docx woke up and opened");
+    assert!(body_text(h.state()).contains("Beta"));
+}
+
 #[test]
 fn format_painter_single_click_formats_the_target_word_and_finishes() {
     let mut a = app();
