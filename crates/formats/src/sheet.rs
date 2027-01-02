@@ -115,13 +115,21 @@ fn check_complete(bytes: &[u8], pkg: &mut craft_xlsx::Package<'_>, sheet: &craft
         return Ok(());
     }
     let rels = pkg.workbook_rels().map_err(|e| e.to_string())?;
-    let strings = rels.first("sharedStrings").filter(|r| !r.external).map_or("xl/sharedStrings.xml", |r| r.target.as_str());
+    let declared = rels.first("sharedStrings").filter(|r| !r.external);
+    let strings = declared.map_or("xl/sharedStrings.xml", |r| r.target.as_str());
     let mut options = pkg.xml_options();
     options.strict_end_tags = true;
     // Opened again: a part read twice from one package counts twice toward its size limit.
     let mut parts = craft_xlsx::Package::open(bytes, &craft_xlsx::Limits::default()).map_err(|e| e.to_string())?;
     for part in sheet.part.as_deref().into_iter().chain([strings]) {
-        let Some(xml) = parts.opc().read(part).map_err(|e| e.to_string())? else { continue };
+        let Some(xml) = parts.opc().read(part).map_err(|e| e.to_string())? else {
+            // A workbook without the relationship may have no shared strings; one that names the part
+            // has lost it, and every cell's text with it.
+            if declared.is_some() && part == strings {
+                return Err(incomplete(&sheet.name, &format!("the shared strings part {strings} is missing from the file")));
+            }
+            continue;
+        };
         options.parse_streaming(&xml, &["row", "si"], |_| Ok::<(), craft_xlsx::Error>(())).map_err(|e| incomplete(&sheet.name, &e.to_string()))?;
     }
     Ok(())
@@ -506,8 +514,10 @@ mod tests {
         refused(&format!("{}{sheet_end}", rows.replace("<v>2</v>", "<v>2</c>")), &format!("{strings}{strings_end}"));
         // The shared strings stop inside the last name.
         refused(&format!("{rows}{sheet_end}"), strings.strip_suffix("an</t></si>").unwrap());
-        // The shared strings are not in the file.
+        // The shared strings part the workbook names is not in the file.
         refused(&format!("{rows}{sheet_end}"), "");
+        // The shared strings are whole but hold fewer names than the sheet refers to.
+        refused(&format!("{rows}{sheet_end}"), &format!("<si><t>Name</t></si>{strings_end}"));
 
         let ods =
             spreadsheet(r#"<table:table table:name="Guests"><table:table-row><table:table-cell office:value-type="string"><text:p>Ada</text:p>"#);
