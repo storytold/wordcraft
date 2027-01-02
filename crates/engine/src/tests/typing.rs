@@ -519,6 +519,49 @@ fn undo_right_after_autoformat_undoes_only_the_autoformat() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "teh ");
 }
 
+/// #12603: the Code style from a fence keeps the typed characters, including on Enter.
+#[test]
+fn fenced_code_keeps_literal_typing_and_indentation() {
+    let mut s = Session::new(wordcraft_formats::markdown::import("```\nseed\n```\n\nBody").unwrap());
+    run(&mut s, "tools.autocorrect", json!({"tabIndent": true, "doubleSpacePeriod": true}));
+    typ(&mut s, "\t");
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, "\tseed");
+    s.sel = crate::Selection::caret(Pos::body(0, "\tseed".len()));
+    typ(&mut s, " \"teh\"  don't -- wait...\n* teh\n---\n=rand()\n");
+    s.run_ime("text.insert", &json!({"text": "teh "})).unwrap();
+    assert_eq!(
+        paras(&s),
+        [
+            para("\tseed \"teh\"  don't -- wait...", None),
+            para("* teh", None),
+            para("---", None),
+            para("=rand()", None),
+            para("teh ", None),
+            para("Body", None),
+        ]
+    );
+    s.sel = crate::Selection::caret(Pos::body(5, 0));
+    typ(&mut s, "teh \"");
+    assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text, "The “Body");
+}
+
+/// A replacement takes the style at the start of the selected range in either direction.
+#[test]
+fn replacing_a_selection_starting_in_a_derived_code_style_keeps_straight_quotes() {
+    for reverse in [false, true] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("let x = old\nBody"));
+        let styles = Arc::make_mut(&mut s.doc.styles);
+        styles.upsert(wordcraft_doc::Style { id: "Base".into(), name: "Code Block".into(), ..Default::default() });
+        styles.upsert(wordcraft_doc::Style { id: "Listing".into(), name: "Listing".into(), based_on: Some("Base".into()), ..Default::default() });
+        run(&mut s, "para.style", json!({"style": "Listing"}));
+        let (a, b) = (Pos::body(0, "let x = ".len()), Pos::body(1, 1));
+        let (anchor, focus) = if reverse { (b, a) } else { (a, b) };
+        s.sel = crate::Selection { anchor, focus };
+        typ(&mut s, "\"");
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "let x = \"ody");
+    }
+}
+
 #[test]
 fn autocorrect_as_you_type() {
     let s = typed("teh cat said hello. world (c) \"quoted\" don't -- yes wait... i think so. e.g. this. ");

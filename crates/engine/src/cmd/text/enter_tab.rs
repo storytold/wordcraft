@@ -1,6 +1,6 @@
 use super::autoformat::{
-    EnterAutoFormat, apply_border_line, apply_heading_line, apply_table_line, border_line, heading_line, table_line, type_with_overtype_caret,
-    typing_options,
+    EnterAutoFormat, apply_border_line, apply_heading_line, apply_table_line, border_line, heading_line, in_code_paragraph, table_line,
+    type_with_overtype_caret, typing_options,
 };
 use super::unicode::ins_char;
 use super::{CmdError, CmdResult, NumRef, Pos, Selection, Session, Value, delete_selection, sel_result, split_para, type_text};
@@ -115,6 +115,10 @@ pub(super) fn insert_paragraphs(s: &mut Session, text: &str) -> CmdResult {
 /// (typed paragraphs, one undo step for all) no extra snapshot is taken.
 fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
     crate::cmd::controls::prepare_edit(s)?;
+    if in_code_paragraph(s) {
+        let at = delete_selection(s)?;
+        return plain_enter(s, &at);
+    }
     if let Some(text) = sample_text(s) {
         let end = s.sel.focus.clone();
         s.sel = Selection { anchor: Pos { off: 0, ..end.clone() }, focus: end };
@@ -200,8 +204,11 @@ fn enter(s: &mut Session, undo_step: bool) -> Result<(), CmdError> {
         crate::cmd::tools::AutoCap::clear_uncommitted(&mut s.autocap);
         at = s.sel.focus.clone();
     }
-    let new = split_para(s, &at)?;
-    s.sel = Selection::caret(new);
+    plain_enter(s, &at)
+}
+
+fn plain_enter(s: &mut Session, at: &Pos) -> Result<(), CmdError> {
+    s.sel = Selection::caret(split_para(s, at)?);
     s.goal_x = None;
     Ok(())
 }
@@ -264,7 +271,7 @@ pub(super) fn tab(s: &mut Session, _: &Value) -> CmdResult {
 /// while the document limits formatting to its styles: the indents are direct formatting.
 pub(super) fn tab_indent_on(s: &Session) -> bool {
     let ac = &s.prefs.autocorrect;
-    ac.enabled && ac.tab_indent && !(crate::cmd::protect::enforced(&s.doc) && s.doc.settings.protect_formatting)
+    ac.enabled && ac.tab_indent && !in_code_paragraph(s) && !(crate::cmd::protect::enforced(&s.doc) && s.doc.settings.protect_formatting)
 }
 
 /// Does Tab at `f` indent instead of typing a tab? Only at the start of a line of a paragraph
