@@ -153,10 +153,18 @@ fn group_children_from_shared(
     for c in children {
         let (x, y) = (c.x, c.y);
         match object_value_from_shared(c.obj, graphics)? {
-            wordcraft_doc::para::InlineObject::Group { w, h, ch_w, ch_h, children, .. } => {
+            wordcraft_doc::para::InlineObject::Group { w, h, ch_w, ch_h, children, float, .. } => {
                 let (kx, ky) = (if ch_w > 0.0 { w / ch_w } else { 1.0 }, if ch_h > 0.0 { h / ch_h } else { 1.0 });
                 // `children` is already flat: the recursion converted the nested group first.
-                out.extend(children.into_iter().map(|m| wordcraft_doc::para::GroupChild { x: x + m.x * kx, y: y + m.y * ky, obj: m.obj }));
+                out.extend(children.into_iter().map(|mut m| {
+                    // Once the group is gone, only its members can keep it hidden.
+                    if let Some(f) = m.obj.float_mut() {
+                        f.hidden |= float.hidden;
+                    }
+                    m.x = x + m.x * kx;
+                    m.y = y + m.y * ky;
+                    m
+                }));
             }
             obj => out.push(wordcraft_doc::para::GroupChild { x, y, obj }),
         }
