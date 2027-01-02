@@ -3234,6 +3234,162 @@ fn fld_word_accepted_spellings() {
     assert!(failures.is_empty(), "Word-accepted field spellings falsely fail: {failures:#?}");
 }
 
+/// Provisional (†) pending-disposition test for #8926 probe (1): the provisional Fail for an
+/// unclosed canonical `begin` followed by a `Begin` + `end` pair in a later paragraph of the same
+/// owner is DEFERRED pending the Q1 reference measurement (`reserves_8926_pair`), preserving the
+/// pre-PR non-Fail outcome (Pass, no `FLD-UNBALANCED`) until consumer behavior is measured.
+#[test]
+fn fld_noncanonical_pair_in_other_paragraph_does_not_hide_unclosed_begin() {
+    let mut d = Doc::minimal();
+    d.set_document(concat!(
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+        r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+    ));
+    let report = validate(&d);
+    assert_eq!(report.verdict, Verdict::Pass, "{report:?}");
+    assert!(report.findings.is_empty(), "{report:?}");
+    assert!(report.coverage_notes.is_empty(), "{report:?}");
+}
+
+/// Port re-alignment (#12027 rebase onto #12018): a canonical `end` at depth 0 followed
+/// later by a noncanonical `xyz` marker IS hidden, whether in another paragraph or the
+/// same one — upstream's part-wide noncanonical suppression governs the extra-end report
+/// (upstream gated form kept outright, port ruling). This reverses the pre-port #8926
+/// probe (2) expectation.
+#[test]
+fn fld_noncanonical_after_extra_end_hides_extra_end_under_upstream_gate() {
+    for (label, body) in [
+        (
+            "separate paragraphs",
+            concat!(r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#, r#"<w:p><w:r><w:fldChar w:fldCharType="xyz"/></w:r></w:p>"#,),
+        ),
+        ("same paragraph", r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:fldChar w:fldCharType="xyz"/></w:r></w:p>"#),
+    ] {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(!has(&report, "FLD-UNBALANCED"), "{label}: {report:?}");
+    }
+}
+
+/// Port re-alignment (#12027 rebase onto #12018): upstream's part-wide noncanonical
+/// suppression governs both field-balance reports, so a noncanonical event anywhere in
+/// the part withholds the reports the #8926 matcher scoped per paragraph/owner; purely
+/// canonical imbalances still fail, and valid fields keep passing.
+#[test]
+fn fld_noncanonical_suppression_is_part_wide_while_canonical_imbalances_still_fail() {
+    let fail_cases = [
+        (
+            "unclosed canonical begin (no noncanonical marker anywhere)",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+            "1 unclosed w:fldChar begin(s)",
+        ),
+        ("canonical extra end (no noncanonical marker anywhere)", r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#, "1 w:fldChar end(s)"),
+    ];
+    for (label, body, expected_msg) in fail_cases {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Fail, "{label}: {report:?}");
+        let finding = assert_finding(&report, "FLD-UNBALANCED", Some("word/document.xml"));
+        assert!(finding.message.contains(expected_msg), "{label}: unexpected finding message: {}", finding.message);
+    }
+
+    // Cases that failed under the pre-port scoped matcher: every one carries a
+    // noncanonical event, so the ported part-wide gate suppresses the report.
+    let suppressed_cases = [
+        (
+            "Begin+end before unclosed begin",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+            ),
+            "1 unclosed w:fldChar begin(s)",
+        ),
+        (
+            "balanced noncanonical field before two stray ends (Rule 31 boundary check)",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+            "1 w:fldChar end(s)",
+        ),
+        (
+            "unclosed begin after noncanonical field in same paragraph",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+            "1 unclosed w:fldChar begin(s)",
+        ),
+        (
+            "nested textbox Begin+end does not hide outer unclosed begin",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:txbxContent><w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p></w:txbxContent></w:r></w:p>"#,
+            "1 unclosed w:fldChar begin(s)",
+        ),
+    ];
+    for (label, body, _) in suppressed_cases {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(!has(&report, "FLD-UNBALANCED"), "{label}: {report:?}");
+    }
+
+    let pass_cases = [
+        (
+            // Rule 31 decision (M1): `[b Begin e] [e]` passes because `Begin` may open an inner
+            // field closed by the second `end`, matching its joined form `[b Begin e e]` below.
+            "split nested field with noncanonical inner opener (Rule 31: T 2939-2944)",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+        ),
+        (
+            "joined nested field with noncanonical inner opener (Rule 31 control)",
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+        ),
+        (
+            "canonical multi-paragraph field",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="separate"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+        ),
+        (
+            "multi-paragraph field enclosing Begin+end paragraph",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="Begin"/><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+        ),
+        (
+            "multi-paragraph field with noncanonical separator",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/><w:fldChar w:fldCharType="sep"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+        ),
+        (
+            "multi-paragraph field with standalone noncanonical middle paragraph",
+            concat!(
+                r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="sep"/></w:r></w:p>"#,
+                r#"<w:p><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+            ),
+        ),
+    ];
+    for (label, body) in pass_cases {
+        let mut d = Doc::minimal();
+        d.set_document(body);
+        let report = validate(&d);
+        assert_eq!(report.verdict, Verdict::Pass, "{label}: {report:?}");
+        assert!(!has(&report, "FLD-UNBALANCED"), "{label}: {report:?}");
+    }
+}
+
 #[test]
 fn struct_tc_no_p() {
     let mut d = Doc::minimal();
