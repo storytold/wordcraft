@@ -123,6 +123,8 @@ pub(crate) struct ContentTypes {
     override_values: HashMap<String, HashSet<String>>,
     /// Later declarations were not examined; absence and Default fallbacks are unestablished.
     pub incomplete: bool,
+    /// Well-formed `[Content_Types].xml` container with no malformed syntax or discarded declarations.
+    pub inventory_complete: bool,
     defaults: HashMap<String, ContentTypeEntry>,
     /// Every (normalized) value declared by a Default for an extension, including conflicting ones.
     default_values: HashMap<String, HashSet<String>>,
@@ -738,6 +740,7 @@ pub(crate) fn load(bytes: &[u8], acc: &mut Acc) -> Option<Package> {
 
     content_types.incomplete |= ct_at.and_then(|i| entries.get(i)).is_some_and(|e| e.content_unavailable);
     if content_types.incomplete {
+        content_types.inventory_complete = false;
         // Parser errors suppress manifest-dependent checks just as budget stops do.
         acc.note("[Content_Types].xml declarations were not fully examined; dependent absence checks were skipped".to_string());
         acc.set_incomplete();
@@ -2272,7 +2275,7 @@ fn hex(c: u8) -> Option<u8> {
 }
 
 /// Only the Transitional and Strict officeDocument URIs establish a package entry point.
-fn is_office_document_relationship(kind: &str) -> bool {
+pub(crate) fn is_office_document_relationship(kind: &str) -> bool {
     matches!(
         kind,
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"
@@ -2396,7 +2399,7 @@ pub(crate) fn entry_point_profile(pkg: &Package) -> Resolution<EntryPointProfile
 fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mut ParseGuard) -> bool {
     observation_contract! {
         rules: "-";
-        collections: "access.is_complete*1,field.incomplete*1,parser.parse_content_types*1,parser.parse_doctype_entities*1,type.Vec*1";
+        collections: "access.is_complete*1,field.incomplete*2,parser.parse_content_types*1,parser.parse_doctype_entities*1,type.Vec*1";
         scope: "source-local bounded extraction; no implicit document owner";
         loss: "source unavailable or malformed; XML event/depth budget; category allocation cap";
         fallback: "retain proven prefix presence and duplicates; return loss to the caller; no negative membership from an incomplete set";
@@ -2405,8 +2408,11 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
 
     let mut reader = XmlReader::new(text);
     let mut buf = Vec::new();
-    let mut walk = ContentTypesWalk::default();
+    let mut walk = ContentTypesWalk::new(text);
+    let mut namespace_work = opc_namespace_work_limit(text);
+    let mut at_start = true;
     let mut complete = false;
+    let mut inventory_ok = false;
     loop {
         if !guard.tick() {
             break;
@@ -2418,7 +2424,7 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
                 if opens && !guard.enter() {
                     break;
                 }
-                walk.on_open(reader.resolver(), &e, opens, cap, ct);
+                walk.on_open(reader.resolver(), &e, opens, cap, &mut namespace_work, ct);
             }
             Event::End(_) => {
                 guard.leave();
@@ -2429,57 +2435,100 @@ fn parse_content_types(text: &str, ct: &mut ContentTypes, cap: usize, guard: &mu
                 }
                 walk.depth = walk.depth.saturating_sub(1);
             }
-            Event::Text(e) => {
-                // XML-whitespace-only character content (space, tab, CR, LF) is ignorable
-                // whitespace in paired `<Default>` / `<Override>` elements.
-                if !crate::scan::is_whitespace(&e) {
-                    walk.pending = None;
-                }
-            }
-            Event::GeneralRef(e) => {
-                walk.pending = None;
-                let defined = matches!(e.as_ref(), b"lt" | b"gt" | b"amp" | b"apos" | b"quot");
-                walk.unknown_namespace |= !defined && !e.as_ref().starts_with(b"#");
-            }
+            Event::Text(e) => walk.on_text(&e),
+            Event::GeneralRef(e) => walk.on_general_ref(&e),
             // Any CDATA section (including whitespace-only) is explicit character data and disqualifies.
-            Event::CData(_) | Event::Decl(_) => walk.pending = None,
+            Event::CData(_) => {
+                walk.discard_pending();
+                walk.inventory_complete &= walk.depth > 0;
+            }
+            Event::Decl(e) => {
+                walk.discard_pending();
+                walk.inventory_complete &= at_start && opc_xml_decl_valid(&e);
+            }
             Event::Comment(e) => {
                 if !valid_xml_comment(e.as_ref()) {
                     walk.pending = None;
+                    walk.inventory_complete = false;
                 }
             }
             Event::PI(e) => {
                 if !valid_xml_pi_target(e.target()) || !std::str::from_utf8(e.as_ref()).is_ok_and(|s| s.chars().all(craft_xml::is_xml_char)) {
                     walk.pending = None;
+                    walk.inventory_complete = false;
                 }
             }
             Event::DocType(e) => {
                 walk.pending = None;
+                walk.inventory_complete = false;
                 walk.unknown_namespace |= !crate::scan::parse_doctype_entities(e.as_ref(), 4096).0.is_complete();
             }
             Event::Eof => {
                 complete = walk.depth == 0 && !walk.unknown_namespace;
+                inventory_ok = complete && !walk.capped && walk.roots == 1 && walk.valid_root && walk.inventory_complete;
                 break;
             }
         }
+        at_start = false;
         buf.clear();
     }
     ct.incomplete |= walk.capped || !complete;
+    ct.inventory_complete = inventory_ok && !ct.incomplete;
     walk.capped
 }
 
-#[derive(Default)]
 struct ContentTypesWalk {
     depth: usize,
+    roots: usize,
     valid_root: bool,
     unknown_namespace: bool,
+    inventory_complete: bool,
     count: usize,
     capped: bool,
     pending: Option<PendingContentType>,
 }
 
 impl ContentTypesWalk {
-    fn on_open(&mut self, res: &NamespaceResolver, e: &BytesStart, opens: bool, cap: usize, ct: &mut ContentTypes) {
+    fn new(text: &str) -> Self {
+        Self {
+            depth: 0,
+            roots: 0,
+            valid_root: false,
+            unknown_namespace: false,
+            inventory_complete: text.chars().all(craft_xml::is_xml_char),
+            count: 0,
+            capped: false,
+            pending: None,
+        }
+    }
+
+    fn discard_pending(&mut self) {
+        if self.pending.take().is_some() {
+            self.inventory_complete = false;
+        }
+    }
+
+    fn on_text(&mut self, e: &quick_xml::events::BytesText<'_>) {
+        if self.depth == 0 {
+            self.inventory_complete &= crate::scan::is_whitespace(e);
+            return;
+        }
+        self.inventory_complete &= !e.windows(3).any(|bytes| bytes == b"]]>");
+        // XML-whitespace-only character content (space, tab, CR, LF) is ignorable
+        // whitespace in paired `<Default>` / `<Override>` elements.
+        if !crate::scan::is_whitespace(e) {
+            self.discard_pending();
+        }
+    }
+
+    fn on_general_ref(&mut self, e: &quick_xml::events::BytesRef<'_>) {
+        self.discard_pending();
+        let defined = matches!(e.as_ref(), b"lt" | b"gt" | b"amp" | b"apos" | b"quot");
+        self.unknown_namespace |= !defined && !e.as_ref().starts_with(b"#");
+        self.inventory_complete &= self.depth > 0 && (defined || e.resolve_char_ref().is_ok_and(|c| c.is_some_and(craft_xml::is_xml_char)));
+    }
+
+    fn on_open(&mut self, res: &NamespaceResolver, e: &BytesStart, opens: bool, cap: usize, namespace_work: &mut usize, ct: &mut ContentTypes) {
         const CT_NS: &[u8] = b"http://schemas.openxmlformats.org/package/2006/content-types";
         let ns = crate::xml::resolve_element(res, e.name()).0;
         let local = e.local_name();
@@ -2487,23 +2536,39 @@ impl ContentTypesWalk {
         let recognized = matches!(&ns, ResolveResult::Bound(uri) if uri.as_ref() == CT_NS);
         self.unknown_namespace |= matches!(&ns, ResolveResult::Unknown(_))
             && (self.depth == 0 || (self.depth == 1 && matches!(local.as_ref(), b"Relationship" | b"Override" | b"Default")));
+        if self.inventory_complete {
+            self.inventory_complete = !matches!(&ns, ResolveResult::Unknown(_))
+                && valid_element_name(e.name().as_ref())
+                && opc_attributes_valid(res, e, namespace_work) == OpcAttributesStatus::Valid;
+        }
         if self.depth == 0 {
+            self.roots += 1;
             self.valid_root = recognized && local.as_ref() == b"Types";
-        } else if self.depth == 1 && self.valid_root && recognized && matches!(local.as_ref(), b"Default" | b"Override") {
-            if self.count >= cap {
-                self.capped = true;
-            } else {
-                // Count recognized declarations at their opening event even when later rejected.
-                self.count += 1;
-                let candidate = extract_content_type_entry(e);
-                if opens {
-                    self.pending = candidate;
-                } else if let Some(entry) = candidate {
-                    record_content_type(entry, ct);
+        } else if self.depth == 1 && self.valid_root && recognized {
+            if matches!(local.as_ref(), b"Default" | b"Override") {
+                if self.count >= cap {
+                    self.capped = true;
+                } else {
+                    // Count recognized declarations at their opening event even when later rejected.
+                    self.count += 1;
+                    let candidate = extract_content_type_entry(e);
+                    if candidate.is_none() {
+                        self.inventory_complete = false;
+                    }
+                    if opens {
+                        self.pending = candidate;
+                    } else if let Some(entry) = candidate {
+                        record_content_type(entry, ct);
+                    }
                 }
+            } else {
+                self.inventory_complete = false;
             }
         } else if self.depth >= 2 {
-            self.pending = None;
+            self.discard_pending();
+            if self.valid_root && recognized && matches!(local.as_ref(), b"Default" | b"Override") {
+                self.inventory_complete = false;
+            }
         }
         self.depth += usize::from(opens);
     }
@@ -3175,6 +3240,82 @@ mod tests {
         assert!(ct.of_is_xml("word/overridden.png"));
         assert!(!ct.of_is_xml("word/c1.chart"));
         assert!(!ct.of_is_xml("word/note.txt"));
+    }
+
+    #[test]
+    fn content_types_inventory_complete_tracks_malformed_or_discarded_declarations_without_setting_incomplete() {
+        let valid_manifest = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+            r#"<Default Extension="xml" ContentType="application/xml"> </Default>"#,
+            r#"<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>"#,
+            r#"</Types>"#,
+        );
+        let mut ct = ContentTypes::default();
+        let mut guard = ParseGuard::new(1024, 32);
+        assert!(!parse_content_types(valid_manifest, &mut ct, 64, &mut guard));
+        assert!(!ct.incomplete && ct.inventory_complete, "well-formed manifest must certify inventory_complete");
+
+        let malformed_cases = [
+            (
+                "adjacent override attributes",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Override PartName="/customXml/item1.xml"ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>"#,
+                    r#"</Types>"#,
+                ),
+            ),
+            (
+                "bare Broken attribute on override",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Override PartName="/customXml/item1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml" Broken/>"#,
+                    r#"</Types>"#,
+                ),
+            ),
+            (
+                "disqualified paired override with text",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Override PartName="/customXml/item1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml">bad</Override>"#,
+                    r#"</Types>"#,
+                ),
+            ),
+            (
+                "misplaced xml declaration inside Types",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<?xml version="1.0"?>"#,
+                    r#"</Types>"#,
+                ),
+            ),
+            (
+                "nested override at depth 2",
+                concat!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#,
+                    r#"<Default Extension="xml" ContentType="application/xml"/>"#,
+                    r#"<Wrapper xmlns="urn:other"><Override xmlns="http://schemas.openxmlformats.org/package/2006/content-types" PartName="/customXml/item1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/></Wrapper>"#,
+                    r#"</Types>"#,
+                ),
+            ),
+        ];
+        for (label, xml) in malformed_cases {
+            let mut ct = ContentTypes::default();
+            let mut guard = ParseGuard::new(1024, 32);
+            assert!(!parse_content_types(xml, &mut ct, 64, &mut guard), "{label}");
+            assert!(!ct.incomplete, "{label}: existing loader keeps incomplete=false");
+            assert!(!ct.inventory_complete, "{label}: must clear inventory_complete");
+            assert_eq!(ct.of("customXml/item1.xml"), Some(XML_CONTENT_TYPE), "{label}: valid sibling Default preserved");
+        }
     }
 
     /// #8182 CR 6319079053 item 1: `Default` extensions must be accepted over the full
