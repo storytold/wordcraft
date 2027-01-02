@@ -185,3 +185,31 @@ fn table_sort_ignores_tracked_deleted_text_and_keeps_revisions() {
     run(&mut s, "table.sort", json!({"column": 0, "header": false}));
     assert_eq!(live_rows(&s), vec!["10", "20"]);
 }
+
+#[test]
+fn table_sort_reads_language_from_live_run_ignoring_tracked_deletion() {
+    use wordcraft_doc::{Path, Pos};
+
+    // Row 0 is "1" (pl-PL); row 1 has tracked-deleted "-1" (en-US) followed by live ",500" (pl-PL).
+    // In Polish ",500" is 0.5 (< 1), whereas in English it is 500 (> 1).
+    let mut s = table_from("1\n-1,500");
+    let p0 = Path(vec![0, 0, 0, 0]);
+    let p1 = Path(vec![0, 1, 0, 0]);
+    s.doc.para_mut(StoryRef::Body, &p0).unwrap().format(0, 1, &|c| c.lang = Some("pl-PL".into())).unwrap();
+    s.doc.para_mut(StoryRef::Body, &p1).unwrap().format(0, 2, &|c| c.lang = Some("en-US".into())).unwrap();
+    s.doc.para_mut(StoryRef::Body, &p1).unwrap().format(2, 6, &|c| c.lang = Some("pl-PL".into())).unwrap();
+
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    s.sel = crate::Selection { anchor: Pos::new(StoryRef::Body, p1.clone(), 0), focus: Pos::new(StoryRef::Body, p1, 2) };
+    run(&mut s, "text.delete", json!({}));
+
+    run(&mut s, "table.sort", json!({"column": 0, "header": false}));
+    let live: Vec<String> = s.doc.body[0]
+        .as_table()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.cells[0].blocks.iter().filter_map(|b| b.as_para().map(crate::cmd::live_text)).collect::<Vec<_>>().join("\n"))
+        .collect();
+    assert_eq!(live, vec![",500", "1"], "Polish decimal ,500 (0.5) must sort before 1 despite deleted en-US prefix");
+}

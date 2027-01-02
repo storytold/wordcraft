@@ -883,6 +883,12 @@ pub fn para_lang(doc: &wordcraft_doc::Document, p: &wordcraft_doc::Paragraph) ->
     doc.styles.resolve_char(p.props.style.as_deref(), run).lang
 }
 
+/// Like [`para_lang`], reading the first non-deleted run with text (else the paragraph mark), for sorting.
+pub(crate) fn live_para_lang(doc: &wordcraft_doc::Document, p: &wordcraft_doc::Paragraph) -> Option<String> {
+    let run = p.runs.iter().find(|r| r.len > 0 && r.props.del.is_none()).map(|r| &r.props).unwrap_or(&p.mark);
+    doc.styles.resolve_char(p.props.style.as_deref(), run).lang
+}
+
 /// The document's default text language (`w:docDefaults`, the Normal style).
 pub fn doc_lang(doc: &wordcraft_doc::Document) -> Option<String> {
     doc.styles.resolve_char(None, &wordcraft_doc::CharProps::default()).lang

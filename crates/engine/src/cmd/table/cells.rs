@@ -78,7 +78,7 @@ pub(super) fn cell_live_text(c: &wordcraft_doc::Cell) -> String {
 
 /// The language of a cell's text: that of its first paragraph with live text.
 pub(super) fn cell_lang(doc: &wordcraft_doc::Document, c: &wordcraft_doc::Cell) -> Option<String> {
-    c.blocks.iter().filter_map(|b| b.as_para()).find(|p| !crate::cmd::live_text(p).trim().is_empty()).and_then(|p| crate::cmd::para_lang(doc, p))
+    c.blocks.iter().filter_map(|b| b.as_para()).find(|p| !crate::cmd::live_text(p).trim().is_empty()).and_then(|p| crate::cmd::live_para_lang(doc, p))
 }
 
 /// The grid columns cell `c` of row `r` covers (first, last).

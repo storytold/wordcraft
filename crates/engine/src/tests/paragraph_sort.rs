@@ -244,3 +244,28 @@ fn paragraph_sort_ignores_tracked_deleted_text_and_keeps_revisions() {
     run(&mut s, "para.sort", json!({}));
     assert_eq!(live_paras(&s), vec!["Item 100", "Item 200"]);
 }
+
+#[test]
+fn paragraph_sort_reads_language_from_live_run_ignoring_tracked_deletion() {
+    use wordcraft_doc::Pos;
+
+    // In Swedish (sv-SE), "ödla" sorts after "zebra"; in English (en-US), "ödla" sorts before "zebra".
+    // A tracked-deleted en-US prefix on paragraph 0 must not hide the live sv-SE run.
+    let mut s = Session::new(Document::from_text("xödla\nzebra"));
+    let p0 = s.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.format(0, 1, &|c| c.lang = Some("en-US".into())).unwrap();
+    let p0_len = p0.len();
+    p0.format(1, p0_len, &|c| c.lang = Some("sv-SE".into())).unwrap();
+    let p1 = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    let p1_len = p1.len();
+    p1.format(0, p1_len, &|c| c.lang = Some("sv-SE".into())).unwrap();
+
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, 1) };
+    run(&mut s, "text.delete", json!({}));
+
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "para.sort", json!({}));
+    let live: Vec<String> = s.doc.body.iter().filter_map(|b| b.as_para().map(crate::cmd::live_text)).collect();
+    assert_eq!(live, vec!["zebra", "ödla"], "Swedish collation puts ödla after zebra despite deleted en-US prefix");
+}
