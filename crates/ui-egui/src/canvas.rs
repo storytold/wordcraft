@@ -971,7 +971,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
         .fold(EditSet::NONE, |set, (command, _)| set.with(command));
     let animations = app.animations_on();
     // Only an object being moved snaps: the targets of every page aren't worked out while typing.
-    let moving = crate::objects::selected(app).is_some() || ui.input(|i| i.pointer.any_down());
+    // A Behind Text object is selected by its drag, which can arrive with the release.
+    let moving = crate::objects::selected(app).is_some() || ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
     let snap = moving.then(|| crate::objects::snap(app, layout)).flatten();
     let out = PageView::new(tl!("Document"), &source, &mut state, paper)
         .options(options)

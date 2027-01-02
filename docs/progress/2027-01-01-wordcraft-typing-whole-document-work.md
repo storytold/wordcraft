@@ -1,1 +1,1 @@
-- 2027-01-01 · A letter typed in a long document no longer counts all its words again or rebuilds the Navigation pane's headings. Object snap targets are worked out only when something can be dragged.
+- 2027-01-01 · A letter typed in a paragraph outside tables no longer counts the words of the whole document again, and outside headings it no longer rebuilds the Navigation pane's heading list. Object snap targets are worked out only when something can be dragged.
