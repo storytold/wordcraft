@@ -226,6 +226,12 @@ no-break space, a figure space or an ideographic space (`autocorrect_finds_the_w
   as its own Undo step. Ordinary scripted multi-character insertions keep their existing bulk
   behavior (`ime_word_boundary_runs_sentence_autocorrect_and_has_its_own_undo`,
   `ime_word_boundary_respects_preferences_and_literal_insertions`, #11595).
+- In Hungarian text, AutoCorrect leaves the next word lowercase after a number followed by
+  a period (`a 3. fejezet`) or a common abbreviation (`pl. egy`, `stb.`). This follows the
+  word’s language, including the editing language for untagged text, just as replacements do.
+  If an abbreviation ends a sentence, type the next capital explicitly
+  (`hungarian_sentence_capitals_distinguish_ordinals_from_sentence_endings`,
+  `hungarian_sentence_exceptions_follow_the_run_then_the_editing_language`, #735).
 - First letter of a sentence (paragraph or list item start, after `. ! ?`) is capitalised; not
   after abbreviations (`e.g.`, `Dr.`, …) or initials (`J.`), and not for mixed-case words
   (`iPhone`) or single-letter labels (`a.`). `teh`→`the`, `i`→`I`, `(c)`→`©`, `(tm)`→`™`,
