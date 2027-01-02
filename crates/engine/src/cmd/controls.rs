@@ -8,11 +8,11 @@
 
 use serde_json::{Value, json};
 use std::sync::Arc;
-use wordcraft_doc::control::{ContentControl, ControlKind, ControlLock, ControlRange, ListItem, MAX_CONTROL_TEXT, MAX_LIST_ITEMS};
+use wordcraft_doc::control::{ContentControl, ControlKind, ControlLock, ControlRange, ControlWrap, ListItem, MAX_CONTROL_TEXT, MAX_LIST_ITEMS};
 use wordcraft_doc::para::OBJ;
 use wordcraft_doc::props::{CharProps, Rgb, TextColor};
 use wordcraft_doc::styles::{Style, StyleKind};
-use wordcraft_doc::{InlineObject, Pos, StoryRef};
+use wordcraft_doc::{InlineObject, Path, Pos, StoryRef};
 
 use super::{delete_selection, sel_result};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -485,6 +485,39 @@ pub fn check_insert(s: &mut Session) -> Result<(), CmdError> {
     let (a, _) = s.sel.ordered();
     let refused = s.doc.insertion_locked(&a);
     if refused { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
+}
+
+fn any_locked_wrap<'a>(wraps: impl Iterator<Item = &'a ControlWrap>, in_range: impl Fn(usize) -> bool) -> bool {
+    let mut stack = Vec::new();
+    for (idx, wrap) in wraps.enumerate() {
+        stack.extend(wrap.open.iter().map(|c| !c.lock.can_edit()));
+        if in_range(idx) && stack.iter().any(|&locked| locked) {
+            return true;
+        }
+        stack.truncate(stack.len().saturating_sub(wrap.close as usize));
+    }
+    false
+}
+
+/// Before Convert to Text converts rows `r0..=r1` of table `tp`: refuse when the table, an
+/// enclosing control, or any converted row or cell is inside a content control whose content
+/// can't be edited (`!can_edit()`). Pure delete locks (`SdtLocked`) are allowed because Convert
+/// to Text preserves the controls (matching [`check_edit`]).
+pub fn check_table_convert(s: &mut Session, story: StoryRef, tp: &Path, r0: usize, r1: usize) -> Result<(), CmdError> {
+    if s.doc.insertion_locked(&Pos::new(story, tp.clone(), 0)) {
+        return Err(locked(s, CANT_EDIT));
+    }
+    let Some(table) = s.doc.table(story, tp) else { return Ok(()) };
+    let row_locked =
+        table.rows.iter().any(|r| !r.controls.is_empty()) && any_locked_wrap(table.rows.iter().map(|r| &r.controls), |ri| (r0..=r1).contains(&ri));
+    let cell_locked = !row_locked
+        && table
+            .rows
+            .iter()
+            .skip(r0)
+            .take(r1.saturating_sub(r0) + 1)
+            .any(|row| row.cells.iter().any(|c| !c.controls.is_empty()) && any_locked_wrap(row.cells.iter().map(|c| &c.controls), |_| true));
+    if row_locked || cell_locked { Err(locked(s, CANT_EDIT)) } else { Ok(()) }
 }
 
 /// After the user deleted something: a control left empty shows its placeholder again.

@@ -14554,6 +14554,321 @@ fn convert_to_text_keeps_a_content_control_around_the_table() {
     assert!(!s.doc.has_unbalanced_controls());
 }
 
+/// Convert to Text refuses content-locked (`!can_edit()`) table, row, cell, or enclosing
+/// controls on the converted rows without changing the document, selection, or undo stack;
+/// pure delete locks (`SdtLocked`) and controls inside cell paragraphs stay intact.
+#[test]
+fn convert_to_text_respects_content_control_locks() {
+    use wordcraft_doc::{ContentControl, ControlLock, ControlWrap, InlineObject};
+
+    let range_by_tag = |doc: &wordcraft_doc::Document, tag: &str| {
+        doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == tag).unwrap_or_else(|| panic!("missing control `{tag}`"))
+    };
+
+    let assert_refused = |s: &mut Session, label: &str| {
+        let before = s.doc.clone();
+        let sel_before = s.sel.clone();
+        let depth = s.undo_depth();
+        assert!(s.run("table.toText", &json!({})).is_err(), "{label}: table.toText should refuse");
+        assert_eq!(s.doc, before, "{label}: document changed");
+        assert_eq!(s.sel, sel_before, "{label}: selection changed");
+        assert_eq!(s.undo_depth(), depth, "{label}: undo depth changed");
+        assert!(s.status.contains("can't be edited"), "{label}: unexpected status {:?}", s.status);
+    };
+
+    // 1. Controls inside cell paragraphs stay intact regardless of lock (SdtLocked, ContentLocked, SdtContentLocked).
+    for (lock_flags, expected_lock, label) in [
+        (json!({"lockDelete": true}), ControlLock::SdtLocked, "inline SdtLocked"),
+        (json!({"lockEdit": true}), ControlLock::ContentLocked, "inline ContentLocked"),
+        (json!({"lockDelete": true, "lockEdit": true}), ControlLock::SdtContentLocked, "inline SdtContentLocked"),
+    ] {
+        let mut s = typed_table(2, &["A1", "B1", "A2", "B2"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        let at = |off| wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![t, 0, 0, 0]), off };
+        s.sel = crate::Selection { anchor: at(0), focus: at(1) };
+        run(&mut s, "developer.richText", json!({"tag": "inline-lock"}));
+        let mut props = lock_flags;
+        props["control"] = json!("inline-lock");
+        run(&mut s, "developer.properties", props);
+        s.sel = crate::Selection::caret(at(0));
+        run(&mut s, "table.toText", json!({}));
+        assert!(!s.doc.has_unbalanced_controls(), "{label}: unbalanced");
+        let r = range_by_tag(&s.doc, "inline-lock");
+        assert_eq!(r.control.lock, expected_lock, "{label}: lock lost");
+        assert_eq!(s.doc.control_text(&r), "A", "{label}: text changed");
+        assert_eq!(s.doc.body[t as usize].as_para().unwrap().plain_text(), "A1\tB1", "{label}");
+    }
+
+    // 2. Pure delete locks (`SdtLocked`) on table, row, and cell wraps allow conversion and stay intact with their lock.
+    {
+        let mut s = typed_table(2, &["a", "b", "c", "d"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        {
+            let table = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap();
+            table.controls =
+                ControlWrap { open: vec![ContentControl { tag: "tbl-del".into(), lock: ControlLock::SdtLocked, ..Default::default() }], close: 1 };
+            table.rows[0].controls =
+                ControlWrap { open: vec![ContentControl { tag: "row-del".into(), lock: ControlLock::SdtLocked, ..Default::default() }], close: 1 };
+            table.rows[0].cells[0].controls =
+                ControlWrap { open: vec![ContentControl { tag: "cell-del".into(), lock: ControlLock::SdtLocked, ..Default::default() }], close: 1 };
+        }
+        run(&mut s, "table.toText", json!({}));
+        assert!(!s.doc.has_unbalanced_controls());
+        for (tag, want_text) in [("tbl-del", "a\tb\nc\td"), ("row-del", "a\tb"), ("cell-del", "a")] {
+            let r = range_by_tag(&s.doc, tag);
+            assert_eq!(r.control.lock, ControlLock::SdtLocked, "{tag}: lock preserved");
+            assert_eq!(s.doc.control_text(&r), want_text, "{tag}: text preserved");
+        }
+    }
+
+    // 3. ContentLocked and SdtContentLocked on table, row (spanning + cell-less row), cell, and enclosing controls refuse.
+    for lock in [ControlLock::ContentLocked, ControlLock::SdtContentLocked] {
+        // Table wrap.
+        let mut s = typed_table(2, &["a", "b", "c", "d"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap().controls =
+            ControlWrap { open: vec![ContentControl { tag: "tbl-lock".into(), lock, ..Default::default() }], close: 1 };
+        assert_refused(&mut s, &format!("table {lock:?}"));
+
+        // Row wrap spanning rows 0..=2 when converting row 1.
+        let mut s = typed_table(2, &["a", "b", "c", "d", "e", "f"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        {
+            let table = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap();
+            table.rows[0].controls.open = vec![ContentControl { tag: "row-lock".into(), lock, ..Default::default() }];
+            table.rows[2].controls.close = 1;
+        }
+        run(&mut s, "select.range", json!({"anchor": cell_at(t, 1, 0), "focus": cell_at(t, 1, 1)}));
+        assert_refused(&mut s, &format!("spanning row {lock:?}"));
+
+        // Counter-probe: content-locked row 0 alone does not block converting row 1.
+        let mut s = typed_table(2, &["a", "b", "c", "d"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap().rows[0].controls =
+            ControlWrap { open: vec![ContentControl { tag: "row0-lock".into(), lock, ..Default::default() }], close: 1 };
+        run(&mut s, "select.range", json!({"anchor": cell_at(t, 1, 0), "focus": cell_at(t, 1, 1)}));
+        run(&mut s, "table.toText", json!({}));
+        assert!(s.doc.body[t as usize].as_table().is_some(), "locked row 0 stays in head table");
+        assert_eq!(s.doc.body[t as usize + 1].as_para().unwrap().plain_text(), "c\td");
+
+        // Damaged cell-less row covered by a content-locked row wrap still refuses.
+        let mut s = typed_table(2, &["a", "b", "c", "d"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        {
+            let table = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap();
+            table.rows[1].cells.clear();
+            table.rows[1].controls =
+                ControlWrap { open: vec![ContentControl { tag: "empty-row-lock".into(), lock, ..Default::default() }], close: 1 };
+        }
+        s.sel = crate::Selection::caret(wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![t, 0, 0, 0]), off: 0 });
+        assert_refused(&mut s, &format!("cell-less row {lock:?}"));
+
+        // Cell wrap.
+        let mut s = typed_table(2, &["a", "b", "c", "d"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap().rows[0].cells[1].controls =
+            ControlWrap { open: vec![ContentControl { tag: "cell-lock".into(), lock, ..Default::default() }], close: 1 };
+        assert_refused(&mut s, &format!("cell {lock:?}"));
+
+        // Enclosing block control spanning paragraphs around the table.
+        let mut s = typed_table(2, &["a", "b", "c", "d"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        s.doc
+            .insert_block(
+                StoryRef::Body,
+                &wordcraft_doc::Path::top(0),
+                wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::with_text("Before", Default::default())),
+            )
+            .unwrap();
+        let t_after = t + 1;
+        let last = s.doc.body.len();
+        s.doc
+            .insert_block(
+                StoryRef::Body,
+                &wordcraft_doc::Path::top(last),
+                wordcraft_doc::Block::Para(wordcraft_doc::Paragraph::with_text("After", Default::default())),
+            )
+            .unwrap();
+        let mut outer = ContentControl { tag: "outer-lock".into(), lock, block: true, ..Default::default() };
+        outer.id = Some(99);
+        s.doc
+            .para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+            .unwrap()
+            .insert_object(0, InlineObject::ControlStart { control: Box::new(outer) }, &Default::default())
+            .unwrap();
+        let end_p = s.doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(last)).unwrap();
+        let end_off = end_p.len();
+        end_p.insert_object(end_off, InlineObject::ControlEnd, &Default::default()).unwrap();
+        s.sel = crate::Selection::caret(wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![t_after, 0, 0, 0]), off: 0 });
+        assert_refused(&mut s, &format!("enclosing block {lock:?}"));
+
+        // Nested table inside a content-locked outer row refuses.
+        let mut s = typed_table(1, &["Outer"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        s.sel = crate::Selection::caret(wordcraft_doc::Pos { story: StoryRef::Body, path: wordcraft_doc::Path(vec![t, 0, 0, 0]), off: 5 });
+        run(&mut s, "text.newParagraph", json!({}));
+        run(&mut s, "insert.table", json!({"rows": 1, "cols": 2}));
+        run(&mut s, "text.insert", json!({"text": "Inner"}));
+        s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap().rows[0].controls =
+            ControlWrap { open: vec![ContentControl { tag: "outer-row".into(), lock, ..Default::default() }], close: 1 };
+        assert_refused(&mut s, &format!("nested table under locked outer row {lock:?}"));
+    }
+}
+
+/// Unlocked row and cell content controls are preserved on the converted blocks/paragraphs,
+/// keep their text and nesting, stay balanced, and survive DOCX round-trip and Undo.
+#[test]
+fn convert_to_text_preserves_unlocked_row_and_cell_controls() {
+    use wordcraft_doc::{ContentControl, ControlWrap};
+
+    let range_by_tag = |doc: &wordcraft_doc::Document, tag: &str| {
+        doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == tag).unwrap_or_else(|| panic!("missing control `{tag}`"))
+    };
+
+    // 1. Row and cell controls across tab and paragraph separators, nested inside a table control.
+    for (sep, want_row0, want_cell0, want_cell1) in [("tab", "a\tb", "a", "b"), ("paragraph", "a\nb", "a", "b")] {
+        let mut s = typed_table(2, &["a", "b", "c", "d"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        {
+            let table = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap();
+            table.controls = ControlWrap { open: vec![ContentControl { tag: "tbl".into(), ..Default::default() }], close: 1 };
+            table.rows[0].controls = ControlWrap { open: vec![ContentControl { tag: "row0".into(), ..Default::default() }], close: 1 };
+            table.rows[0].cells[0].controls = ControlWrap { open: vec![ContentControl { tag: "cell0".into(), ..Default::default() }], close: 1 };
+            table.rows[0].cells[1].controls = ControlWrap { open: vec![ContentControl { tag: "cell1".into(), ..Default::default() }], close: 1 };
+        }
+        let before = s.doc.clone();
+        run(&mut s, "table.toText", json!({"separator": sep}));
+        assert!(!s.doc.has_unbalanced_controls(), "{sep}: unbalanced controls");
+        let r_tbl = range_by_tag(&s.doc, "tbl");
+        let r_row0 = range_by_tag(&s.doc, "row0");
+        let r_cell0 = range_by_tag(&s.doc, "cell0");
+        let r_cell1 = range_by_tag(&s.doc, "cell1");
+        assert!(r_tbl.control.block, "{sep}: table control stays block-level");
+        assert!(r_row0.control.block, "{sep}: row control stays block-level");
+        assert_eq!(r_cell0.control.block, sep == "paragraph", "{sep}: cell control block mode");
+        assert_eq!(s.doc.control_text(&r_row0), want_row0, "{sep}: row0 text");
+        assert_eq!(s.doc.control_text(&r_cell0), want_cell0, "{sep}: cell0 text");
+        assert_eq!(s.doc.control_text(&r_cell1), want_cell1, "{sep}: cell1 text");
+
+        // DOCX round-trip keeps every control and its text.
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        assert!(!reopened.has_unbalanced_controls(), "{sep}: unbalanced after docx round-trip");
+        assert_eq!(reopened.control_text(&range_by_tag(&reopened, "row0")), want_row0, "{sep}: reopened row0");
+        assert_eq!(reopened.control_text(&range_by_tag(&reopened, "cell0")), want_cell0, "{sep}: reopened cell0");
+        assert_eq!(reopened.control_text(&range_by_tag(&reopened, "cell1")), want_cell1, "{sep}: reopened cell1");
+
+        // Undo restores the original table and its ControlWraps.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before, "{sep}: undo did not restore table");
+    }
+
+    // 2. A cell control spanning two cells in a 3-cell row wraps both cells and their separator.
+    let mut s = typed_table(3, &["x", "y", "z"]);
+    let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+    {
+        let table = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap();
+        table.rows[0].cells[0].controls.open = vec![ContentControl { tag: "pair".into(), ..Default::default() }];
+        table.rows[0].cells[1].controls.close = 1;
+    }
+    run(&mut s, "table.toText", json!({"separator": "comma"}));
+    assert!(!s.doc.has_unbalanced_controls());
+    assert_eq!(s.doc.body[t as usize].as_para().unwrap().plain_text(), "x,y,z");
+    assert_eq!(s.doc.control_text(&range_by_tag(&s.doc, "pair")), "x,y");
+
+    // 3. Partial-row conversion of a multi-row control keeps it on head, converted row, and tail.
+    let mut s = typed_table(2, &["a", "b", "c", "d", "e", "f", "g", "h"]);
+    let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+    {
+        let table = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap();
+        table.rows[0].controls.open = vec![ContentControl { id: Some(7), tag: "rows".into(), ..Default::default() }];
+        table.rows[3].controls.close = 1;
+    }
+    run(&mut s, "select.range", json!({"anchor": cell_at(t, 1, 0), "focus": cell_at(t, 1, 1)}));
+    run(&mut s, "table.toText", json!({}));
+    assert!(!s.doc.has_unbalanced_controls());
+    let mid = range_by_tag(&s.doc, "rows");
+    assert_eq!(mid.control.id, None, "converted split copy does not duplicate w:id");
+    assert_eq!(s.doc.control_text(&mid), "c\td");
+
+    // 4. Multi-paragraph cell control with `tab`: in memory it ends before `\tB`, while DOCX
+    // writes cross-paragraph controls around whole paragraphs (`Mode::Block`), widening the
+    // saved scope to include `\tB` without losing text or unbalancing controls.
+    let mut s = typed_table(2, &["A1", "B"]);
+    let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+    let at = t as usize;
+    {
+        let cell0 = &mut s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap().rows[0].cells[0];
+        cell0.blocks.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A2", Default::default())));
+        cell0.controls = ControlWrap { open: vec![ContentControl { tag: "multi0".into(), ..Default::default() }], close: 1 };
+    }
+    run(&mut s, "table.toText", json!({"separator": "tab"}));
+    assert!(!s.doc.has_unbalanced_controls());
+    let lines =
+        |doc: &wordcraft_doc::Document, n: usize| -> Vec<String> { doc.body[at..at + n].iter().map(|b| b.as_para().unwrap().plain_text()).collect() };
+    assert_eq!(lines(&s.doc, 2), ["A1", "A2\tB"]);
+    assert_eq!(s.doc.control_text(&range_by_tag(&s.doc, "multi0")), "A1\nA2");
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert!(!reopened.has_unbalanced_controls());
+    assert_eq!(lines(&reopened, 2), ["A1", "A2\tB"]);
+    assert_eq!(reopened.control_text(&range_by_tag(&reopened, "multi0")), "A1\nA2\tB");
+
+    // 5. Two adjacent multi-paragraph cell controls with `tab`: in memory each wraps its own two
+    // paragraphs (`A1\nA2` and `B1\nB2`); DOCX writes them as non-overlapping whole-paragraph
+    // block controls (`A1\nA2\tB1` and `B2`), keeping all text and balance intact.
+    let mut s = typed_table(2, &["A1", "B1"]);
+    let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+    let at = t as usize;
+    {
+        let row = &mut s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap().rows[0];
+        row.cells[0].blocks.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("A2", Default::default())));
+        row.cells[0].controls = ControlWrap { open: vec![ContentControl { tag: "adj0".into(), ..Default::default() }], close: 1 };
+        row.cells[1].blocks.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("B2", Default::default())));
+        row.cells[1].controls = ControlWrap { open: vec![ContentControl { tag: "adj1".into(), ..Default::default() }], close: 1 };
+    }
+    run(&mut s, "table.toText", json!({"separator": "tab"}));
+    assert!(!s.doc.has_unbalanced_controls());
+    let lines =
+        |doc: &wordcraft_doc::Document, n: usize| -> Vec<String> { doc.body[at..at + n].iter().map(|b| b.as_para().unwrap().plain_text()).collect() };
+    assert_eq!(lines(&s.doc, 3), ["A1", "A2\tB1", "B2"]);
+    assert_eq!(s.doc.control_text(&range_by_tag(&s.doc, "adj0")), "A1\nA2");
+    assert_eq!(s.doc.control_text(&range_by_tag(&s.doc, "adj1")), "B1\nB2");
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert!(!reopened.has_unbalanced_controls());
+    assert_eq!(lines(&reopened, 3), ["A1", "A2\tB1", "B2"]);
+    assert_eq!(reopened.control_text(&range_by_tag(&reopened, "adj0")), "A1\nA2\tB1");
+    assert_eq!(reopened.control_text(&range_by_tag(&reopened, "adj1")), "B2");
+}
+
+#[test]
+fn convert_to_text_closes_more_than_1024_row_and_cell_controls() {
+    use wordcraft_doc::{ContentControl, ControlWrap, InlineObject};
+
+    const DEPTH: usize = 1025;
+    let controls =
+        |prefix: &str| -> Vec<ContentControl> { (0..DEPTH).map(|i| ContentControl { tag: format!("{prefix}{i}"), ..Default::default() }).collect() };
+
+    for sep in ["tab", "paragraph"] {
+        let mut s = typed_table(2, &["a", "b"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        {
+            let table = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap();
+            table.rows[0].controls = ControlWrap { open: controls("r"), close: DEPTH as u32 };
+            table.rows[0].cells[0].controls = ControlWrap { open: controls("c"), close: DEPTH as u32 };
+        }
+        run(&mut s, "table.toText", json!({"separator": sep}));
+        assert!(!s.doc.has_unbalanced_controls(), "{sep}: unbalanced controls above 1024 wrappers");
+        assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), DEPTH * 2, "{sep}: every row and cell wrapper should be closed");
+    }
+
+    // Unchecked file-provided table close counts remain capped at 1,024.
+    let mut s = typed_table(1, &["a"]);
+    let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+    s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap().controls.close = 5000;
+    run(&mut s, "table.toText", json!({"separator": "tab"}));
+    let ends = s.doc.body[t as usize].as_para().unwrap().objects.iter().filter(|o| matches!(o, InlineObject::ControlEnd)).count();
+    assert_eq!(ends, 1024, "unchecked table close count stays capped at 1,024");
+}
+
 /// The text keeps its formatting, and a table nested in a cell stays a table.
 #[test]
 fn convert_to_text_keeps_formatting_and_nested_tables() {

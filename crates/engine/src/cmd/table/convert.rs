@@ -86,6 +86,8 @@ pub(super) fn to_text(s: &mut Session, v: &Value) -> CmdResult {
         (Some(a), Some(b)) if cells.len() > 1 || s.cell_range().is_some() => (a, b.min(t.rows.len().saturating_sub(1))),
         _ => (0, t.rows.len().saturating_sub(1)),
     };
+    // Refuse when the table, an enclosing control, or a converted row/cell is content-locked.
+    crate::cmd::controls::check_table_convert(s, story, &tp, r0, r1)?;
     // `split_off` ends the vertical merges and row content controls that a cut crosses, and opens
     // them again (without their ids) below it.
     let mut tail = t.split_off(r1 + 1);
@@ -98,9 +100,7 @@ pub(super) fn to_text(s: &mut Session, v: &Value) -> CmdResult {
         blocks.push(Block::Table(head));
     }
     let text_from = blocks.len();
-    for row in rows {
-        row_to_text(row, sep, &mut blocks);
-    }
+    convert_rows_to_text(rows, sep, &mut blocks)?;
     // Rows without cells (only from a damaged file) still leave a paragraph in their place.
     if blocks.len() == text_from {
         blocks.push(Block::Para(Paragraph::new()));
@@ -122,30 +122,12 @@ pub(super) fn to_text(s: &mut Session, v: &Value) -> CmdResult {
     // A content control around the table keeps both ends: on the text where no table part is
     // left to carry them.
     let (open, close) = (std::mem::take(&mut t.controls.open), std::mem::take(&mut t.controls.close));
-    match blocks.get_mut(text_from) {
-        Some(Block::Para(p)) => {
-            for (k, mut control) in open.into_iter().enumerate() {
-                control.block = true;
-                let start = InlineObject::ControlStart { control: Box::new(control) };
-                p.insert_object(k * wordcraft_doc::para::OBJ.len_utf8(), start, &Default::default())?;
-            }
-        }
-        Some(Block::Table(x)) => {
-            let inner = std::mem::replace(&mut x.controls.open, open);
-            x.controls.open.extend(inner);
-        }
-        None => {}
+    if let Some(first) = blocks.get_mut(text_from) {
+        wrap_block_open(first, open)?;
     }
-    match blocks.last_mut() {
-        Some(Block::Para(p)) => {
-            // The count is read from the file; at most 1,024 ends go onto the text.
-            for _ in 0..close.min(1024) {
-                let end = p.len();
-                p.insert_object(end, InlineObject::ControlEnd, &Default::default())?;
-            }
-        }
-        Some(Block::Table(x)) => x.controls.close = x.controls.close.saturating_add(close),
-        None => {}
+    if let Some(last) = blocks.last_mut() {
+        // The table-level count is read from the file; at most 1,024 ends go onto the text.
+        wrap_block_close(last, close.min(1024))?;
     }
     s.doc.remove_block(story, &tp)?;
     for (k, b) in blocks.into_iter().enumerate() {
@@ -155,11 +137,112 @@ pub(super) fn to_text(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
+fn wrap_block_open(block: &mut Block, open: Vec<wordcraft_doc::ContentControl>) -> Result<(), CmdError> {
+    if open.is_empty() {
+        return Ok(());
+    }
+    match block {
+        Block::Para(p) => {
+            for (k, mut control) in open.into_iter().enumerate() {
+                control.block = true;
+                let start = InlineObject::ControlStart { control: Box::new(control) };
+                p.insert_object(k * wordcraft_doc::para::OBJ.len_utf8(), start, &Default::default())?;
+            }
+        }
+        Block::Table(x) => {
+            let inner = std::mem::replace(&mut x.controls.open, open);
+            x.controls.open.extend(inner);
+        }
+    }
+    Ok(())
+}
+
+fn wrap_block_close(block: &mut Block, close: u32) -> Result<(), CmdError> {
+    if close == 0 {
+        return Ok(());
+    }
+    match block {
+        Block::Para(p) => {
+            for _ in 0..close {
+                let end = p.len();
+                p.insert_object(end, InlineObject::ControlEnd, &Default::default())?;
+            }
+        }
+        Block::Table(x) => x.controls.close = x.controls.close.saturating_add(close),
+    }
+    Ok(())
+}
+
+fn apply_block_wrap(
+    out: &mut [Block],
+    start: usize,
+    wrap: wordcraft_doc::ControlWrap,
+    pending_open: &mut Vec<wordcraft_doc::ContentControl>,
+    emitted_depth: &mut usize,
+) -> Result<(), CmdError> {
+    pending_open.extend(wrap.open);
+    let mut close = usize::try_from(wrap.close).unwrap_or(usize::MAX);
+    if start < out.len() {
+        if !pending_open.is_empty() {
+            *emitted_depth += pending_open.len();
+            wrap_block_open(&mut out[start], std::mem::take(pending_open))?;
+        }
+        let closing = close.min(*emitted_depth);
+        *emitted_depth -= closing;
+        if let Some(last) = out.last_mut() {
+            wrap_block_close(last, u32::try_from(closing).unwrap_or(u32::MAX))?;
+        }
+    } else {
+        let cancel = close.min(pending_open.len());
+        pending_open.truncate(pending_open.len() - cancel);
+        close -= cancel;
+        let closing = close.min(*emitted_depth);
+        *emitted_depth -= closing;
+        if closing > 0
+            && let Some(last) = out.last_mut()
+        {
+            wrap_block_close(last, u32::try_from(closing).unwrap_or(u32::MAX))?;
+        }
+    }
+    Ok(())
+}
+
+/// Convert extracted rows into blocks, carrying each row's balanced `ControlWrap` onto its
+/// emitted blocks with the same rule used for `t.controls`.
+fn convert_rows_to_text(rows: Vec<wordcraft_doc::Row>, sep: Option<char>, out: &mut Vec<Block>) -> Result<(), CmdError> {
+    let base = out.len();
+    let mut pending_open = Vec::new();
+    let mut emitted_depth = 0usize;
+    for mut row in rows {
+        let wrap = std::mem::take(&mut row.controls);
+        let start = out.len();
+        row_to_text(row, sep, out)?;
+        apply_block_wrap(&mut out[base..], start - base, wrap, &mut pending_open, &mut emitted_depth)?;
+    }
+    if emitted_depth > 0
+        && let Some(last) = out[base..].last_mut()
+    {
+        wrap_block_close(last, u32::try_from(emitted_depth).unwrap_or(u32::MAX))?;
+    }
+    Ok(())
+}
+
 /// One row of Convert to Text as blocks: a paragraph per row (and per further paragraph in a
 /// cell) with the cells set apart by `sep`, or each cell's blocks as they are without one.
-fn row_to_text(row: wordcraft_doc::Row, sep: Option<char>, out: &mut Vec<Block>) {
-    let Some(sep) = sep else {
-        for b in row.cells.into_iter().flat_map(|c| c.blocks) {
+fn row_to_text(row: wordcraft_doc::Row, sep: Option<char>, out: &mut Vec<Block>) -> Result<(), CmdError> {
+    match sep {
+        None => row_to_text_blocks(row, out),
+        Some(sep) => row_to_text_sep(row, sep, out),
+    }
+}
+
+fn row_to_text_blocks(row: wordcraft_doc::Row, out: &mut Vec<Block>) -> Result<(), CmdError> {
+    let base = out.len();
+    let mut pending_open = Vec::new();
+    let mut emitted_depth = 0usize;
+    for cell in row.cells {
+        let start = out.len();
+        for b in cell.blocks {
             out.push(match std::sync::Arc::unwrap_or_clone(b) {
                 Block::Para(mut para) => {
                     para.section = None;
@@ -169,44 +252,114 @@ fn row_to_text(row: wordcraft_doc::Row, sep: Option<char>, out: &mut Vec<Block>)
                 other => other,
             });
         }
-        return;
-    };
+        apply_block_wrap(&mut out[base..], start - base, cell.controls, &mut pending_open, &mut emitted_depth)?;
+    }
+    if emitted_depth > 0
+        && let Some(last) = out[base..].last_mut()
+    {
+        wrap_block_close(last, u32::try_from(emitted_depth).unwrap_or(u32::MAX))?;
+    }
+    Ok(())
+}
+
+fn flush_line(line: &mut Option<Paragraph>, row_out: &mut Vec<Block>, open_in_line: &mut [Option<usize>]) {
+    let Some(mut done) = line.take() else { return };
+    for slot in open_in_line.iter_mut() {
+        if let Some(idx) = slot.take()
+            && let Some(InlineObject::ControlStart { control }) = done.objects.get_mut(idx)
+        {
+            control.block = true;
+        }
+    }
+    row_out.push(Block::Para(done));
+}
+
+fn close_in_row(line: &mut Option<Paragraph>, row_out: &mut [Block], count: usize) -> Result<(), CmdError> {
+    if count == 0 {
+        return Ok(());
+    }
+    if let Some(p) = line.as_mut() {
+        for _ in 0..count {
+            let end = p.len();
+            p.insert_object(end, InlineObject::ControlEnd, &Default::default())?;
+        }
+    } else if let Some(last) = row_out.last_mut() {
+        wrap_block_close(last, u32::try_from(count).unwrap_or(u32::MAX))?;
+    }
+    Ok(())
+}
+
+fn row_to_text_sep(row: wordcraft_doc::Row, sep: char, out: &mut Vec<Block>) -> Result<(), CmdError> {
+    let mut row_out: Vec<Block> = Vec::new();
     let mut line: Option<Paragraph> = None;
+    let mut pending_open: Vec<wordcraft_doc::ContentControl> = Vec::new();
+    let mut open_in_line: Vec<Option<usize>> = Vec::new();
     for (ci, cell) in row.cells.into_iter().enumerate() {
         if ci > 0 {
             // The separator takes no formatting from the text before it.
             line.get_or_insert_with(Paragraph::new).append(Paragraph::with_text(sep.encode_utf8(&mut [0; 4]), Default::default()));
         }
+        pending_open.extend(cell.controls.open);
         let mut first = true;
         for b in cell.blocks {
             match std::sync::Arc::unwrap_or_clone(b) {
                 Block::Para(mut para) => {
                     para.section = None;
                     match line.as_mut() {
-                        Some(p) if first => p.append(para),
-                        _ => {
-                            if let Some(done) = line.take() {
-                                out.push(Block::Para(done));
+                        Some(p) if first => {
+                            for mut control in pending_open.drain(..) {
+                                control.block = false;
+                                let at = p.len();
+                                p.insert_object(at, InlineObject::ControlStart { control: Box::new(control) }, &Default::default())?;
+                                open_in_line.push(Some(p.objects.len() - 1));
                             }
+                            p.append(para);
+                        }
+                        _ => {
+                            flush_line(&mut line, &mut row_out, &mut open_in_line);
                             para.touch();
+                            for (k, mut control) in pending_open.drain(..).enumerate() {
+                                control.block = false;
+                                para.insert_object(
+                                    k * wordcraft_doc::para::OBJ.len_utf8(),
+                                    InlineObject::ControlStart { control: Box::new(control) },
+                                    &Default::default(),
+                                )?;
+                                open_in_line.push(Some(k));
+                            }
                             line = Some(para);
                         }
                     }
                 }
-                other => {
+                mut other => {
                     // A nested table stays a table between the row's paragraphs.
-                    if let Some(done) = line.take() {
-                        out.push(Block::Para(done));
+                    flush_line(&mut line, &mut row_out, &mut open_in_line);
+                    if !pending_open.is_empty() {
+                        let count = pending_open.len();
+                        wrap_block_open(&mut other, std::mem::take(&mut pending_open))?;
+                        open_in_line.extend(std::iter::repeat_n(None, count));
                     }
-                    out.push(other);
+                    row_out.push(other);
                 }
             }
             first = false;
         }
+        let mut close = usize::try_from(cell.controls.close).unwrap_or(usize::MAX);
+        let cancel = close.min(pending_open.len());
+        pending_open.truncate(pending_open.len() - cancel);
+        close -= cancel;
+        let closing = close.min(open_in_line.len());
+        open_in_line.truncate(open_in_line.len() - closing);
+        close_in_row(&mut line, &mut row_out, closing)?;
     }
-    if let Some(done) = line {
-        out.push(Block::Para(done));
+    if !open_in_line.is_empty() {
+        let closing = open_in_line.len();
+        open_in_line.clear();
+        close_in_row(&mut line, &mut row_out, closing)?;
     }
+    flush_line(&mut line, &mut row_out, &mut open_in_line);
+    out.extend(row_out);
+    Ok(())
 }
 
 /// Table Layout › Data › Formula: inserts a formula field at the caret, evaluated now and again
