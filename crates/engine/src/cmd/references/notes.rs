@@ -12,6 +12,19 @@ pub(super) fn note(s: &mut Session, v: &Value, kind: NoteKind) -> CmdResult {
         NoteKind::Endnote => (PartKind::Endnote, "EndnoteText", "EndnoteReference"),
     };
     let mut para = Paragraph::new().styled(style);
+    // A note starts in the reference paragraph's direction unless the note style
+    // specifies one. Keep the note's own alignment, spacing and character style.
+    let (at, _) = s.sel.ordered();
+    let styles = &s.doc.styles;
+    if !styles.chain(style).iter().rev().take_while(|st| st.id != "Normal").any(|st| st.para.bidi.is_some())
+        && let Some(anchor) = s.doc.para_at(&at)
+    {
+        let table = crate::cmd::para::table_style_para(&s.doc, at.story, &at.path);
+        let rtl = styles.resolve_para_in(&anchor.props, table.as_ref()).bidi;
+        if rtl != styles.resolve_para(&para.props).bidi {
+            para.props.bidi = Some(rtl);
+        }
+    }
     let id = s.doc.try_add_part(pk, Vec::new())?;
     para.insert_object(
         0,

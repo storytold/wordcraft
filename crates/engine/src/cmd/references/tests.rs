@@ -2210,3 +2210,30 @@ fn rejecting_one_reference_keeps_the_caret_in_a_still_referenced_note() {
     assert!(s.doc.shown_stories().contains(&caret.story));
     assert_eq!(s.sel.focus, caret);
 }
+
+#[test]
+fn notes_follow_the_reference_direction_unless_the_note_style_sets_it() {
+    for (command, style, kind) in
+        [("references.footnote", "FootnoteText", PartKind::Footnote), ("references.endnote", "EndnoteText", PartKind::Endnote)]
+    {
+        for (rtl, prescribed) in [(true, None), (false, None), (true, Some(false))] {
+            let mut s = Session::new(wordcraft_doc::Document::from_text("2026"));
+            s.run("styles.apply", &json!({"style":"Heading 1"})).unwrap();
+            let styles = std::sync::Arc::make_mut(&mut s.doc.styles);
+            styles.get_mut("Normal").unwrap().para.bidi = Some(!rtl);
+            styles.get_mut("Heading1").unwrap().para.bidi = Some(rtl);
+            styles.get_mut(style).unwrap().para.bidi = prescribed;
+            s.run(command, &json!({"text":"123"})).unwrap();
+            let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+            for doc in [&s.doc, &reopened] {
+                let note = doc.parts.values().find(|p| p.kind == kind).unwrap();
+                let para = note.blocks[0].as_para().unwrap();
+                assert_eq!(para.props.style.as_deref(), Some(style));
+                assert_eq!(doc.styles.resolve_para(&para.props).bidi, prescribed.unwrap_or(rtl), "{command}");
+                if prescribed.is_some() {
+                    assert_eq!(para.props.bidi, None, "the note still follows its own style");
+                }
+            }
+        }
+    }
+}
