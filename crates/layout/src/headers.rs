@@ -189,7 +189,7 @@ pub(crate) fn placed_cost_by(it: &Placed, limit: usize, cost: impl Fn(&Placed) -
     }
 }
 
-fn header_footer_slot(sect: &SectionProps, first: bool, even_odd: bool, page_number: u32) -> HfSlot {
+pub(crate) fn header_footer_slot(sect: &SectionProps, first: bool, even_odd: bool, page_number: u32) -> HfSlot {
     if sect.title_page && first {
         HfSlot::First
     } else if even_odd && page_number.is_multiple_of(2) {
@@ -199,16 +199,18 @@ fn header_footer_slot(sect: &SectionProps, first: bool, even_odd: bool, page_num
     }
 }
 
-fn part_for_slot(set: HeaderSet, slot: HfSlot) -> Option<u32> {
+/// Each slot has already inherited its own reference from earlier sections. A missing even
+/// reference leaves the even page blank (ECMA-376 §17.10.1), just as for a missing first page.
+pub(crate) fn part_for_slot(set: HeaderSet, slot: HfSlot) -> Option<u32> {
     match slot {
         HfSlot::First => set.first,
-        HfSlot::Even => set.even.or(set.default),
+        HfSlot::Even => set.even,
         HfSlot::Default => set.default,
     }
 }
 
 /// `section_tops` measures the first or default part with the declared margins.
-/// An even slot can use that same default part, including an explicit reference to it.
+/// An even slot can explicitly reference that same default part.
 /// A turned section or an exact (negative) top margin uses a fixed body top.
 fn measured_for_body(sect: &SectionProps, set: HeaderSet, slot: HfSlot, id: u32) -> bool {
     if sect.margin_top < 0.0 || sect.text_direction.is_turned() {
