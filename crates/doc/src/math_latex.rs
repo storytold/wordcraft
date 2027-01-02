@@ -1054,6 +1054,7 @@ fn accent_node(character: char, expression: &[MNode], output: &mut String, depth
         '\u{305}' | '\u{AF}' => "bar",
         '\u{20D6}' => "overleftarrow",
         '\u{20E1}' => "overleftrightarrow",
+        '\u{30A}' => "mathring",
         _ => "vec",
     };
     output.push('\\');
@@ -1238,5 +1239,11 @@ mod tests {
         };
         let tex = to_latex(&[delim]);
         assert!(tex.contains(r"\middle\|"), "Expected \\middle\\|, got: {tex}");
+    }
+
+    #[test]
+    fn mathring_accent_round_trips() {
+        let n = parse_latex(r"\mathring{x}");
+        assert_eq!(to_latex(&n), r"\mathring{x}");
     }
 }
