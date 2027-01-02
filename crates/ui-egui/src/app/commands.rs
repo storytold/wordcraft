@@ -555,12 +555,15 @@ impl WordApp {
         if id == "file.printPdf" && params.as_object().is_some_and(|p| p.is_empty()) && !self.browser_saves() && command_enabled(self, id) {
             return self.pick_print_pdf();
         }
-        // Legacy Word files are import-only (#2445). Only a user's implicit Save asks for
-        // a supported target; scripts and explicitly supplied paths keep their normal errors.
+        // Legacy Word files (#2445) and EPUB books (#3117) are import-only. Only a user's implicit Save asks for
+        // a supported target; scripts and explicitly supplied paths keep their normal errors. So do a password and
+        // `copy`, which the picker's save would drop without a word.
         if id == "file.save"
             && params.get("path").and_then(Value::as_str).is_none()
             && self.has_document()
-            && self.legacy_word_path()
+            && params.get("password").is_none_or(Value::is_null)
+            && params.get("copy").and_then(Value::as_bool) != Some(true)
+            && self.import_only_path()
             && !self.browser_saves()
         {
             return match self.save_as(file_dialogs::AfterSave::Nothing) {

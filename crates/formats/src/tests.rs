@@ -764,7 +764,7 @@ fn garbage_never_panics() {
                 seed as u8
             })
             .collect();
-        for ext in ["txt", "md", "html", "rtf", "odt", "tex"] {
+        for ext in ["txt", "md", "html", "rtf", "odt", "tex", "epub"] {
             let _ = import(ext, &bytes);
         }
         let mut rtf = b"{\\rtf1".to_vec();
@@ -773,6 +773,7 @@ fn garbage_never_panics() {
         let mut odt = b"PK\x03\x04".to_vec();
         odt.extend(&bytes);
         let _ = import("odt", &odt);
+        let _ = import("epub", &odt);
     }
     // A zip that is not an ODF text document.
     let mut z = craft_zip::Writer::new();
