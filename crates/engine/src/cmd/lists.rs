@@ -506,7 +506,7 @@ fn touch_where(s: &mut Session, f: &dyn Fn(&wordcraft_doc::Paragraph) -> bool) -
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use wordcraft_doc::Document;
+    use wordcraft_doc::{Document, Pos};
     use wordcraft_layout::Placed;
 
     use crate::Session;
@@ -783,6 +783,35 @@ mod tests {
             s.run("list.multilevelPreset", &json!({"preset": "headings"})).unwrap();
             let want: Vec<_> = want.into_iter().map(|(l, st)| n(l, st)).collect();
             assert_eq!(numbered(&mut s), want, "{paras:?} {from}..={to}");
+        }
+    }
+
+    #[test]
+    fn multilevel_commands_keep_column_mode_and_number_the_block() {
+        for (command, params) in [("list.define", json!({"levels": [{"text": "%1"}]})), ("list.multilevelPreset", json!({"preset": "headings"}))] {
+            let mut s = Session::new(Document::from_text("alpha\nalpha\nalpha\nalpha"));
+            s.run("select.column", &json!({"on": true})).unwrap();
+            s.run("caret.right", &json!({})).unwrap();
+            s.run("caret.down", &json!({})).unwrap();
+            s.run("caret.down", &json!({})).unwrap();
+            let selection = s.selected_text();
+            s.run(command, &params).unwrap();
+            let labels: Vec<_> = numbered(&mut s).into_iter().map(|(label, _)| label).collect();
+            assert_eq!(labels, [Some("1".into()), Some("2".into()), Some("3".into()), None], "{command}");
+            assert!(s.column_mode && s.column_segments().is_some());
+            assert_eq!(s.selected_text(), selection);
+        }
+    }
+
+    /// A block dragged leftwards ends at the last line's start: that line is still in it.
+    #[test]
+    fn multilevel_commands_number_the_last_line_of_a_reverse_horizontal_block() {
+        for (command, params) in [("list.define", json!({"levels": [{"text": "%1"}]})), ("list.multilevelPreset", json!({"preset": "headings"}))] {
+            let mut s = Session::new(Document::from_text("alpha\nalpha\nalpha\nalpha"));
+            s.run("select.column", &json!({"anchor": Pos::body(0, 1), "focus": Pos::body(2, 0)})).unwrap();
+            s.run(command, &params).unwrap();
+            let labels: Vec<_> = numbered(&mut s).into_iter().map(|(label, _)| label).collect();
+            assert_eq!(labels, [Some("1".into()), Some("2".into()), Some("3".into()), None], "{command}");
         }
     }
 

@@ -173,6 +173,32 @@ fn numbering_a_column_makes_one_list() {
     assert!((0..3).all(|r| para(&s, r, 1).props.numbering.is_none()));
 }
 
+#[test]
+fn multilevel_lists_apply_to_the_selected_column_as_one_list() {
+    for (command, params) in [("list.define", json!({"levels": [{"text": "%1."}]})), ("list.multilevelPreset", json!({"preset": "headings"}))] {
+        let mut s = table_session(3, 2);
+        fill(&mut s);
+        let skip_first = command == "list.define";
+        if skip_first {
+            s.prefs.skip_blank_list_paragraphs = true;
+            s.sel = Selection::caret(cell_pos(&s, 0, 0));
+            s.run("table.selectCell", &json!({})).unwrap();
+            s.run("text.delete", &json!({})).unwrap();
+        }
+        s.sel = Selection::caret(cell_pos(&s, 1, 0));
+        s.run("table.selectColumn", &json!({})).unwrap();
+        let selection = s.selected_text();
+        let num = s.run(command, &params).unwrap()["num"].as_u64().unwrap();
+        for r in 0..3 {
+            let list = |c| s.doc.styles.resolve_para(&para(&s, r, c).props).numbering.map(|n| u64::from(n.num));
+            assert_eq!(list(0), (!(skip_first && r == 0)).then_some(num), "{command}, row {r}");
+            assert_eq!(list(1), None, "{command}, other column");
+        }
+        assert!(s.cell_range().is_some());
+        assert_eq!(s.selected_text(), selection);
+    }
+}
+
 /// An empty column's cells take character formatting in their marks; Tab moves on without
 /// clearing a selected column; a click in place ends a selected empty cell.
 #[test]
