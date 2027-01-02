@@ -67,10 +67,16 @@ fn rename(s: &mut Session, v: &Value) -> CmdResult {
         if destination != *path {
             #[cfg(not(target_arch = "wasm32"))]
             {
+                crate::file_access::check_native_path(path).map_err(CmdError::Params)?;
+                let verified = s.disk_stamp.filter(|stamp| stamp.verified_native());
+                if verified.is_some_and(|stamp| !stamp.matches_path(path)) {
+                    return Err(CmdError::Failed("The file changed before it could be renamed.".into()));
+                }
                 crate::io::rename_file(path, &destination).map_err(CmdError::Failed)?;
+                s.display_path_only = false;
             }
-            // Renamed, the file is the same one, with the same size and modified time: the stamp
-            // taken when it was read or saved still says whether another program changed it.
+            // Keep the verified stamp even on rollback. Save checks any ctime
+            // change against the original content without a post-rename read.
             s.path = Some(destination);
             s.relayout();
         }
@@ -111,8 +117,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Ok(json!({"exported": false}));
             };
             let path = if path.to_ascii_lowercase().ends_with(".pdf") { path.to_string() } else { format!("{path}.pdf") };
+            check_copy_destination(s, std::path::Path::new(&path))?;
             let opts = export_options(s, v);
-            crate::io::save_path_with(std::path::Path::new(&path), &s.doc, None, &opts).map_err(CmdError::Failed)?;
+            let pdf = crate::io::save_bytes_opts(&path, &s.doc, &opts).map_err(CmdError::Failed)?;
+            crate::io::write_export(&path, &pdf, copy_source(s)).map_err(CmdError::Failed)?;
             Ok(json!({"path": path, "markup": opts.markup}))
         })
         .params(r#"{"path": string, "markup"?: bool (Print Markup: tracked changes marked up and each page scaled down beside the comments in balloons; default file.printMarkup), "strict"?: bool (refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport)}"#)
@@ -252,11 +260,7 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         );
     }
     let password = p::str(v, "password");
-    // How the file looks before it is read (none for bytes passed in): one another program
-    // replaces while it is being read then no longer matches, and AutoSave leaves it (#7069).
-    let disk_stamp = if p::str(v, "data").is_none() { crate::io::file_stamp(std::path::Path::new(path)) } else { None };
-    // An empty file opens as a new blank document that saves back to it (#1384).
-    let (doc, encrypted) = read_document(s, path, v)?;
+    let Opened { doc, encrypted, file, markdown } = read_document(s, path, v)?;
     match s.used_because() {
         None => s.set_document(doc),
         Some(why) => {
@@ -269,11 +273,14 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         // active, open them at 100% regardless of the previous page layout.
         super::view::restore_zoom(s, wordcraft_doc::Zoom { percent: 100, fit: None });
     }
+    s.pending_native_source = None;
     s.path = Some(path.into());
-    s.disk_stamp = disk_stamp;
+    s.disk_stamp = file.as_ref().map(|f| f.stamp);
+    s.source_file = file.and_then(|f| f.source);
+    s.display_path_only = p::str(v, "data").is_some();
     // A Markdown file's own text, for the view to show and Save to write back as it is.
     if super::md_source::is_markdown_file(std::path::Path::new(path)) {
-        s.md_file = markdown_file_text(path, v);
+        s.md_file = markdown.unwrap_or_else(|| markdown_file_text(path, v));
     }
     // Like Word, a document opened with a password is saved with it again.
     if encrypted {
@@ -313,31 +320,54 @@ pub(crate) fn markdown_file_text(path: &str, v: &Value) -> super::md_source::Fil
     }
 }
 
+struct Opened {
+    doc: Document,
+    encrypted: bool,
+    file: Option<crate::io::DocumentFile>,
+    markdown: Option<super::md_source::FileText>,
+}
+
 /// The document the file at `path` holds (or its bytes, base64 in `data`, with `path` only
 /// naming it), read with `password`, and whether it was encrypted: what `file.open` and
 /// `file.newFromTemplate` read. An empty file (File Explorer's New › Microsoft Word Document makes
 /// one) is a new blank document (#1384). Plain text and Markdown carry no language, so they are
 /// in the editing language.
-fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
+fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<Opened, CmdError> {
+    let (file, markdown);
     let password = p::str(v, "password");
     let (mut doc, encrypted) = if let Some(data) = p::str(v, "data") {
+        (file, markdown) = (None, None);
         let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))?;
         if bytes.is_empty() {
             (s.normal_document(), false)
         } else {
             crate::io::open_bytes_in(path, &bytes, password, &s.region()).map_err(CmdError::Failed)?
         }
-    } else if crate::io::is_empty_file(std::path::Path::new(path)) {
-        (s.normal_document(), false)
     } else {
-        crate::io::open_path_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = std::path::Path::new(path);
+            let (bytes, opened) = crate::io::read_document_source(path).map_err(CmdError::Failed)?;
+            file = Some(opened);
+            markdown = super::md_source::is_markdown_file(path).then(|| super::md_source::FileText::from_bytes(&bytes));
+            if bytes.is_empty() {
+                (s.normal_document(), false)
+            } else {
+                crate::io::parse_path_bytes(path, &bytes, password, &s.region()).map_err(CmdError::Failed)?
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            (file, markdown) = (None, None);
+            crate::io::open_path_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
+        }
     };
     let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
     // They also take the Normal template's formatting (#4237).
     if matches!(ext.as_str(), "txt" | "text" | "md" | "markdown") {
         s.apply_normal_to_import(&mut doc);
     }
-    Ok((doc, encrypted))
+    Ok(Opened { doc, encrypted, file, markdown })
 }
 
 /// File › New from a template (#2852): a new, untitled document with the template's content,
@@ -348,7 +378,7 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bo
 /// saving it asks where to write, and a protected template's password doesn't come along.
 pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     let path = p::req_str(v, "path")?;
-    let (mut doc, _) = read_document(s, path, v)?;
+    let mut doc = read_document(s, path, v)?.doc;
     doc.settings.attached_template = Some(path.to_string());
     // A new document: not created when the template was. Saving stamps its creation date.
     doc.core.created.clear();
@@ -403,6 +433,17 @@ fn encrypt(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"encrypted": s.password.is_some()}))
 }
 
+fn copy_source(s: &Session) -> Option<crate::io::ExportSource<'_>> {
+    s.pending_native_source
+        .as_deref()
+        .map(|path| (path, None))
+        .or_else(|| s.path.as_deref().filter(|_| !s.display_path_only).map(|path| (path, s.source_file.as_ref().map(|source| source.id))))
+}
+
+fn check_copy_destination(s: &Session, output: &std::path::Path) -> Result<(), CmdError> {
+    crate::io::check_export_target(copy_source(s), output).map_err(CmdError::Params)
+}
+
 /// Executes `file.save`: writes the document or text to disk, preserving exact file text for
 /// unedited Markdown files, and updating session path and dirty state.
 fn save(s: &mut Session, v: &Value) -> CmdResult {
@@ -421,6 +462,32 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
             return Ok(json!({"saved": false}));
         }
     };
+    crate::file_access::check_native_path(&path).map_err(CmdError::Params)?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let document_format = ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str());
+    // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
+    // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
+    // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
+    let own_file = s.path.as_deref() == Some(path.as_path());
+    let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
+    let saves_document = own_file || markdown_to_markdown || document_format;
+    let protect_source = as_copy || !saves_document || s.pending_native_source.is_some();
+    #[cfg(not(target_arch = "wasm32"))]
+    let create_only = if !as_copy
+        && document_format
+        && let Some(source) = s.pending_native_source.as_deref()
+    {
+        crate::io::requires_new_destination(source, &path).map_err(CmdError::Params)?
+    } else {
+        if protect_source {
+            check_copy_destination(s, &path)?;
+        }
+        false
+    };
+    #[cfg(target_arch = "wasm32")]
+    if protect_source {
+        check_copy_destination(s, &path)?;
+    }
     check_strict_output(p::bool(v, "strict").unwrap_or(false), &path.to_string_lossy())?;
     let radio_warning = radio_export_warning(&s.doc, &path.to_string_lossy(), v).map_err(CmdError::Params)?;
     if radio_warning.is_some() {
@@ -432,9 +499,10 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     // AutoSave (`ifUnchanged`) never writes over the document's own file once another program has
     // changed it since the document was read from it or last saved to it: that program's changes
     // would be lost without a word (#7069). Checked again just before the new bytes replace the
-    // file (`unchanged`); first here, so a changed file costs no serializing. A save the user asks
-    // for writes as before.
-    let own_conditional = p::bool(v, "ifUnchanged") == Some(true) && s.path.as_deref() == Some(path.as_path());
+    // file (`unchanged`); first here, so a changed file costs no serializing.
+    // A verified native open also guards the first ordinary save after adoption.
+    let own_conditional = s.path.as_deref() == Some(path.as_path())
+        && (p::bool(v, "ifUnchanged") == Some(true) || s.disk_stamp.is_some_and(crate::io::FileStamp::verified_native));
     let unchanged = if own_conditional { s.disk_stamp } else { None };
     let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
     // Without a record of how the file looked (it was missing a moment when it was read, say),
@@ -443,9 +511,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Failed(format!("{} could not be checked against the file as it was opened or saved here", name())));
     }
     if let Some(stamp) = unchanged
-        && crate::io::file_stamp(&path) != Some(stamp)
+        && !stamp.matches_path(&path)
     {
-        return Err(CmdError::Failed(format!("{} was changed or removed by another program after it was opened or saved here", name())));
+        return Err(CmdError::Failed(crate::io::ChangedOnDisk(name()).to_string()));
     }
     if as_copy && v.get("password").is_some_and(|pw| !pw.is_null()) {
         return Err(CmdError::Params("`password` changes the document's own saves, so it can't come with `copy` (use file.encrypt)".into()));
@@ -466,7 +534,7 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     if !as_copy {
         check_keeps_password(s, &name()).map_err(CmdError::Params)?;
     }
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+
     let mut opts = export_options(s, v);
     match v.get("format").filter(|f| !f.is_null()) {
         None => {
@@ -492,13 +560,6 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     let doc = copy.as_ref().unwrap_or(&s.doc);
     let mut metric_font_notices = None;
     let encrypted = password.is_some() && crate::io::can_encrypt(&path.to_string_lossy());
-    // A save in a format that doesn't keep everything (plain text, Markdown, a page image) is a
-    // copy, except over the document's own file: a note.txt opened and saved is saved (#2376).
-    // A Markdown file saved as another one loses nothing its own save wouldn't: it moves there.
-    let own_file = s.path.as_deref() == Some(path.as_path());
-    let markdown_to_markdown = super::md_source::is_markdown_file(&path) && s.path.as_deref().is_some_and(super::md_source::is_markdown_file);
-    let saves_document =
-        own_file || markdown_to_markdown || ["docx", "docm", "dotx", "dotm", "odt", "ott", "fodt", "rtf", "json", "xml"].contains(&ext.as_str());
     #[cfg(not(target_arch = "wasm32"))]
     let recovery_root = s.recovery_root().map(std::path::Path::to_path_buf);
     #[cfg(not(target_arch = "wasm32"))]
@@ -506,14 +567,19 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
     let allow_in_place = false;
     #[cfg(not(target_arch = "wasm32"))]
-    let target = crate::io::DocumentSaveTarget { allow_in_place, recovery_root: recovery_root.as_deref() };
+    let target = crate::io::DocumentSaveTarget {
+        protected_source: if protect_source { copy_source(s) } else { None },
+        create_only,
+        allow_in_place,
+        recovery_root: recovery_root.as_deref(),
+    };
     #[cfg(not(target_arch = "wasm32"))]
     let recovery_events_before = crate::io::recovery_record_events();
     #[cfg(not(target_arch = "wasm32"))]
     let written = match &exact {
         Some(text) => crate::io::save_text_path_checked_for_document(&path, text, unchanged, target),
         None if p::bool(v, "metricFontNotices") == Some(true) && path.to_string_lossy().to_ascii_lowercase().ends_with(".pdf") => {
-            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged).map(|(stamp, notices)| {
+            crate::io::save_pdf_with_font_notices(&path, doc, &opts, unchanged, target).map(|(stamp, notices)| {
                 metric_font_notices = Some(notices);
                 stamp
             })
@@ -539,6 +605,9 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
     if written.is_err() || as_copy || !saves_document {
         (s.doc.settings.zoom, s.doc.core.last_modified_by, s.doc.core.created, s.doc.core.modified, s.doc.core.revision) = before_stamp;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let crate::io::DocumentFile { stamp, source } = written.map_err(CmdError::Failed)?;
+    #[cfg(target_arch = "wasm32")]
     let stamp = written.map_err(CmdError::Failed)?;
     let mut result = json!({"saved": true, "path": path.to_string_lossy(), "encrypted": encrypted});
     if let Some(warning) = radio_warning {
@@ -548,17 +617,19 @@ fn save(s: &mut Session, v: &Value) -> CmdResult {
         result["metricFontNotices"] = json!(notices);
     }
     if as_copy {
-        // A copy over the document's own file is the file now: what AutoSave checks against.
-        if s.path.as_deref() == Some(path.as_path()) {
-            s.disk_stamp = Some(stamp);
-        }
         result["copy"] = json!(true);
         return Ok(result);
     }
     if saves_document {
+        s.pending_native_source = None;
         s.path = Some(path.clone());
+        s.display_path_only = false;
         // The file this save wrote, not whatever is there by the time it is looked at again.
         s.disk_stamp = Some(stamp);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            s.source_file = source;
+        }
         s.dirty = false;
         s.relayout();
         // What the file holds now.
@@ -699,6 +770,7 @@ fn export_png(s: &mut Session, v: &Value) -> CmdResult {
         s.push_ui_request(json!({"open": "exportPng"}));
         return Ok(json!({"exported": false}));
     };
+    check_copy_destination(s, std::path::Path::new(path))?;
     let page = crate::p::page_index(p::u64(v, "page").unwrap_or(1));
     let strict = p::bool(v, "strict").unwrap_or(false);
     let scale = p::f32(v, "scale").unwrap_or(2.0).clamp(0.1, 8.0);
@@ -720,7 +792,7 @@ fn export_png(s: &mut Session, v: &Value) -> CmdResult {
     }
     let img = wordcraft_render::render_page(&s.doc, pg, scale, &opts);
     let png = img.to_png();
-    crate::io::write_file(path, &png).map_err(CmdError::Failed)?;
+    crate::io::write_export(path, &png, copy_source(s)).map_err(CmdError::Failed)?;
     Ok(json!({"path": path, "width": img.width, "height": img.height, "bytes": png.len()}))
 }
 

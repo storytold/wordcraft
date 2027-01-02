@@ -20262,6 +20262,219 @@ fn nested_group_text_box_survives_mutating_session_commands() {
     }
 }
 
+pub(crate) struct ExportTestDir(pub(crate) std::path::PathBuf);
+
+impl ExportTestDir {
+    pub(crate) fn new(label: &str) -> Self {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("wordcraft-{label}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for ExportTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn inline_document_name_becomes_protected_only_after_an_adopting_save() {
+    let temp = ExportTestDir::new("inline");
+    let path = temp.0.join("draft.txt");
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "file.open", json!({"path": path, "data": "aGk="}));
+    run(&mut s, "text.insert", json!({"text": "edited"}));
+    run(&mut s, "file.saveAs", json!({"path": path, "copy": true}));
+    assert!(std::fs::read_to_string(&path).unwrap().contains("edited"));
+    assert!(s.dirty && s.disk_stamp.is_none());
+    run(&mut s, "file.save", json!({"path": path}));
+    assert!(s.disk_stamp.is_some());
+    assert!(s.run("file.saveAs", &json!({"path": path, "copy": true})).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_rename_adopts_an_inline_display_path() {
+    let temp = ExportTestDir::new("rename-inline");
+    let source = temp.0.join("original.txt");
+    let renamed = temp.0.join("renamed.txt");
+    std::fs::write(&source, "original").unwrap();
+    let mut session = Session::new(wordcraft_doc::Document::new());
+    run(&mut session, "file.open", json!({"path": source, "data": "aGk="}));
+    run(&mut session, "file.rename", json!({"name": "renamed"}));
+    assert!(session.run("file.saveAs", &json!({"path": renamed, "copy": true})).is_err());
+    assert_eq!(std::fs::read_to_string(renamed).unwrap(), "original");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn verified_native_rename_preserves_save_and_rejects_changed_bytes() {
+    let temp = ExportTestDir::new("native-rename");
+    let path = temp.0.join("original.txt");
+    let next = temp.0.join("renamed.txt");
+    std::fs::write(&path, b"first").unwrap();
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.path = Some(path.clone());
+    let data = crate::cmd::insert::base64_encode(b"first");
+    s.disk_stamp = Some(crate::io::verify_native_data(&path, &data).unwrap().stamp());
+    // Both failed hard-link rename and successful move-aside rollback
+    // keep the original bytes and identity but may advance Unix ctime.
+    std::fs::hard_link(&path, &next).unwrap();
+    std::fs::remove_file(&next).unwrap();
+    assert!(s.disk_stamp.unwrap().matches_path(&path));
+    std::fs::rename(&path, &next).unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    assert!(s.disk_stamp.unwrap().matches_path(&path));
+    run(&mut s, "file.rename", json!({"name": "renamed"}));
+    let stamp = s.disk_stamp.unwrap();
+    assert!(stamp.matches_path(&next));
+    run(&mut s, "text.insert", json!({"text":"first"}));
+    run(&mut s, "file.save", json!({}));
+    let bytes = std::fs::read(&next).unwrap();
+    let data = crate::cmd::insert::base64_encode(&bytes);
+    s.disk_stamp = Some(crate::io::verify_native_data(&next, &data).unwrap().stamp());
+    let modified = std::fs::metadata(&next).unwrap().modified().unwrap();
+    std::fs::write(&next, vec![b'X'; bytes.len()]).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&next).unwrap().set_modified(modified).unwrap();
+    assert!(s.run("file.rename", &json!({"name":"original"})).is_err());
+    assert!(s.run("file.save", &json!({})).is_err());
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&next).unwrap(), vec![b'X'; bytes.len()]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn verified_native_data_compares_across_chunks_and_rejects_replacement() {
+    let temp = ExportTestDir::new("native-match");
+    let file = temp.0.join("draft.txt");
+    let mut bytes = vec![b'x'; 100_001];
+    let data = crate::cmd::insert::base64_encode(&bytes);
+    std::fs::write(&file, &bytes).unwrap();
+    let version = crate::io::verify_native_data(&file, &data).unwrap();
+    #[cfg(windows)]
+    {
+        // An in-place edit (even one restoring mtime) cannot start before adoption.
+        let writer = || std::fs::OpenOptions::new().write(true).open(&file);
+        assert_eq!(writer().unwrap_err().raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+    }
+    assert!(version.matches(&file));
+    std::fs::rename(&file, temp.0.join("old")).unwrap();
+    bytes[99_999] = b'y';
+    std::fs::write(&file, &bytes).unwrap();
+    #[cfg(windows)]
+    {
+        let old = temp.0.join("old");
+        assert!(std::fs::OpenOptions::new().write(true).open(&old).is_err());
+    }
+    assert!(!version.matches(&file));
+    #[cfg(windows)]
+    {
+        drop(version);
+        assert!(std::fs::OpenOptions::new().write(true).open(temp.0.join("old")).is_ok());
+    }
+    assert!(crate::io::verify_native_data(&file, &data).is_none());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn export_copy_pins_the_source_and_guards_non_adopting_saves() {
+    let temp = ExportTestDir::new("pin-export");
+    let path = temp.0.join("draft.docx");
+    let copy = temp.0.join("copy.txt");
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "text.insert", json!({"text": "original"}));
+    run(&mut s, "file.save", json!({"path": path}));
+    let original = crate::file_access::file_identity(&path).unwrap();
+    assert_eq!(s.source_file.as_ref().unwrap().id, original);
+    std::fs::hard_link(&path, &copy).unwrap();
+    let error = s.run("file.saveAs", &json!({"path": copy})).unwrap_err();
+    assert!(error.to_string().contains("working document"));
+    assert_eq!(crate::file_access::file_identity(&copy).unwrap(), original);
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&copy, "unrelated").unwrap();
+    assert_ne!(crate::file_access::file_identity(&copy).unwrap(), original);
+    run(&mut s, "file.saveAs", json!({"path": copy}));
+    assert_eq!(s.path.as_ref(), Some(&path));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn export_copy_keeps_distinct_missing_names() {
+    for (original, export) in [("Report.txt", "report.txt"), ("café.txt", "cafe\u{301}.txt"), ("σ.txt", "ς.txt"), ("café.txt", "other.txt")] {
+        let temp = ExportTestDir::new("case");
+        let source = temp.0.join(original);
+        let copy = temp.0.join(export);
+        std::fs::write(&source, "saved").unwrap();
+        let folded = copy.exists();
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        run(&mut s, "file.open", json!({"path": source}));
+        std::fs::remove_file(&source).unwrap();
+        let result = s.run("file.saveAs", &json!({"path": copy, "copy": true}));
+        if folded {
+            assert!(result.unwrap_err().to_string().contains("working document"));
+            assert!(!copy.exists());
+        } else {
+            result.unwrap();
+            assert!(copy.exists() && !source.exists());
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn export_copy_preserves_the_last_link_after_unlink() {
+    for ext in ["docx", "txt"] {
+        let temp = ExportTestDir::new("last-link");
+        let original = temp.0.join(format!("draft.{ext}"));
+        let alias = temp.0.join("last.pdf");
+        let other = temp.0.join("other.txt");
+        let mut saved = Session::new(wordcraft_doc::Document::new());
+        run(&mut saved, "text.insert", json!({"text": "original"}));
+        run(&mut saved, "file.save", json!({"path": original}));
+        let mut opened = Session::new(wordcraft_doc::Document::new());
+        run(&mut opened, "file.open", json!({"path": original}));
+        let bytes = std::fs::read(&original).unwrap();
+        std::fs::hard_link(&original, &alias).unwrap();
+        std::fs::write(&other, b"unrelated").unwrap();
+        std::fs::remove_file(&original).unwrap();
+        for s in [Some(&mut opened), (ext == "docx").then_some(&mut saved)].into_iter().flatten() {
+            run(s, "text.insert", json!({"text": " revised"}));
+            assert!(s.run("file.exportPdf", &json!({"path": alias})).unwrap_err().to_string().contains("working document"));
+            assert_eq!(std::fs::read(&alias).unwrap(), bytes);
+            run(s, "file.saveAs", json!({"path": other, "copy": true}));
+            assert!(s.dirty);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_export_copy_cannot_replace_the_working_document_or_an_alias() {
+    let temp = ExportTestDir::new("export-source");
+    let dir = &temp.0;
+    let original = dir.join("draft.docx");
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    run(&mut s, "text.insert", json!({"text": "original"}));
+    run(&mut s, "file.save", json!({"path": original}));
+    let saved = std::fs::read(&original).unwrap();
+    run(&mut s, "text.insert", json!({"text": " revised"}));
+
+    let pdf = dir.join("alias.pdf");
+    let png = dir.join("alias.png");
+    std::fs::hard_link(&original, &pdf).unwrap();
+    std::os::unix::fs::symlink(&original, &png).unwrap();
+    for (command, path) in [("file.saveAs", &original), ("file.exportPdf", &pdf), ("file.exportPng", &png)] {
+        let error = s.run(command, &json!({"path": path, "copy": true})).unwrap_err();
+        assert!(error.to_string().contains("working document"), "{error}");
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+    }
+    assert!(s.dirty);
+}
+
 #[test]
 fn copy_refuses_to_fill_clipboard_by_halves_when_export_fails() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("first second"));
@@ -20463,10 +20676,17 @@ fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     assert_ne!(std::fs::read(&path).unwrap(), theirs);
     s.run("text.insert", &json!({"text": "on "})).unwrap();
     s.run("file.save", &json!({"ifUnchanged": true})).expect("saved here last");
-    // A copy written over the file is the file now: AutoSave goes on from it.
-    s.run("file.save", &json!({"path": p, "copy": true})).unwrap();
+    // Export copies cannot replace the working document: the refusal keeps its bytes
+    // and stamp, so AutoSave still works against the file that was last saved here.
+    let before_copy = std::fs::read(&path).unwrap();
+    let stamp_before_copy = s.disk_stamp;
     s.run("text.insert", &json!({"text": "copied "})).unwrap();
-    s.run("file.save", &json!({"ifUnchanged": true})).expect("the copy is the file now");
+    let err = s.run("file.save", &json!({"path": p, "copy": true})).unwrap_err().to_string();
+    assert!(err.contains("working document"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), before_copy);
+    assert_eq!(s.disk_stamp, stamp_before_copy);
+    assert!(s.dirty);
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("the refused copy left the file as we saved it");
     // Without a record of how the file looked, no conditional write; the user's own save writes.
     s.disk_stamp = None;
     s.run("text.insert", &json!({"text": "unknown "})).unwrap();
@@ -20530,7 +20750,7 @@ fn a_template_saved_to_another_path_leaves_the_autosave_stamp_alone() {
     std::fs::write(&own, b"external").unwrap();
     s.run("text.insert", &json!({"text": "again "})).unwrap();
     let err = s.run("file.save", &json!({"ifUnchanged": true})).unwrap_err().to_string();
-    assert!(err.contains("changed or removed by another program"), "{err}");
+    assert!(err.contains("changed or removed by another program") && err.contains("failed save"), "{err}");
     assert_eq!(std::fs::read(&own).unwrap(), b"external");
     let _ = std::fs::remove_dir_all(&dir);
 }
