@@ -1,5 +1,7 @@
 # WordCraft roadmap
 
+> **Last updated:** 2027-01-02 · DOCX list labels: `hebrew1` draws Hebrew numerals and `hindiNumbers` draws Devanagari digits (#7507).
+
 > **Last updated:** 2026-12-25 · Document the separate AutoFit and wrap gap thresholds (#9142).
 
 > **Equation nesting update:** 2026-10-28 · New equation edits refuse excessive structure nesting before it can produce an unreadable or truncated save (#3618). Empty arguments, native matrix/list containers and enclosing table cells count toward the budget. Refusal preserves the document, caret and history. Existing deeper trees can be made shallower; table/content-control reader limits and equation grammar remain separate.
@@ -153,6 +155,8 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
 Headless MCP now uses the same region resolver as other CLI commands. Its initial blank document, later New commands and plain-text, Markdown and HTML imports use the region's paper. Explicit file sizes and proofing-language defaults are unchanged; synthetic stdio, save and fresh-reopen checks cover A4 and Letter.
 
 ## Progress log
+
+- 2026-11-29: DOCX list labels: `hebrew1` draws Hebrew numerals (א, ב, ג, …, יא; 15 and 16 are טו and טז; 0 and past 999 stay decimal) and `hindiNumbers` draws Devanagari digits (१, २, ३), instead of ordinary decimals (#7507). `hebrew2` and the other Hindi formats still show decimal. No ranked gap changed.
 
 - 2026-12-25: Gujarati interface language (`gu`): File › Options › Interface language offers ગુજરાતી, and `gu`, `gu-IN` and `gu_IN.UTF-8` system locales pick it. The catalog is craft-i18n's `locales/gu/wordcraft.tsv` (`craft-i18n.rev` at 78b1108e); interface text is drawn by the embedded Noto Sans Gujarati face. The Gujarati interface doesn't set the language of new documents. The web build embeds no Gujarati, Devanagari, Arabic or Korean face, so there a Gujarati, Hindi, Arabic or Korean browser language doesn't pick the interface by itself; each stays a choice in Options. Readiness estimates unchanged.
 - 2026-12-24: Five Indian interface languages: File › Options › Interface language offers বাংলা, मराठी, తెలుగు, മലയാളം and ଓଡ଼ିଆ, and their system locales pick them. The catalogs are in craft-i18n. No proofing, so none sets the language of new documents. The web build has no font for these scripts and doesn't start in them (or in Hindi, Arabic or Korean) by itself. Readiness estimates unchanged.
@@ -1073,6 +1077,8 @@ MATH glyphs that reference the same construction now share its immutable variant
 - 2026-10-15: Find opens Navigation on Results; editing the query restores Results after manual Headings/Pages navigation. Typed and selected-text searches retain document contents (#2096).
 
 ## Revision history
+
+> 2026-11-29 · Progress log: DOCX `hebrew1` and `hindiNumbers` list labels draw Hebrew numerals and Devanagari digits (#7507). No ranked gap changed.
 
 > 2026-12-25 · Document the separate AutoFit and wrap gap thresholds (#9142).
 > 2026-12-25 · The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
