@@ -3477,3 +3477,18 @@ fn showing_a_ribbon_tab_leaves_values_outside_a_fields_range_alone() {
     assert_eq!(widths(h.state()), before, "the column keeps its width");
     assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
 }
+
+#[test]
+fn citation_picker_switches_live_citations_to_numbered_and_back() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.citation", &json!({"source":{"author":"Ash, Leo","year":"2018","title":"Kilns"}})).unwrap();
+    let mut h = tab_harness(WordApp::new(s, Default::default()), "References");
+    let text = |h: &Harness| h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body);
+    let original = text(&h);
+    click_button(&mut h, "Style: APA");
+    click_row(&mut h, "Vancouver");
+    assert!(text(&h).contains("(1)"));
+    click_button(&mut h, "Style: Vancouver");
+    click_row(&mut h, "APA");
+    assert_eq!(text(&h), original);
+}

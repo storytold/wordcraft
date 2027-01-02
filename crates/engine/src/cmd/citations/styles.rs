@@ -22,6 +22,8 @@ pub enum Name {
     InitialsLast,
     /// Rivera A.
     LastSpaceInitials,
+    /// Rivera AM
+    LastCompactInitials,
     /// RIVERA, Alex
     UpperLastFirst,
     /// RIVERA A
@@ -94,7 +96,7 @@ const AUTHOR_DATE: Cite = Cite::AuthorDate { year_sep: " ", pages_sep: ", p. " }
 
 /// Every style, in picker order (alphabetical). Formats follow the published style guides'
 /// rules for the source types WordCraft records, written in our own words.
-pub static STYLES: [CiteStyle; 12] = [
+pub static STYLES: [CiteStyle; 13] = [
     CiteStyle {
         name: "APA",
         aliases: &["apa"],
@@ -249,6 +251,19 @@ pub static STYLES: [CiteStyle; 12] = [
         book: "⟦{names}. ⟧{title}.⟦ {pub},⟧ {year}.⟦ {url}.⟧",
         article: "⟦{names}. ⟧“{title}.” {journal}⟦ {volume}⟧ ({year})⟦: {pages}⟧.⟦ {url}.⟧",
         bib_title: "Bibliography",
+    },
+    // Vancouver: round brackets in text, full page ranges and the first six authors.
+    CiteStyle {
+        name: "Vancouver",
+        aliases: &["vancouver"],
+        cite: Cite::Number { open: "(", close: ")", pages_sep: None },
+        and: "and",
+        et_al_from: 7,
+        order: Order::Cited,
+        names: Names { max: 6, et_al: ", et al.", ..names(Name::LastCompactInitials, Name::LastCompactInitials, ", ", ", ", ", ") },
+        book: "{n}. ⟦{names}. ⟧{title}.⟦ {edition}.⟧⟦ {pub};⟧ {year}.⟦ Available from: {url}⟧",
+        article: "{n}. ⟦{names}. ⟧{title}. {journal}. {year}⟦;{volume}⟧⟦({issue})⟧⟦:{pages}⟧.⟦ doi:{doi}.⟧",
+        bib_title: "References",
     },
 ];
 
