@@ -48,8 +48,14 @@ pub fn start() {
         let bridge = crate::host::Bridge::detect(&canvas);
         let app_bridge = bridge.clone();
         let dirty = Rc::new(Cell::new(false));
+        // Resolve the initial document before accepting edits. A slow response must
+        // never replace a document the user has already started working on.
+        let initial = match query_param("open") {
+            Some(url) if bridge.is_none() => Some(crate::open_url::download(&url).await),
+            _ => None,
+        };
         let mut options = eframe::WebOptions::default();
-        if query().contains("webgl")
+        if query_param("webgl").is_some()
             && let eframe::egui_wgpu::WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup
         {
             create.instance_descriptor.backends = eframe::wgpu::Backends::GL;
@@ -118,7 +124,7 @@ pub fn start() {
                     let (intake, sender) = FileIntake::new(Wake::new(waker(&ctx)));
 
                     // In host mode the parent sends the document to edit; no sample meanwhile.
-                    let sample = app_bridge.is_none() && query().contains("sample");
+                    let sample = app_bridge.is_none() && initial.is_none() && query_param("sample").is_some();
                     // A blank document is made below, once the preferences and the Normal template are in.
                     let doc = if sample { wordcraft_engine::sample::sample_document() } else { wordcraft_engine::doc::Document::new() };
                     let mut session = Session::new(doc);
@@ -141,9 +147,14 @@ pub fn start() {
                         let doc = app.session.normal_document();
                         app.session.set_document(doc);
                     }
-                    // No document to show: start on File › Home, as the desktop app does (#766).
-                    if !sample {
-                        app.start_screen();
+                    // Keep the status bar visible if a requested download failed.
+                    match initial {
+                        Some(Ok(file)) => sender.dropped(vec![file]),
+                        Some(Err(message)) => messages.borrow_mut().push(wordcraft_ui_egui::i18n::t(message).to_owned()),
+                        None if !sample => {
+                            app.start_screen();
+                        }
+                        None => {}
                     }
                     // The host's name for the user signs this visit's work, but isn't stored as the
                     // browser's own preference, which a visit outside the host would restore.

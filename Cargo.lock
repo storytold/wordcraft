@@ -9270,6 +9270,7 @@ dependencies = [
  "js-sys",
  "log",
  "serde_json",
+ "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

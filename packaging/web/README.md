@@ -84,6 +84,25 @@ Local test: `python3 -m http.server 8765` inside the folder, then open http://lo
   downloads) are blocked.
 - Don't send `X-Frame-Options: DENY` or a `frame-ancestors` CSP that excludes the embedding page.
 
+## Open a public document (`?open=`)
+
+A same-origin iframe can load a document when it starts. Percent-encode the document URL
+as a single query value. For example, `/wordcraft/?open=%2Ffiles%2Fagenda.docx` opens
+`/files/agenda.docx`. Relative URLs resolve against the editor page. Another server must
+use HTTPS and allow the editor origin through CORS. Top-level pages and cross-origin
+embeds cannot start a download this way.
+
+Use a direct public link with no credentials or secrets. The iframe URL can appear in
+history and server logs. The request sends no credentials or referrer and follows no
+redirects. The server must return HTTP 200 within 30 seconds, with a nonempty document
+of at most 32 MiB after decompression. The URL value can be up to 8192 bytes.
+
+Use a document extension such as `.docx`, `.odt`, `.rtf` or `.txt`. For an extensionless
+endpoint the editor tries to identify the format from the bytes. The file opens under
+a generic name. Save downloads a copy. Both host bridges take precedence over `open`,
+which takes precedence over `sample`. Use a bridge to open private files or save back
+to the server.
+
 ## The parent bridge (`?host=parent`)
 
 A page framing WordCraft in a **same-origin** iframe can add `?host=parent` to the iframe's URL
