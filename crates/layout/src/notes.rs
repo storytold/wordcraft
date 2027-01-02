@@ -278,17 +278,17 @@ impl NoteBox {
                 continue;
             }
             match it {
-                Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
+                Placed::Lines { story, path, para, l0, l1, x, y, turn, frames } => {
                     let Some(first) = para.lines.get(l0) else { continue };
                     let ft = first.top;
                     // The first line that ends below the cut starts the tail.
                     let k = (l0..l1).find(|&k| para.lines.get(k).is_none_or(|l| y + l.top - ft + l.height > cut + 0.01)).unwrap_or(l1);
                     let ky = para.lines.get(k).map_or(y, |l| y + l.top - ft);
                     if k > l0 {
-                        head.push(Placed::Lines { story, path: path.clone(), para: para.clone(), l0, l1: k, x, y, turn });
+                        head.push(Placed::Lines { story, path: path.clone(), para: para.clone(), l0, l1: k, x, y, turn, frames: frames.clone() });
                     }
                     if k < l1 {
-                        tail.push(Placed::Lines { story, path, para, l0: k, l1, x, y: ky, turn });
+                        tail.push(Placed::Lines { story, path, para, l0: k, l1, x, y: ky, turn, frames });
                     }
                 }
                 Placed::Fill { rect, color } => {
