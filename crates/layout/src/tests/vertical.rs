@@ -437,6 +437,45 @@ fn tate_chu_yoko_in_bidi_line_uses_its_own_visual_bounds() {
             assert!((2.0 * (cx - pen_x) - own).abs() < 0.05, "{text:?}: RTL glyph centred by own advance: {} against {own}", 2.0 * (cx - pen_x));
         }
     }
+
+    // For a non-rightmost RTL slot, neighbour distance preserves character spacing (`rc.spacing`).
+    let text = "hi אב";
+    let start = text.find("אב").expect("RTL target");
+    let end = start + "אב".len();
+    let spacing = 3.0;
+    let mut d = Document::from_text(text);
+    d.last_section.text_direction = TextDirection::Down;
+    d.para_mut(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .format(start, end, &|c: &mut CharProps| {
+            c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+            c.spacing = Some(spacing);
+        })
+        .unwrap();
+    let l = lay(&d);
+    let pl = para_of(&l, 0);
+    let line = pl.lines.first().expect("one line");
+    let run: Vec<_> = (line.c0..line.c1).filter(|&k| pl.clusters[k].start >= start && pl.clusters[k].end <= end).collect();
+    let second_k = run[1];
+    let st = &pl.styles[pl.clusters[second_k].style as usize];
+    let g = &pl.glyphs[pl.clusters[second_k].g0 as usize];
+    let own = st.face.advance(g.gid) as f32 * st.size / st.face.upem.max(1.0) as f32;
+    let draws = display::page_display(&d, &l.pages[0], &Default::default());
+    let (cx, pen_x) = draws
+        .iter()
+        .find_map(|d| match d {
+            display::Draw::Turned { items, .. } => items.iter().find_map(|it| match it {
+                display::Draw::Rotated { cx, items, .. } => items.iter().find_map(|i| match i {
+                    display::Draw::Glyphs { text, glyphs, .. } if text == "ב" => glyphs.first().map(|g| (*cx, g.1)),
+                    _ => None,
+                }),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("second RTL glyph drawn upright");
+    let expected = own + spacing;
+    assert!((2.0 * (cx - pen_x) - expected).abs() < 0.05, "RTL non-rightmost slot includes spacing: {} against {expected}", 2.0 * (cx - pen_x));
 }
 
 /// A `vert` run of one half-width digit takes the glyph's own advance: centring it in a whole em

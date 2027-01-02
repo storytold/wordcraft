@@ -1152,7 +1152,8 @@ fn enclosures(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 
 /// Draws a horizontal-in-vertical run (`w:eastAsianLayout/@w:vert`, 縦中横) in top-to-bottom text:
 /// Word turns the run 90 degrees left from the way vertical text lies, so its characters stand
-/// upright side by side across the line, reading left to right, inside the length the run takes
+/// upright side by side across the line, reading left to right (right to left for an RTL run),
+/// inside the length the run takes
 /// along the line (a pair of half-width digits fits one character's height). Every cluster is
 /// drawn on its own in a frame turned -90° about the em square the page's +90° turn cancels. `at`
 /// is the run's extent along the line (page coordinates of the unturned frame) and its baseline;
@@ -1183,11 +1184,12 @@ fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
     let mut out = Vec::with_capacity(n);
     for (k, slot) in slots.iter().enumerate() {
         let Some(&first) = glyphs.get(slot.start) else { continue };
-        // The cluster's advance along the line, which centres its ink in its em square: for LTR
-        // up to the next cluster's first glyph, else (and for RTL, where the next logical cluster
-        // sits to the left) the cluster's own width from the face, so the glyph does not shift
-        // along the line.
-        let advance = match glyphs.get(slot.end).filter(|_| !rtl) {
+        // The cluster's advance along the line, which centres its ink in its em square: up to
+        // the visually next cluster's first glyph (for LTR the next logical slot; for RTL the
+        // previous logical slot, which sits to the right), so letter-spacing is included. For the
+        // rightmost slot, fall back to the cluster's own width from the face.
+        let neighbour = if rtl { k.checked_sub(1).and_then(|p| glyphs.get(slots[p].start)) } else { glyphs.get(slot.end) };
+        let advance = match neighbour {
             Some(next) => (first.1 - next.1).abs(),
             None => slot
                 .clone()
