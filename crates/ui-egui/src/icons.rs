@@ -439,7 +439,8 @@ pub fn spec(name: &'static str) -> IconSpec<'static> {
 
 /// The icon a command's button shows outside its own ribbon group (custom groups, the Quick
 /// Access Toolbar): the one its ribbon button uses, which is usually named after the id's last
-/// part. A name the set doesn't have draws the framework's fallback tile.
+/// part. A command without an icon shows its first letter in a box: the framework paints nothing for a
+/// name it doesn't have, which left the button blank.
 pub fn for_command(id: &str) -> IconSpec<'static> {
     const ICONS: &[(&str, &str)] = &[
         ("arrange.wrap", "wrapText"),
@@ -462,6 +463,7 @@ pub fn for_command(id: &str) -> IconSpec<'static> {
         ("view.marks", "pilcrow"),
         ("edit.repeat", "redo"),
         ("file.new", "blankPage"),
+        ("file.exportPdf", "export"),
         ("tools.customizeRibbon", "more"),
     ];
     let name: Cow<'static, str> = match ICONS.iter().find(|(c, _)| *c == id) {
@@ -473,10 +475,11 @@ pub fn for_command(id: &str) -> IconSpec<'static> {
     if let Some(icon) = glyphs::ICONS.iter().find(|icon| icon.0 == name) {
         return IconSpec::glyph(icon);
     }
-    match OWN_OVER_CATALOG.iter().find(|(plain, _)| *plain == name) {
-        Some((_, own)) => IconSpec::svg(IconId::new(own)),
-        None => IconSpec::svg(IconId::from(name)),
-    }
+    let icon = match OWN_OVER_CATALOG.iter().find(|(plain, _)| *plain == name) {
+        Some((_, own)) => IconId::new(own),
+        None => IconId::from(name.clone()),
+    };
+    if craft::ui::primitives::has_icon(&icon) { IconSpec::svg(icon) } else { IconSpec::initial(&name) }
 }
 
 /// An Insert › Icons library icon as a value glyph, drawn from the same path data the inserted
@@ -547,6 +550,7 @@ mod tests {
     /// is refused and replaced by the catalog's icon of the same name.
     #[test]
     fn no_app_icon_is_shadowed_by_the_catalog() {
+        register();
         let catalog = craft::ui::primitives::icon_names();
         let names: Vec<&str> = WORDCRAFT_ICONS.icons.iter().map(|(name, _)| *name).collect();
         let shadowed: Vec<&&str> = names.iter().filter(|name| catalog.binary_search(name).is_ok()).collect();
@@ -567,6 +571,24 @@ mod tests {
     #[test]
     fn for_command_picks_the_text_glyph_before_the_own_svg() {
         assert!(matches!(for_command("view.marks").source, craft::ui::primitives::IconSource::Glyph(_)));
+    }
+
+    /// Any command can go on the Quick Access Toolbar, so each one shows something there: its icon, or its first
+    /// letter when it has none. Export PDF has the Export icon.
+    #[test]
+    fn no_command_button_is_blank() {
+        use craft::ui::primitives::{IconSource, has_icon};
+        register();
+        let session = wordcraft_engine::Session::new(wordcraft_doc::Document::new());
+        let blank: Vec<&str> = session
+            .registry
+            .all()
+            .iter()
+            .map(|spec| spec.id)
+            .filter(|id| matches!(for_command(id).source, IconSource::Svg(icon) if !has_icon(&icon)))
+            .collect();
+        assert!(blank.is_empty(), "these commands' buttons show nothing: {blank:?}");
+        assert_eq!(for_command("file.exportPdf"), spec("export"));
     }
 
     /// #6768: the Insert › Shapes Arrow tile is the block arrow that tile inserts, outlined as the
