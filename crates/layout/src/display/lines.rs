@@ -1172,9 +1172,10 @@ fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
     let mut out = Vec::with_capacity(n);
     for (k, slot) in slots.iter().enumerate() {
         let Some(&first) = glyphs.get(slot.start) else { continue };
-        // The cluster's anchor along the line, which centres its extent on `cx`: up to the next
-        // cluster's first glyph for a non-final slot, else the midpoint of `[min_left, max_right]`
-        // across all glyphs in the cluster so leftward combining-mark overhang is included.
+        // The cluster's anchor along the line, which centres its extent on `cx`: non-final slots
+        // deliberately keep the pen advance to the next cluster's first glyph (matching existing
+        // layout); only the final slot uses the midpoint of `[min_left, max_right]` across all
+        // glyphs in the cluster so leftward combining-mark overhang is included (#12962).
         let mid = match glyphs.get(slot.end) {
             Some(next) => first.1 + (first.1 - next.1).abs() / 2.0,
             None => {
