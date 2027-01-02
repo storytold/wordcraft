@@ -936,6 +936,18 @@ mod tests {
         assert_eq!(p.word_at(1), (0, 4));
     }
 
+    #[test]
+    fn word_edits_keep_combining_kana_marks_with_their_base() {
+        // がく and パン, each with the voicing mark stored separately.
+        for word in ["か\u{3099}く", "ハ\u{309a}ン"] {
+            let mut p = Paragraph::with_text(&format!("{word}、次"), CharProps::default());
+            assert_eq!(p.word_at(0), (0, word.len()));
+            assert_eq!(p.word_start(word.len()), 0);
+            p.delete(0, p.word_end(0)).unwrap();
+            assert_eq!(p.text, "、次");
+        }
+    }
+
     proptest::proptest! {
         #[test]
         fn edits_keep_runs_consistent(ops in proptest::collection::vec((0u8..4, 0usize..40, 0usize..40, "[a-zé ]{0,5}"), 0..40)) {
