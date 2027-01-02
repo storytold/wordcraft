@@ -359,6 +359,125 @@ fn tate_chu_yoko_at_the_end_of_a_bidi_line_takes_its_length() {
     assert!((two.1 - one.1 - len / 2.0).abs() < 0.05, "half the run's length apart: {} against {}", two.1 - one.1, len / 2.0);
 }
 
+/// On a bidirectional line, a `vert` run takes its own visual span rather than reaching to the
+/// next cluster's left edge (which can sit across opposite-direction text or to the left of the
+/// run) or `last.trailing()` (which is the left edge for an RTL run).
+#[test]
+fn tate_chu_yoko_in_bidi_line_uses_its_own_visual_bounds() {
+    let cases = [
+        ("a12שלום", "12", false, false, "1", "2"),
+        ("א12ב", "12", false, false, "1", "2"),
+        ("12 שלום", "12", true, false, "1", "2"),
+        ("hi אב", "אב", false, true, "א", "ב"),
+        ("hi אי", "אי", false, true, "א", "י"),
+    ];
+    for (text, target, rtl_para, rtl_run, first_ch, second_ch) in cases {
+        let start = text.find(target).expect("target in text");
+        let end = start + target.len();
+        let mut d = Document::from_text(text);
+        d.last_section.text_direction = TextDirection::Down;
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.props.bidi = rtl_para.then_some(true);
+        p.format(start, end, &|c: &mut CharProps| {
+            c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+        })
+        .unwrap();
+        let l = lay(&d);
+        let pl = para_of(&l, 0);
+        let line = pl.lines.first().expect("one line");
+        assert!(!line.vis.is_empty(), "{text:?}: line must be bidirectional");
+        let run: Vec<_> = (line.c0..line.c1).filter(|&k| pl.clusters[k].start >= start && pl.clusters[k].end <= end).collect();
+        let lo = run.iter().filter_map(|&k| line.cl_left(k)).fold(f32::INFINITY, f32::min);
+        let hi = run.iter().filter_map(|&k| line.cl_right(k)).fold(f32::NEG_INFINITY, f32::max);
+        let len = hi - lo;
+        assert!(len > 0.0, "{text:?}: non-empty run span");
+
+        let draws = display::page_display(&d, &l.pages[0], &Default::default());
+        let marks = rotated_marks(&draws);
+        let a = marks.iter().find(|m| m.0 == first_ch).expect("first glyph drawn upright");
+        let b = marks.iter().find(|m| m.0 == second_ch).expect("second glyph drawn upright");
+        assert!((a.2 - b.2).abs() < 0.01, "{text:?}: one page height: {a:?} {b:?}");
+        if rtl_run {
+            assert!(b.1 < a.1, "{text:?}: first right of second: {a:?} {b:?}");
+        } else {
+            assert!(a.1 < b.1, "{text:?}: first left of second: {a:?} {b:?}");
+        }
+        let dist = if rtl_run { a.1 - b.1 } else { b.1 - a.1 };
+        assert!((dist - len / 2.0).abs() < 0.05, "{text:?}: half the run's length apart: {dist} against {len}/2 ({})", len / 2.0);
+        // The pair's midpoint along the line matches the run's midpoint, not a neighbour's edge.
+        let turned = draws.iter().find_map(|d| match d {
+            display::Draw::Turned { items, .. } => Some(items),
+            _ => None,
+        });
+        let cx = turned.into_iter().flatten().find_map(|it| match it {
+            display::Draw::Rotated { cx, items, .. } if items.iter().any(|g| matches!(g, display::Draw::Glyphs { text, .. } if text == first_ch)) => {
+                Some(*cx)
+            }
+            _ => None,
+        });
+        let expected_mid = (lo + hi) / 2.0;
+        assert!(cx.is_some_and(|cx| (cx - expected_mid).abs() < 0.05), "{text:?}: cx {cx:?} matches run midpoint {expected_mid}");
+        if rtl_run {
+            let first_k = run[0];
+            let st = &pl.styles[pl.clusters[first_k].style as usize];
+            let g = &pl.glyphs[pl.clusters[first_k].g0 as usize];
+            let own = st.face.advance(g.gid) as f32 * st.size / st.face.upem.max(1.0) as f32;
+            let pen_x = turned
+                .into_iter()
+                .flatten()
+                .find_map(|it| match it {
+                    display::Draw::Rotated { items, .. } => items.iter().find_map(|d| match d {
+                        display::Draw::Glyphs { text, glyphs, .. } if text == first_ch => glyphs.first().map(|g| g.1),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .expect("first glyph pen x");
+            let cx = cx.expect("first glyph cx");
+            assert!((2.0 * (cx - pen_x) - own).abs() < 0.05, "{text:?}: RTL glyph centred by own advance: {} against {own}", 2.0 * (cx - pen_x));
+        }
+    }
+
+    // For a non-rightmost RTL slot, neighbour distance preserves character spacing (`rc.spacing`).
+    let text = "hi אב";
+    let start = text.find("אב").expect("RTL target");
+    let end = start + "אב".len();
+    let spacing = 3.0;
+    let mut d = Document::from_text(text);
+    d.last_section.text_direction = TextDirection::Down;
+    d.para_mut(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .format(start, end, &|c: &mut CharProps| {
+            c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+            c.spacing = Some(spacing);
+        })
+        .unwrap();
+    let l = lay(&d);
+    let pl = para_of(&l, 0);
+    let line = pl.lines.first().expect("one line");
+    let run: Vec<_> = (line.c0..line.c1).filter(|&k| pl.clusters[k].start >= start && pl.clusters[k].end <= end).collect();
+    let second_k = run[1];
+    let st = &pl.styles[pl.clusters[second_k].style as usize];
+    let g = &pl.glyphs[pl.clusters[second_k].g0 as usize];
+    let own = st.face.advance(g.gid) as f32 * st.size / st.face.upem.max(1.0) as f32;
+    let draws = display::page_display(&d, &l.pages[0], &Default::default());
+    let (cx, pen_x) = draws
+        .iter()
+        .find_map(|d| match d {
+            display::Draw::Turned { items, .. } => items.iter().find_map(|it| match it {
+                display::Draw::Rotated { cx, items, .. } => items.iter().find_map(|i| match i {
+                    display::Draw::Glyphs { text, glyphs, .. } if text == "ב" => glyphs.first().map(|g| (*cx, g.1)),
+                    _ => None,
+                }),
+                _ => None,
+            }),
+            _ => None,
+        })
+        .expect("second RTL glyph drawn upright");
+    let expected = own + spacing;
+    assert!((2.0 * (cx - pen_x) - expected).abs() < 0.05, "RTL non-rightmost slot includes spacing: {} against {expected}", 2.0 * (cx - pen_x));
+}
+
 /// A `vert` run of one half-width digit takes the glyph's own advance: centring it in a whole em
 /// shifted its advance box along the line by the rest of the em (a quarter em for a half-width
 /// digit). The cluster's advance also holds the automatic space before the next character.

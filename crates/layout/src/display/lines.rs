@@ -243,6 +243,7 @@ struct Placement {
     start: f32,
     end: f32,
     base: f32,
+    rtl: bool,
 }
 
 /// What revisions a run shows: the colour and highlight it draws in, the insertion and deletion it
@@ -362,7 +363,8 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
         if ctx.down && rc.vert {
             // 縦中横: the run across the line, upright (see [`tate_chu_yoko`]).
             let at = placement(ctx, start, end);
-            out.extend(tate_chu_yoko(&paint, run, at));
+            let boxes = run_cluster_boxes(ctx, start, end);
+            out.extend(tate_chu_yoko(&paint, run, at, &boxes));
         } else {
             out.push(paint.glyphs(run.glyphs, run.text, run.ranges));
         }
@@ -380,14 +382,24 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
 /// The run's extent along the line and its baseline, in page coordinates of the unturned frame.
 fn placement(ctx: &LineContext<'_, '_, '_>, run_start: usize, run_end: usize) -> Placement {
     let (line, x, base) = (ctx.line, ctx.x, ctx.base);
+    if !line.vis.is_empty() {
+        // On a bidirectional line `vis` is indexed in logical cluster order while storing visual
+        // boxes, so a neighbouring cluster's left edge can sit across opposite-direction text or
+        // to the left of the run, and `last.trailing()` is the left edge for an RTL run.
+        let (a, b) = (run_start.saturating_sub(line.c0), run_end.saturating_sub(line.c0));
+        let slice = line.vis.get(a..b).unwrap_or(&[]);
+        let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+        for v in slice {
+            lo = lo.min(v.x);
+            hi = hi.max(v.x + v.w);
+        }
+        let rtl = slice.first().is_some_and(|v| v.is_rtl());
+        let (start, end) = if lo.is_finite() && hi.is_finite() { (x + lo, x + hi) } else { (x, x) };
+        return Placement { start, end, base, rtl };
+    }
     let start = x + line.cl_left(run_start).unwrap_or(0.0);
-    // A bidirectional line's visible boxes stop at its last cluster: a run that
-    // ends the line ends at that cluster's trailing edge, not at zero.
-    let end = x + match line.vis.last() {
-        Some(last) if run_end == line.c1 => last.trailing(),
-        _ => line.cl_left(run_end).unwrap_or(0.0),
-    };
-    Placement { start, end, base }
+    let end = x + line.cl_left(run_end).or_else(|| line.xs.last().copied()).unwrap_or(0.0);
+    Placement { start, end, base, rtl: false }
 }
 
 /// The cluster one past the run's last that its decorations span: the trailing spaces, markers and
@@ -1139,18 +1151,38 @@ fn enclosures(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
+/// Per-glyph cluster box `(cluster_index, left, width)` for `run` in unturned page coordinates,
+/// matching the glyph order emitted by [`collect_glyph_run`].
+fn run_cluster_boxes(ctx: &LineContext<'_, '_, '_>, start: usize, end: usize) -> Vec<(usize, f32, f32)> {
+    let mut boxes = Vec::new();
+    for c_idx in start..end {
+        let Some(c) = ctx.pl.clusters.get(c_idx) else { continue };
+        if !matches!(c.kind, ClKind::Text | ClKind::Space) {
+            continue;
+        }
+        let (box_left, box_w) = match (ctx.line.cl_left(c_idx), ctx.line.cl_right(c_idx)) {
+            (Some(l), Some(r)) => (ctx.x + l, (r - l).max(0.0)),
+            _ => (f32::NAN, f32::NAN),
+        };
+        boxes.extend(std::iter::repeat_n((c_idx, box_left, box_w), c.g1.saturating_sub(c.g0) as usize));
+    }
+    boxes
+}
+
 /// Draws a horizontal-in-vertical run (`w:eastAsianLayout/@w:vert`, 縦中横) in top-to-bottom text:
 /// Word turns the run 90 degrees left from the way vertical text lies, so its characters stand
-/// upright side by side across the line, reading left to right, inside the length the run takes
+/// upright side by side across the line, reading left to right (right to left for an RTL run),
+/// inside the length the run takes
 /// along the line (a pair of half-width digits fits one character's height). Every cluster is
 /// drawn on its own in a frame turned -90° about the em square the page's +90° turn cancels. `at`
 /// is the run's extent along the line (page coordinates of the unturned frame) and its baseline;
 /// `run` holds the glyphs, text and ranges [`lines`] built for it, its cluster indices unread;
+/// `boxes` holds each glyph's cluster index and box `(left, width)` from [`run_cluster_boxes`];
 /// `paint` the face, colours and character scale (`w:w`) applied to each glyph as elsewhere.
-fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
+fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement, boxes: &[(usize, f32, f32)]) -> Vec<Draw> {
     let GlyphRun { glyphs, text, ranges, .. } = run;
     let (face, size, x_scale) = (paint.face, paint.size, paint.x_scale);
-    let Placement { start, end, base } = at;
+    let Placement { start, end, base, rtl } = at;
     // One slot per cluster: a cluster shaped to several glyphs (a base letter and its combining
     // mark, a field result's letters) stands in one slot, its glyphs keeping their places in it,
     // and its text is drawn once.
@@ -1172,29 +1204,46 @@ fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
     let mut out = Vec::with_capacity(n);
     for (k, slot) in slots.iter().enumerate() {
         let Some(&first) = glyphs.get(slot.start) else { continue };
-        // The cluster's advance along the line, which centres its ink in its em square: up to the
-        // next cluster's first glyph, else the cluster's own width from the face (a lone half-width
-        // digit is narrower than a whole em), so the glyph does not shift along the line.
-        let advance = match glyphs.get(slot.end) {
-            Some(next) => (first.1 - next.1).abs(),
-            None => slot
-                .clone()
+        let cl_box = boxes.get(slot.start).copied().filter(|&(_, l, w)| l.is_finite() && w.is_finite());
+        let split_cluster = cl_box.is_some_and(|(c_idx, _, _)| {
+            k.checked_sub(1).and_then(|p| boxes.get(slots[p].start)).is_some_and(|b| b.0 == c_idx)
+                || slots.get(k + 1).and_then(|s| boxes.get(s.start)).is_some_and(|b| b.0 == c_idx)
+        });
+        let box_info = cl_box.filter(|_| !split_cluster);
+        let origin = box_info.map_or(first.1, |(_, l, _)| l);
+        let rightmost = if rtl { k == 0 } else { k + 1 == n };
+        let face_width = || {
+            slot.clone()
                 .filter_map(|i| {
-                    glyphs.get(i).map(|&(gid, gx, _)| gx + face.advance(gid) as f32 * size / face.upem.max(1.0) as f32 * x_scale - first.1)
+                    glyphs.get(i).map(|&(gid, gx, _)| gx + face.advance(gid) as f32 * size / face.upem.max(1.0) as f32 * x_scale - origin)
                 })
                 .fold(0.0, f32::max)
-                .abs(),
+                .abs()
         };
-        // Reading order runs left to right on the turned page, so the first cluster is the
-        // leftmost: x of a cluster is `turn origin - cy`, and frame y grows toward the line's start.
-        let cy = across + (n as f32 - 1.0) * 0.5 * step - k as f32 * step;
+        // The cluster's advance along the line, which centres its ink in its em square: for a
+        // non-rightmost cluster, its box width (`cl_right - cl_left`), preserving letter-spacing
+        // and unaffected by any shaping `x_offset` on its first glyph; for the rightmost cluster
+        // (and fallback cases), the cluster's own width from the face relative to `origin`.
+        let advance = match (box_info, rightmost) {
+            (Some((_, _, w)), false) => w,
+            (Some(_), true) => face_width(),
+            (None, _) => {
+                let neighbour = if rtl { k.checked_sub(1).and_then(|p| glyphs.get(slots[p].start)) } else { glyphs.get(slot.end) };
+                neighbour.map_or_else(face_width, |next| (first.1 - next.1).abs())
+            }
+        };
+        // Reading order runs left to right on the turned page (right to left for RTL runs), so
+        // the first cluster is leftmost for LTR and rightmost for RTL: x of a cluster is
+        // `turn origin - cy`, and frame y grows toward the line's start.
+        let pos = if rtl { n - 1 - k } else { k };
+        let cy = across + (n as f32 - 1.0) * 0.5 * step - pos as f32 * step;
         let (t, range) = match ranges.get(slot.start).and_then(|r| text.get(r.clone())) {
             Some(t) => (t.to_string(), 0..t.len()),
             None => (String::new(), 0..0),
         };
         let items = slot
             .clone()
-            .filter_map(|i| glyphs.get(i).map(|&(gid, gx, gy)| (gid, cx - advance / 2.0 + (gx - first.1), cy + size * 0.38 + (gy - first.2))))
+            .filter_map(|i| glyphs.get(i).map(|&(gid, gx, gy)| (gid, cx - advance / 2.0 + (gx - origin), cy + size * 0.38 + (gy - first.2))))
             .collect();
         out.push(Draw::Rotated {
             cx,
@@ -1301,6 +1350,75 @@ fn equation(items: &[MItem], x: f32, base: f32, alpha: f32, screen: bool, out: &
                     equation(std::slice::from_ref(inner), x, base, alpha, screen, out);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_tate_chu_yoko {
+    use super::*;
+
+    /// In an RTL `vert` run, a combining mark emitted before its base glyph with a nonzero
+    /// `x_offset` must not push either its own base letter or the neighbouring slot off-centre:
+    /// each slot is anchored on its cluster box (`cl_left`) and non-rightmost slots use their box
+    /// width (`cl_right - cl_left`), preserving both letter-spacing and shaping-relative marks.
+    #[test]
+    fn tate_chu_yoko_rtl_leading_mark_offset_keeps_slots_centred() {
+        crate::test_fonts();
+        let face = wordcraft_fonts::word::resolve("Source Sans 3", false, false).face;
+        let base_gid = face.glyph_for('A');
+        let mark_gid = face.glyph_for('\u{301}');
+        let second_gid = face.glyph_for('B');
+        let size = 10.0;
+        let k = size / face.upem.max(1.0) as f32;
+        let base_adv = face.advance(base_gid) as f32 * k;
+        let second_adv = face.advance(second_gid) as f32 * k;
+        let spacing = 2.0;
+        let mark_dx = 2.5;
+        let left_b = 10.0;
+        let box_w_b = second_adv + spacing;
+        let left_a = left_b + box_w_b;
+        let box_w_a = base_adv + spacing;
+        let paint =
+            RunPaint { face, size, color: Rgb(0, 0, 0), alpha: 1.0, synth_bold: false, synth_italic: false, text_bg: None, x_scale: 1.0, link: None };
+        let text = "A\u{301}B".to_string();
+        let a_end = "A\u{301}".len();
+        // Mark precedes base in visual order inside the RTL cluster, with a nonzero `x_offset`.
+        let run = GlyphRun {
+            start: 0,
+            end: 2,
+            glyphs: vec![(mark_gid, left_a + mark_dx, 0.0), (base_gid, left_a, 0.0), (second_gid, left_b, 0.0)],
+            ranges: vec![0..a_end, 0..a_end, a_end..text.len()],
+            text,
+        };
+        let boxes = vec![(0, left_a, box_w_a), (0, left_a, box_w_a), (1, left_b, box_w_b)];
+        let draws = tate_chu_yoko(&paint, run, Placement { start: left_b, end: left_a + box_w_a, base: 10.0, rtl: true }, &boxes);
+        assert_eq!(draws.len(), 2);
+        let cx = left_b + (box_w_b + box_w_a) / 2.0;
+        let slot_glyphs = |idx: usize| -> Option<&[(u32, f32, f32)]> {
+            match draws.get(idx)? {
+                Draw::Rotated { items, .. } => match items.as_slice() {
+                    [Draw::Glyphs { glyphs, .. }] => Some(glyphs.as_slice()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        // Rightmost slot (cluster 0): base is centred by its face advance relative to `left_a`,
+        // and the mark keeps its exact shaping offset `mark_dx` from the base.
+        let g0 = slot_glyphs(0);
+        assert!(g0.is_some_and(|g| g.len() == 2), "expected two glyphs in slot 0: {draws:?}");
+        if let Some(g0) = g0 {
+            let (mark_x, base_x) = (g0[0].1, g0[1].1);
+            assert!((2.0 * (cx - base_x) - base_adv).abs() < 0.01, "base off-centre: base_x={base_x}, cx={cx}, base_adv={base_adv}");
+            assert!(((mark_x - base_x) - mark_dx).abs() < 0.01, "mark offset changed: {} vs {mark_dx}", mark_x - base_x);
+        }
+        // Non-rightmost slot (cluster 1): centred by its own box width (`second_adv + spacing`),
+        // unaffected by `mark_dx` on the adjacent cluster.
+        let g1 = slot_glyphs(1);
+        assert!(g1.is_some_and(|g| g.len() == 1), "expected one glyph in slot 1: {draws:?}");
+        if let Some(g1) = g1 {
+            assert!((2.0 * (cx - g1[0].1) - box_w_b).abs() < 0.01, "second slot off-centre: x={}, cx={cx}, box_w_b={box_w_b}", g1[0].1);
         }
     }
 }
