@@ -1560,10 +1560,9 @@ fn compare_equal_path_strips_foreign_insertions_across_adjacent_authors_tables_a
 }
 
 #[test]
-fn compare_whole_block_delete_preserves_base_pending_insertions() {
-    // 1. Whole-paragraph pre-existing insertion in base removed in revised: Compare preserves the
-    //    base's pending `ins` alongside Compare's `del`, so neither Accept All nor Reject All
-    //    leaves unaccepted base text behind.
+fn compare_whole_block_delete_accepts_base_pending_insertions() {
+    // 1. Whole-paragraph pre-existing insertion in base removed in revised: Compare accepts the
+    //    base's `ins` before diffing, so Reject All restores the paragraph.
     let mut base_whole_ins = Document::from_text("Extra\nKeep");
     base_whole_ins.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Author I", "2026-10-15T09:30:00Z"));
     let p0 = base_whole_ins.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
@@ -1576,15 +1575,14 @@ fn compare_whole_block_delete_preserves_base_pending_insertions() {
     assert_all_revision_indices_valid(&cmp_whole.doc);
     let del_p0 = cmp_whole.doc.body[0].as_para().unwrap();
     assert_eq!(del_p0.plain_text(), "Extra");
-    assert_eq!(del_p0.props_of_char(0).ins, Some(0), "whole-block delete must preserve base pending ins on runs");
-    assert_eq!(del_p0.mark.ins, Some(0), "whole-block delete must preserve base pending ins on paragraph mark");
+    assert_eq!(del_p0.props_of_char(0).ins, None, "base pending ins on runs must be accepted");
+    assert_eq!(del_p0.mark.ins, None, "base pending ins on the paragraph mark must be accepted");
     assert!(del_p0.props_of_char(0).del.is_some(), "whole-block delete must still mark runs deleted by Compare");
     assert!(del_p0.mark.del.is_some(), "whole-block delete must still mark paragraph mark deleted by Compare");
-    assert_eq!(cmp_whole.doc.revisions[0].author, "Author I");
     assert_eq!(accept_all_text(&cmp_whole.doc, StoryRef::Body), "Keep");
-    assert_eq!(reject_all_text(&cmp_whole.doc, StoryRef::Body), "Keep");
+    assert_eq!(reject_all_text(&cmp_whole.doc, StoryRef::Body), "Extra\nKeep");
 
-    // 2. Deleted base footnote carrying another author's pending insertion also preserves base `ins`.
+    // 2. Deleted base footnote carrying another author's pending insertion: also accepted.
     let mut base_fn_ins = session_with_note("Keep", "Draft note.", false).doc;
     let base_fn_id = base_fn_ins.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::Footnote).map(|(&id, _)| id).unwrap();
     let ins_rev = base_fn_ins.revisions.len() as u32;
@@ -1598,9 +1596,32 @@ fn compare_whole_block_delete_preserves_base_pending_insertions() {
     let out_fn_p = cmp_fn_ins.doc.para(StoryRef::Part(base_fn_id), &wordcraft_doc::Path::top(0)).unwrap();
     let out_draft_start = out_fn_p.text.find("Draft note.").unwrap();
     let out_draft_props = out_fn_p.props_of_char(out_draft_start);
-    assert_eq!(out_draft_props.ins, Some(ins_rev), "deleted base note must preserve base pending ins");
+    assert_eq!(out_draft_props.ins, None, "deleted base note's pending ins must be accepted");
     assert!(out_draft_props.del.is_some(), "deleted base note must carry Compare's del");
-    assert!(!reject_all_text(&cmp_fn_ins.doc, StoryRef::Part(base_fn_id)).contains("Draft note."));
+    assert!(!accept_all_text(&cmp_fn_ins.doc, StoryRef::Part(base_fn_id)).contains("Draft note."));
+    assert!(reject_all_text(&cmp_fn_ins.doc, StoryRef::Part(base_fn_id)).contains("Draft note."));
+}
+
+#[test]
+fn compare_and_combine_on_a_deleted_paragraph_another_author_inserted() {
+    for mark_inserted in [false, true] {
+        let mut base = Document::from_text("First line\nSecond line\nLast line");
+        base.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Ana", "2026-10-15T09:30:00Z"));
+        let p = base.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap();
+        p.format(0, p.len(), &|c| c.ins = Some(0)).unwrap();
+        p.mark.ins = mark_inserted.then_some(0);
+        let base = roundtrip_docx(&base, "ins-paragraph-base");
+        let rev = Document::from_text("First line\nLast line");
+
+        let (compared, _) = compare_docs(&base, &rev, "ins-paragraph");
+        assert_eq!(accept_all_text(&compared.doc, StoryRef::Body), "First line\nLast line", "mark inserted: {mark_inserted}");
+        assert_eq!(reject_all_text(&compared.doc, StoryRef::Body), "First line\nSecond line\nLast line", "mark inserted: {mark_inserted}");
+
+        // Combine keeps the other author's insertion pending.
+        let (combined, _) = combine_docs(&base, &rev, "ins-paragraph-combine");
+        let ins = combined.doc.body[1].as_para().unwrap().props_of_char(0).ins.expect("Combine must keep the pending insertion");
+        assert_eq!(combined.doc.revisions[ins as usize].author, "Ana");
+    }
 }
 
 /// Builds a document containing a chain of `depth` nested 1x1 tables whose innermost cell holds
@@ -3103,7 +3124,7 @@ fn compare_matched_table_preserves_base_merge_and_num_changes() {
 }
 
 #[test]
-fn compare_table_fallback_preserves_base_pending_insertions() {
+fn compare_table_fallback_accepts_base_pending_insertions() {
     let solid_png = |rgba: [u8; 4]| {
         let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
         wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap()
@@ -3153,7 +3174,7 @@ fn compare_table_fallback_preserves_base_pending_insertions() {
     };
 
     // Same cell text, different media, incompatible grid -> enters table fallback and retains
-    // base table `a`, which must keep base's own pending insertion by "Prior Author".
+    // base table `a`, with base's pending insertion by "Prior Author" accepted.
     let base = make_fallback_table(red_png, vec![200.0], 1, true);
     let rev = make_fallback_table(blue_png, vec![100.0, 100.0], 2, false);
 
@@ -3164,8 +3185,7 @@ fn compare_table_fallback_preserves_base_pending_insertions() {
 
     let cell_p = cmp.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap();
     let extra_off = cell_p.text.find("extra").expect("extra text in fallback cell");
-    assert_eq!(cell_p.props_of_char(extra_off).ins, Some(0), "table fallback must preserve base pending insertion index");
-    assert_eq!(cmp.doc.revisions[0].author, "Prior Author");
+    assert_eq!(cell_p.props_of_char(extra_off).ins, None, "table fallback must accept base pending insertion");
 
     let mut acc = Session::new(cmp.doc.clone());
     acc.run("review.acceptAll", &json!({})).unwrap();
@@ -3173,7 +3193,7 @@ fn compare_table_fallback_preserves_base_pending_insertions() {
 
     let mut rej = Session::new(cmp.doc.clone());
     rej.run("review.rejectAll", &json!({})).unwrap();
-    assert_eq!(rej.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "keep ");
+    assert_eq!(rej.doc.body[0].as_table().unwrap().rows[0].cells[0].blocks[0].as_para().unwrap().plain_text(), "keep extra");
 }
 
 #[test]
@@ -4289,7 +4309,7 @@ fn compare_matched_table_tall_vmerge_preserves_matching_and_guards_mismatched_ex
 fn compare_coalesced_deleted_mark_chain_preserves_sections_props_and_content() {
     // 1. Multi-paragraph chain mixing leading empty paragraph + non-empty paragraphs + multiple
     //    section breaks: nearest-before header/footer absorption must match Accept All, the first
-    //    non-empty paragraph keeps its paragraph style, and the tail's mark insertion survives.
+    //    non-empty paragraph keeps its paragraph style, and the tail's mark insertion is accepted.
     let mut doc = Document::new();
     doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior", "2026-10-15T09:30:00Z"));
     doc.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Insert, "Author", "2026-10-16T09:30:00Z"));
@@ -4349,7 +4369,7 @@ fn compare_coalesced_deleted_mark_chain_preserves_sections_props_and_content() {
     let base_section = base_joined.section.as_ref().expect("base tail section survives");
     assert_eq!(base_section.headers.default, Some(hdr_mid), "base header link");
     assert_eq!(base_section.footers.default, Some(ftr_first), "base footer link");
-    assert_eq!(base_joined.mark.ins, Some(1), "base insertion mark");
+    assert_eq!(base_joined.mark.ins, None, "base insertion mark is accepted");
 
     // 1b. Same chain when the tail paragraph carries no section break: absorbed headers/footers
     //     must land in `doc.last_section` in nearest-before order, matching Accept All.
