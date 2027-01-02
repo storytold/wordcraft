@@ -243,6 +243,7 @@ fn every_control_fits_inside_the_bar() {
         "Font Color",
         "Increase Font Size",
         "Decrease Font Size",
+        "Reset Character Formatting",
     ] {
         let r = member(&h, label).unwrap_or_else(|| panic!("the bar has {label}"));
         rects.push((label.to_string(), r));
@@ -1221,4 +1222,30 @@ fn an_explicit_pick_from_the_filtered_size_box_applies() {
     let row = h.get_by_label("48").rect().center();
     click_at(&mut h, row);
     assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(48.0));
+}
+
+#[test]
+fn reset_character_formatting_keeps_the_paragraph_with_or_without_the_bar() {
+    for menu in [false, true] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("text.insert", json!({"text":"Outdoors"})).unwrap();
+        a.run("select.all", json!({})).unwrap();
+        a.run("para.alignRight", json!({})).unwrap();
+        let original = a.session.doc.clone();
+        a.run("format.bold", json!({})).unwrap();
+        a.run("format.italic", json!({})).unwrap();
+        let formatted = a.session.doc.clone();
+        assert_ne!(formatted, original);
+        a.ui.mini_toolbar = !menu;
+        let mut h = bar_over_app(a);
+        if menu {
+            h.state_mut().run("ui.contextMenu", json!({})).unwrap();
+            steps(&mut h);
+        }
+        let reset = member(&h, "Reset Character Formatting").expect("reset for selected text");
+        click_at(&mut h, reset.center());
+        assert_eq!(h.state().session.doc, original);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.state().session.doc, formatted);
+    }
 }

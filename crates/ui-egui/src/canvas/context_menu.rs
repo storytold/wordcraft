@@ -333,6 +333,9 @@ fn rows(app: &mut WordApp, ui: &mut Ui) {
             }
         });
     }
+    if !app.session.sel.is_collapsed() && !app.session.view.read_mode {
+        item(app, ui, "Reset Character Formatting", "format.resetChar", json!({}));
+    }
     item(app, ui, "Font…", "ui.dialog", json!({"name": "font"}));
     item(app, ui, "Paragraph…", "ui.dialog", json!({"name": "paragraph"}));
     item(app, ui, "Link…", "ui.dialog", json!({"name": "link"}));
