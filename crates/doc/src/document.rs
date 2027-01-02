@@ -799,12 +799,21 @@ impl Document {
     /// The footnotes and endnotes referenced inside text box story `part` (nested boxes too), in
     /// reading order.
     pub fn notes_in_text_box(&self, part: u32) -> Vec<u32> {
+        self.notes_in_text_box_where(part, &mut |_, _| true)
+    }
+
+    /// Like [`Document::notes_in_text_box`]; `keep` says for each object (its paragraph and index)
+    /// whether it counts: one that doesn't is left out, and its text box with it.
+    pub fn notes_in_text_box_where(&self, part: u32, keep: &mut dyn FnMut(&Paragraph, usize) -> bool) -> Vec<u32> {
         let mut out = Vec::new();
         let mut budget = BoxBudget::default();
         if let Some(p) = self.parts.get(&part).filter(|p| p.kind == PartKind::TextBox)
             && budget.enter(part)
         {
             self.walk_objects(&p.blocks, &mut budget, &mut |p, k| {
+                if !keep(p, k) {
+                    return false;
+                }
                 if let Some(InlineObject::NoteRef { id, .. }) = p.objects.get(k) {
                     out.push(*id);
                 }

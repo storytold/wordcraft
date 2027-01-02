@@ -4,7 +4,8 @@ use super::floats::left_out_objects;
 use super::page::PageBuilder;
 use super::placed::Placed;
 use super::{
-    Block, Blocks, Border, Document, HashMap, HideDeleted, InlineObject, Page, ParaLayout, Paragraph, Rect, StoryRef, TextDirection, fields, para,
+    Block, Blocks, Border, Document, HashMap, HideDeleted, InlineObject, LayoutOptions, Page, ParaLayout, Paragraph, Rect, StoryRef, TextDirection,
+    fields, para,
 };
 
 /// Footnote and endnote numbers (each kind counted separately), in document order, as each
@@ -399,8 +400,10 @@ pub(crate) fn place_endnotes(ctx: &mut Ctx, pb: &mut PageBuilder, ids: Vec<u32>,
 }
 
 /// Footnotes referenced in a paragraph laid out as `pl`: in its text, and inside its text boxes
-/// (on the box's cluster), as (cluster, note id).
-pub(crate) fn para_notes(doc: &Document, p: &Paragraph, pl: &ParaLayout) -> Vec<(usize, u32)> {
+/// (on the box's cluster), as (cluster, note id) in the order of the clusters, so that notes go
+/// in the order they are numbered. Like [`note_info`], notes whose reference is a tracked deletion
+/// the box's story leaves out (or in a text box so left out) are not among them.
+pub(crate) fn para_notes(doc: &Document, opts: &LayoutOptions, p: &Paragraph, pl: &ParaLayout) -> Vec<(usize, u32)> {
     let mut notes = pl.notes.clone();
     if p.objects.iter().any(|o| !o.text_boxes().is_empty()) {
         for (ci, c) in pl.clusters.iter().enumerate() {
@@ -408,10 +411,22 @@ pub(crate) fn para_notes(doc: &Document, p: &Paragraph, pl: &ParaLayout) -> Vec<
                 && let Some(o) = p.objects.get(oi).filter(|o| !o.frame().is_some_and(|(_, _, f)| f.hidden))
             {
                 for id in o.text_boxes() {
-                    notes.extend(doc.notes_in_text_box(id).into_iter().map(|n| (ci, n)));
+                    let hide_deleted = opts.hides_deleted(StoryRef::Part(id));
+                    let mut cur: Option<(usize, Vec<bool>)> = None;
+                    let ids = doc.notes_in_text_box_where(id, &mut |bp, k| {
+                        let key = bp as *const Paragraph as usize;
+                        if cur.as_ref().is_none_or(|(at, _)| *at != key) {
+                            let gone = left_out_objects(doc, bp, None, true, hide_deleted);
+                            cur = Some((key, (0..bp.objects.len()).map(gone).collect()));
+                        }
+                        !cur.as_ref().is_some_and(|(_, gone)| gone.get(k).copied().unwrap_or(false))
+                    });
+                    notes.extend(ids.into_iter().map(|n| (ci, n)));
                 }
             }
         }
+        // Stable: notes of one anchor stay in reading order.
+        notes.sort_by_key(|&(ci, _)| ci);
     }
     notes
 }
@@ -428,7 +443,7 @@ pub(crate) fn table_notes(ctx: &mut Ctx, pb: &mut PageBuilder, items: &[Placed])
         let Placed::Lines { story: StoryRef::Body, path, para, l0, l1, .. } = it else { continue };
         let (Some(a), Some(b)) = (para.lines.get(*l0), para.lines.get(l1.saturating_sub(1))) else { continue };
         let notes = match ctx.doc.para(StoryRef::Body, path) {
-            Some(p) => para_notes(ctx.doc, p, para),
+            Some(p) => para_notes(ctx.doc, ctx.opts, p, para),
             None => para.notes.clone(),
         };
         for (ci, id) in notes {
