@@ -1775,6 +1775,92 @@ fn ctrl_click_opens_the_parsed_link() {
     assert_eq!(*opened.borrow(), ["https://example.com/a%7Cb"]);
 }
 
+#[test]
+fn followed_links_reach_the_launcher_without_command_line_syntax() {
+    use super::links::for_launcher;
+    assert_eq!(for_launcher("https://x.example/a|calc"), "https://x.example/a%7Ccalc");
+    assert_eq!(for_launcher("https://x.example/a^b<c>d(e)f!g\"h i"), "https://x.example/a%5Eb%3Cc%3Ed%28e%29f!g%22h%20i");
+    // Ordinary links, queries and existing escapes are unchanged.
+    for ok in ["https://example.com/a?b=1&c=2#d", "mailto:someone@example.com", "https://example.com/caf%C3%A9", "https://example.com/#!/inbox"] {
+        assert_eq!(for_launcher(ok), ok);
+    }
+    assert_eq!(for_launcher("https://x.example/a\nb\x7f"), "https://x.example/a%0Ab%7F");
+    // Desktop launches need escaping. Web links go directly to window.open.
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body text")), Default::default());
+    crate::canvas::follow_link(&mut app, "https://x.example/a|calc".into());
+    let web = cfg!(target_arch = "wasm32");
+    assert_eq!(app.canvas.open_url.as_deref(), Some(if web { "https://x.example/a|calc" } else { "https://x.example/a%7Ccalc" }));
+    crate::canvas::follow_link(&mut app, "https://x.example/#/doc(1)".into());
+    assert_eq!(app.canvas.open_url.as_deref(), Some(if web { "https://x.example/#/doc(1)" } else { "https://x.example/#/doc%281%29" }));
+    if web {
+        return;
+    }
+    // Ctrl/⌘+click on linked text, a linked picture and inside a linked text box: each place a
+    // link is followed from hands the system the encoded link (`url` keeps the parentheses).
+    for case in ["text", "picture", "text-box"] {
+        let link = format!("https://x.example/{case}(1)");
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("See here ")), Default::default());
+        match case {
+            "text" => a.run("select.text", json!({"text": "here"})).map(|_| ()).unwrap(),
+            "picture" => {
+                a.run("caret.docEnd", json!({})).unwrap();
+                let img = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+                let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+                a.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 160})).unwrap();
+            }
+            _ => {
+                a.run("caret.docEnd", json!({})).unwrap();
+                a.run("insert.textBox", json!({"text": "Boxed words"})).unwrap();
+                let bx = a.session.layout().find_object(0, |o| o.text_box.is_some()).expect("the box");
+                let end = Pos { off: bx.off + wordcraft_doc::para::OBJ.len_utf8(), ..bx.pos() };
+                a.run("select.range", json!({"anchor": bx.pos(), "focus": end})).unwrap();
+            }
+        }
+        a.run("insert.link", json!({"url": link})).unwrap();
+        a.session.sel = wordcraft_engine::Selection::caret(Pos::body(0, 0));
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let seen = opened.clone();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+            move |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+                seen.borrow_mut().extend(ctx.output(|o| {
+                    o.commands
+                        .iter()
+                        .filter_map(|c| match c {
+                            egui::OutputCommand::OpenUrl(o) => Some(o.url.clone()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            },
+            a,
+        );
+        steps(&mut h, 6);
+        let layout = h.state_mut().session.layout();
+        let at = match case {
+            // Between the link's "e" and "r".
+            "text" => {
+                let c = layout.caret(&Pos { story: StoryRef::Body, path: wordcraft_doc::Path::top(0), off: 6 }).unwrap();
+                screen(&mut h, c.x, c.top + c.height / 2.0)
+            }
+            _ => {
+                let object = layout.find_object(0, |o| (case == "text-box") == o.text_box.is_some()).expect("the object is laid out");
+                let r = object.rect;
+                page_to_screen(h.state_mut(), 0, r.x + r.w / 2.0, r.y + r.h / 2.0).expect("the object is on screen")
+            }
+        };
+        h.event(egui::Event::PointerMoved(at));
+        h.app_frame();
+        let press = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::COMMAND };
+        h.event_modifiers(press, egui::Modifiers::COMMAND);
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        steps(&mut h, 3);
+        assert_eq!(*opened.borrow(), [format!("https://x.example/{case}%281%29")], "{case}");
+    }
+}
+
 /// Ctrl+click on a link to a bookmark puts the caret at the bookmark's start, as Word does;
 /// only Go To selects the bookmark's text (#1236).
 #[test]
