@@ -760,8 +760,16 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
             }
             hints.runs.push((range, rc.rtl));
         }
-        let markers = p.objects_with_offsets().filter(|(_, o)| o.is_marker()).map(|(at, _)| at..at + wordcraft_doc::para::OBJ.len_utf8());
-        hints.unshown.extend(markers);
+        // Markers and a floating picture's anchor aren't shown; other objects (an inline
+        // picture, a note reference) take their run's direction.
+        for (at, o) in p.objects_with_offsets() {
+            let obj = at..at + wordcraft_doc::para::OBJ.len_utf8();
+            if o.is_marker() || o.is_floating() {
+                hints.unshown.push(obj);
+            } else {
+                hints.objects.push(obj);
+            }
+        }
         hints
     });
     let levels = hints.as_ref().map_or_else(Vec::new, |h| bidi_levels_in(&p.text, rp.bidi, h));

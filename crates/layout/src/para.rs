@@ -94,7 +94,7 @@ pub struct ParaLayout {
     pub bidi_levels: Vec<u8>,
     /// The level each cluster takes when it ends a line that wraps or breaks (Word 2013 layout
     /// only, see `bidi::line_end_levels`). Empty when none changes.
-    pub(crate) line_end_levels: Vec<Option<u8>>,
+    pub(crate) line_end_levels: Vec<bidi::AtLineEnd>,
     /// Width of the drop cap letter itself (without the gap to the text).
     pub drop_cap_w: f32,
     /// Laid-out equations by object index.

@@ -414,6 +414,17 @@ fn numbers_in_rtl_runs_keep_their_separators() {
         let (s, hints) = run_hints(runs);
         assert_eq!(bidi_levels_in(&s, true, &hints), unicode_levels(&s, true), "{s:?}");
     }
+    // A digit with a combining mark still joins the separator after it (rule W1), and a hidden
+    // letter between two terminators leaves them one run joining the number.
+    let (s, hints) = run_hints(&[("מחיר 1\u{0301}", true), (",000", true), (" ש\"ח", true)]);
+    assert_eq!(bidi_levels_in(&s, true, &hints), unicode_levels(&s, true), "{s:?}");
+    let s = "הנחה 5%ב%";
+    let mut hints = one_rtl_run(s);
+    let hidden = s.find('ב').unwrap();
+    hints.unshown.push(hidden..hidden + 'ב'.len_utf8());
+    let lv = bidi_levels_in(s, true, &hints);
+    let (digit, last) = (s.find('5').unwrap(), s.rfind('%').unwrap());
+    assert_eq!(lv[last], lv[digit], "{s:?}: both terminators join the number: {lv:?}");
     // A left-to-right paragraph without right-to-left letters isn't reordered.
     let runs = vec![(0..5, false), (5..6, true), (6..11, false)];
     assert!(bidi_levels_in("River Stone", false, &DirectionHints { runs, ..Default::default() }).is_empty());
@@ -457,6 +468,25 @@ fn a_bookmark_inside_a_number_does_not_split_it() {
     assert!(xs.windows(2).all(|p| p[0] < p[1]), "7,350,000 reads left to right: {xs:?}");
 }
 
+/// Word orders by runs of one direction: a change of formatting (every other word bold) doesn't
+/// end a `w:rtl` run, and neither does text that isn't shown (a floating picture's anchor without
+/// `w:rtl`), so `Lua / Perl / Ruby` typed with a Hebrew keyboard keeps its slashes between the
+/// words instead of reading in reverse.
+#[test]
+fn a_change_of_formatting_or_hidden_text_does_not_end_a_run() {
+    let words = ["כלים ", "Lua / ", "Perl / ", "Ruby / ", "Go"];
+    let (s, hints) = run_hints(&words.map(|w| (w, true)));
+    assert_eq!(bidi_levels_in(&s, true, &hints), bidi_levels_in(&s, true, &one_rtl_run(&s)), "{s:?}: formatted word by word");
+    let obj = wordcraft_doc::para::OBJ.to_string();
+    let runs: Vec<(&str, bool)> = words.iter().flat_map(|w| [(*w, true), (obj.as_str(), false)]).collect();
+    let (with_anchors, mut hints) = run_hints(&runs);
+    hints.unshown = with_anchors.match_indices(wordcraft_doc::para::OBJ).map(|(at, o)| at..at + o.len()).collect();
+    let lv = bidi_levels_in(&with_anchors, true, &hints);
+    let shown: Vec<u8> =
+        with_anchors.char_indices().filter(|(_, c)| *c != wordcraft_doc::para::OBJ).flat_map(|(i, c)| lv[i..i + c.len_utf8()].to_vec()).collect();
+    assert_eq!(shown, bidi_levels_in(&s, true, &one_rtl_run(&s)), "{with_anchors:?}: anchors between the runs");
+}
+
 /// `text` as one run marked right to left.
 fn one_rtl_run(text: &str) -> DirectionHints {
     DirectionHints { runs: vec![(0..text.len(), true)], ..Default::default() }
@@ -498,12 +528,59 @@ fn marks_invisible_characters_and_pictures_take_their_runs_direction() {
         [("מספר עם איור ", true), ("7,3", false), (obj.as_str(), false), ("50,000", false), (" ₪.", true)],
         [("איור אחרי מילים ", true), ("River Stone", false), (obj.as_str(), false), (".", false), (".", true)],
     ] {
-        let (s, hints) = run_hints(&runs);
+        let (s, mut hints) = run_hints(&runs);
+        let pic = s.find(wordcraft_doc::para::OBJ).unwrap();
+        hints.objects.push(pic..pic + obj.len());
         let lv = bidi_levels_in(&s, true, &hints);
         let latin = s.find(|c: char| c.is_ascii_alphanumeric()).unwrap();
-        let pic = s.find(wordcraft_doc::para::OBJ).unwrap();
         assert!(lv[latin..pic + obj.len()].iter().all(|&l| l == lv[latin] && l % 2 == 0), "{s:?}: one left-to-right run with the picture: {lv:?}");
     }
+    // A note reference takes its run's direction too: typed with a Latin keyboard after "Smith"
+    // it reads with it ("Smith¹"), in a `w:rtl` run it reads right to left, as in Word.
+    for rtl in [false, true] {
+        let (s, mut hints) = run_hints(&[("ראו את המאמר של ", true), ("Smith", false), (obj.as_str(), rtl), (" בעמוד 12.", true)]);
+        let note = s.find(wordcraft_doc::para::OBJ).unwrap();
+        hints.objects.push(note..note + obj.len());
+        let lv = bidi_levels_in(&s, true, &hints);
+        let smith = lv[s.find("Smith").unwrap()];
+        assert_eq!(lv[note] == smith, !rtl, "{s:?}: the note reference reads with Smith only without w:rtl: {lv:?}");
+    }
+    // In a run with Hebrew letters but no `w:rtl` (typed in WordCraft) it keeps its UAX #9 order,
+    // next to the Hebrew word before it.
+    let (s, mut hints) = run_hints(&[("מילה", true), (obj.as_str(), false), (" 5 תפוחים.", false)]);
+    let note = s.find(wordcraft_doc::para::OBJ).unwrap();
+    hints.objects.push(note..note + obj.len());
+    assert_eq!(bidi_levels_in(&s, true, &hints), unicode_levels(&s, true), "{s:?}: typed text keeps its order");
+    // A floating picture's anchor takes no part in the order: the line is the same without it.
+    let (s, mut hints) = run_hints(&[("מילה", true), (obj.as_str(), false), (" 5 ב", false)]);
+    let at = s.find(wordcraft_doc::para::OBJ).unwrap();
+    hints.unshown.push(at..at + obj.len());
+    let lv = bidi_levels_in(&s, true, &hints);
+    let (without, hints) = run_hints(&[("מילה", true), (" 5 ב", false)]);
+    let shown: Vec<u8> = lv[..at].iter().chain(&lv[at + obj.len()..]).copied().collect();
+    assert_eq!(shown, bidi_levels_in(&without, true, &hints), "{s:?}: a floating picture's anchor takes no part in the order");
+    let word = "מילה";
+    let xs = |anchored: bool| {
+        let mut d = marked_rtl(doc_of(&[(&format!("{word} 5 ב"), true)]), 0, word.len());
+        if anchored {
+            let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, x: 20.0, y: 300.0, ..Default::default() };
+            let pic = wordcraft_doc::InlineObject::Image {
+                media: "m".into(),
+                w: 30.0,
+                h: 20.0,
+                alt: String::new(),
+                float,
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            };
+            d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(word.len(), pic, &Default::default()).unwrap();
+        }
+        let shift = if anchored { obj.len() } else { 0 };
+        let l = lay(&d);
+        [0, word.len(), word.len() + 1, word.len() + 3].map(|o| cluster_x(&l, 0, if o < word.len() { o } else { o + shift }))
+    };
+    assert_eq!(xs(true), xs(false), "a floating picture's anchor leaves the line as it is");
 }
 
 /// Text that isn't shown (bookmarks, hidden text, deletions that are hidden) takes no part in the
@@ -630,9 +707,13 @@ fn in_word_2013_layout_a_wrapped_line_ends_as_its_run_does() {
     // No-break spaces before the slashes, so every line ends in "/ ".
     let unit = "Lua\u{a0}/ Ruby\u{a0}/ Go\u{a0}/ Perl\u{a0}/ ";
     // (start, the Latin text is in a `w:rtl` run, so the slash ending each line is at its left end)
-    for (start, at_left) in [("כלים ", true), ("أدوات ", true), ("כלים ", false), ("أدوات ", false)] {
+    // The last start has a hidden embedding mark, which takes no part in the order.
+    for (start, at_left) in [("כלים ", true), ("أدوات ", true), ("כלים ", false), ("أدوات ", false), ("כלים \u{202A}", true)] {
         let (s, d) = wrapped_doc(start, unit, true);
-        let d = marked_rtl(d, 0, if at_left { s.len() } else { start.len() });
+        let mut d = marked_rtl(d, 0, if at_left { s.len() } else { start.len() });
+        if let Some(mark) = s.find('\u{202A}') {
+            d.format_range(&Pos::body(0, mark), &Pos::body(0, mark + 3), &|c| c.hidden = Some(true)).unwrap();
+        }
         let l = lay(&d);
         let (pl, _) = first_line(&l, 0);
         assert!(pl.lines.len() > 2, "{s:?} wraps");
@@ -649,6 +730,32 @@ fn in_word_2013_layout_a_wrapped_line_ends_as_its_run_does() {
             }
         }
     }
+    // A floating picture anchored after the slash ending the first line isn't shown, so the slash
+    // still ends the line.
+    let (s, d) = wrapped_doc("כלים ", unit, true);
+    let mut d = marked_rtl(d, 0, s.len());
+    let l = lay(&d);
+    let (pl, _) = first_line(&l, 0);
+    let line = &pl.lines[0];
+    let slash = (line.c0..line.c1).rev().find(|&k| pl.clusters[k].kind == ClKind::Text).unwrap();
+    let at = pl.clusters[slash].end;
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, x: 20.0, y: 300.0, ..Default::default() };
+    let pic = wordcraft_doc::InlineObject::Image {
+        media: "m".into(),
+        w: 30.0,
+        h: 20.0,
+        alt: String::new(),
+        float,
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let props = wordcraft_doc::props::CharProps { rtl: Some(true), ..Default::default() };
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(at, pic, &props).unwrap();
+    let l = lay(&d);
+    let (pl, _) = first_line(&l, 0);
+    let line = &pl.lines[0];
+    assert_eq!(pl.clusters[leftmost_text(pl, line)].start, at - 1, "{s:?}: with a floating picture after it, the slash is at the line's left end");
 }
 
 /// The spaces and punctuation at the edges of a Latin run without `w:rtl` (typed with a Latin
@@ -896,7 +1003,8 @@ fn hostile_direction_hints_never_panic() {
         let inside_out = std::ops::Range { start: n, end: 1 };
         let hints = DirectionHints {
             runs: vec![(0..n, true), (1..n + 5, false), (inside_out.clone(), true), (usize::MAX - 1..usize::MAX, true), (0..0, true)],
-            unshown: vec![1..2, inside_out, 0..usize::MAX, n..n + 9],
+            unshown: vec![1..2, inside_out.clone(), 0..usize::MAX, n..n + 9],
+            objects: vec![0..3, inside_out, n..usize::MAX],
         };
         for rtl in [false, true] {
             let lv = bidi_levels_in(s, rtl, &hints);
