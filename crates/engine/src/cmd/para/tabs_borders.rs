@@ -106,8 +106,14 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(range) = s.cell_range().cloned() {
         return crate::cmd::table::cell_block_borders(s, &range, kind, b);
     }
-    fmt(s, &|p| {
-        let mut cur = p.borders.unwrap_or_default();
+    let story = s.sel.focus.story;
+    let styles = s.doc.styles.clone();
+    for path in crate::cmd::selected_paths(s) {
+        let table = super::format::table_style_para(&s.doc, story, &path);
+        let para = s.doc.para_mut(story, &path)?;
+        // A direct set replaces the whole inherited set. Start with the sides this
+        // paragraph shows so toggling one doesn't clear the others.
+        let mut cur = para.props.borders.or_else(|| styles.resolve_para_in(&para.props, table.as_ref()).borders).unwrap_or_default();
         match kind {
             "none" => cur = Borders::default(),
             "all" => cur = Borders::all(b),
@@ -124,6 +130,8 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
             "right" => cur.right = if cur.right.is_some_and(|x| x.is_visible()) { None } else { Some(b) },
             _ => {}
         }
-        p.borders = if cur.any_visible() { Some(cur) } else { Some(Borders::default()) };
-    })
+        para.props.borders = if cur.any_visible() { Some(cur) } else { Some(Borders::default()) };
+        para.touch();
+    }
+    sel_result(s)
 }
