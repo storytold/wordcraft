@@ -144,6 +144,7 @@ fn every_writer_keeps_the_password() {
     for (command, file, copy) in [
         ("file.save", "save.docx", false),
         ("file.saveAs", "save-as.docx", false),
+        ("file.saveTemplate", "template.dotx", false),
         ("file.save", "copy.docx", true),
         ("mailings.finish", "merge.docx", false),
     ] {
