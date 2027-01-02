@@ -111,8 +111,8 @@ const TABLE_TAB_LETTERS: [(&str, &str); 2] = [("Table Design", "JT"), ("Table La
 /// The Search box's badge beside the tab badges (Word's Alt, Q).
 pub const SEARCH_LETTER: &str = "Q";
 
-/// Legacy menu keys (#1697): Word 2003 menu sequences Word for Windows still takes after Alt,
-/// observed there. Hidden, as in Word: no badges, not in Customize Keyboard. They start only on
+/// Legacy menu sequences observed for #1697 plus O, B from #8830.
+/// Hidden, as in Word: no badges, not in Customize Keyboard. They start only on
 /// letters no tab keytip or Search uses (see the test).
 fn legacy() -> &'static [(&'static str, CommandRef)] {
     static LEGACY: OnceLock<Vec<(&'static str, CommandRef)>> = OnceLock::new();
@@ -134,6 +134,7 @@ fn legacy() -> &'static [(&'static str, CommandRef)] {
             ("EG", dialog("goto")),
             ("IS", dialog("symbol")),
             ("IPF", cmd("insert.picture")),
+            ("OB", dialog("borders")),
             ("OF", dialog("font")),
             ("OP", dialog("paragraph")),
             ("TW", cmd("review.wordCount")),

@@ -840,6 +840,32 @@ fn legacy_menu_keys_through_the_app_never_type() {
     assert!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body).is_empty(), "no letter typed");
 }
 
+/// #8830: the format menu sequence opens the Borders tab without replacing selected text.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn legacy_borders_sequence_keeps_the_selection_when_cancelled() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    a.run("text.insert", serde_json::json!({"text":"Keep me"})).unwrap();
+    a.run("select.all", serde_json::json!({})).unwrap();
+    let before = a.session.sel.clone();
+    let mut h = harness(a);
+    h.key_press(egui::Key::F10);
+    crate::test_harness::frame(&mut h);
+    for (key, text) in [(egui::Key::O, "o"), (egui::Key::B, "b")] {
+        h.input_mut().events.extend([key_event(key, true, egui::Modifiers::NONE), egui::Event::Text(text.into())]);
+        crate::test_harness::frames(&mut h, 3);
+    }
+    h.get_by_role_and_label(Role::Dialog, "Borders and Shading");
+    assert!(!h.state().keytips_active);
+    h.key_press(egui::Key::Escape);
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().dialog_host.is_empty());
+    assert_eq!(h.state().session.sel, before);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Keep me");
+}
+
 #[test]
 fn keytips_option_persists() {
     let mut a = app();
