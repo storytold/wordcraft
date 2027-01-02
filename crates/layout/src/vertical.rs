@@ -63,40 +63,115 @@ pub(crate) fn turn_page(page: &mut Page, turn: TextDirection, phys: &SectionProp
         Rect::new(cx - r.w / 2.0, cy - r.h / 2.0, r.w, r.h)
     };
     let mut boxes: Vec<(u32, Rect, (f32, f32))> = Vec::new();
+    let mut cell_rects: Vec<Rect> = Vec::new();
+    let mut body_cells: Vec<Rect> = Vec::new();
+    let mut box_cells: Vec<(Rect, (f32, f32))> = Vec::new();
     for it in &mut page.items {
-        if let Placed::Object { rect, origin, text_box, .. } = it {
-            let r = upright(*rect);
-            if let Some(id) = text_box {
-                boxes.push((*id, *rect, (r.x - rect.x, r.y - rect.y)));
+        match it {
+            Placed::Object { rect, origin, text_box, group_boxes, .. } => {
+                let r = upright(*rect);
+                let d = (r.x - rect.x, r.y - rect.y);
+                if let Some(id) = text_box {
+                    boxes.push((*id, *rect, d));
+                }
+                for &mut (_, id) in group_boxes {
+                    boxes.push((id, *rect, d));
+                }
+                *rect = r;
+                (origin.x, origin.y) = turn_point(turn, ox, oy, origin.x, origin.y);
             }
-            *rect = r;
-            (origin.x, origin.y) = turn_point(turn, ox, oy, origin.x, origin.y);
+            Placed::Cell { rect, story, .. } => {
+                cell_rects.push(*rect);
+                if *story == StoryRef::Body {
+                    body_cells.push(*rect);
+                }
+            }
+            _ => {}
         }
     }
-    let in_box = |it: &Placed| -> Option<(f32, f32)> {
-        if let Placed::Lines { story: StoryRef::Part(id), .. } = it
-            && let Some((_, _, d)) = boxes.iter().find(|(b, _, _)| b == id)
+    let delta = |id: u32| boxes.iter().find(|(b, _, _)| *b == id).map(|(_, _, d)| *d);
+    for it in &page.items {
+        if let Placed::Cell { rect, story: StoryRef::Part(id), .. } = it
+            && let Some(d) = delta(*id)
         {
-            return Some(*d);
+            box_cells.push((*rect, d));
         }
-        let r = bounds(it)?;
-        boxes
-            .iter()
-            .find(|(_, b, _)| b.expand(0.5).contains(Point::new(r.x, r.y)) && b.expand(0.5).contains(Point::new(r.right(), r.bottom())))
-            .map(|(_, _, d)| *d)
+    }
+    let contains_rect = |outer: Rect, tol: f32, inner: Rect| {
+        let e = outer.expand(tol);
+        e.contains(Point::new(inner.x, inner.y)) && e.contains(Point::new(inner.right(), inner.bottom()))
     };
-    for it in &mut page.items {
+    let story_delta = |it: &Placed| -> Option<Option<(f32, f32)>> {
+        match it {
+            Placed::Lines { story, .. } | Placed::Cell { story, .. } | Placed::Image { story, .. } | Placed::Graphic { story, .. } => {
+                Some(match story {
+                    StoryRef::Part(id) => delta(*id),
+                    _ => None,
+                })
+            }
+            Placed::Shape { object: Some(pos), .. } => Some(match pos.story {
+                StoryRef::Part(id) => delta(id),
+                _ => None,
+            }),
+            _ => None,
+        }
+    };
+    let deltas: Vec<Option<(f32, f32)>> = (0..page.items.len())
+        .map(|i| {
+            let it = &page.items[i];
+            if let Some(d) = story_delta(it) {
+                return d;
+            }
+            if let Placed::Clip { items, .. } = it {
+                return items.iter().find_map(|c| story_delta(c).flatten());
+            }
+            let r = bounds(it)?;
+            boxes.iter().find(|(_, b, _)| contains_rect(*b, 0.5, r))?;
+            match it {
+                Placed::Fill { rect, .. } => {
+                    if let Some((_, d)) = box_cells.iter().find(|(cr, _)| contains_rect(*cr, 0.5, *rect)) {
+                        return Some(*d);
+                    }
+                    if body_cells.iter().any(|cr| contains_rect(*cr, 0.5, *rect)) {
+                        return None;
+                    }
+                    page.items[i + 1..].iter().find(|n| !matches!(n, Placed::Fill { .. })).and_then(|n| story_delta(n).flatten())
+                }
+                Placed::Rule { .. } => {
+                    if let Some((_, d)) = box_cells.iter().find(|(cr, _)| contains_rect(*cr, 1.5, r)) {
+                        return Some(*d);
+                    }
+                    if body_cells.iter().any(|cr| contains_rect(*cr, 1.5, r)) {
+                        return None;
+                    }
+                    page.items[..i].iter().rev().find(|p| !matches!(p, Placed::Rule { .. })).and_then(|p| story_delta(p).flatten())
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    for (it, d) in page.items.iter_mut().zip(deltas) {
         if matches!(it, Placed::Object { .. }) {
             continue;
         }
-        if let Some((dx, dy)) = in_box(it) {
+        if let Some((dx, dy)) = d {
             it.translate(dx, dy);
             continue;
         }
-        match it {
-            Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } => *rect = upright(*rect),
-            _ => it.turn(turn, ox, oy),
+        turn_item(it, turn, (ox, oy), &cell_rects, &upright);
+    }
+}
+
+fn turn_item(it: &mut Placed, turn: TextDirection, (ox, oy): (f32, f32), cell_rects: &[Rect], upright: &dyn Fn(Rect) -> Rect) {
+    match it {
+        Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } => *rect = upright(*rect),
+        Placed::Clip { rect, items, .. } => {
+            *rect = if cell_rects.contains(rect) { turn_rect(turn, ox, oy, *rect) } else { upright(*rect) };
+            for inner in items {
+                turn_item(inner, turn, (ox, oy), cell_rects, upright);
+            }
         }
+        _ => it.turn(turn, ox, oy),
     }
 }
 
