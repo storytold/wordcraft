@@ -144,8 +144,15 @@ pub(crate) fn table_start_need(ctx: &mut Ctx, t: &wordcraft_doc::Table, block: u
 }
 
 fn table_page_break_before(doc: &wordcraft_doc::Document, t: &wordcraft_doc::Table) -> bool {
+    row_page_break_before(doc, t, 0)
+}
+
+/// Whether row `ri` starts a page: the first paragraph of its first cell has Page Break Before.
+/// Word heeds it on any row, but not on the paragraphs of the other cells, nor a page break
+/// character in a cell (from the page breaks it saved).
+fn row_page_break_before(doc: &wordcraft_doc::Document, t: &wordcraft_doc::Table, ri: usize) -> bool {
     t.rows
-        .first()
+        .get(ri)
         .and_then(|r| r.cells.first())
         .and_then(|c| c.blocks.first())
         .and_then(|b| b.as_para())
@@ -169,6 +176,10 @@ fn start_need_from_layout(
     if legacy_headers_only {
         // With the border below the last of them, as `place_table` places them.
         return head + tl.rows.get(headers - 1).map_or(0.0, |r| r.edge);
+    }
+    // The header rows go with a first body row that starts a page.
+    if row_page_break_before(doc, t, headers) {
+        return 0.0;
     }
     let (Some(row), Some(laid)) = (t.rows.get(headers), tl.rows.get(headers)) else { return head };
     // ponytail: bisection assumes starting a row gets no harder with more room.
@@ -402,7 +413,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let mut kept: Vec<(usize, f32)> = (0..tl.rows.len()).map(|i| (i, 0.0)).collect();
     for i in (0..tl.rows.len().saturating_sub(1)).rev() {
         let Some(row) = tl.rows.get(i) else { continue };
-        if i < header_rows.len() || !row_keeps_next(row) {
+        // A row that starts a page can't be kept with.
+        if i < header_rows.len() || !row_keeps_next(row) || row_page_break_before(ctx.doc, t, i + 1) {
             continue;
         }
         let Some((end, height)) = kept.get(i + 1).copied() else { continue };
@@ -448,31 +460,37 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             (header_bottom <= headers + room + 0.01 && row_can_start(ctx.doc, t.rows.get(ri)?, row, room, pb.bottom - pb.top - headers, true))
                 .then_some(start)
         };
-    let advance_fragment = |ctx: &mut Ctx, pb: &mut PageBuilder, (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32| {
-        // A drawing can leave too little room even after a column advance. Allow the remaining
-        // columns and a new page before leaving the oversized-row behavior to the row placer.
-        let mut advances_left = pb.cols.len().max(1);
-        loop {
-            pb.advance(block, body_top);
-            let ((first, leading), header_bottom) = first_painted_row(row, headers);
-            let (x, bottom) =
-                if inline { inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading), false) } else { None }
-                    .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
-            let room = pb.bottom.min(bottom) - pb.y - headers;
-            // A continuous section can leave every column on this page short (#12250).
-            // Only a full-height column can take the oversized-row fallback unconditionally.
-            let unobstructed_top = bottom >= pb.bottom && pb.at_page_top();
-            let fits_band = || {
-                header_bottom <= headers + room + 0.01
-                    && t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - body_top - headers, true))
-                    && !kept_next_cannot_start(ri, room, pb.bottom - body_top - headers, true)
-            };
-            if advances_left == 0 || unobstructed_top || fits_band() {
-                return (x, bottom);
+    // `to_page`: to the next page, past the columns left on this one.
+    let advance_fragment =
+        |ctx: &mut Ctx, pb: &mut PageBuilder, (ri, row): (usize, &table::RowLayout), remaining: f32, headers: f32, to_page: bool| {
+            // A drawing can leave too little room even after a column advance. Allow the remaining
+            // columns and a new page before leaving the oversized-row behavior to the row placer.
+            let mut advances_left = pb.cols.len().max(1);
+            loop {
+                if to_page && advances_left == pb.cols.len().max(1) {
+                    pb.new_page(block, body_top);
+                } else {
+                    pb.advance(block, body_top);
+                }
+                let ((first, leading), header_bottom) = first_painted_row(row, headers);
+                let (x, bottom) =
+                    if inline { inline_fragment(ctx, pb, (&tl, block), (remaining + headers).max(first), (first, leading), false) } else { None }
+                        .unwrap_or_else(|| (pb.col_x() + tl.x, f32::INFINITY));
+                let room = pb.bottom.min(bottom) - pb.y - headers;
+                // A continuous section can leave every column on this page short (#12250).
+                // Only a full-height column can take the oversized-row fallback unconditionally.
+                let unobstructed_top = bottom >= pb.bottom && pb.at_page_top();
+                let fits_band = || {
+                    header_bottom <= headers + room + 0.01
+                        && t.rows.get(ri).is_some_and(|r| row_can_start(ctx.doc, r, row, room, pb.bottom - body_top - headers, true))
+                        && !kept_next_cannot_start(ri, room, pb.bottom - body_top - headers, true)
+                };
+                if advances_left == 0 || unobstructed_top || fits_band() {
+                    return (x, bottom);
+                }
+                advances_left -= 1;
             }
-            advances_left -= 1;
-        }
-    };
+        };
     // The preceding fragment of a merge closes at its last row. Reset this when a gap
     // in the same column starts the next fragment, just as on a page or column break.
     let last_region = std::cell::Cell::new(None);
@@ -582,22 +600,29 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let kept_rows_move_on = !pb.web
             && row.height + row.edge <= room + 0.01
             && kept_next_cannot_start(first, room, pb.bottom - body_top - repeated_height, fragment_bottom < pb.bottom);
-        if merge_overflows || row_cannot_start || kept_rows_move_on {
+        // The body row starts a page: its header rows go there with it.
+        let to_page = !pb.web && row_page_break_before(ctx.doc, t, first);
+        if merge_overflows || row_cannot_start || kept_rows_move_on || to_page {
             let height = bound(remaining) - repeated_height;
             let resumed = resume_here(ctx, pb, (fragment_bottom, x), (first, row), height, repeated_height).filter(|start| {
                 let room = pb.bottom.min(start.bottom) - start.top - repeated_height;
-                !kept_next_cannot_start(first, room, pb.bottom - body_top - repeated_height, true)
+                !to_page && !kept_next_cannot_start(first, room, pb.bottom - body_top - repeated_height, true)
             });
             if let Some(start) = resumed {
                 pb.y = start.top;
                 fragment_bottom = start.bottom;
             } else {
-                (x, fragment_bottom) = advance_fragment(ctx, pb, (first, row), height, repeated_height);
+                (x, fragment_bottom) = advance_fragment(ctx, pb, (first, row), height, repeated_height, to_page);
             }
         }
     }
     // For the move-on rule, the table's own header rows at the top of a page leave it empty.
     let table_at_top = pb.at_page_top();
+    // A row with Page Break Before starts a page, unless its header rows have just done so.
+    let web = pb.web;
+    let starts_page = |doc: &wordcraft_doc::Document, ri: usize| {
+        ri > 0 && ri >= first && !web && !(ri == first && table_at_top) && row_page_break_before(doc, t, ri)
+    };
     // The room a merge starting in row `ri` has on a page with `room` left: down to the bottom of
     // the last of its rows placed there (#8529), or to the page's bottom where a row splits. The
     // rows placed are those that fit whole and stay with the rows they are kept with, up to a row
@@ -605,6 +630,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     let merge_room = |doc: &wordcraft_doc::Document, ri: usize, room: f32, page_height: f32, (web, obstructed): (bool, bool)| {
         let mut used = 0.0f32;
         for (rj, r) in tl.rows.iter().enumerate().skip(ri) {
+            if used > 0.0 && starts_page(doc, rj) {
+                return used;
+            }
             if used + r.height + r.edge <= room + 0.01 {
                 // A fitting row kept with rows that can't start below it moves on with them,
                 // as does one whose own merge's content overflows an obstructed band.
@@ -640,6 +668,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         let mut fresh = false;
         // Nothing but this table's header rows above it on a page it started at the top of.
         let under_top_headers = ri == first && table_at_top;
+        let page_break = starts_page(ctx.doc, ri);
         // Each pass places the part of the row that fits, then breaks the page.
         for _ in 0..1000 {
             let bottom = pb.bottom.min(fragment_bottom);
@@ -654,11 +683,13 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let defer_merge = obstructed && pb.y + merged_content_bottom(cur, false) > bottom + 0.01;
             // A fitting kept row follows the next row when that row cannot start below it.
             // Move only the prefix's start; an oversized follower cannot separate its kept rows.
-            let defer_kept = pb.y + cur.height <= bottom + 0.01
-                && !pb.web
-                && (obstructed || (!pb.at_page_top() && !fresh))
-                && rest.is_none()
-                && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed);
+            let to_page = page_break && rest.is_none() && !pb.at_page_top() && !fresh;
+            let defer_kept = to_page
+                || (pb.y + cur.height <= bottom + 0.01
+                    && !pb.web
+                    && (obstructed || (!pb.at_page_top() && !fresh))
+                    && rest.is_none()
+                    && kept_next_cannot_start(ri, bottom - pb.y, pb.bottom - body_top - repeated_height, obstructed));
             // A row another row follows needs room for the border below it too (measured in Word).
             if pb.y + cur.height + cur.edge <= bottom + 0.01 && !(defer_kept || defer_merge) {
                 break;
@@ -694,7 +725,8 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let height = bound(remaining - f64::from(row.height) + f64::from(next.height));
             // Keep the table's x in this column. Close and reopen merges around the gap without
             // repeating the header unless the table actually moves to another region.
-            if let Some(start) = resume_here(ctx, pb, (fragment_bottom, x), (ri, next), height, 0.0)
+            if !to_page
+                && let Some(start) = resume_here(ctx, pb, (fragment_bottom, x), (ri, next), height, 0.0)
                 && (rest.is_some()
                     || !kept_next_cannot_start(ri, pb.bottom.min(start.bottom) - start.top, pb.bottom - body_top - repeated_height, true))
             {
@@ -708,7 +740,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             // Size and position the next fragment with its repeated headers, before drawing them.
             let repeat = ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap;
             let headers = if repeat { repeated_height } else { 0.0 };
-            (x, fragment_bottom) = advance_fragment(ctx, pb, (ri, next), height, headers);
+            (x, fragment_bottom) = advance_fragment(ctx, pb, (ri, next), height, headers, to_page);
             if repeat {
                 ctx.header_repeats = ctx.header_repeats.saturating_add(header_cost);
                 for h in header_rows.iter().filter_map(|hr| tl.rows.get(*hr)) {

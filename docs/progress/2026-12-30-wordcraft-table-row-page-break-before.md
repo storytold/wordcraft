@@ -1,0 +1,1 @@
+- 2026-12-30 · A table row whose first paragraph has Page Break Before starts a page, not only the table's first row.

@@ -25318,6 +25318,124 @@ fn a_kept_caption_stays_when_page_break_before_table_row_does_not_fit() {
     assert!(layout.pages[1].items.iter().any(|it| matches!(it, Placed::Cell { row: 0, .. })));
 }
 
+/// A row whose first paragraph has Page Break Before starts a page, as Word's saved page breaks
+/// show; the same on another cell of the row, or a page break character in the first, moves nothing.
+#[test]
+fn a_table_row_with_page_break_before_starts_a_page() {
+    crate::test_fonts();
+    let pages = |cell: usize, before: bool, text: &str| {
+        let mut table = Table::new(3, 2, 468.0);
+        let mut p = Paragraph::with_text(text, Default::default());
+        p.props.page_break_before = before.then_some(true);
+        table.rows[1].cells[cell].blocks = vec![wordcraft_doc::para_block(p)];
+        let mut doc = Document::from_text("Before");
+        doc.insert_block(StoryRef::Body, &Path::top(1), Block::Table(table)).unwrap();
+        let l = lay(&doc);
+        (0..3)
+            .map(|r| l.pages.iter().position(|p| p.items.iter().any(|i| matches!(i, Placed::Cell { row, .. } if *row == r))).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pages(0, true, "Row"), [0, 1, 1]);
+    assert_eq!(pages(1, true, "Row"), [0, 0, 0]);
+    assert_eq!(pages(0, false, "\u{c}Row"), [0, 0, 0]);
+}
+
+/// The page of each row of a table after "Before" whose row `at` has Page Break Before, and its layout.
+fn rows_with_a_page_break(at: usize, edit: impl Fn(&mut Document, &mut Table)) -> (Vec<usize>, DocLayout) {
+    crate::test_fonts();
+    let mut table = Table::new(3, 2, 200.0);
+    let mut p = Paragraph::with_text("Row", Default::default());
+    p.props.page_break_before = Some(true);
+    table.rows[at].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+    let mut doc = Document::from_text("Before");
+    edit(&mut doc, &mut table);
+    let lead = doc.body.len();
+    doc.insert_block(StoryRef::Body, &Path::top(lead), Block::Table(table)).unwrap();
+    let l = lay(&doc);
+    let pages =
+        (0..3).map(|r| l.pages.iter().position(|p| p.items.iter().any(|i| matches!(i, Placed::Cell { row, .. } if *row == r))).unwrap()).collect();
+    (pages, l)
+}
+
+#[test]
+fn a_table_row_with_page_break_before_leaves_the_columns_of_its_page() {
+    let (pages, _) = rows_with_a_page_break(1, |d, _| d.last_section.columns.count = 2);
+    assert_eq!(pages, [0, 1, 1]);
+}
+
+#[test]
+fn header_rows_go_with_a_body_row_that_starts_a_page() {
+    let headers = |t: &mut Table| t.rows[0].props.header = true;
+    let (pages, l) = rows_with_a_page_break(1, |_, t| headers(t));
+    assert_eq!((pages, l.pages.len()), (vec![1, 1, 1], 2));
+    // At the top of a page they are there already.
+    let (pages, l) = rows_with_a_page_break(1, |d, t| {
+        headers(t);
+        d.body.clear();
+    });
+    assert_eq!((pages, l.pages.len()), (vec![0, 0, 0], 1));
+}
+
+/// Nothing is kept with a row that starts a page: neither the row before it nor a caption moves on.
+#[test]
+fn a_kept_row_or_caption_stays_before_a_row_that_starts_a_page() {
+    use wordcraft_doc::props::HeightRule;
+    let fill = |d: &mut Document, t: &mut Table, lines: usize| {
+        *d = Document::from_text(&vec!["Text"; lines].join("\n"));
+        for r in &mut t.rows {
+            (r.props.height, r.props.height_rule) = (Some(60.0), HeightRule::Exact);
+        }
+    };
+    let text = |l: &DocLayout, block: u32| {
+        l.pages
+            .iter()
+            .position(|p| p.items.iter().any(|i| matches!(i, Placed::Lines { story: StoryRef::Body, path, .. } if path.0 == [block])))
+            .unwrap()
+    };
+    let kept = |lines: usize| {
+        rows_with_a_page_break(1, |d, t| {
+            fill(d, t, lines);
+            let mut p = Paragraph::with_text("Row", Default::default());
+            p.props.keep_next = Some(true);
+            t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+        })
+    };
+    let captioned = |lines: usize| {
+        rows_with_a_page_break(1, |d, t| {
+            fill(d, t, lines);
+            t.rows[0].props.header = true;
+            let Block::Para(p) = Arc::make_mut(d.body.last_mut().unwrap()) else { panic!("a paragraph") };
+            p.props.keep_next = Some(true);
+        })
+    };
+    // The most lines that leave the first row, 60 points high, on the first page.
+    let most = (1..60).take_while(|n| rows_with_a_page_break(1, |d, t| fill(d, t, *n)).0[0] == 0).last().unwrap();
+    assert_eq!(kept(most).0, [0, 1, 1]);
+    let (pages, l) = captioned(most);
+    assert_eq!((text(&l, most as u32 - 1), pages), (0, vec![1, 1, 1]));
+    // With less room than the header row needs, too.
+    let (pages, l) = captioned(most + 1);
+    assert_eq!((text(&l, most as u32), pages), (0, vec![1, 1, 1]));
+}
+
+#[test]
+fn merged_text_stays_in_its_cell_above_a_row_that_starts_a_page() {
+    use wordcraft_doc::props::{HeightRule, VMerge};
+    let (pages, l) = rows_with_a_page_break(1, |_, t| {
+        for (i, r) in t.rows.iter_mut().enumerate() {
+            r.props.height = Some(60.0);
+            r.props.height_rule = HeightRule::Exact;
+            r.cells[1].props.vmerge = if i == 0 { VMerge::Restart } else { VMerge::Continue };
+        }
+        t.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(Paragraph::with_text("Merged", Default::default()))];
+        t.rows[0].cells[1].props.valign = Some(wordcraft_doc::props::VAlign::Bottom);
+    });
+    assert_eq!(pages, [0, 1, 1]);
+    let row = l.pages[0].items.iter().find_map(|i| if let Placed::Cell { rect, row: 0, cell: 0, .. } = i { Some(*rect) } else { None }).unwrap();
+    let text = l.caret(&Pos { story: StoryRef::Body, path: Path(vec![1, 0, 1, 0]), off: 0 }).unwrap();
+    assert!(text.page == 0 && text.top + text.height <= row.bottom() + 0.5 && text.top > row.y + 20.0, "{} in {row:?}", text.top);
+}
+
 /// Before Word 2013 layout (compatibility mode 15, measured in Word for Mac in modes 12 and 14) a
 /// row split across pages divides its cells' text at any line, the repeated header row may stay
 /// alone at the foot of a page, and a caption kept with the table keeps with the header row only.
