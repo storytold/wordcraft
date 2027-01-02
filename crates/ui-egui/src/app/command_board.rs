@@ -62,6 +62,7 @@ const GATED_UI_COMMANDS: &[(&str, &str)] = &[
     ("ui.crop", "Crop"),
     ("ui.linkTextBox", "Link Text Box"),
     ("ui.highlighter", "Text Highlight Color"),
+    ("ui.assistant", "GeenioAI"),
     ("ui.citations.provider", "Zotero"),
     ("ui.zotero.addEditCitation", "Add/Edit Citation"),
     ("ui.zotero.addNote", "Add Note"),

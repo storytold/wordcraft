@@ -56,9 +56,9 @@ mod story;
 
 pub use balloons::{deselect_balloon, select_balloon};
 use context_menu::ContextAsk;
-pub(crate) use cursor::caret_color_on;
 #[cfg(test)]
 pub(crate) use cursor::caret_contrast;
+pub(crate) use cursor::{assistant_anchor, caret_color_on};
 pub use cursor::{caret_screen, pos_from_screen};
 pub use geometry::{markup_width, sync_fit_zoom};
 use input::UnitDrag;
@@ -1044,6 +1044,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 app.canvas.mini_anchor = crate::mini_toolbar::visible_anchor(anchor_rects, body.view.rect, crate::mini_toolbar::starts_rtl(app));
                 // The bar is its own floating layer: shown after the host, it keeps its buttons' presses (S-L410).
                 crate::mini_toolbar::show(app, ui, body);
+                // GeenioAI's icon in the margin beside the caret's paragraph, as Word's Copilot icon.
+                crate::assistant::floating_icon(app, ui, body);
             }
         });
     let caret = caret_after.or(caret);

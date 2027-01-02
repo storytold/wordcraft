@@ -117,6 +117,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aead"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
+dependencies = [
+ "crypto-common 0.2.2",
+ "inout",
+]
+
+[[package]]
 name = "aes"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -292,6 +302,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "apple-native-keyring-store"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b350bfd03649e07aa05c0a81b3e15934374e585c98204a57e20b9d49f49bb9a"
+dependencies = [
+ "keyring-core",
+ "log",
+ "security-framework",
+]
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -319,6 +340,18 @@ dependencies = [
  "windows-sys 0.52.0",
  "wl-clipboard-rs",
  "x11rb",
+]
+
+[[package]]
+name = "argon2"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.3.1",
+ "password-hash",
 ]
 
 [[package]]
@@ -621,6 +654,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "blake2"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
+dependencies = [
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "blake3"
 version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -647,6 +689,15 @@ name = "block-buffer"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
+name = "block-padding"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
 dependencies = [
  "hybrid-array",
 ]
@@ -775,6 +826,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "byteorder"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+
+[[package]]
 name = "byteorder-lite"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -785,6 +842,15 @@ name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+
+[[package]]
+name = "bzip2"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
+dependencies = [
+ "libbz2-rs-sys",
+]
 
 [[package]]
 name = "calendrical_calculations"
@@ -865,6 +931,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cbc"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "cc"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -934,8 +1009,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
+ "cipher",
  "cpufeatures 0.3.1",
  "rand_core",
+]
+
+[[package]]
+name = "chacha20poly1305"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
+dependencies = [
+ "aead",
+ "chacha20",
+ "cipher",
+ "poly1305",
 ]
 
 [[package]]
@@ -959,7 +1047,7 @@ dependencies = [
  "js-sys",
  "num-traits",
  "wasm-bindgen",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -968,6 +1056,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
+ "block-buffer 0.12.1",
  "crypto-common 0.2.2",
  "inout",
 ]
@@ -1287,6 +1376,256 @@ dependencies = [
  "dirs",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "craft-ai-artcraft"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-http",
+ "craft-ai-media",
+ "serde_json",
+ "ureq",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "craft-ai-bfl"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-http",
+ "craft-ai-media",
+ "png 0.18.1",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "craft-ai-client"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-artcraft",
+ "craft-ai-bfl",
+ "craft-ai-comfy-env",
+ "craft-ai-comfyui",
+ "craft-ai-core",
+ "craft-ai-declarative",
+ "craft-ai-engine",
+ "craft-ai-fantastico",
+ "craft-ai-features",
+ "craft-ai-gemini",
+ "craft-ai-media",
+ "craft-ai-native",
+ "craft-ai-openai",
+ "craft-ai-sam3",
+ "craft-ai-seedance",
+ "craft-ai-vertex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "time",
+ "url",
+]
+
+[[package]]
+name = "craft-ai-comfy-env"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-features",
+ "craft-ai-http",
+ "craft-ai-media",
+ "dirs",
+ "flate2",
+ "fs4",
+ "libc",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "sevenz-rust2",
+ "sha2 0.11.1",
+ "tempfile",
+ "ureq",
+ "url",
+]
+
+[[package]]
+name = "craft-ai-comfyui"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "base64 0.23.1",
+ "craft-ai-core",
+ "craft-ai-http",
+ "craft-ai-media",
+ "craft-ai-native",
+ "libc",
+ "png 0.18.1",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "url",
+]
+
+[[package]]
+name = "craft-ai-core"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "serde",
+ "serde_json",
+ "time",
+]
+
+[[package]]
+name = "craft-ai-declarative"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-http",
+ "craft-ai-media",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "craft-ai-engine"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-features",
+]
+
+[[package]]
+name = "craft-ai-fantastico"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-http",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "craft-ai-features"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "craft-ai-gemini"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-http",
+ "craft-ai-media",
+ "png 0.18.1",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "craft-ai-http"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "craft-ai-media"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-http",
+ "image",
+ "png 0.18.1",
+ "tempfile",
+ "time",
+ "ureq",
+ "url",
+]
+
+[[package]]
+name = "craft-ai-native"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "argon2",
+ "chacha20poly1305",
+ "craft-ai-core",
+ "dirs",
+ "getrandom 0.4.3",
+ "keyring",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "craft-ai-openai"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-http",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "craft-ai-sam3"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-http",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "craft-ai-seedance"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-http",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "craft-ai-vertex"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=365ba39c234222a426572b230a8f324981ff5449#365ba39c234222a426572b230a8f324981ff5449"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-http",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -2864,7 +3203,9 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
+ "getrandom 0.4.3",
  "hybrid-array",
+ "rand_core",
 ]
 
 [[package]]
@@ -3713,6 +4054,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs4"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ef21c1191fc66f6f0b6d38ce4b22d589e42980abb4e27bb6c94e4ff4076d5a"
+dependencies = [
+ "rustix 1.1.6",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3808,7 +4159,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
 dependencies = [
  "rustix 1.1.6",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -4189,6 +4540,15 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac 0.13.0",
+]
 
 [[package]]
 name = "hmac"
@@ -4609,6 +4969,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4250ce6452e92010fdf7268ccc5d14faa80bb12fc741938534c58f16804e03c7"
 dependencies = [
+ "block-padding",
  "hybrid-array",
 ]
 
@@ -4712,7 +5073,7 @@ dependencies = [
  "simd_cesu8",
  "thiserror 2.0.21",
  "walkdir",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -4791,6 +5152,27 @@ checksum = "0fbe853b403ae61a04233030ae8a79d94975281ed9770a1f9e246732b534b28d"
 dependencies = [
  "bitflags 2.13.2",
  "serde",
+]
+
+[[package]]
+name = "keyring"
+version = "4.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2270074a3d26bcac93c1dc5d2845eb4c089e8d761ccf6e0ea266a16004640627"
+dependencies = [
+ "apple-native-keyring-store",
+ "keyring-core",
+ "windows-native-keyring-store",
+ "zbus-secret-service-keyring-store",
+]
+
+[[package]]
+name = "keyring-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b62474079ee378452204a211fd13a2ba8fe769f6e57505bdf6265cc60aa951a2"
+dependencies = [
+ "log",
 ]
 
 [[package]]
@@ -4892,6 +5274,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
+name = "libbz2-rs-sys"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d7ec35daa100c021d93d843dffb47767f7a042751403fccb254424fb4ba9252"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4904,7 +5292,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -5038,6 +5426,12 @@ name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+
+[[package]]
+name = "lzma-rust2"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
 
 [[package]]
 name = "maybe-owned"
@@ -5336,10 +5730,73 @@ dependencies = [
 ]
 
 [[package]]
+name = "num"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23"
+dependencies = [
+ "num-bigint",
+ "num-complex",
+ "num-integer",
+ "num-iter",
+ "num-rational",
+ "num-traits",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-complex"
+version = "0.4.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "num-iter"
+version = "0.1.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-rational"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824"
+dependencies = [
+ "num-bigint",
+ "num-integer",
+ "num-traits",
+]
 
 [[package]]
 name = "num-traits"
@@ -5977,7 +6434,7 @@ dependencies = [
  "libc",
  "redox_syscall 0.5.18",
  "smallvec",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -5985,6 +6442,16 @@ name = "parlance"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
+
+[[package]]
+name = "password-hash"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
+dependencies = [
+ "getrandom 0.4.3",
+ "phc",
+]
 
 [[package]]
 name = "pdf-writer"
@@ -6035,6 +6502,17 @@ dependencies = [
  "fixedbitset",
  "hashbrown 0.15.5",
  "indexmap",
+]
+
+[[package]]
+name = "phc"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
+dependencies = [
+ "base64ct",
+ "ctutils",
+ "getrandom 0.4.3",
 ]
 
 [[package]]
@@ -6278,6 +6756,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc6355899e1c9462875b6757c79f3caa011a1fdae12bbb1a2e72dd1f234f8336"
 
 [[package]]
+name = "poly1305"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
+dependencies = [
+ "cpufeatures 0.3.1",
+ "universal-hash",
+]
+
+[[package]]
 name = "polycool"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6329,6 +6817,12 @@ name = "powerfmt"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
+
+[[package]]
+name = "ppmd-rust"
+version = "1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd4acc8d264ea385db64ccfdcdfd5909ee9eda0975666723d59f3bfec80b3611"
 
 [[package]]
 name = "presser"
@@ -6963,6 +7457,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "secret-service"
+version = "5.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5107b24b91445dd2aa449a258a1807b63240942157292354dc5bfdbeb8bc6db8"
+dependencies = [
+ "aes",
+ "cbc",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hkdf",
+ "hybrid-array",
+ "num",
+ "once_cell",
+ "serde",
+ "sha2 0.11.1",
+ "zbus",
+]
+
+[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7068,6 +7581,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "sevenz-rust2"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e465701779cbc6d0d10cf907f175035cfdd50b8d3cb628d7f1f435ef02972f"
+dependencies = [
+ "bzip2",
+ "crc32fast",
+ "js-sys",
+ "lzma-rust2",
+ "ppmd-rust",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -7925,6 +8452,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
 
 [[package]]
+name = "universal-hash"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+]
+
+[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8021,6 +8558,7 @@ version = "1.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97277d36b9c3ace13e58fa6e753f8b0bbbf302a18dd193240d70f9e29681059a"
 dependencies = [
+ "getrandom 0.4.3",
  "js-sys",
  "serde_core",
  "wasm-bindgen",
@@ -8617,7 +9155,7 @@ checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
 dependencies = [
  "windows-implement",
  "windows-interface",
- "windows-link",
+ "windows-link 0.2.1",
  "windows-result",
  "windows-strings",
 ]
@@ -8629,7 +9167,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
 dependencies = [
  "windows-core",
- "windows-link",
+ "windows-link 0.2.1",
  "windows-threading",
 ]
 
@@ -8662,13 +9200,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-native-keyring-store"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "063426e76fdec7438d56bb777f67e318a84a25c707b07e575cb8b78e10c028f8"
+dependencies = [
+ "byteorder",
+ "keyring-core",
+ "regex",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "windows-numerics"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
 dependencies = [
  "windows-core",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -8677,7 +9234,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02752bf7fbdcce7f2a27a742f798510f3e5ad88dbe84871e5168e2120c3d5720"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
  "windows-result",
  "windows-strings",
 ]
@@ -8688,7 +9245,7 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -8697,7 +9254,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -8724,7 +9281,16 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -8749,7 +9315,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -8941,6 +9507,10 @@ version = "0.22.0"
 dependencies = [
  "arboard",
  "craft",
+ "craft-ai-client",
+ "craft-ai-core",
+ "craft-ai-fantastico",
+ "craft-ai-native",
  "craft-nightly",
  "craft-proof",
  "eframe",
@@ -8953,14 +9523,27 @@ dependencies = [
  "winit",
  "winresource",
  "winsafe",
+ "wordcraft-assistant",
  "wordcraft-control-key",
  "wordcraft-doc",
  "wordcraft-engine",
+ "wordcraft-fantastico",
  "wordcraft-fonts",
  "wordcraft-geom",
  "wordcraft-ui-egui",
  "x11-dl",
  "xkbcommon-dl",
+]
+
+[[package]]
+name = "wordcraft-assistant"
+version = "0.22.0"
+dependencies = [
+ "log",
+ "serde_json",
+ "wordcraft-doc",
+ "wordcraft-engine",
+ "wordcraft-mcp",
 ]
 
 [[package]]
@@ -8977,8 +9560,10 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "thiserror 2.0.21",
+ "wordcraft-assistant",
  "wordcraft-doc",
  "wordcraft-engine",
+ "wordcraft-fantastico",
  "wordcraft-fonts",
  "wordcraft-geom",
  "wordcraft-mcp",
@@ -9077,6 +9662,16 @@ dependencies = [
  "wordcraft-pdf",
  "wordcraft-render",
  "zeroize",
+]
+
+[[package]]
+name = "wordcraft-fantastico"
+version = "0.22.0"
+dependencies = [
+ "craft-ai-core",
+ "craft-ai-fantastico",
+ "serde_json",
+ "wordcraft-assistant",
 ]
 
 [[package]]
@@ -9230,12 +9825,14 @@ dependencies = [
  "toml",
  "toml_edit",
  "web-time",
+ "wordcraft-assistant",
  "wordcraft-doc",
  "wordcraft-engine",
  "wordcraft-fonts",
  "wordcraft-formats",
  "wordcraft-geom",
  "wordcraft-layout",
+ "wordcraft-mcp",
  "wordcraft-render",
  "wordcraft-zotero",
  "zbus",
@@ -9569,6 +10166,17 @@ dependencies = [
  "zbus-lockstep",
  "zbus_xml",
  "zvariant",
+]
+
+[[package]]
+name = "zbus-secret-service-keyring-store"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74801d001b9e7729adb4f1825b67b398185fed424749aa3d8bacf70417137d9a"
+dependencies = [
+ "keyring-core",
+ "secret-service",
+ "zbus",
 ]
 
 [[package]]

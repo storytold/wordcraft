@@ -142,6 +142,7 @@ impl WordApp {
             quit_recheck: false,
             autosave: true,
             zotero: zotero::ZoteroLink::default(),
+            assistant: crate::assistant::Assistant::default(),
             ctx: None,
             ime_origin: false,
             user_origin: false,
@@ -448,6 +449,7 @@ impl WordApp {
                 self.print_feedback();
             }
         }
+        crate::assistant::tick(self, ctx);
         zotero::poll(self, ctx);
         read_aloud::poll(self, ctx);
         self.clear_stale_change_picture();

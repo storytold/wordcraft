@@ -14,6 +14,8 @@ use crate::error::CliError;
 use crate::script;
 use crate::{Io, errln};
 
+mod ask;
+
 type Result<T> = std::result::Result<T, CliError>;
 
 fn engine_error(e: impl std::fmt::Display) -> CliError {
@@ -487,6 +489,7 @@ pub(crate) fn dispatch(command: Command, io: &mut Io) -> Result<u8> {
         Command::Validate(a) => validate(a, io),
         Command::Mcp(a) => mcp(a, io).map(|()| 0),
         Command::Zotero(a) => zotero(a, io).map(|()| 0),
+        Command::Ask(a) => ask::ask(*a, io).map(|()| 0),
     }
 }
 
@@ -696,6 +699,29 @@ fn flattens_radios(a: &RunArgs, out: &str) -> bool {
     a.flatten_radio_controls && is_word_output(out)
 }
 
+/// A session with one open document: blank, or from `template`. Both go through `file.new`, which puts a blank document
+/// on the region's paper (#3152) and opens beside the session's first document, which is then closed.
+fn new_session(template: Option<&str>) -> Result<Session> {
+    let mut s = session(wordcraft_doc::Document::new());
+    let first = s.document_id();
+    let params = template.map_or_else(|| json!({}), |t| json!({"template": t}));
+    s.run("file.new", &params).map_err(engine_error)?;
+    s.close_document(first).map_err(engine_error)?;
+    Ok(s)
+}
+
+/// Whether `out` names a file in a folder that exists.
+fn check_output_place(out: &str) -> Result<()> {
+    let parent = Path::new(out).parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(p) = parent.filter(|p| !p.is_dir()) {
+        return Err(CliError::Failed(escape_text(&format!("{out}: folder {} does not exist", p.display()), false)));
+    }
+    if Path::new(out).is_dir() {
+        return Err(CliError::Failed(escape_text(&format!("{out}: is a folder, not a file"), false)));
+    }
+    Ok(())
+}
+
 fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     // Each --save is checked before any command runs, as convert checks its output: it must name a file, and its name
     // must be valid Unicode (only the opened file may not be, #1440).
@@ -718,17 +744,7 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     let mut s = match (from_file, from_template) {
         // The password is read only for a document that is opened: a template run never uses it.
         (Some(f), _) => open(&f, password_from(&a.open)?.as_deref())?,
-        // Both go through `file.new`, which puts a blank document on the region's paper (#3152).
-        // `file.new` opens beside the session's first document, which is then closed: the
-        // run starts with one open document.
-        (None, t) => {
-            let mut s = session(wordcraft_doc::Document::new());
-            let first = s.document_id();
-            let params = t.map_or_else(|| json!({}), |t| json!({"template": t}));
-            s.run("file.new", &params).map_err(engine_error)?;
-            s.close_document(first).map_err(engine_error)?;
-            s
-        }
+        (None, t) => new_session(t.as_deref())?,
     };
     if let Some(name) = &a.author {
         set_author(&mut s, name).map_err(CliError::Failed)?;
@@ -757,13 +773,7 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
         }
     }
     for out in &outputs {
-        let parent = Path::new(out).parent().filter(|p| !p.as_os_str().is_empty());
-        if let Some(p) = parent.filter(|p| !p.is_dir()) {
-            return Err(CliError::Failed(escape_text(&format!("{out}: folder {} does not exist", p.display()), false)));
-        }
-        if Path::new(out).is_dir() {
-            return Err(CliError::Failed(escape_text(&format!("{out}: is a folder, not a file"), false)));
-        }
+        check_output_place(out)?;
         if !out.to_ascii_lowercase().ends_with(".png") {
             let flatten = flattens_radios(&a, out);
             // Say which flag does the job here, not the library's own parameters.

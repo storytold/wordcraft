@@ -914,6 +914,15 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .arrangement(Arrangement::Stacked)
             .show(ui);
     });
+    // GeenioAI, the AI assistant pane, where Word's Home tab ends with its Copilot button.
+    row.group(ribbon_group("geenioai", "GeenioAI", "assistant", None), |ui| {
+        ToggleButton::command(CommandRef::new("ui.assistant"))
+            .icon(crate::icons::spec("assistant"))
+            .label(tl!("GeenioAI").to_string())
+            .selected(app.assistant.open)
+            .arrangement(Arrangement::Stacked)
+            .show(ui);
+    });
 }
 
 #[cfg(test)]

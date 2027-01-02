@@ -13,7 +13,8 @@ On 2026-10-28, `find crates apps xtask -type f -name '*.rs' -print0 | xargs -0 w
 members with `crates/*`, `apps/*` and `xtask`; `cargo xtask layers` verified 20 workspace packages
 (16 crates, 3 apps and `xtask`) and no layering violations. The layer and line counts below are
 from that command and per-directory `find ... -name '*.rs' ... | wc -l` counts on that date. Each
-crate name links to its source tree.
+crate name links to its source tree. GeenioAI's two L5 crates, `fantastico` and `assistant`, were counted the
+same way on 2026-12-30.
 
 | Layer | Crate | Lines | Job |
 |---|---|---|---|
@@ -32,9 +33,11 @@ crate name links to its source tree.
 | L4 | [`engine`](../crates/engine/src) | 72,851 | `Session` and editing state; command registry in `cmd/`; file dispatch in `io`; catalog, keymap, recovery, ribbon model, speech and view state |
 | L5 | [`mcp`](../crates/mcp/src) | 1,822 | MCP server exposing commands as tools; headless or bridged to the running app |
 | L5 | [`zotero`](../crates/zotero/src) | 2,372 | Zotero word-processor integration protocol answered against a `Session` |
+| L5 | [`fantastico`](../crates/fantastico/src) | 327 | GeenioAI's model endpoint on a FANTASTICO account: its chat requests as jobs of the Craft AI layer's `craft-ai-fantastico` adapter, streamed back (native only; `Class::Native`, left out of the wasm check) |
+| L5 | [`assistant`](../crates/assistant/src) | 865 | GeenioAI's agent loop over the MCP tools (`get_text`, `type_text`, `execute`…) against any backend; the model comes from the host as a `Provider`, no network code ([assistant.md](assistant.md)) |
 | L6 | [`ui-egui`](../crates/ui-egui/src) | 81,759 | Front end: ribbon, keytips, mini-toolbar, Backstage, canvas, rulers, panes, dialogs, i18n, themes, control channel and headless `ui_shot` example |
-| apps | [`wordcraft`](../apps/wordcraft/src) | 3,740 | Desktop app (eframe + wgpu; logging, window geometry and file associations) |
-| apps | [`wordcraft-cli`](../apps/wordcraft-cli/src) | 1,901 | `convert`, `text`, `inspect`, `run`, `commands`, `parity`, `mcp` and `zotero` |
+| apps | [`wordcraft`](../apps/wordcraft/src) | 3,740 | Desktop app (eframe + wgpu; logging, window geometry and file associations; GeenioAI's FANTASTICO host and key store) |
+| apps | [`wordcraft-cli`](../apps/wordcraft-cli/src) | 1,901 | `convert`, `text`, `inspect`, `run`, `commands`, `parity`, `mcp`, `zotero` and `ask` |
 | apps | [`wordcraft-web`](../apps/wordcraft-web/src) | 1,159 | Browser build (eframe web runner, WebGPU with WebGL2 fallback) |
 | tooling | [`xtask`](../xtask/src) | 1,488 | Workspace maintenance and quality-gate commands, including `layers` |
 
@@ -82,6 +85,7 @@ crate name links to its source tree.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-30 | minor | New L5 crates `assistant` (GeenioAI's agent loop over the MCP tools, no network code) and `fantastico` (its model endpoint, native only: `Class::Native`); the desktop app hosts it, the CLI gains `ask` (#25) |
 | 2026-12-28 | trivial | `Session::run`: the panic guard covers the after-command hooks, the pre-checks and settling in another document, where panics unwind (not the web build, which aborts) (#3721) |
 | 2026-12-11 | trivial | Documented the check for UI crates reached through resolved `craft` dependencies below L6 (#9650). |
 | 2026-12-05 | trivial | Documented the dependency layering rules enforced by `cargo xtask layers` and added `craft-ui`, `craft-ui-test-kit`, `craft-window` and `craft-update` to the below-L6 UI check (#6057) |

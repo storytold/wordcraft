@@ -163,6 +163,29 @@ pub(crate) fn open_discard_recovery(app: &mut WordApp, id: &str, name: &str) -> 
     open_with(app, None, Keyed::new("discardRecovery", prompt), DialogHooks { prepare: None, settle: settle_discard })
 }
 
+/// Asks whether to start GeenioAI's conversation over: its messages go away for good.
+pub(crate) fn open_new_conversation(app: &mut WordApp) -> DialogId {
+    let prompt = StandardPrompt::custom(tl!("Start a new conversation?"))
+        .title(tl!("New conversation"))
+        .paragraph(tl!("The messages so far will be cleared."))
+        .button(PromptChoice::Proceed, tl!("Clear"))
+        .button(PromptChoice::Cancel, tl!("Cancel"));
+    open_with(app, None, Keyed::new("newConversation", prompt), DialogHooks { prepare: None, settle: settle_new_conversation })
+}
+
+fn settle_new_conversation(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    if let DialogResult::Ok(answer) = result
+        && matches!(answer.choice, PromptChoice::Proceed)
+        && let Err(e) = app.run("ui.assistant.new", json!({}))
+    {
+        app.status(e);
+    }
+    Settle::Done
+}
+
 /// Confirm an explicit export without adopting the lossy copy as the document's own file.
 pub(crate) fn open_radio_export(app: &mut WordApp, path: String) -> DialogId {
     let document = app.session.document_id();

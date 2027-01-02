@@ -919,6 +919,10 @@ impl WordApp {
                 }
                 json!({})
             }
+            // GeenioAI, the AI assistant (Home › GeenioAI).
+            "ui.assistant" | "ui.assistant.ask" | "ui.assistant.new" | "ui.assistant.settings" => {
+                return Some(crate::assistant::command(self, id, p));
+            }
             "ui.changePicture" => {
                 let Some(media) = self.selected_picture_media() else {
                     return Some(Err("select a picture first".into()));

@@ -21,6 +21,14 @@ wordcraft-ui-egui = { workspace = true }
 wordcraft-geom = { workspace = true, features = ["image"] }
 # The control key file's location (shared with the MCP bridge).
 wordcraft-control-key = { workspace = true }
+# GeenioAI's host (`assistant_host`): the FANTASTICO account as a connection of the shared Craft
+# AI layer, its key in the system keychain, each request a job of the layer.
+wordcraft-assistant = { workspace = true }
+wordcraft-fantastico = { workspace = true }
+craft-ai-core = { workspace = true }
+craft-ai-client = { workspace = true }
+craft-ai-native = { workspace = true }
+craft-ai-fantastico = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "wayland", "x11", "links"] }
 egui = { workspace = true }
 serde_json = { workspace = true }

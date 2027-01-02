@@ -85,6 +85,16 @@ pub(crate) enum Command {
     /// runs first (for example `--cmd caret.docEnd`).
     #[command(after_help = EXIT_STATUS)]
     Zotero(ZoteroArgs),
+    /// Ask GeenioAI, the AI assistant, to draft, rewrite or format a document
+    ///
+    /// The assistant carries out PROMPT with WordCraft's commands, through a FANTASTICO account: $FANTASTICO_KEY holds the
+    /// account key (ck-fant-…), or a project key (sk-fant-…, with `--model`); get one, or top up, at
+    /// https://artcraft.fantastico.cc. The prompt and the document text it reads are sent to that service and to the
+    /// provider of the model. The reply goes to stdout, progress to stderr. The assistant asks before it starts a new
+    /// document or opens or saves a file, and reads and writes files only inside the automation roots: none given, no
+    /// files. `--file` and `--save` are not limited by them.
+    #[command(after_help = EXIT_STATUS)]
+    Ask(Box<AskArgs>),
 }
 
 /// How a password-protected Word file is opened.
@@ -336,6 +346,51 @@ pub(crate) struct ZoteroArgs {
     pub(crate) port: Option<u16>,
 }
 
+#[derive(Args, Debug)]
+pub(crate) struct AskArgs {
+    /// What to do, as one argument
+    #[arg(value_parser = prompt)]
+    pub(crate) prompt: String,
+    /// Open this document first
+    #[arg(long, value_name = "F", conflicts_with = "template")]
+    pub(crate) file: Option<PathBuf>,
+    /// Start from this template (blank, sample, letter, resume or report)
+    #[arg(long, value_name = "T", value_parser = template)]
+    pub(crate) template: Option<String>,
+    /// The model to ask (the account suggests one)
+    #[arg(long, value_name = "M")]
+    pub(crate) model: Option<String>,
+    /// The most model calls the assistant may use
+    #[arg(long = "max-steps", value_name = "N", value_parser = steps)]
+    pub(crate) max_steps: Option<usize>,
+    /// Let it start a new document and open and save files without asking
+    #[arg(long)]
+    pub(crate) yes: bool,
+    /// Who tracked changes and comments are by
+    #[arg(long, value_name = "NAME")]
+    pub(crate) author: Option<String>,
+    /// Save the result here (the extension names the format)
+    #[arg(long, value_name = "OUT")]
+    pub(crate) save: Option<PathBuf>,
+    /// The folder the assistant may read in (links followed)
+    #[arg(long = "automation-read-root", value_name = "DIR", value_parser = folder)]
+    pub(crate) read_root: Option<PathBuf>,
+    /// The folder the assistant may write in (links followed)
+    #[arg(long = "automation-write-root", value_name = "DIR", value_parser = folder)]
+    pub(crate) write_root: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) open: Password,
+}
+
+fn prompt(text: &str) -> Result<String, UsageError> {
+    let text = text.trim();
+    if text.is_empty() { Err(UsageError::Prompt) } else { Ok(text.to_owned()) }
+}
+
+fn steps(text: &str) -> Result<usize, UsageError> {
+    text.parse().ok().filter(|n| (1..=wordcraft_assistant::MAX_STEPS).contains(n)).ok_or(UsageError::Steps)
+}
+
 fn zotero_command(text: &str) -> Result<String, UsageError> {
     if wordcraft_zotero::Command::from_name(text).is_some() { Ok(text.to_owned()) } else { Err(UsageError::Zotero(text.to_owned())) }
 }
@@ -359,6 +414,10 @@ pub(crate) enum UsageError {
     Zotero(String),
     #[error("unknown template `{0}` (blank, sample, letter, resume or report)")]
     Template(String),
+    #[error("the prompt is empty")]
+    Prompt,
+    #[error("--max-steps takes a number from 1 to {}", wordcraft_assistant::MAX_STEPS)]
+    Steps,
     #[error("mcp: --when-closed takes launch, headless or error")]
     WhenClosed,
 }
@@ -388,6 +447,7 @@ fn password_precedence(command: &mut Command, sub: &ArgMatches) -> Result<(), cl
         Command::Text(a) => &mut a.input.open,
         Command::Render(a) => &mut a.open,
         Command::Run(a) => &mut a.open,
+        Command::Ask(a) => &mut a.open,
         _ => return Ok(()),
     };
     if sub.value_source("password") == Some(clap::parser::ValueSource::CommandLine) && open.password.as_deref().is_some_and(|p| p.to_str().is_none())

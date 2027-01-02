@@ -45,7 +45,7 @@ fn the_example_writes_the_files_the_packages_install() {
     let mut written: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     written.sort();
     let completions = ["wordcraft-cli.bash", "_wordcraft-cli", "wordcraft-cli.fish", "wordcraft-cli.elv", "_wordcraft-cli.ps1"];
-    let subcommands = ["commands", "convert", "info", "inspect", "mcp", "parity", "render", "run", "text", "validate", "zotero"];
+    let subcommands = ["ask", "commands", "convert", "info", "inspect", "mcp", "parity", "render", "run", "text", "validate", "zotero"];
     let mut expected: Vec<String> = completions.map(String::from).into();
     expected.push("wordcraft-cli.1".into());
     expected.extend(subcommands.iter().map(|s| format!("wordcraft-cli-{s}.1")));

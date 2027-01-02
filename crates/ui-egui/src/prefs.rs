@@ -169,6 +169,10 @@ pub struct Prefs {
     /// File › Options › General: tell about a document's missing fonts that can be downloaded
     /// ([`crate::font_download`]); the box's "Don't show this again" turns it off.
     pub font_download_notice: bool,
+    /// GeenioAI's reply language: `auto` (the request's own), `interface` or `en`.
+    pub assistant_language: String,
+    /// GeenioAI's model id; empty follows the account's suggestion.
+    pub assistant_model: String,
     /// How far a mouse-wheel notch scrolls (#6146).
     #[serde(default, alias = "scrollSpeed")]
     pub scroll_speed: ScrollSpeed,
@@ -257,6 +261,8 @@ impl Default for Prefs {
             display_server: DisplayServer::Auto,
             status_count: StatusCount::default(),
             font_download_notice: true,
+            assistant_language: "auto".into(),
+            assistant_model: String::new(),
             scroll_speed: ScrollSpeed::default(),
             touchpad_scroll_speed: ScrollSpeed::default(),
             integrations: Integrations::default(),

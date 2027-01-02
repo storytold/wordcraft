@@ -44,8 +44,8 @@ fn launcher_profile_flag(args: &[OsString]) -> bool {
 /// to `out`, exit 0.
 ///
 /// This is the entry point for a host that runs the CLI in its own process. It leaves the process's shared state to the
-/// host: the language-pack store is not set up (see [`run_program`]), and `mcp` is refused, since an MCP server confines
-/// the whole process to its roots for good. Run it as `wordcraft-cli mcp` in a process of its own.
+/// host: the language-pack store is not set up (see [`run_program`]), and `mcp` and `ask` are refused, since each confines
+/// the whole process to its roots for good. Run them as `wordcraft-cli` in a process of its own.
 pub fn run<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
 where
     I: IntoIterator<Item = T>,
@@ -55,7 +55,7 @@ where
 }
 
 /// The `wordcraft-cli` program, as [`run`] for the binary: this process is the CLI's own, so it sets up the CLI's
-/// language-pack store and may serve `mcp`, which confines the whole process to its roots.
+/// language-pack store and may run `mcp` and `ask`, which confine the whole process to their roots.
 pub fn run_program<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
 where
     I: IntoIterator<Item = T>,
@@ -91,10 +91,15 @@ where
             return e.exit_code();
         }
     };
-    if !program && matches!(cli.command, args::Command::Mcp(_)) {
+    let confining = match cli.command {
+        args::Command::Mcp(_) => Some("mcp"),
+        args::Command::Ask(_) => Some("ask"),
+        _ => None,
+    };
+    if let Some(name) = confining.filter(|_| !program) {
         let _ = writeln!(
             err,
-            "error: mcp runs only as wordcraft-cli's own process (`wordcraft-cli mcp`): it confines the whole process to its roots, which a host's other work must not share"
+            "error: {name} runs only as wordcraft-cli's own process (`wordcraft-cli {name}`): it confines the whole process to its roots, which a host's other work must not share"
         );
         return 2;
     }

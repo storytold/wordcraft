@@ -25,6 +25,8 @@ impl WordApp {
         ui.ribbon = self.session.ribbon.clone();
         ui.ink_pens = self.session.view.draw.pens.clone();
         ui.recent = ui.recent.iter().map(|p| crate::prefs::contract_recent_path(p)).collect();
+        ui.assistant_language = self.assistant.language.code().to_owned();
+        ui.assistant_model = self.assistant.model.clone().unwrap_or_default();
         ui
     }
 
@@ -93,6 +95,10 @@ impl WordApp {
         self.session.ribbon = std::mem::take(&mut self.ui.ribbon);
         self.session.ribbon.retain_known(&reg);
         self.session.view.draw.pens = std::mem::take(&mut self.ui.ink_pens);
+        // The assistant owns its settings from here on; `prefs` copies them back when saving.
+        // Junk values read as the defaults.
+        self.assistant.set_language(crate::assistant::Language::parse(&self.ui.assistant_language).unwrap_or_default());
+        self.assistant.set_model(Some(std::mem::take(&mut self.ui.assistant_model)));
     }
 
     /// Keeps the app's preferences in `settings` and applies what it holds. Changes are saved

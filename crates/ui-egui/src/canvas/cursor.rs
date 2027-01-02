@@ -1,6 +1,6 @@
 use super::pages::page_render_options;
 use super::story::dims_body;
-use super::{Color32, DocLayout, Hash, Hasher, Pos, Pos2, WordApp};
+use super::{Color32, DocLayout, Hash, Hasher, PlacedPage, Pos, Pos2, Rect, WordApp, vec2};
 
 /// Caret position on screen.
 pub fn caret_screen(app: &mut WordApp) -> Option<(Pos2, f32)> {
@@ -9,6 +9,21 @@ pub fn caret_screen(app: &mut WordApp) -> Option<(Pos2, f32)> {
     let placed = app.canvas.shown.pages.iter().find(|pl| pl.page == c.page)?;
     let p = placed.to_screen(craft::behavior::kurbo::Point::new(f64::from(c.x), f64::from(c.top)));
     Some((p, c.height.max(c.width) * placed.scale as f32))
+}
+
+/// Where GeenioAI's margin icon anchors among the placed `pages`: the screen rect of the caret's line (the selection's
+/// first line when there is one) and the screen x of the page body's left edge beside it.
+pub(crate) fn assistant_anchor(app: &mut WordApp, pages: &[PlacedPage]) -> Option<(Rect, f32)> {
+    let l = app.session.layout();
+    let c = l.caret_on(&app.session.sel.focus, app.session.page_hint)?;
+    let body_x = l.pages.get(c.page)?.body.x;
+    let placed = pages.iter().find(|placed| placed.page == c.page)?;
+    let at = |x: f32, y: f32| placed.to_screen(craft::behavior::kurbo::Point::new(f64::from(x), f64::from(y)));
+    let line = match app.canvas.mini_anchor.filter(|_| !app.session.sel.is_collapsed()) {
+        Some(r) => r,
+        None => Rect::from_min_size(at(c.x, c.top), vec2(1.0, c.height * placed.scale as f32)),
+    };
+    Some((line, at(body_x, c.top).x))
 }
 
 /// The document position under screen point `p`, from the last pass's page placement.

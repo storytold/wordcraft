@@ -43,6 +43,8 @@ craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "c
 craft-ssip = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
 wordcraft-engine = { path = "crates/engine" }
 wordcraft-mcp = { path = "crates/mcp" }
+wordcraft-assistant = { path = "crates/assistant" }
+wordcraft-fantastico = { path = "crates/fantastico" }
 wordcraft-zotero = { path = "crates/zotero" }
 wordcraft-control-key = { path = "crates/control-key" }
 wordcraft-ui-egui = { path = "crates/ui-egui" }
@@ -71,6 +73,14 @@ zip = { version = "3", default-features = false, features = ["deflate"] }
 log = "0.4"
 # All date/time conversion goes through chrono (no hand-rolled calendar code beyond the 400-year range extension; AGENTS.md).
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+# GeenioAI on the shared Craft AI layer (desktop app and CLI only). One revision for every crate,
+# so the adapter and the app share the layer's types. The FANTASTICO adapter (`craft-ai-fantastico`)
+# is storytold/craft-ai-integrations#65, not merged yet: pinned to its head, which GitHub serves
+# from the storytold repository; move to main's merge commit once it lands.
+craft-ai-core = { git = "https://github.com/storytold/craft-ai-integrations", rev = "365ba39c234222a426572b230a8f324981ff5449" }
+craft-ai-client = { git = "https://github.com/storytold/craft-ai-integrations", rev = "365ba39c234222a426572b230a8f324981ff5449" }
+craft-ai-native = { git = "https://github.com/storytold/craft-ai-integrations", rev = "365ba39c234222a426572b230a8f324981ff5449" }
+craft-ai-fantastico = { git = "https://github.com/storytold/craft-ai-integrations", rev = "365ba39c234222a426572b230a8f324981ff5449" }
 proptest = "1"
 rayon = "1"
 unicode-bidi = "0.3"
