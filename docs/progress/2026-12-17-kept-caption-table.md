@@ -1,0 +1,1 @@
+- 2026-12-17 A keep-with-next caption above a kept table now moves to the next page with the table, counting kept-row borders and staying bounded for tall kept chains (#11042).
