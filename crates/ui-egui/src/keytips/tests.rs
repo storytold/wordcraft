@@ -1017,3 +1017,49 @@ fn design_set_as_default_keytip_asks_first() {
     assert!(a.dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("designSetDefault")), "the question opens");
     assert!(store.get().is_none(), "and nothing is saved yet");
 }
+
+#[test]
+fn home_format_buttons_show_keytips_that_work_from_the_keyboard() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable as _;
+    use serde_json::json;
+
+    let mut h = harness(app());
+    let size = |a: &mut WordApp| a.session.run("format.state", &json!({})).unwrap()["size"].as_f64().unwrap();
+    let before = size(h.state_mut());
+    let buttons = [
+        "Increase Font Size",
+        "Decrease Font Size",
+        "Clear All Formatting",
+        "Phonetic Guide",
+        "Character Border",
+        "Enclose Characters",
+        "Left-to-Right Text Direction",
+        "Right-to-Left Text Direction",
+    ]
+    .map(|label| (label, h.get_by_role_and_label(Role::Button, label).rect()));
+    let press = |h: &mut egui_kittest::Harness<'static, WordApp>, ch: char| {
+        let key = egui::Key::from_name(&ch.to_ascii_uppercase().to_string()).unwrap();
+        h.input_mut().events.extend([key_event(key, true, egui::Modifiers::NONE), egui::Event::Text(ch.to_ascii_lowercase().to_string())]);
+        crate::test_harness::frame(h);
+    };
+    h.input_mut().events.push(key_event(egui::Key::F10, true, egui::Modifiers::NONE));
+    crate::test_harness::frame(&mut h);
+    press(&mut h, 'H');
+    crate::test_harness::frames(&mut h, 2);
+    let painted = painted_text_rects(&h.output().shapes);
+    let controls = KeytipCache::build_tab_controls(h.state(), "Home");
+    let labels: Vec<_> = controls.iter().map(|c| (c.label, c.letters)).collect();
+    let assigned = craft::keymap::mnemonic::assign_keytips(&labels, &reserved_letters(h.state()), &craft::i18n::Folder::new("en"));
+    let badges = buttons.map(|(label, button)| {
+        let index = controls.iter().position(|c| c.label == label).expect("Home button has a keytip");
+        let badge = &assigned[index];
+        assert!(painted.iter().any(|(text, rect)| text == badge && button.expand(4.0).contains(rect.center())), "{badge} on {label}");
+        badge
+    });
+    for ch in badges[0].chars() {
+        press(&mut h, ch);
+    }
+    crate::test_harness::frames(&mut h, 2);
+    assert!(size(h.state_mut()) > before, "the displayed Increase Font Size badge runs its button");
+}
