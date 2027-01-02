@@ -2200,6 +2200,25 @@ fn protected_toc_is_rebuilt_by_unrelated_field_edits_but_not_edited_through_them
     let error = s.run("insert.field", &json!({"instr":"PAGE"})).unwrap_err();
     assert!(error.to_string().contains("table of contents"), "{error}");
     assert!(s.doc.same_content(&before));
+    // So is one put into an entry, or over a selection running from the last entry on into the
+    // paragraph after the table: the rebuild must not hide either.
+    let (start, entry) = toc_range(&s).unwrap();
+    let after = Pos::new(StoryRef::Body, Path::top(entry + 1), 0);
+    let in_entry = Selection::caret(Pos::new(StoryRef::Body, Path::top(entry), 2));
+    let across = Selection { anchor: in_entry.focus.clone(), focus: after };
+    for sel in [in_entry, across] {
+        s.sel = sel;
+        let before = s.doc.clone();
+        let error = s.run("insert.field", &json!({"instr":"PAGE"})).unwrap_err();
+        assert!(error.to_string().contains("table of contents"), "{error}");
+        assert!(s.doc.same_content(&before));
+    }
+    // Editing the table field's own code is refused too.
+    s.sel = Selection::caret(Pos::new(StoryRef::Body, Path::top(start), 7));
+    let before = s.doc.clone();
+    let error = s.run("fields.setCode", &json!({"code":"TOC \\o \"1-1\""})).unwrap_err();
+    assert!(error.to_string().contains("table of contents"), "{error}");
+    assert!(s.doc.same_content(&before));
 }
 
 #[test]

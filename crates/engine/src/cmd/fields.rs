@@ -157,6 +157,8 @@ fn set_code(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Params("`code` must be non-empty, at most 4096 UTF-8 bytes, and contain no U+FFFC object markers".into()));
     }
     let Some(f) = selected(s).into_iter().next() else { return Err(none_selected()) };
+    // The fields update after the edit, rebuilding a protected table over a field code in it.
+    super::references::refuse_in_protected_toc(s, "fields.setCode", &f.at, &f.at)?;
     with_field(s, &f.at, |o| match o {
         InlineObject::Field { instr, .. } | InlineObject::FieldStart { instr, .. } => *instr = code.clone(),
         _ => {}

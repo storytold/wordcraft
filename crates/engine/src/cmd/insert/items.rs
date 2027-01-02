@@ -442,6 +442,9 @@ pub(super) fn field(s: &mut Session, v: &Value) -> CmdResult {
     }
     let result = p::str(v, "result").unwrap_or("").to_string();
     let field = InlineObject::Field { instr, result, locked: false, dirty: false, code: false, form: String::new() };
+    // The fields update after the insertion, rebuilding a protected table over any edit in it.
+    let (a, b) = s.sel.ordered();
+    crate::cmd::references::refuse_in_protected_toc(s, "insert.field", &a, &b)?;
     insert_inline_field(s, field, s.typing_props())?;
     let _ = crate::cmd::references::update_fields(s);
     sel_result(s)

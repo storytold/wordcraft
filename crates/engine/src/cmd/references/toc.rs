@@ -294,7 +294,9 @@ fn toc_range_in(doc: &wordcraft_doc::Document) -> Option<(usize, usize)> {
 /// Replace All can touch the table with the selection somewhere else. The protected span starts at
 /// the title above a section break when the table has one. `regenerated` is set when the command
 /// rebuilt the entries itself (a field edit updates the fields): they are generated, not edited,
-/// so only the title and the field's paragraph are compared.
+/// so only the title and the field's paragraph are compared. What such a command did to the
+/// entries before the rebuild is not visible here: the commands that rebuild the table as a side
+/// effect refuse a selection or field in the protected table up front ([`refuse_in_protected_toc`]).
 pub(crate) fn manual_toc_change(id: &str, before: &wordcraft_doc::Document, after: &wordcraft_doc::Document, regenerated: bool) -> bool {
     if !before.settings.protect_toc || matches!(id, "references.toc" | "references.updateToc" | "references.removeToc" | "references.updateFields") {
         return false;
@@ -308,6 +310,29 @@ pub(crate) fn manual_toc_change(id: &str, before: &wordcraft_doc::Document, afte
     }
     let (Some(head), Some(new_head)) = (before.body[start].as_para(), after.body[new_start].as_para()) else { return true };
     before.body[first..start] != after.body[new_first..new_start] || without_toc_result(head) != without_toc_result(new_head)
+}
+
+/// Refuses command `id` when the body blocks holding `a` and `b` (a selection's ends, or one
+/// position twice) reach a protected table of contents, its title above a section break included.
+/// For the commands that update the fields after their edit: the rebuild would hide what they did
+/// to the table's entries from the check after the command. A position outside the body is not in
+/// the table.
+pub(crate) fn refuse_in_protected_toc(s: &Session, id: &str, a: &Pos, b: &Pos) -> Result<(), CmdError> {
+    if !s.doc.settings.protect_toc {
+        return Ok(());
+    }
+    let Some((start, end)) = toc_range_in(&s.doc) else { return Ok(()) };
+    let first = title_above_break(&s.doc, start).unwrap_or(start);
+    let block = |p: &Pos| (p.story == StoryRef::Body).then(|| p.path.0.first().map(|i| *i as usize)).flatten();
+    let (lo, hi) = match (block(a), block(b)) {
+        (Some(x), Some(y)) => (x.min(y), x.max(y)),
+        (Some(x), None) | (None, Some(x)) => (x, x),
+        (None, None) => return Ok(()),
+    };
+    if lo <= end && hi >= first {
+        return Err(CmdError::Disabled(format!("{id}: the table of contents is protected against manual changes")));
+    }
+    Ok(())
 }
 
 /// `p` with the result of its TOC field cleared, as a rebuild of the entries clears it.
