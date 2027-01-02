@@ -56,6 +56,20 @@ fn new_opens_another_document_and_each_keeps_its_own_text_and_undo() {
     assert_eq!(s.documents()[2].title, "Document3");
 }
 
+/// `file.new` defaults to a blank document only when `template` is absent: a name it doesn't know,
+/// an empty one, `null` or a non-string value is refused and opens nothing.
+#[test]
+fn new_defaults_only_an_absent_template_and_refuses_the_rest() {
+    let mut s = s();
+    run(&mut s, "file.new", json!({}));
+    assert_eq!(s.documents().len(), 2, "an omitted template opens a blank document");
+    for bad in [json!(null), json!(""), json!("latter"), json!(42), json!(["blank"])] {
+        let e = s.run("file.new", &json!({"template": bad})).unwrap_err().to_string();
+        assert!(e.contains("template"), "template={bad}: {e}");
+        assert_eq!(s.documents().len(), 2, "template={bad} opened a document");
+    }
+}
+
 /// Undo goes with its document: edit A, edit B, back to A, Undo takes A's edit back and leaves
 /// B alone; Redo puts it back. Find state stays with its document too.
 #[test]
