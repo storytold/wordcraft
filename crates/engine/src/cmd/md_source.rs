@@ -75,6 +75,15 @@ pub struct FileText {
     cached_exact: RefCell<Option<(u64, Option<String>)>>,
 }
 
+/// The Markdown text that Undo and Redo should find alongside the saved document.
+pub(crate) enum SavedText {
+    /// Open and a save to disk already keep the file's own text in `FileText`.
+    File,
+    /// A browser save leaves the file's own text alone. A formatted edit can leave no matching
+    /// source at hand-off, even when a Markdown file was opened.
+    Browser(Option<String>),
+}
+
 impl FileText {
     /// A file's bytes as its text, if they can be written back as they are: valid UTF-8,
     /// not empty, and no longer than the view takes.
@@ -93,6 +102,31 @@ impl FileText {
     pub fn is_empty(&self) -> bool {
         self.saved.is_none() && self.latest.is_none()
     }
+
+    /// A browser save needs the text that reproduces the document, not just the cached text
+    /// of the current visit: going back to the entry text can restore a richer document.
+    pub(crate) fn matching_text(&self, doc: &Document) -> Option<&str> {
+        [self.latest.as_deref(), self.saved.as_deref()].into_iter().flatten().find(|text| represents(doc, text))
+    }
+
+    /// The document already matches and no edits are pending. Undo restores the document, not
+    /// `latest`, so a Source edit only counts if its text still describes the document.
+    pub(crate) fn text_is_saved(&self, doc: &Document, saved: &SavedText) -> bool {
+        match saved {
+            // The file's own text need not reproduce formatting supplied by the Normal template.
+            SavedText::File => self.latest.as_deref().is_none_or(|text| Some(text) == self.saved.as_deref() || !represents(doc, text)),
+            // A newer matching source (for example, a different fence language) takes precedence.
+            // Only if neither retained text matches can we use the text from hand-off.
+            SavedText::Browser(text) => match (self.matching_text(doc), text.as_deref()) {
+                (None, Some(source)) => represents(doc, source),
+                (current, saved) => current == saved,
+            },
+        }
+    }
+}
+
+fn represents(doc: &Document, text: &str) -> bool {
+    parse(doc, text).is_ok_and(|d| d.same_content(doc))
 }
 
 /// The kept text that stands for the document as it is, if one does: the latest first.
@@ -102,8 +136,7 @@ fn exact_text(s: &Session) -> Option<String> {
     {
         return res.clone();
     }
-    let kept = [s.md_file.latest.as_deref(), s.md_file.saved.as_deref()];
-    let res = kept.into_iter().flatten().find(|text| parse(&s.doc, text).is_ok_and(|d| d.same_content(&s.doc))).map(str::to_string);
+    let res = s.md_file.matching_text(&s.doc).map(str::to_string);
     *s.md_file.cached_exact.borrow_mut() = Some((s.rev(), res.clone()));
     res
 }
@@ -547,6 +580,8 @@ mod tests {
         set_text(&mut s, &text);
         let last_off = text.find("Last ").unwrap_or(0);
         s.run(TEXT, &json!({"caret": last_off})).unwrap();
+        apply(&mut s);
+        assert!(s.md_file.matching_text(&s.doc).is_none(), "the entry text still loses the style");
         s.run(TOGGLE, &json!({})).unwrap();
         assert!(s.doc.same_content(&before));
         assert_eq!(s.sel.focus.path.0.first().copied(), Some(5));

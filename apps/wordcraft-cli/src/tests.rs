@@ -548,6 +548,28 @@ fn mcp_author_needs_a_name() {
     }
 }
 
+/// The file can be there for the read but missing both before it and at Undo.
+#[test]
+fn undo_to_the_opened_file_needs_a_matching_stamp_to_close() {
+    let dir = Scratch::new("open-stamp");
+    let path = dir.0.join("input.txt");
+    let before = wordcraft_engine::io::file_stamp(&path);
+    std::fs::write(&path, "Saved").unwrap();
+    for stamped in [true, false] {
+        let mut s = if stamped { open(&path, None) } else { open_with_stamp(&path, None, before) }.unwrap();
+        if !stamped {
+            std::fs::rename(&path, dir.0.join("moved.txt")).unwrap();
+        }
+        s.run("text.insert", &json!({"text": "x"})).unwrap();
+        assert!(s.dirty);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), "Saved");
+        let dirty = s.dirty;
+        let closed = s.run("file.closeDocument", &json!({}));
+        assert_eq!((dirty, closed.is_ok()), (!stamped, stamped), "stamped={stamped}, close={closed:?}");
+    }
+}
+
 /// `run --save` takes each path in turn: one save still works, and several are written in order after the script's.
 #[test]
 fn run_saves_each_cli_output_and_still_accepts_a_single_save() {

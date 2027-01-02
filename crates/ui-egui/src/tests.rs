@@ -3571,6 +3571,370 @@ fn web_picker_save_ending_after_the_document_changed_leaves_the_new_one_alone() 
     }
 }
 
+/// A file `name` of one word that the user opened, in an app whose saves the browser holds.
+fn web_file(name: &str) -> (WordApp, WebSaves) {
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    let mut a = app_with_files(files.clone());
+    open_web_file(&mut a, name);
+    (a, WebSaves(files))
+}
+
+fn open_web_file(a: &mut WordApp, name: &str) {
+    a.run("file.open", web_file_params(name, None)).unwrap();
+}
+
+/// What `file.open` takes for a file `name` of one word: its bytes.
+fn web_file_params(name: &str, password: Option<&str>) -> Value {
+    let doc = wordcraft_doc::Document::from_text("Opened");
+    let bytes = wordcraft_engine::io::save_bytes_with(name, &doc, password, &Default::default()).unwrap();
+    json!({"path": name, "data": wordcraft_engine::cmd::insert::base64_encode(&bytes)})
+}
+
+/// #10653 in the browser: Undo back to the file that was opened, or to what a save wrote there.
+#[test]
+fn web_undo_to_what_the_file_holds_leaves_nothing_to_save() {
+    let (mut a, saves) = web_file("novel.docx");
+    let id = a.session.document_id();
+    a.execute("text.insert", json!({"text": "New "})).unwrap();
+    a.execute("edit.undo", json!({})).unwrap();
+    assert!(!a.session.dirty, "as it was opened");
+    // Written while the user edits on, while another document is shown, and once Undo is back at it.
+    for (elsewhere, undone) in [(false, false), (true, false), (false, true), (true, true)] {
+        a.execute("text.newParagraph", json!({})).unwrap();
+        a.execute("file.save", json!({})).unwrap();
+        a.execute("text.newParagraph", json!({})).unwrap();
+        a.execute("edit.undo", json!({})).unwrap();
+        assert!(a.session.dirty, "the browser hasn't written it yet");
+        if !undone {
+            a.execute("edit.redo", json!({})).unwrap();
+        }
+        if elsewhere {
+            a.execute("file.new", json!({})).unwrap();
+            a.execute("text.insert", json!({"text": "Other"})).unwrap();
+        }
+        let shown = a.session.document_id();
+        saves.finish(saves.last(), Ended::Saved);
+        a.settle_saves();
+        assert_eq!(a.session.document_id(), shown);
+        if elsewhere {
+            assert_eq!(body_text(&a), "Other");
+            assert!(a.session.dirty, "the other document still has its edit");
+            assert_eq!(a.session.document_dirty(id), !undone, "before switching back");
+        }
+        a.run("view.switchWindows", json!({"id": id})).unwrap();
+        assert_eq!(a.session.document_id(), id);
+        assert_eq!(a.session.dirty, !undone, "written, elsewhere: {elsewhere}");
+        if !undone {
+            a.execute("edit.undo", json!({})).unwrap();
+        }
+        assert!(!a.session.dirty, "as it was saved, elsewhere: {elsewhere}");
+    }
+    a.execute("edit.undo", json!({})).unwrap();
+    assert!(a.session.dirty, "saved over since");
+}
+
+/// The edited mark before Close and the question, if any, that Close asks.
+fn close_after_undo(a: &mut WordApp) -> (bool, Option<&'static str>) {
+    let id = a.session.document_id();
+    let dirty = a.session.dirty;
+    a.run("file.close", json!({})).unwrap();
+    let question = prompt(a);
+    assert_eq!(a.session.is_open(id), question.is_some());
+    (dirty, question)
+}
+
+/// An unnamed download can take its name from the window or from the document's first words.
+#[test]
+fn web_undo_after_naming_a_document_like_its_download_leaves_nothing_to_save() {
+    let notes = "Meeting notes. Next steps";
+    let results = [("", true), (notes, true), (notes, false)].map(|(text, keep_name)| {
+        let files = Arc::new(ScriptedFiles::held().in_browser());
+        let mut a = app_with_files(files.clone());
+        if !text.is_empty() {
+            a.execute("document.setText", json!({"text": text})).unwrap();
+        }
+        let saves = WebSaves(files);
+        let save = a.execute("file.save", json!({})).unwrap();
+        let name = save["downloaded"].as_str().unwrap();
+        assert!(saves.0.answer_to(saves.last(), Picked::Downloaded(name.into())));
+        a.settle_saves();
+        // The window title alone doesn't identify a download named after the first words.
+        let stem = if keep_name { name.strip_suffix(".docx").unwrap().to_string() } else { a.title_stem() };
+        let (req, _reply) = ControlRequest::new("engine.execute", json!({"command": "file.rename", "params": {"name": stem}}));
+        let Reply::Done(v) = control::handle(&mut a, &crate::test_harness::context(), &req) else { panic!("file.rename replies at once") };
+        assert_eq!(v["result"]["name"], stem);
+        assert_eq!(a.default_save_name() == name, keep_name);
+        a.execute("text.insert", json!({"text": "x"})).unwrap();
+        a.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(body_text(&a), text);
+        close_after_undo(&mut a)
+    });
+    assert_eq!(results, [(false, None), (false, None), (true, Some("saveChanges"))]);
+}
+
+/// A download of an untitled document sets no path. Rename changes the document's name, not the download's.
+#[test]
+fn web_undo_after_rename_does_not_count_a_download_under_the_old_name() {
+    for name in ["Final", "Draft"] {
+        let (mut a, saves) = web_picker_app();
+        let id = a.session.document_id();
+        a.run("file.rename", json!({"name": "Draft"})).unwrap();
+        let save = a.execute("file.save", json!({})).unwrap();
+        assert_eq!(save["downloaded"], "Draft.docx");
+        let ticket = saves.last();
+        a.execute("text.newParagraph", json!({})).unwrap();
+        a.execute("edit.undo", json!({})).unwrap();
+        assert!(a.session.dirty);
+        a.run("file.rename", json!({"name": name})).unwrap();
+        a.execute("file.new", json!({})).unwrap();
+        assert!(saves.0.answer_to(ticket, Picked::Downloaded("Draft.docx".into())));
+        a.settle_saves();
+        let renamed = name != "Draft";
+        assert_eq!(a.session.document_dirty(id), renamed, "before switching back to {name}");
+        a.run("view.switchWindows", json!({"id": id})).unwrap();
+        assert!(a.session.path.is_none());
+        assert_eq!(a.session.dirty, renamed, "back at {name}");
+        a.run("file.close", json!({})).unwrap();
+        assert_eq!(prompt(&a), renamed.then_some("saveChanges"), "closing {name}");
+    }
+}
+
+#[test]
+fn web_undo_to_the_docx_saved_from_edited_markdown_leaves_nothing_to_save() {
+    let (mut a, saves) = web_file("notes.md");
+    let id = a.session.document_id();
+    a.execute("text.insert", json!({"text": "New "})).unwrap();
+    let save = a.execute("file.save", json!({})).unwrap();
+    assert_eq!(save["downloaded"], "notes.docx");
+    a.execute("text.newParagraph", json!({})).unwrap();
+    a.execute("edit.undo", json!({})).unwrap();
+    assert!(a.session.dirty, "the browser hasn't written it yet");
+    a.execute("file.new", json!({})).unwrap();
+    assert!(saves.0.answer_to(saves.last(), Picked::Saved { path: "notes.docx".into(), file_type: None }));
+    a.settle_saves();
+    assert!(!a.session.document_dirty(id), "the DOCX holds the formatted edit");
+    a.run("view.switchWindows", json!({"id": id})).unwrap();
+    assert!(!a.session.dirty);
+    a.execute("edit.redo", json!({})).unwrap();
+    assert!(a.session.dirty);
+    a.execute("edit.undo", json!({})).unwrap();
+    assert!(!a.session.dirty, "back at the DOCX, not the Markdown that was opened");
+}
+
+/// Undo restores the document from the first visit, but the latest source is from the second.
+#[test]
+fn web_undo_of_a_second_source_visit_returns_to_the_download() {
+    let results = [false, true].map(|late| {
+        let (mut a, saves) = web_file("notes.md");
+        let id = a.session.document_id();
+        let visit = |a: &mut WordApp, text: &str| {
+            a.run("view.markdownSource", json!({"value": true})).unwrap();
+            a.run("view.markdownSourceText", json!({"text": text})).unwrap();
+            a.run("view.markdownSource", json!({"value": false})).unwrap();
+        };
+        visit(&mut a, "First");
+        let save = a.execute("file.save", json!({})).unwrap();
+        assert_eq!(save["downloaded"], "notes.docx");
+        let downloaded = |a: &mut WordApp| {
+            assert!(saves.0.answer_to(saves.last(), Picked::Downloaded("notes.docx".into())));
+            a.settle_saves();
+        };
+        if !late {
+            downloaded(&mut a);
+        }
+        visit(&mut a, "Firstx");
+        assert_eq!(body_text(&a), "Firstx");
+        assert!(a.session.dirty);
+        a.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(body_text(&a), "First");
+        if late {
+            assert!(a.session.dirty, "not confirmed yet");
+            open_web_file(&mut a, "other.md");
+            let shown = a.session.document_id();
+            a.run("view.markdownSource", json!({})).unwrap();
+            a.run("view.markdownSourceText", json!({"text": "Still typing"})).unwrap();
+            downloaded(&mut a);
+            assert_eq!(a.session.document_id(), shown);
+            let src = a.session.md_source.as_ref().unwrap();
+            assert_eq!(src.text, "Still typing");
+            assert!(src.is_pending() && a.session.dirty, "the reply must not apply the visible edit");
+            let dirty = a.session.document_dirty(id);
+            a.run("view.switchWindows", json!({"id": id})).unwrap();
+            assert_eq!(a.session.dirty, dirty);
+        }
+        close_after_undo(&mut a)
+    });
+    assert_eq!(results, [(false, None); 2]);
+}
+
+#[test]
+fn web_undo_before_confirmation_keeps_pending_source_edits_unsaved() {
+    let (mut a, saves) = web_file("notes.md");
+    a.execute("file.save", json!({})).unwrap();
+    a.execute("text.newParagraph", json!({})).unwrap();
+    a.execute("edit.undo", json!({})).unwrap();
+    a.run("view.markdownSource", json!({"value": true})).unwrap();
+    a.run("view.markdownSourceText", json!({"text": "Not in the download"})).unwrap();
+    assert!(saves.0.answer_to(saves.last(), Picked::Downloaded("notes.docx".into())));
+    a.settle_saves();
+    assert!(a.session.md_source.as_ref().unwrap().is_pending());
+    assert_eq!(close_after_undo(&mut a), (true, Some("saveChanges")));
+}
+
+#[test]
+fn web_undo_to_a_download_that_restored_richer_formatting_leaves_nothing_to_save() {
+    let (mut a, saves) = web_file("notes.md");
+    Arc::make_mut(&mut a.session.doc.styles).get_mut("Normal").unwrap().chr.bold = Some(true);
+    a.run("view.markdownSource", json!({})).unwrap();
+    let src = a.session.md_source.as_ref().unwrap();
+    assert!(src.loses_content);
+    let entry = src.text.clone();
+    a.run("view.markdownSourceText", json!({"text": "Other"})).unwrap();
+    wordcraft_engine::cmd::md_source::apply(&mut a.session);
+    assert_eq!(body_text(&a), "Other");
+    a.run("view.markdownSourceText", json!({"text": entry})).unwrap();
+    a.execute("file.save", json!({})).unwrap();
+    assert!(saves.0.answer_to(saves.last(), Picked::Downloaded("notes.docx".into())));
+    a.settle_saves();
+    a.run("view.markdownSource", json!({"value": false})).unwrap();
+    a.execute("text.newParagraph", json!({})).unwrap();
+    a.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(body_text(&a), "Opened");
+    assert_eq!(a.session.doc.styles.get("Normal").unwrap().chr.bold, Some(true));
+    assert_eq!(close_after_undo(&mut a), (false, None));
+}
+
+/// The language of a code block is in the retained source but not in the document.
+#[test]
+fn web_undo_checks_the_markdown_source_at_the_time_of_the_download() {
+    let (mut a, saves) = web_file("notes.md");
+    for language in ["rust", "text"] {
+        a.run("view.markdownSource", json!({"value": true})).unwrap();
+        a.run("view.markdownSourceText", json!({"text": format!("```{language}\nsample\n```\n")})).unwrap();
+        a.run("view.markdownSource", json!({"value": false})).unwrap();
+        if language == "rust" {
+            a.execute("file.save", json!({})).unwrap();
+            assert!(saves.0.answer_to(saves.last(), Picked::Downloaded("notes.docx".into())));
+            a.settle_saves();
+        }
+        a.execute("text.newParagraph", json!({})).unwrap();
+        a.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(a.session.dirty, language != "rust", "{language}");
+    }
+    assert_eq!(close_after_undo(&mut a), (true, Some("saveChanges")));
+}
+
+/// On the desktop, bytes passed to `file.open` are in no file that the app knows.
+#[test]
+fn undo_to_bytes_opened_on_the_desktop_stays_unsaved() {
+    let mut a = app();
+    open_web_file(&mut a, "novel.docx");
+    a.execute("text.insert", json!({"text": "New "})).unwrap();
+    a.execute("edit.undo", json!({})).unwrap();
+    assert!(a.execute("file.closeDocument", json!({})).is_err(), "Close asks");
+}
+
+/// Bytes that a script on the page passes to `file.open` are in no file that the app knows either:
+/// for the document shown and, with `doc`, for one behind it.
+#[test]
+fn web_undo_to_bytes_a_script_opened_stays_unsaved() {
+    for behind in [false, true] {
+        let mut a = app_with_files(Arc::new(ScriptedFiles::held().in_browser()));
+        a.execute("text.insert", json!({"text": "Mine"})).unwrap();
+        let mut request = json!({"command": "file.open", "params": web_file_params("novel.docx", None)});
+        if behind {
+            request["doc"] = json!(a.session.document_id());
+            a.execute("file.new", json!({})).unwrap();
+        }
+        let (req, _reply) = ControlRequest::new("engine.execute", request);
+        let Reply::Done(v) = control::handle(&mut a, &crate::test_harness::context(), &req) else { panic!("file.open replies at once") };
+        a.run("view.switchWindows", json!({"id": v["result"]["id"]})).unwrap();
+        assert_eq!(body_text(&a), "Opened");
+        a.execute("text.insert", json!({"text": "New "})).unwrap();
+        a.execute("edit.undo", json!({})).unwrap();
+        a.run("file.close", json!({})).unwrap();
+        assert_eq!(prompt(&a), Some("saveChanges"), "behind the document shown: {behind}");
+    }
+}
+
+/// A protected file that the user opens in the browser is as much the user's as any other.
+#[test]
+fn web_undo_in_a_file_that_asked_for_its_password_leaves_nothing_to_save() {
+    let mut h = harness(app_with_files(Arc::new(ScriptedFiles::held().in_browser())));
+    h.state_mut().run("file.open", web_file_params("novel.docx", Some("sesame"))).unwrap();
+    h.run_steps(3);
+    assert_eq!(prompt(h.state()), Some("password"));
+    h.event(egui::Event::Text("sesame".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let a = h.state_mut();
+    assert_eq!(body_text(a), "Opened");
+    a.execute("text.insert", json!({"text": "New "})).unwrap();
+    a.execute("edit.undo", json!({})).unwrap();
+    assert!(!a.session.dirty);
+}
+
+/// The browser's file can't be looked at again. Once it may hold something else than the document
+/// had at a step of its history, no step counts as saved.
+#[test]
+fn web_undo_stays_unsaved_when_the_file_may_hold_something_else() {
+    let cases: [(&str, &str, fn(&mut WordApp, &WebSaves)); 6] = [
+        ("opened while a save over it was being written", "novel.docx", |a, saves| {
+            a.execute("file.save", json!({})).unwrap();
+            open_web_file(a, "novel.docx");
+            a.execute("text.insert", json!({"text": "New "})).unwrap();
+            saves.finish(saves.last(), Ended::Saved);
+        }),
+        ("a cancelled save", "novel.docx", |a, saves| {
+            a.execute("file.save", json!({})).unwrap();
+            saves.finish(saves.last(), Ended::Cancelled);
+        }),
+        ("two saves at once, the older written last", "novel.docx", |a, saves| {
+            a.execute("file.save", json!({})).unwrap();
+            let older = saves.last();
+            a.execute("text.newParagraph", json!({})).unwrap();
+            a.execute("file.save", json!({})).unwrap();
+            saves.finish(saves.last(), Ended::Saved);
+            a.settle_saves();
+            saves.finish(older, Ended::Saved);
+        }),
+        ("a format that doesn't keep everything", "novel.txt", |a, saves| {
+            a.execute("file.saveAs", json!({"path": "novel.txt"})).unwrap();
+            saves.finish(saves.last(), Ended::Saved);
+        }),
+        ("another document saved under its name", "novel.docx", |a, saves| {
+            let first = a.session.document_id();
+            a.execute("file.new", json!({})).unwrap();
+            a.execute("text.insert", json!({"text": "Other"})).unwrap();
+            a.execute("file.saveAs", json!({"path": "novel.docx"})).unwrap();
+            saves.finish(saves.last(), Ended::Saved);
+            a.run("view.switchWindows", json!({"id": first})).unwrap();
+        }),
+        ("an embedded object's file saved over it", "novel.docx", |a, saves| {
+            let bytes = Arc::new(b"workbook".to_vec());
+            a.save_embedded_file_dialog(wordcraft_engine::cmd::objects::EmbeddedFile { part: String::new(), name: "Budget.xlsx".into(), bytes });
+            saves.finish(saves.last(), Ended::Saved);
+        }),
+    ];
+    for (what, name, save) in cases {
+        let (mut a, saves) = web_file(name);
+        a.execute("text.insert", json!({"text": "New "})).unwrap();
+        save(&mut a, &saves);
+        a.settle_saves();
+        while a.session.can_undo() {
+            a.execute("edit.undo", json!({})).unwrap();
+            assert!(a.session.dirty, "{what}: undone to {:?}", body_text(&a));
+        }
+        while a.session.can_redo() {
+            a.execute("edit.redo", json!({})).unwrap();
+            assert!(a.session.dirty, "{what}: redone to {:?}", body_text(&a));
+        }
+        a.run("file.close", json!({})).unwrap();
+        assert_eq!(prompt(&a), Some("saveChanges"), "{what}");
+    }
+}
+
 /// A new document has no path: Save goes through Save As, and cancelling that cancels the Close.
 #[test]
 fn save_as_cancelled_keeps_the_document() {

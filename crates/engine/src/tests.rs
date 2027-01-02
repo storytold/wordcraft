@@ -43,6 +43,9 @@ mod typing;
 mod unbold_pasted;
 mod wordart;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod saved_dirty_state;
+
 /// True, after saying so on stderr, when this build lacks the Language data the proofing tests
 /// need (craft-proof built without `CRAFT_I18N_DIR`). The probes are craft-proof's public
 /// `english_source` (the embedded English dictionary) and its American/British variant table
