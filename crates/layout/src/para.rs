@@ -364,10 +364,10 @@ impl ParaLayout {
             && matches!(c.kind, ClKind::Text | ClKind::Space)
             && let Some(run) = self.styles.get(c.style as usize)
         {
-            // The font is measured from its own baseline. Clip both ends to the line as for
-            // exact spacing, even when the run is raised or lowered.
-            let asc = (run.ascent + run.shift).min(bounds.0);
-            let desc = (run.descent - run.shift).min(bounds.1);
+            // The font is measured from its own baseline. Clip both ends to the line box (not the
+            // line's text extent, which spaces never grow), even when the run is raised or lowered.
+            let asc = (run.ascent + run.shift).min(line.baseline - line.top);
+            let desc = (run.descent - run.shift).min(line.top + line.height - line.baseline);
             if asc + desc > 0.0 {
                 return (asc, desc);
             }
