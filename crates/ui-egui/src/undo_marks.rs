@@ -24,7 +24,8 @@ impl UndoMarks for WordApp {
 }
 
 /// Feeds a field's events to the window's gesture host: a gesture is one undo step, a cancelled one leaves none.
-/// `apply` makes the edit for a proposed value.
+/// `apply` makes the edit for a proposed value; it may make none, and the next update then starts
+/// the gesture's step instead of joining the one before it.
 pub(crate) fn apply_edits<T: Value>(app: &mut WordApp, events: EditEvents<T>, apply: impl Fn(&mut WordApp, T)) {
     // `handle` takes the document by `&mut`, so the host leaves its field for the call.
     // PLAN: assumed `WordApp.edits: GestureHost<WordApp>` reachable as `app.edits` (app-hub, H-1)
@@ -49,10 +50,15 @@ pub(crate) fn apply_edits<T: Value>(app: &mut WordApp, events: EditEvents<T>, ap
             {
                 app.session.join_next_undo();
             }
+            let mark = app.session.undo_mark();
             apply(app, val);
+            // The gesture counts as applied once a step was recorded for it: an update that ran no
+            // command (a value `apply` skips) leaves the next one to start the step, not join the
+            // one before the gesture. Joined updates record none, so an applied gesture stays so.
             if is_update
-                && let Some((active_id, _)) = app.edits_gesture
+                && let Some((active_id, applied)) = app.edits_gesture
                 && Some(active_id) == event_id
+                && (applied || app.session.undo_mark() != mark)
             {
                 app.edits_gesture = Some((active_id, true));
             }
@@ -98,6 +104,24 @@ mod tests {
         assert_eq!(a.session.undo_depth(), depth, "no step left, none of the earlier ones undone");
         assert_eq!(a.session.doc.last_section.margin_left, margin);
         assert!(!a.session.can_redo());
+    }
+
+    #[test]
+    fn an_update_that_applies_nothing_does_not_join_the_step_before() {
+        let mut a = app();
+        a.run("layout.margins", json!({"left": 80.0})).unwrap();
+        let depth = a.session.undo_depth();
+
+        let id = GestureId::new(1);
+        apply_edits(&mut a, begin(id), set_margin);
+        apply_edits(&mut a, EditEvents::from(EditEvent::update(id, None)), set_margin);
+        apply_edits(&mut a, EditEvents::from(EditEvent::update(id, Some(100.0))), set_margin);
+        apply_edits(&mut a, EditEvents::from(EditEvent::update(id, Some(110.0))), set_margin);
+        apply_edits(&mut a, EditEvents::from(EditEvent::commit(id, Mixed::Same(Some(72.0)), Some(120.0))), set_margin);
+
+        assert_eq!(a.session.undo_depth(), depth + 1, "the gesture has a step of its own");
+        a.run("edit.undo", json!({})).unwrap();
+        assert_eq!(a.session.doc.last_section.margin_left, 80.0, "one Undo takes back the gesture only");
     }
 
     #[test]

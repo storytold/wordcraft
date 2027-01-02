@@ -320,18 +320,27 @@ fn decode_alpha(bytes: &[u8], decoded: &mut u64) -> Result<Option<Alpha>, OverBu
     Ok(Some(Alpha { w, h, a: img.pixels().map(|p| p.0[3]).collect() }))
 }
 
+/// Largest side (pixels) the renderers draw a picture at: what a pixmap holds. A larger picture is
+/// not drawn (a grey box fills its frame), so its frame stays its outline.
+const MAX_DRAWN_SIDE: u32 = u16::MAX as u32;
+
 /// The rectangle the source of picture `bytes` covers inside its frame when `crop` pads it (a
 /// negative side), in unit coordinates of the frame; the padding stays clear, so text may come up
 /// to the source. `None` when `crop` pads nothing, and for a picture not known to be opaque:
-/// `decoded` says its transparency was read, else its header must say it has none (a metafile
-/// has no pixels to read). One that fails to decode keeps its frame.
+/// `decoded` says its transparency was read, else its header must say it has none and the
+/// renderers must draw it (a metafile has no pixels to read). One that fails to decode, or that
+/// is too large to draw, keeps its frame.
 fn padded_source(bytes: &[u8], decoded: bool, crop: [f32; 4]) -> Option<Vec<(f32, f32)>> {
     if !crop.iter().any(|v| *v < 0.0) {
         return None;
     }
     let opaque = decoded
         || craft_metafile::is_metafile(bytes)
-        || wordcraft_geom::picture::probe(bytes).is_ok_and(|p| p.format == image::ImageFormat::Jpeg || !p.has_alpha());
+        || wordcraft_geom::picture::probe(bytes).is_ok_and(|p| {
+            // One the renderers draw: past these limits a grey box takes its place over the whole frame.
+            let drawn = p.width.max(p.height) <= MAX_DRAWN_SIDE && p.fits(wordcraft_geom::MAX_DECODED_BYTES);
+            drawn && (p.format == image::ImageFormat::Jpeg || !p.has_alpha())
+        });
     if !opaque {
         return None;
     }
@@ -443,6 +452,13 @@ mod tests {
             assert!(pts.len() >= 3 && (lo - 1.0 / 3.0).abs() < 1e-3 && hi > 1.0 - 1e-6, "{pts:?}");
             assert!(pts.iter().all(|p| p.1 < 1e-6 || p.1 > 1.0 - 1e-6), "{pts:?}");
         }
+        // One too large to draw (its header says 20000 × 20000, past the decoding budget) is a
+        // grey box over the whole frame: its frame stays its outline.
+        let mut huge = png(image::RgbImage::new(8, 8).into());
+        huge[16..20].copy_from_slice(&20_000u32.to_be_bytes());
+        huge[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+        assert!(wordcraft_geom::picture::probe(&huge).is_ok(), "the header is readable");
+        assert!(picture_outline(&huge, [-0.5, 0.0, 0.0, 0.0]).is_none());
         // #1899: the sliver the renderers draw (0.5% of the axis, when two sides overlap or keep
         // less) has an outline too. Only the bottom-right quarter is opaque, so a column or a row
         // through it is opaque in its second half.
