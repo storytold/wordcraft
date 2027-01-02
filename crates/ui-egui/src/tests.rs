@@ -2128,6 +2128,102 @@ fn save_as_suggests_a_markdown_files_own_format() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #5647: implicit Save must leave the original alone until the user chooses a format.
+#[test]
+fn formatted_text_save_offers_docx_before_overwriting() {
+    let dir = scratch("text-save-format");
+    let path = dir.join("notes.MD");
+    let docx = dir.join("notes.docx");
+    std::fs::write(&path, "Original\n").unwrap();
+    let files = Arc::new(ScriptedFiles::new());
+    let mut a = app_with_files(files.clone());
+    a.run("file.open", json!({"path": path})).unwrap();
+    a.run("text.insert", json!({"text": "Updated "})).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    a.run("format.color", json!({"color": "a51532"})).unwrap();
+    a.run("file.save", json!({})).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "Original\n");
+    assert!(a.session.dirty);
+    let mut h = harness(a);
+    h.run_steps(4);
+    script_pick(&files, Some(docx.to_string_lossy().into_owned()));
+    h.get_by_label("Save as DOCX…").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(5);
+    assert_eq!(files.requests().last().and_then(|r| r.file_name.as_deref()), Some("notes.docx"));
+    assert!(!h.state().session.dirty);
+    assert_eq!(h.state().session.path.as_ref(), Some(&docx));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "Original\n");
+    let saved = wordcraft_engine::io::open_path(&docx).unwrap();
+    assert!(saved.body[0].as_para().unwrap().runs.iter().any(|r| r.props.color.is_some()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn formatted_text_save_rejects_stale_answers() {
+    let dir = scratch("text-save-changed");
+    let path = dir.join("notes.md");
+    std::fs::write(&path, "Original\n").unwrap();
+    let mut a = app();
+    a.run("file.open", json!({"path": path})).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    a.run("format.bold", json!({})).unwrap();
+    a.run("file.save", json!({})).unwrap();
+    assert!(!a.session.dirty, "Markdown supports bold");
+    let original = std::fs::read(&path).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    a.run("format.color", json!({"color": "a51532"})).unwrap();
+    a.run("file.save", json!({})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(4);
+    h.state_mut().execute("text.insert", json!({"text":"Later edit"})).unwrap();
+    h.get_by_label("Keep current format").click();
+    h.run_steps(4);
+    assert!(h.state().session.dirty);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    h.state_mut().run("select.all", json!({})).unwrap();
+    h.state_mut().run("format.color", json!({"color": "a51532"})).unwrap();
+    h.state_mut().run("file.save", json!({})).unwrap();
+    h.run_steps(4);
+    std::fs::write(&path, "Another application changed the file").unwrap();
+    h.get_by_label("Keep current format").click();
+    h.run_steps(4);
+    assert!(h.state().session.dirty);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "Another application changed the file");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn formatted_text_save_on_close_can_cancel_or_keep_plain_text() {
+    let dir = scratch("text-close-format");
+    let path = dir.join("note.txt");
+    std::fs::write(&path, "First").unwrap();
+    let mut a = app();
+    a.run("file.open", json!({"path": path})).unwrap();
+    a.run("text.insert", json!({"text": "New "})).unwrap();
+    a.run("select.all", json!({})).unwrap();
+    a.run("format.bold", json!({})).unwrap();
+    assert!(!a.close_requested());
+    a.run("ui.saveChanges", json!({"answer":"save"})).unwrap();
+    assert!(!a.quit_requested && a.session.dirty);
+    let mut h = harness(a);
+    h.run_steps(4);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(h.state().closing.is_none() && h.state().session.dirty);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "First");
+    assert!(!h.state_mut().close_requested());
+    h.state_mut().run("ui.saveChanges", json!({"answer":"save"})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("Keep current format").click();
+    h.run_steps(4);
+    assert!(h.state().quit_requested);
+    assert!(std::fs::read_to_string(&path).unwrap().contains("New First"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// #2376: a text file opened, edited and saved still asked to save on close, and Save in that
 /// prompt wrote the file but left the window open; only Don't Save closed it.
 #[test]

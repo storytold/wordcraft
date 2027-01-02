@@ -555,6 +555,9 @@ impl WordApp {
         if id == "file.printPdf" && params.as_object().is_some_and(|p| p.is_empty()) && !self.browser_saves() && command_enabled(self, id) {
             return self.pick_print_pdf();
         }
+        if id == "file.save" && (params.is_null() || params.as_object().is_some_and(|p| p.is_empty())) && self.ask_text_save(false) {
+            return Ok(json!({"pending": "textSave"}));
+        }
         // Legacy Word files are import-only (#2445). Only a user's implicit Save asks for
         // a supported target; scripts and explicitly supplied paths keep their normal errors.
         if id == "file.save"

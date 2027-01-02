@@ -709,7 +709,10 @@ impl WordApp {
 
     /// Ask where to save, save there, then do `after`.
     pub(crate) fn save_as(&mut self, after: AfterSave) -> Asked {
-        let name = self.default_save_name();
+        self.save_as_named(after, self.default_save_name())
+    }
+
+    pub(crate) fn save_as_named(&mut self, after: AfterSave, name: String) -> Asked {
         let mut req = PickRequest::save("document").file_name(name.clone()).save_as(true);
         req.filters = crate::save_types::save_filters(&name);
         let req = self.in_document_folder(req);

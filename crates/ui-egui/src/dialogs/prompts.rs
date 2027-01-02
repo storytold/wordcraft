@@ -163,6 +163,77 @@ pub(crate) fn open_discard_recovery(app: &mut WordApp, id: &str, name: &str) -> 
     open_with(app, None, Keyed::new("discardRecovery", prompt), DialogHooks { prepare: None, settle: settle_discard })
 }
 
+/// A separate settle hook for closing lets Escape cancel the close even without an answer tag.
+pub(crate) fn open_text_save(app: &mut WordApp, path: std::path::PathBuf, closing: bool) {
+    let prompt = StandardPrompt::custom(tl!("Saving in the current format will discard some text formatting."))
+        .title(tl!("Keep text formatting?"))
+        .paragraph(tl!("Save as a DOCX document to keep the formatting and leave the original file unchanged."))
+        .button(PromptChoice::Proceed, tl!("Save as DOCX…"))
+        .button(PromptChoice::Alternate, tl!("Keep current format"))
+        .button(PromptChoice::Cancel, tl!("Cancel"))
+        .default_choice(PromptChoice::Proceed)
+        .tag((app.session.document_id(), app.session.rev(), path));
+    let hooks = DialogHooks {
+        prepare: None,
+        settle: if closing { |app, _, id| settle_text_save(app, id, true) } else { |app, _, id| settle_text_save(app, id, false) },
+    };
+    open_with(app, None, Keyed::new("textSave", prompt), hooks);
+}
+
+fn settle_text_save(app: &mut WordApp, id: DialogId, closing: bool) -> Settle {
+    use crate::file_dialogs::{AfterSave, Asked};
+    let Some(result) = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Settle::Keep;
+    };
+    let mut choice = PromptChoice::Cancel;
+    if let DialogResult::Ok(mut answer) = result
+        && let Some((document, revision, path)) = answer.take_tag::<(u64, u64, std::path::PathBuf)>()
+    {
+        if document == app.session.document_id()
+            && revision == app.session.rev()
+            && app.session.path.as_ref() == Some(&path)
+            && !app.session.md_source.as_ref().is_some_and(|s| s.is_pending())
+            && (!closing || app.closing.as_ref().is_some_and(|c| c.guard.current() == Some(&document)))
+        {
+            choice = answer.choice;
+        } else {
+            app.status(tl!("The document changed. Save again to choose a format."));
+        }
+    }
+    let result = match choice {
+        PromptChoice::Proceed => {
+            let after = if closing { AfterSave::Closing } else { AfterSave::Nothing };
+            match app.save_as_named(after, format!("{}.docx", app.title_stem())) {
+                Asked::Done(r) => r,
+                Asked::Pending => return Settle::Done,
+                Asked::Busy => return cancel_text_save(app, closing),
+            }
+        }
+        PromptChoice::Alternate => {
+            // The original could have changed on disk while the prompt was open.
+            let result = app.execute("file.save", json!({"ifUnchanged": true}));
+            let saved = result.as_ref().is_ok_and(|v| v["saved"] == true);
+            app.ui.backstage = false;
+            if saved {
+                app.canvas.focus_page_after_pass();
+            }
+            if closing { app.continue_after_save(Some(result), saved) } else { result }
+        }
+        _ => return cancel_text_save(app, closing),
+    };
+    if let Err(e) = result {
+        app.status(e);
+    }
+    Settle::Done
+}
+
+fn cancel_text_save(app: &mut WordApp, closing: bool) -> Settle {
+    if closing {
+        let _ = app.continue_after_save(None, false);
+    }
+    Settle::Done
+}
+
 /// Confirm an explicit export without adopting the lossy copy as the document's own file.
 pub(crate) fn open_radio_export(app: &mut WordApp, path: String) -> DialogId {
     let document = app.session.document_id();

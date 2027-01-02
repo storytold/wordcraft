@@ -105,6 +105,9 @@ impl WordApp {
                             }
                         };
                     }
+                    if self.ask_text_save(true) {
+                        return Ok(json!({"pending": "textSave"}));
+                    }
                     match self.save_for_prompt() {
                         Ok(PromptSave::Saved) => step = self.with_guard(|g| g.saved()),
                         Ok(PromptSave::NotSaved) => {
@@ -709,6 +712,24 @@ impl WordApp {
         }
     }
 
+    /// Ask before an interactive Save would drop direct character formatting (#5647).
+    /// Browser saves already suggest DOCX. Pending Markdown source is itself the text to save.
+    pub(super) fn ask_text_save(&mut self, closing: bool) -> bool {
+        let Some(path) = self.session.path.as_deref() else { return false };
+        if !self.session.dirty || self.browser_saves() || source_pending(&self.session) {
+            return false;
+        }
+        let plain = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("txt") || e.eq_ignore_ascii_case("text"));
+        if !plain && !wordcraft_engine::cmd::md_source::is_markdown_file(path) {
+            return false;
+        }
+        if !loses_text_formatting(&self.session.doc.body, plain, 0) {
+            return false;
+        }
+        crate::dialogs::prompts::open_text_save(self, path.to_owned(), closing);
+        true
+    }
+
     /// These paths have readers but no writer, so an interactive save needs another format.
     pub(super) fn legacy_word_path(&self) -> bool {
         self.session
@@ -963,6 +984,28 @@ impl WordApp {
         }
         r
     }
+}
+
+/// Check the runs in place, including in table cells. Markdown can keep emphasis and
+/// strikethrough, while plain text loses those too.
+fn loses_text_formatting(blocks: &wordcraft_doc::Blocks, plain: bool, depth: usize) -> bool {
+    use wordcraft_doc::{Block, TextColor};
+    blocks.iter().any(|b| match b.as_ref() {
+        Block::Para(p) => p.runs.iter().any(|run| {
+            let r = &run.props;
+            matches!(r.color, Some(TextColor::Rgb(_)))
+                || r.highlight.unwrap_or_default() != wordcraft_doc::props::Highlight::None
+                || r.underline.unwrap_or_default() != wordcraft_doc::props::Underline::None
+                || r.shading.is_some()
+                || r.size.is_some()
+                || r.double_strike == Some(true)
+                || (plain && (r.font.is_some() || r.bold == Some(true) || r.italic == Some(true) || r.strike == Some(true)))
+        }),
+        Block::Table(t) => {
+            depth >= wordcraft_doc::table::MAX_TABLE_DEPTH
+                || t.rows.iter().flat_map(|r| &r.cells).any(|c| loses_text_formatting(&c.blocks, plain, depth + 1))
+        }
+    })
 }
 
 /// Text typed in Markdown Source and not applied yet: it sets `dirty` without a new revision,
