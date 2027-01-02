@@ -375,13 +375,21 @@ pub(crate) fn read_json_file_bounded<T: serde::de::DeserializeOwned>(
 /// Read a Word package (decrypted with `password` if it is encrypted), bringing in its
 /// alternative format chunks (`w:altChunk`) as Word does when it opens one: see [`import_chunk`].
 pub(crate) fn read_docx(bytes: &[u8], password: Option<&str>) -> Result<Document, wordcraft_docx::DocxError> {
-    wordcraft_docx::read_with(bytes, &wordcraft_docx::ReadOptions { password, chunks: Some(&import_chunk) })
+    let budget = wordcraft_docx::XmlChunkBudget::default();
+    let limit = std::cell::Cell::new(None);
+    let importer = |chunk: &wordcraft_docx::AltChunk| import_chunk(chunk, &budget, &limit);
+    let doc = wordcraft_docx::read_with(bytes, &wordcraft_docx::ReadOptions { password, chunks: Some(&importer) })?;
+    // The chunk callback can only return Option. Surface a limit to the caller
+    // instead of letting an incomplete document be saved over its source.
+    if let Some(reason) = limit.take() {
+        return Err(wordcraft_docx::DocxError::Limit(reason));
+    }
+    Ok(doc)
 }
 
-/// An alternative format chunk in a format the docx reader leaves to the format importers, as a
-/// document: an MHT web archive, HTML, RTF or plain text, told by its content type, its part's
-/// extension or what it holds. Its pictures fit the text width, as when the file is opened.
-fn import_chunk(c: &wordcraft_docx::AltChunk) -> Option<Document> {
+/// Read an alternative format chunk as a document. The content type, part extension or
+/// contents identify MHT, HTML, RTF, plain text and Word XML.
+fn import_chunk(c: &wordcraft_docx::AltChunk, budget: &wordcraft_docx::XmlChunkBudget, limit: &std::cell::Cell<Option<String>>) -> Option<Document> {
     use wordcraft_formats::{html, mht, rtf, txt};
     let full = c.content_type.to_ascii_lowercase();
     let ct = full.split(';').next().unwrap_or("").trim();
@@ -402,6 +410,18 @@ fn import_chunk(c: &wordcraft_docx::AltChunk) -> Option<Document> {
             .ok()?
     } else if ct == "text/plain" || ext == "txt" {
         txt::import(b)
+    } else if is_word_xml(b) {
+        return match budget.read(b) {
+            Ok(doc) => Some(doc),
+            Err(wordcraft_docx::DocxError::Limit(reason)) => {
+                limit.set(Some(reason));
+                None
+            }
+            Err(e) => {
+                log::warn!("altChunk {}: the Word XML cannot be read: {e}", c.part);
+                None
+            }
+        };
     } else {
         log::warn!("altChunk {}: its type ({ct}) is not one WordCraft reads", c.part);
         return None;
