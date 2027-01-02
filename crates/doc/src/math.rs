@@ -586,21 +586,36 @@ fn lin_operand(a: &[MNode], s: &mut String, depth: usize) {
     }
 }
 
-/// A script base: bare when simple, else in invisible brackets `〖…〗`, as Word's Linear format
-/// writes it. The parser reads them back as grouping only, so `〖a^b〗^c` keeps its tree, where
-/// `(a^b)^c` would gain a visible delimiter (#6075). A base that is itself one invisible delimiter
-/// (LaTeX `\left.a\right.`) gets an outer pair too, so the inner one reads back as that delimiter.
-/// So does an operator (`⊗`, `×`, `<`…): a script after most of them reads as a pre-script, so `⊗_i`
-/// would come back as `⊗` and a pre-script, where `〖⊗〗_i` keeps it the base. Fraction bars, `▒` and
-/// U+2061 read back from `〖…〗` too; a `│` there splits the group instead (`〖│〗` is two empty
-/// elements), which still keeps the script off the items around it. A base with a stray closer
-/// (`)`, `x]`…) stays bare: inside `〖…〗` it would end the group early and leave a stray `〗`.
+/// A script base: bare when the linear parser reads it back as one atom (a single non-operator
+/// character, a number, a plain function name, or a non-invisible delimiter), else in invisible
+/// brackets `〖…〗`, as Word's Linear format writes it. The parser reads them back as grouping only,
+/// so `〖a^b〗^c` keeps its tree, where `(a^b)^c` would gain a visible delimiter (#6075), and
+/// multi-character runs (`〖ab〗^2`, `〖x1〗^2`) stay whole instead of splitting onto the last
+/// character. A base that is itself one invisible delimiter (LaTeX `\left.a\right.`) gets an outer
+/// pair too, so the inner one reads back as that delimiter. So does an operator (`⊗`, `×`, `<`…): a
+/// script after most of them reads as a pre-script, so `⊗_i` would come back as `⊗` and a
+/// pre-script, where `〖⊗〗_i` keeps it the base. Fraction bars, `▒` and U+2061 read back from `〖…〗`
+/// too; a `│` there splits the group instead (`〖│〗` is two empty elements), which still keeps the
+/// script off the items around it. A base with a stray closer (`)`, `x]`…) stays bare: inside `〖…〗`
+/// it would end the group early and leave a stray `〗`.
 fn lin_base(a: &[MNode], s: &mut String, depth: usize) {
     let mut inner = String::new();
     lin_arg(a, &mut inner, depth);
-    let invisible = matches!(a, [MNode::Delim { beg: None, end: None, elems, .. }] if elems.len() == 1);
-    let operator = matches!(a, [MNode::Run(r)] if r.text.chars().all(crate::math_linear::is_boundary));
-    if crate::math_linear::has_stray_closer(&inner) || (simple_operand(a) && !inner.is_empty() && !invisible && !operator) {
+    let bare = match a {
+        [MNode::Run(r)] => {
+            let mut cs = r.text.chars();
+            match (cs.next(), cs.next()) {
+                (Some(c), None) => !"+-−=/^_ ".contains(c) && !crate::math_linear::is_boundary(c),
+                (Some(_), Some(_)) => {
+                    is_number(&r.text) || (!r.nor && r.sty == Some(MSty::Plain) && crate::math_linear::FUNCTION_NAMES.contains(&r.text.as_str()))
+                }
+                _ => false,
+            }
+        }
+        [MNode::Delim { beg, end, elems, .. }] => !(beg.is_none() && end.is_none() && elems.len() == 1),
+        _ => false,
+    };
+    if crate::math_linear::has_stray_closer(&inner) || (bare && !inner.is_empty()) {
         s.push_str(&inner);
     } else {
         s.push('〖');

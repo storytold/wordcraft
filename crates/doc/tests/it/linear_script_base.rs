@@ -167,3 +167,42 @@ fn a_pre_script_after_an_item_stays_on_its_own_base() {
         assert_eq!(parse_linear(&linear), n, "{t}: {linear}");
     }
 }
+
+#[test]
+fn multi_char_script_base_round_trips_in_linear() {
+    // Multi-char ordinary bases (`ab`, `x1`, `αβ`, `2.`) are split by `parse_linear` if written
+    // bare (`ab^2` reads as `a` + `b^2`), so `lin_base` groups them invisibly (`〖ab〗^2`).
+    for base in ["ab", "x1", "αβ", "2."] {
+        let sup_node = vec![sup(a(base), a("2"))];
+        let sup_lin = to_linear(&sup_node);
+        assert_eq!(sup_lin, format!("〖{base}〗^2"), "{base}^2");
+        assert_eq!(parse_linear(&sup_lin), sup_node, "{base}^2 round-trip via {sup_lin}");
+
+        let sub_node = vec![MNode::Script { kind: ScriptKind::Sub, base: a(base), sub: a("i"), sup: Vec::new() }];
+        let sub_lin = to_linear(&sub_node);
+        assert_eq!(sub_lin, format!("〖{base}〗_i"), "{base}_i");
+        assert_eq!(parse_linear(&sub_lin), sub_node, "{base}_i round-trip via {sub_lin}");
+    }
+
+    // Upright non-function and text (`nor`) multi-letter bases also group invisibly so `parse_linear`
+    // keeps the whole run as the script base instead of splitting off the last character.
+    let plain_ab = vec![sup(vec![MNode::Run(MRun::plain("ab"))], a("2"))];
+    assert_eq!(to_linear(&plain_ab), "〖ab〗^2");
+    assert!(
+        matches!(&parse_linear(&to_linear(&plain_ab))[..], [MNode::Script { base, .. }] if matches!(base.as_slice(), [MNode::Run(r)] if r.text == "ab"))
+    );
+
+    let nor_ab = vec![sup(vec![MNode::Run(MRun { text: "ab".into(), nor: true, ..Default::default() })], a("2"))];
+    assert_eq!(to_linear(&nor_ab), "〖ab〗^2");
+    assert!(
+        matches!(&parse_linear(&to_linear(&nor_ab))[..], [MNode::Script { base, .. }] if matches!(base.as_slice(), [MNode::Run(r)] if r.text == "ab"))
+    );
+
+    // Numbers, single characters and plain function names stay bare and round-trip.
+    for expr in ["12^2", "1,000^2", "2.5^2", "12_i", "x^2", "α^2", "sin^2 x", "log_2 x"] {
+        let nodes = parse_linear(expr);
+        let lin = to_linear(&nodes);
+        assert!(!lin.contains('〖'), "{expr} should stay bare: {lin}");
+        assert_eq!(parse_linear(&lin), nodes, "{expr} round-trip via {lin}");
+    }
+}
