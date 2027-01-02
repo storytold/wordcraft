@@ -121,6 +121,15 @@ fn run(t: &str) -> MNode {
     MNode::Run(MRun::new(t))
 }
 
+/// Whether `tok` ends the enclosing sequence, so a function name must not consume it as an argument.
+fn is_seq_terminator(tok: &Tok) -> bool {
+    match tok {
+        Tok::Close | Tok::Amp | Tok::Row => true,
+        Tok::Cmd(c) => matches!(c.as_str(), "right" | "middle" | "end"),
+        _ => false,
+    }
+}
+
 struct Lp {
     t: Vec<Tok>,
     i: usize,
@@ -560,6 +569,9 @@ impl Lp {
 
     /// A function name applied to the next atom (with its scripts).
     fn apply(&mut self, name: Arg) -> Arg {
+        if self.peek().is_none_or(is_seq_terminator) {
+            return name;
+        }
         let mut e = self.atom();
         while let Some(t @ (Tok::Sup | Tok::Sub)) = self.peek().cloned() {
             self.i += 1;
@@ -1224,6 +1236,84 @@ mod tests {
         let n = parse_latex(r"E=mc^2 \tag*{(A)}");
         let MNode::EqArr { rows } = &n[0] else { panic!("{n:#?}") };
         assert!(crate::math::has_number_mark(&rows[0]));
+    }
+
+    #[test]
+    fn function_name_at_group_end_preserves_delimiter() {
+        // Function names at the end of `{...}` must not swallow `}`.
+        for (input, expected_tex) in [
+            (r"\frac{\sin}{2}", r"\frac{\sin }{2}"),
+            (r"\frac{\max}{2}", r"\frac{\max }{2}"),
+            (r"\frac{\operatorname{arg}}{2}", r"\frac{\arg }{2}"),
+            (r"\frac{\sin^2}{2}", r"\frac{{\sin }^{2}}{2}"),
+            (r"\frac{\max_k}{2}", r"\frac{\max _{k}}{2}"),
+            (r"\overset{a}{\lim} x", r"\overset{a}{\lim }x"),
+            (r"\overset{a}{\operatorname{arg}} x", r"\overset{a}{\arg }x"),
+        ] {
+            let nodes = parse_latex(input);
+            assert_eq!(to_latex(&nodes), expected_tex, "{input} -> {nodes:#?}");
+            assert_eq!(parse_latex(&to_latex(&nodes)), nodes, "{input} round-trip");
+        }
+
+        let under_max = parse_latex(r"\underset{k}{\max} x_k");
+        assert_eq!(under_max.len(), 2, "{under_max:#?}");
+        assert!(matches!(&under_max[0], MNode::Lim { upper: false, e, .. } if matches!(e.as_slice(), [MNode::Run(r)] if r.text == "max")));
+        assert!(matches!(&under_max[1], MNode::Script { kind: ScriptKind::Sub, .. }), "{under_max:#?}");
+
+        let under_arg = parse_latex(r"\underset{k}{\operatorname{arg}} x_k");
+        assert_eq!(under_arg.len(), 2, "{under_arg:#?}");
+        assert!(matches!(&under_arg[0], MNode::Lim { upper: false, e, .. } if matches!(e.as_slice(), [MNode::Run(r)] if r.text == "arg")));
+        assert!(matches!(&under_arg[1], MNode::Script { kind: ScriptKind::Sub, .. }), "{under_arg:#?}");
+
+        // Matrix/environment terminators: `&`, `\\` and `\end{...}`.
+        for (input, expected_tex) in [
+            (r"\begin{pmatrix}\max & 1 \\ 2 & 3\end{pmatrix}", r"\left(\begin{matrix}\max &1\\2&3\end{matrix}\right)"),
+            (r"\begin{pmatrix}1 & \max \\ 2 & 3\end{pmatrix}", r"\left(\begin{matrix}1&\max \\2&3\end{matrix}\right)"),
+            (r"\begin{pmatrix}1 & 2 \\ 3 & \max\end{pmatrix}", r"\left(\begin{matrix}1&2\\3&\max \end{matrix}\right)"),
+            (r"\begin{pmatrix}1 & 2 \\ 3 & \operatorname{arg}\end{pmatrix}", r"\left(\begin{matrix}1&2\\3&\arg \end{matrix}\right)"),
+        ] {
+            let nodes = parse_latex(input);
+            let MNode::Delim { elems, .. } = &nodes[0] else { panic!("{input} -> {nodes:#?}") };
+            let MNode::Matrix { rows, .. } = &elems[0][0] else { panic!("{input} -> {nodes:#?}") };
+            assert_eq!((rows.len(), rows[0].len(), rows[1].len()), (2, 2, 2), "{input} -> {rows:#?}");
+            assert_eq!(to_latex(&nodes), expected_tex, "{input}");
+            assert_eq!(parse_latex(&to_latex(&nodes)), nodes, "{input} round-trip");
+        }
+
+        // Delimiter terminators: `\right` and `\middle`.
+        let right = parse_latex(r"\left(\max\right)");
+        assert!(matches!(&right[..], [MNode::Delim { beg: Some('('), end: Some(')'), sep: None, elems, .. }] if elems.len() == 1), "{right:#?}");
+        assert_eq!(to_latex(&right), r"\left(\max \right)");
+        assert_eq!(parse_latex(&to_latex(&right)), right);
+
+        let middle = parse_latex(r"\left(\max \middle| x\right)");
+        assert!(
+            matches!(&middle[..], [MNode::Delim { beg: Some('('), end: Some(')'), sep: Some('|'), elems, .. }] if elems.len() == 2),
+            "{middle:#?}"
+        );
+        assert_eq!(to_latex(&middle), r"\left(\max \middle|x\right)");
+        assert_eq!(parse_latex(&to_latex(&middle)), middle);
+
+        // Function name at end of whole input.
+        for input in [r"\max", r"\sin^2", r"\operatorname{arg}"] {
+            let nodes = parse_latex(input);
+            assert_eq!(nodes.len(), 1, "{input} -> {nodes:#?}");
+            assert!(!matches!(&nodes[0], MNode::Func { .. }), "{input} -> {nodes:#?}");
+            assert_eq!(parse_latex(&to_latex(&nodes)), nodes, "{input} round-trip");
+        }
+
+        // Counter-checks: normal function application remains unchanged and round-trips.
+        for input in [r"\sin x", r"\sin{x}", r"\max_k x_k", r"\lim_{x \to 0} f", r"\sin \frac{a}{b}", r"\sin\left(x\right)"] {
+            let nodes = parse_latex(input);
+            assert!(matches!(&nodes[..], [MNode::Func { e, .. }] if !e.is_empty()), "{input} -> {nodes:#?}");
+            assert_eq!(parse_latex(&to_latex(&nodes)), nodes, "{input} round-trip");
+        }
+        let sin_sq = parse_latex(r"\sin^2 x");
+        assert!(
+            matches!(&sin_sq[..], [MNode::Func { name, e }] if matches!(name.as_slice(), [MNode::Script { kind: ScriptKind::Sup, .. }]) && matches!(e.as_slice(), [MNode::Run(r)] if r.text == "x")),
+            "{sin_sq:#?}"
+        );
+        assert_eq!(to_latex(&sin_sq), r"{\sin }^{2}{x}");
     }
 
     #[test]
