@@ -7,7 +7,9 @@ use std::sync::Arc;
 use egui::{Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Rect, Stroke, Visuals};
 
 /// WordCraft's app colour (and its darker ink for text on light backgrounds).
+#[expect(clippy::disallowed_methods, reason = "the pre-port interface palette, which no interface code reads any more; it goes with #12920")]
 pub const APP_COLOR: Color32 = Color32::from_rgb(0x3B, 0x5B, 0xDB);
+#[expect(clippy::disallowed_methods, reason = "the pre-port interface palette, which no interface code reads any more; it goes with #12920")]
 pub const APP_INK: Color32 = Color32::from_rgb(0x2B, 0x47, 0xB5);
 
 /// The interface theme setting (File › Options › General, View › Interface Theme): a fixed light or
@@ -348,6 +350,7 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    #[expect(clippy::disallowed_methods, reason = "the pre-port interface palette, which no interface code reads any more; it goes with #12920; `page` and `page_line` are the picture of a document page")]
     pub fn light() -> Self {
         Tokens {
             dark: false,
@@ -415,6 +418,7 @@ impl Tokens {
             page_line: Color32::from_rgb(0x76, 0x76, 0x76),
         }
     }
+    #[expect(clippy::disallowed_methods, reason = "the pre-port interface palette, which no interface code reads any more; it goes with #12920; `page` and `page_line` are the picture of a document page")]
     pub fn dark() -> Self {
         Tokens {
             dark: true,
@@ -730,6 +734,7 @@ pub fn set_dark_text_curve(ctx: &egui::Context) {
 }
 
 /// egui's visuals for one of our palettes.
+#[expect(clippy::disallowed_methods, reason = "the pre-port interface palette, which no interface code reads any more; it goes with #12920")]
 fn visuals(t: &Tokens) -> Visuals {
     let mut v = if t.dark { Visuals::dark() } else { Visuals::light() };
     // Light text on a dark background, on Linux and the BSDs: egui's dark default thickens every
@@ -773,6 +778,7 @@ fn visuals(t: &Tokens) -> Visuals {
     v
 }
 
+#[expect(clippy::disallowed_methods, reason = "a document colour, as an egui colour")]
 pub fn c32(c: wordcraft_doc::Rgb) -> Color32 {
     Color32::from_rgb(c.0, c.1, c.2)
 }
@@ -784,6 +790,7 @@ mod tests {
     /// Ink of a line of interface text at 1.45x (a 145 % desktop) in `appearance`, drawn in the
     /// palette's text colour extremes (black on white, white on black) so the two compare.
     #[cfg(all(unix, not(target_os = "macos")))]
+    #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = "the test lays plain text out with egui itself, to measure the ink of egui's own text curve")]
     fn interface_text_ink(appearance: super::Appearance) -> u64 {
         let dark = matches!(appearance, super::Appearance::Dark);
         let (fg, bg) = if dark { (egui::Color32::WHITE, egui::Color32::BLACK) } else { (egui::Color32::BLACK, egui::Color32::WHITE) };
@@ -904,6 +911,7 @@ mod tests {
     /// text of the dark theme was near-invisible. Every text colour a balloon uses reaches 4.5:1
     /// on the card, and the author stripes and borders 3:1 on the card and the markup area.
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "the test blends a colour over white paper to measure its contrast")]
     fn comment_balloons_are_readable() {
         for t in [super::Tokens::light(), super::Tokens::dark()] {
             for (name, card) in [("card", t.balloon), ("selected card", t.checked)] {

@@ -1,14 +1,14 @@
 //! `cargo xtask widgets`: keeps the interface on the suite's design system, with the suite's own checker
 //! (craft-design-lint).
 //!
-//! The sources named in `design-lint.toml` are read for literal sizes, named colour constants, style changes and
-//! stock tooltips, and each file's count per rule is held at its count in `design-lint.baseline.toml`. A count may
-//! fall and never rise. `clippy.toml` does not carry the suite's list of stock egui widgets and raw colour
-//! constructors yet, so this does not check it.
+//! `clippy.toml` must carry the suite's list of stock egui widgets, stock tooltips and raw colour constructors, which
+//! `cargo clippy` then refuses. The sources named in `design-lint.toml` are read for literal sizes, named colour
+//! constants, style changes and stock tooltips, and each file's count per rule is held at its count in
+//! `design-lint.baseline.toml`. A count may fall and never rise.
 
 use std::path::Path;
 
-use craft_design_lint::{Baseline, Config, check};
+use craft_design_lint::{Baseline, Config, check, check_clippy};
 
 /// The findings the interface had when the check was added, per file and rule.
 const BASELINE: &str = "design-lint.baseline.toml";
@@ -30,6 +30,7 @@ pub fn run(root: &Path, option: Option<&str>) -> Result<(), String> {
         }
         Some(other) => Err(format!("unknown option `{other}`; usage: cargo xtask widgets [--list|--write]")),
         None => {
+            check_clippy(root).map_err(|e| e.to_string())?;
             let result = Baseline::load(&baseline).map_err(|e| e.to_string())?.check(&report);
             print!("{}", result.render());
             if result.exit_code() == 0 {
