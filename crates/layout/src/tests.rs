@@ -4669,6 +4669,28 @@ fn a_vertical_merge_aligns_its_text_with_the_first_page() {
     assert!(label.is_some_and(|(y, _)| y >= l.pages[0].body.y && y <= l.pages[0].body.bottom()), "{label:?}, body {:?}", l.pages[0].body);
 }
 
+/// A picture taller than the page in a cell runs over the foot of its page; the text after it goes
+/// on on the next page instead of running off the paper too.
+#[test]
+fn text_after_a_picture_taller_than_the_page_in_a_cell_goes_on_on_the_next_page() {
+    crate::test_fonts();
+    let at = |b: u32| Pos { story: StoryRef::Body, path: Path(vec![1, 0, 0, b]), off: 0 };
+    let pages = |h: f32| {
+        let mut d = Document::from_text("before\nafter");
+        let mut t = Table::new(1, 1, 468.0);
+        t.rows[0].cells[0].blocks =
+            ["", "one", "two", "three"].iter().map(|s| wordcraft_doc::para_block(Paragraph::with_text(s, Default::default()))).collect();
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+        d.insert_object(&at(0), rect_shape(100.0, h, Default::default()), &Default::default()).unwrap();
+        let l = lay(&d);
+        [0, 1, 3].map(|b| l.caret(&at(b)).unwrap().page)
+    };
+    let [picture, one, three] = pages(500.0);
+    assert!(picture == one && one == three, "a picture that fits keeps its text");
+    let [picture, one, three] = pages(700.0);
+    assert!(one == picture + 1 && three == one, "{picture} {one} {three}");
+}
+
 #[test]
 fn a_vertical_merge_that_starts_on_a_later_page_is_aligned_within_its_rows() {
     crate::test_fonts();

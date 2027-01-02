@@ -1,0 +1,1 @@
+- 2026-12-30 · Text after a picture taller than the page in a table cell continues on the next page instead of running off the paper.
