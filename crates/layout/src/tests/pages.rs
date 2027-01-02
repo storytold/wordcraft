@@ -206,6 +206,22 @@ fn a_linked_tall_header_pushes_the_next_sections_body_down() {
     assert_eq!(l.pages[0].body.y, l.pages[1].body.y, "same header, same body top");
 }
 
+/// #6432: a page started by a final break may still be needed by notes.
+#[test]
+fn notes_after_a_final_page_break_keep_their_page() {
+    crate::test_fonts();
+    for (part, kind, count, first_page) in [(PartKind::Endnote, NoteKind::Endnote, 1, 1), (PartKind::Footnote, NoteKind::Footnote, 80, 0)] {
+        let mut d = Document::from_text("Body\u{c}");
+        let id = d.add_part(part, paras("Note", count));
+        d.insert_object(&Pos::body(0, 4), InlineObject::NoteRef { kind, id, custom: String::new() }, &Default::default()).unwrap();
+        let l = lay(&d);
+        let at = |i| Pos { story: StoryRef::Part(id), path: Path::top(i), off: 0 };
+        assert_eq!(l.page_of(&at(0)), Some(first_page));
+        assert!(l.page_of(&at(count - 1)).is_some_and(|page| page > 0));
+        assert!(extent(&l.pages[1].items, StoryRef::Part(id)).is_some());
+    }
+}
+
 #[test]
 fn long_endnotes_continue_on_new_pages() {
     crate::test_fonts();

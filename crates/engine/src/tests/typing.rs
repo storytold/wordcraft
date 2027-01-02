@@ -6159,6 +6159,38 @@ fn a_page_break_gets_a_paragraph_of_its_own() {
     assert_eq!(texts(&s), ["onetwo"]);
 }
 
+/// #6432: the page counts reported in #3787 (Word for Mac 16.114) depend on whether
+/// there is a real paragraph after the break. Enter and Backspace change just that.
+#[test]
+fn trailing_manual_page_break_at_document_end_leaves_one_page() {
+    for mode in [12, 15] {
+        for source in ["first line\u{c}", "first line\n\u{c}", "\u{c}"] {
+            let mut doc = wordcraft_doc::Document::from_text(source);
+            doc.settings.compat_mode = Some(mode);
+            let reopen = |d| Session::new(wordcraft_docx::read(&wordcraft_docx::write(d).unwrap()).unwrap());
+            let mut s = reopen(&doc);
+            let after = Pos::body(doc.body.len() - 1, source.rsplit('\n').next().unwrap().len());
+            s.sel = crate::Selection::caret(after.clone());
+            assert_eq!(texts(&s).join("\n"), source);
+            assert_eq!(s.layout().pages.len(), 1, "mode {mode}, {source:?}");
+            assert_eq!(caret_page(&mut s), Some(0));
+
+            run(&mut s, "text.newParagraph", json!({}));
+            assert_eq!(texts(&s).join("\n"), format!("{source}\n"));
+            assert_eq!(s.sel.focus, Pos::body(doc.body.len(), 0));
+            assert_eq!(caret_page(&mut s), Some(1));
+            assert_eq!(s.layout().pages.len(), 2);
+            assert_eq!(reopen(&s.doc).layout().pages.len(), 2);
+
+            run(&mut s, "text.backspace", json!({}));
+            assert_eq!(s.sel.focus, after);
+            assert_eq!(texts(&s).join("\n"), source);
+            assert_eq!(s.layout().pages.len(), 1);
+            assert_eq!(caret_page(&mut s), Some(0));
+        }
+    }
+}
+
 /// A break in a table cell starts no page, and a one-line control refuses a paragraph mark: the
 /// break stays inside the paragraph. A selection over the control's edge counts from its start,
 /// whichever way it was made.
