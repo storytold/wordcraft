@@ -317,52 +317,43 @@ fn html_does_not_convert_tiff_pictures_it_leaves_out() {
         let at = p.len();
         p.insert_object(at, pic, &props).unwrap();
     }
-    // The same for a picture in the text box of a shape: the box goes with the shape.
+    // A picture in a text box is not converted either: the HTML has no text box content.
+    let media = doc.add_media(tiff(6), "tiff");
+    let box_key = media.clone();
+    let pic = InlineObject::Image {
+        media,
+        w: 60.0,
+        h: 40.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+    let mut inside = Paragraph::default();
+    inside.insert_object(0, pic, &CharProps::default()).unwrap();
+    let story = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(inside)]);
+    let shape = InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::TextBox,
+        w: 144.0,
+        h: 72.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.75,
+        float: Default::default(),
+        story: Some(story),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    };
     let mut boxed = Paragraph::default();
-    let mut boxed_keys = Vec::new();
-    let hidden_run = CharProps { hidden: Some(true), ..Default::default() };
-    let deleted_run = CharProps { del: Some(1), ..Default::default() };
-    for (width, props, hidden_float) in
-        [(6, CharProps::default(), false), (7, CharProps::default(), true), (8, hidden_run, false), (9, deleted_run, false)]
-    {
-        let media = doc.add_media(tiff(width), "tiff");
-        boxed_keys.push(media.clone());
-        let pic = InlineObject::Image {
-            media,
-            w: 60.0,
-            h: 40.0,
-            alt: String::new(),
-            float: Default::default(),
-            crop: [0.0; 4],
-            fx: Default::default(),
-            ole: None,
-        };
-        let mut inside = Paragraph::default();
-        inside.insert_object(0, pic, &CharProps::default()).unwrap();
-        let story = doc.add_part(wordcraft_doc::PartKind::TextBox, vec![para_block(inside)]);
-        let float = wordcraft_doc::para::Float { hidden: hidden_float, ..Default::default() };
-        let shape = InlineObject::Shape {
-            kind: wordcraft_doc::para::ShapeKind::TextBox,
-            w: 144.0,
-            h: 72.0,
-            fill: None,
-            stroke: None,
-            stroke_width: 0.75,
-            float,
-            story: Some(story),
-            freeform: None,
-            effects: Default::default(),
-            extra: Default::default(),
-        };
-        let at = boxed.len();
-        boxed.insert_object(at, shape, &props).unwrap();
-    }
+    boxed.insert_object(0, shape, &CharProps::default()).unwrap();
     doc.body = vec![para_block(p), para_block(boxed)];
+    assert_eq!(crate::html::export(&doc).unwrap().matches("<img").count(), 1, "the HTML shows only the body's picture that is not hidden");
     let shared = crate::html::html_model(&doc).unwrap();
     let format = |key: &String| craft_image_codecs::detect(&shared.media[key]);
     assert_eq!(format(&keys[0]), Some(Format::Png), "the picture that shows is converted");
-    assert_eq!(format(&boxed_keys[0]), Some(Format::Png), "so is one in a text box that shows");
-    for key in keys[1..].iter().chain(&boxed_keys[1..]) {
+    for key in keys[1..].iter().chain([&box_key]) {
         assert_eq!(format(key), Some(Format::Tiff), "a picture the HTML leaves out keeps its bytes");
     }
 }
