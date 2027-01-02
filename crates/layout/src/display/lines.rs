@@ -87,8 +87,10 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
-/// The run of clusters starting at `start` that share the style `style` (index `style_index`), with
-/// its glyphs, the text they draw and each glyph's byte range, as [`GlyphRun`].
+/// The run of clusters starting at `start` that share the style `style` (index `style_index`) and bidi
+/// level, with its glyphs, the text they draw and each glyph's byte range, as [`GlyphRun`]. In
+/// top-to-bottom `vert` text it also ends at a tab or a non-zero-width inline object; one that
+/// starts the run is a run of its own, with no glyphs.
 fn collect_glyph_run(ctx: &LineContext<'_, '_, '_>, start: usize, style_index: u32, style: &crate::para::StyleRun) -> GlyphRun {
     let (pl, para, line, x, base) = (ctx.pl, ctx.para, ctx.line, ctx.x, ctx.base);
     let si = style_index;
@@ -196,8 +198,9 @@ fn collect_glyph_run(ctx: &LineContext<'_, '_, '_>, start: usize, style_index: u
     GlyphRun { start, end: k, glyphs, text, ranges }
 }
 
-/// A run of clusters that share one style, with the glyphs it draws: their places on the line,
-/// the text they stand for, and that text's byte range per glyph.
+/// A run of clusters that share one style and bidi level (and, in top-to-bottom `vert` text, do
+/// not cross a tab or non-zero-width inline object), with the glyphs it draws: their places on the
+/// line, the text they stand for, and that text's byte range per glyph.
 struct GlyphRun {
     /// Cluster index of the run's first cluster.
     start: usize,
