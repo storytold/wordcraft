@@ -112,8 +112,8 @@ impl WordForm for FormulaForm {
 // Sort
 
 /// The table Sort dialog's fields: the column to sort by, the order and whether the first row is
-/// a header (kept in place). `headers` is the first row's text, which names the columns when it
-/// is a header.
+/// a header (kept in place). `headers` is indexed by grid column from the first row's cells,
+/// naming the columns when the first row is a header.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SortForm {
@@ -121,6 +121,9 @@ pub struct SortForm {
     pub descending: bool,
     pub header: bool,
     pub headers: Vec<String>,
+    /// Occupied grid columns offered by Sort by (matching `table.sort`'s grid-column check).
+    #[serde(skip)]
+    grid_cols: Vec<usize>,
 }
 
 impl SortForm {
@@ -128,13 +131,28 @@ impl SortForm {
     pub fn read(app: &WordApp) -> Option<SortForm> {
         let s = &app.session;
         let (tp, _, _) = s.sel.focus.path.cell()?;
-        let first = s.doc.table(s.sel.focus.story, &tp)?.rows.first()?;
-        let headers = first
-            .cells
-            .iter()
-            .map(|c| c.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect::<Vec<_>>().join(" ").trim().to_string())
+        let t = s.doc.table(s.sel.focus.story, &tp)?;
+        let first = t.rows.first()?;
+        let cols = t.cols();
+        let grid_cols: Vec<usize> = (0..cols).filter(|&g| (0..t.rows.len()).any(|row| t.cell_at_grid(row, g).is_some())).collect();
+        if grid_cols.is_empty() {
+            return None;
+        }
+        let headers = (0..cols)
+            .map(|g| {
+                let Some(cell) = t.cell_at_grid(0, g).and_then(|ci| first.cells.get(ci)) else {
+                    return String::new();
+                };
+                let text = cell.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).collect::<Vec<_>>().join(" ").trim().to_string();
+                if text.is_empty() || cell.span() <= 1 {
+                    text
+                } else {
+                    format!("{text} ({})", crate::i18n::fmt(tl!("Column {n}"), &[("n", &(g + 1).to_string())]))
+                }
+            })
             .collect();
-        Some(SortForm { column: 0, descending: false, header: first.props.header, headers })
+        let column = grid_cols[0];
+        Some(SortForm { column, descending: false, header: first.props.header, headers, grid_cols })
     }
 
     /// A column's name in Sort by: its header text, or `Column n`.
@@ -162,7 +180,7 @@ impl WordForm for SortForm {
 
     fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
         Section::new(tl!("Sort by").to_string()).show(ui, |ui, _| {
-            let columns: Vec<Entry<String>> = (0..self.headers.len()).map(|i| Entry::new(i.to_string(), self.column_label(i))).collect();
+            let columns: Vec<Entry<String>> = self.grid_cols.iter().map(|&i| Entry::new(i.to_string(), self.column_label(i))).collect();
             let mut column = self.column.to_string();
             Select::new(tl!("Sort by").to_string(), Bind::bound(&mut column), &columns).show(ui);
             self.column = column.parse().unwrap_or(self.column);
@@ -190,6 +208,10 @@ impl WordForm for SortForm {
             self.header = header == "header";
         });
         true
+    }
+
+    fn keep_on_set(&mut self, before: &Self) {
+        self.grid_cols = before.grid_cols.clone();
     }
 
     fn commands(&self) -> Vec<(String, Value)> {

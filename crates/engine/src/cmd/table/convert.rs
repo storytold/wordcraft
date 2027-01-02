@@ -19,14 +19,20 @@ pub(super) fn sort_table(s: &mut Session, v: &Value) -> CmdResult {
     let t = s.doc.table(s.sel.focus.story, &tp).ok_or_else(|| CmdError::Failed("no table".into()))?;
     let col = usize::try_from(column)
         .ok()
-        .filter(|&col| t.rows.iter().any(|row| col < row.cells.len()))
+        .filter(|&col| col < t.cols() && (0..t.rows.len()).any(|r| t.cell_at_grid(r, col).is_some()))
         .ok_or_else(|| CmdError::Params("`column` is outside the table".into()))?;
     // Moving a continuation separately from its start would break the merged cell.
     if t.rows.iter().flat_map(|row| &row.cells).any(|cell| cell.props.vmerge != VMerge::None) {
         return Err(CmdError::Failed("a table with vertically merged cells cannot be sorted".into()));
     }
     let skip = usize::from(header.unwrap_or(t.rows.first().is_some_and(|r| r.props.header))).min(t.rows.len());
-    let column = || t.rows.iter().skip(skip).map(|r| r.cells.get(col));
+    // A row content control's markers must travel together: single-row controls move with their row
+    // and table-level controls stay around the table, but moving a row whose control starts or ends
+    // in another row breaks the wrapper (as in `para.sort`, #5578).
+    if t.rows[skip..].iter().any(|row| row.controls.open.len() != row.controls.close as usize) {
+        return Err(CmdError::Failed("a table with multi-row content controls cannot be sorted".into()));
+    }
+    let column = || (skip..t.rows.len()).map(|r| t.cell_at_grid(r, col).and_then(|c| t.rows[r].cells.get(c)));
     let lang = column().flatten().find_map(|c| cell_lang(&s.doc, c)).or_else(|| crate::cmd::default_lang(s));
     // A total order (numbers, then text), so sorting never sees inconsistent comparisons.
     let keys: Vec<(Option<f64>, SortKey)> = column()

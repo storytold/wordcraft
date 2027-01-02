@@ -91,3 +91,97 @@ fn table_sort_keeps_horizontal_and_nested_merges() {
     let moved = t.rows[1].cells[0].blocks.iter().find(|b| matches!(b.as_ref(), Block::Table(_))).unwrap();
     assert_eq!(moved, &nested);
 }
+
+#[test]
+fn table_sort_reads_cells_by_grid_column_across_horizontal_merges_and_grid_before() {
+    // 1. Row 0 merges grid columns 0..=1 (span 2) and holds "1" in grid column 2.
+    for (descending, expected_last) in [(false, vec!["1", "5", "9"]), (true, vec!["9", "5", "1"])] {
+        let mut s = table_from("A\tB\t1\nC\t2\t9\nD\t3\t5");
+        let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+        t.merge(0, 0, 0, 1);
+        let original = s.doc.clone();
+        let depth = s.undo_depth();
+
+        run(&mut s, "table.sort", json!({"column": 2, "header": false, "descending": descending}));
+        let last_col: Vec<String> = table_texts(&s).into_iter().map(|r| r.into_iter().last().unwrap()).collect();
+        assert_eq!(last_col, expected_last, "column 2 descending={descending}");
+        assert_eq!(s.undo_depth(), depth + 1, "one Undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, original);
+    }
+
+    // Sorting by grid column 1 reads row 0's merged cell ("AB", text) rather than cell[1] ("1").
+    let mut s = table_from("A\tB\t1\nC\t2\t9\nD\t3\t5");
+    let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    t.merge(0, 0, 0, 1);
+    run(&mut s, "table.sort", json!({"column": 1, "header": false}));
+    let first_col: Vec<String> = table_texts(&s).into_iter().map(|r| r.into_iter().next().unwrap()).collect();
+    assert_eq!(first_col, vec!["C", "D", "AB"], "numeric 2 and 3 sort before merged text AB");
+
+    // 2. Row 0 shifted right via grid_before = 1 places its first cell in grid column 1.
+    let mut s = table_from("X\t1\nY\t9\nZ\t5");
+    let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    t.rows[0].cells.remove(0);
+    t.rows[0].props.grid_before = 1;
+    s.sel = crate::Selection::caret(wordcraft_doc::Pos::new(StoryRef::Body, wordcraft_doc::Path(vec![0, 0, 0, 0]), 0));
+    run(&mut s, "table.sort", json!({"column": 1, "header": false}));
+    let last_col: Vec<String> = table_texts(&s).into_iter().map(|r| r.into_iter().last().unwrap()).collect();
+    assert_eq!(last_col, vec!["1", "5", "9"], "grid_before row sorts by grid column 1");
+}
+
+#[test]
+fn table_sort_refuses_multi_row_controls_and_keeps_local_and_table_controls() {
+    use wordcraft_doc::control::{ContentControl, ControlWrap};
+
+    // 1. Multi-row controls (spanning body rows or crossing the header boundary) must be refused
+    // without modifying the document, selection, dirty state, undo depth, or redo branch.
+    for (open_row, close_row, header) in [(0, 1, false), (1, 2, true), (0, 2, true)] {
+        let mut s = table_from("Header\nZulu\nAlpha");
+        if !header {
+            s = table_from("Zulu\nAlpha\nMike");
+        }
+        let ctl = ContentControl { tag: "multi-row".into(), ..Default::default() };
+        let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+        t.rows[open_row].controls.open.push(ctl);
+        t.rows[close_row].controls.close = 1;
+
+        run(&mut s, "select.text", json!({"text": "Zulu"}));
+        run(&mut s, "text.insert", json!({"text": "Zebra"}));
+        let edited = s.doc.clone();
+        run(&mut s, "edit.undo", json!({}));
+        let (doc, sel, dirty, depth) = (s.doc.clone(), s.sel.clone(), s.dirty, s.undo_depth());
+        assert!(s.can_redo());
+
+        let error = s.run("table.sort", &json!({"column": 0, "header": header})).unwrap_err().to_string();
+        assert!(error.contains("content control"), "({open_row}..={close_row}, header={header}): {error}");
+        assert_eq!(s.doc, doc);
+        assert_eq!(s.sel, sel);
+        assert_eq!((s.dirty, s.undo_depth()), (dirty, depth));
+        assert!(s.can_redo(), "refusal keeps the redo branch");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc, edited);
+    }
+
+    // 2. Single-row controls move with their row and table-level controls stay around the table.
+    let mut s = table_from("Zulu\nAlpha\nBravo");
+    let table_ctl = ContentControl { tag: "table-ctl".into(), ..Default::default() };
+    let row_ctl = ContentControl { tag: "row-ctl".into(), ..Default::default() };
+    let t = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap();
+    t.controls = ControlWrap { open: vec![table_ctl], close: 1 };
+    t.rows[0].controls = ControlWrap { open: vec![row_ctl], close: 1 };
+    let original = s.doc.clone();
+
+    run(&mut s, "table.sort", json!({"column": 0, "header": false}));
+    assert_eq!(table_texts(&s), [["Alpha"], ["Bravo"], ["Zulu"]]);
+    let t = s.doc.body[0].as_table().unwrap();
+    assert_eq!(t.controls.open.len(), 1);
+    assert_eq!(t.controls.close, 1);
+    assert_eq!(t.controls.open[0].tag, "table-ctl");
+    assert!(t.rows[0].controls.is_empty() && t.rows[1].controls.is_empty());
+    assert_eq!(t.rows[2].controls.open.len(), 1);
+    assert_eq!(t.rows[2].controls.close, 1);
+    assert_eq!(t.rows[2].controls.open[0].tag, "row-ctl");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, original);
+}
