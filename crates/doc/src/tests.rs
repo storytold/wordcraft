@@ -684,6 +684,36 @@ fn nested_tables(levels: usize, blocks: Blocks) -> Blocks {
     })
 }
 
+/// #12082: counts for file.open include nested paragraphs, displayed field
+/// text and inherited numbering, except where a paragraph cancels its list.
+#[test]
+fn document_counts_follow_nested_text_and_style_numbering() {
+    let mut d = Document::new();
+    let num = Arc::make_mut(&mut d.numbering).add_list(ListKind::Numbered);
+    let style = Arc::make_mut(&mut d.styles).get_mut("Normal").unwrap();
+    style.para.numbering = Some(props::NumRef { num, level: 0 });
+    let mut field = Paragraph::with_text("A B", CharProps::default());
+    field
+        .insert_object(
+            1,
+            InlineObject::Field { instr: "TITLE".into(), result: "lpha".into(), locked: false, dirty: false, code: false, form: String::new() },
+            &CharProps::default(),
+        )
+        .unwrap();
+    let mut plain = Paragraph::with_text("one two", CharProps::default());
+    plain.props.numbering = Some(props::NumRef { num: 0, level: 0 });
+    d.body = nested_tables(2, vec![para_block(field), para_block(plain)]);
+    d.body.push(para_block(Paragraph::with_text("end", CharProps::default())));
+    assert_eq!(d.paragraph_count(), d.para_paths(StoryRef::Body).len());
+    let text_words = count_words(&d.plain_text(StoryRef::Body));
+    assert_eq!(d.word_count(), text_words + 2, "one label in the cell and one in the body");
+    d.numbering = Default::default();
+    assert_eq!(d.word_count(), text_words, "a missing list cannot supply a label");
+    d.body = nested_tables(PARA_WALK_DEPTH + 1, d.body);
+    assert_eq!(d.paragraph_count(), d.para_paths(StoryRef::Body).len());
+    assert_eq!(d.word_count(), 0);
+}
+
 /// A paragraph showing text box story `story` (drawing id `id`).
 fn box_para(story: u32, id: u32) -> Blocks {
     let shape = InlineObject::Shape {
