@@ -37,6 +37,8 @@ pub(crate) struct ModifyStyleForm {
     size: f64,
     bold: bool,
     italic: bool,
+    lang: String,
+    no_proof: bool,
     /// `RRGGBB`, or "auto".
     color: String,
     before: f64,
@@ -85,6 +87,8 @@ impl ModifyStyleForm {
             size: f64::from(rc.size),
             bold: rc.bold,
             italic: rc.italic,
+            lang: rc.lang.unwrap_or_default(),
+            no_proof: rc.no_proof,
             color: match rc.color {
                 wordcraft_doc::TextColor::Rgb(c) => c.hex(),
                 wordcraft_doc::TextColor::Auto => "auto".into(),
@@ -121,6 +125,12 @@ impl ModifyStyleForm {
         }
         if w.is_none_or(|w| w.italic != self.italic) {
             chr.insert("italic".into(), json!(self.italic));
+        }
+        if !self.lang.is_empty() && w.is_none_or(|w| !crate::ribbon::same_language(&w.lang, &self.lang)) {
+            chr.insert("lang".into(), json!(self.lang));
+        }
+        if w.is_none_or(|w| w.no_proof != self.no_proof) {
+            chr.insert("noProof".into(), json!(self.no_proof));
         }
         // Automatic too, as the Font dialog sends it; an unparsable colour sends none.
         if w.is_none_or(|w| w.color != self.color)
@@ -315,6 +325,20 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
                 Checkbox::new(Bind::bound(&mut form.bold)).label(label(tl!("Bold"))).id_salt("bold").show(ui);
                 Checkbox::new(Bind::bound(&mut form.italic)).label(label(tl!("Italic"))).id_salt("italic").show(ui);
             });
+            Field::new(label(tl!("Language:"))).show(ui, |ui, _| {
+                let mut entries = Vec::new();
+                // Only an initially unset language can return to this choice. The
+                // command overlays properties and cannot clear an existing tag.
+                if form.start.as_deref().is_some_and(|s| s.lang.is_empty()) {
+                    entries.push(Entry::new(String::new(), label(tl!("Not set"))));
+                }
+                for (tag, name) in crate::ribbon::language_list(&form.lang) {
+                    let tag = if crate::ribbon::same_language(&tag, &form.lang) { form.lang.clone() } else { tag };
+                    entries.push(Entry::new(tag, label(name)));
+                }
+                Select::new(label(tl!("Language:")), Bind::bound(&mut form.lang), &entries).show(ui);
+            });
+            Checkbox::new(Bind::bound(&mut form.no_proof)).label(label(tl!("Do not check spelling or grammar"))).show(ui);
         }
         1 => {
             Field::new(label(tl!("Alignment:"))).show(ui, |ui, _| {
@@ -410,6 +434,14 @@ impl StackDialog for ModifyStyleDialog {
             "after" => f.after = value.as_f64().ok_or_else(wrong)?,
             "bold" => f.bold = value.as_bool().ok_or_else(wrong)?,
             "italic" => f.italic = value.as_bool().ok_or_else(wrong)?,
+            "lang" => {
+                let tag = value.as_str().ok_or_else(wrong)?.trim();
+                if tag.is_empty() && f.start.as_deref().is_none_or(|s| !s.lang.is_empty()) {
+                    return Err(wrong());
+                }
+                f.lang = tag.to_string();
+            }
+            "noProof" => f.no_proof = value.as_bool().ok_or_else(wrong)?,
             "align" => f.align = value.as_str().ok_or_else(wrong)?.to_string(),
             "left" => f.left = value.as_f64().ok_or_else(wrong)?,
             "right" => f.right = value.as_f64().ok_or_else(wrong)?,
@@ -434,6 +466,8 @@ impl StackDialog for ModifyStyleDialog {
             "color": f.color,
             "bold": f.bold,
             "italic": f.italic,
+            "lang": f.lang,
+            "noProof": f.no_proof,
             "before": f.before,
             "after": f.after,
             "align": f.align,
