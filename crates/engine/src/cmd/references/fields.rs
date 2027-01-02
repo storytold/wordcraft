@@ -543,21 +543,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                 "DATE" | "TIME" | "CREATEDATE" | "SAVEDATE" | "PRINTDATE" => {
                     let lang = field_lang(&s.doc, p, k);
                     let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
-                    let created = s.doc.core.created.trim();
-                    // CREATEDATE shows when the document was created (ECMA-376 §17.16.5.11). A new
-                    // document, never saved, has no creation date yet and saving stamps now. A
-                    // file opened without one, or with one that can't be read, keeps any result
-                    // it already has; when inserted with none, it shows today's date (the date
-                    // a save would stamp).
-                    let text = if name == "CREATEDATE"
-                        && let Some((unix, offset)) = created_at(created)
-                    {
-                        crate::cmd::insert::format_date_at_in(&pic, lang.as_deref(), unix, offset)
-                    } else if name != "CREATEDATE" || result.is_empty() || (created.is_empty() && s.path.is_none()) {
-                        crate::cmd::insert::format_date_in(&pic, lang.as_deref())
-                    } else {
-                        continue;
-                    };
+                    let Some(text) = date_field_text(s, &name, &pic, lang.as_deref(), result) else { continue };
                     updates.push((k, text_result(instr, text)));
                 }
                 "REF" | "PAGEREF" => {
@@ -667,22 +653,31 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
 /// prints or exports a document: a letter written from a template carries today's date, not the
 /// date the template was last saved (#1672).
 ///
-/// Only those two. `CREATEDATE`, `SAVEDATE` and `PRINTDATE` record when something happened and
-/// are not "now"; `REF`, `PAGEREF`, `TOC` and citations are refreshed on an explicit update
+/// `SAVEDATE` is refreshed with them, to the file's last save (its core `modified` time) when
+/// that can be read: the result stored in a file dates from the last time the field was updated,
+/// which is before the save that wrote the file (#11818).
+///
+/// Only those three. `CREATEDATE` and `PRINTDATE` record when something happened and are not
+/// "now"; `REF`, `PAGEREF`, `TOC` and citations are refreshed on an explicit update
 /// (`fields.updateAll`) and not on open, again as Word does. A field carrying `w:fldLock` keeps
 /// its stored result, which is what the lock is for.
 pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
     refresh_stored_fields(doc, false);
 }
 
+/// For a document just made from a template, before the template's `modified` time is cleared.
 /// A new document has no creation stamp yet. Show the date that saving it would stamp, as
 /// Update Field does. Read existing summary values without executing fields that set them.
-/// The template reader has already refreshed DATE and TIME.
+/// The template reader has already refreshed DATE and TIME. It also brought each unlocked
+/// `SAVEDATE` up to the template's last save, which is not the new document's: they show today
+/// instead, as updating the field in a document not saved yet does. A template with no readable
+/// save time had nothing written, and keeps its results.
 pub(crate) fn refresh_template_fields(doc: &mut wordcraft_doc::Document) {
     refresh_stored_fields(doc, true);
 }
 
 fn refresh_stored_fields(doc: &mut wordcraft_doc::Document, from_template: bool) {
+    let saved = stamp_at(doc.core.modified.trim());
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(doc.parts.keys().copied().map(StoryRef::Part)).collect();
     for story in stories {
         for path in doc.para_paths(story) {
@@ -693,6 +688,13 @@ fn refresh_stored_fields(doc: &mut wordcraft_doc::Document, from_template: bool)
                 let name = wordcraft_layout::fields::field_name(instr);
                 let text = match name.as_str() {
                     "DATE" | "TIME" if !from_template => current_date_text(doc, p, k, instr, &name),
+                    "SAVEDATE" if !from_template => {
+                        let Some((unix, offset)) = saved else { continue };
+                        let lang = field_lang(doc, p, k);
+                        let pic = date_picture(instr).unwrap_or_else(|| default_picture(&name, lang.as_deref()));
+                        crate::cmd::insert::format_date_at_in(&pic, lang.as_deref(), unix, offset)
+                    }
+                    "SAVEDATE" if saved.is_some() => current_date_text(doc, p, k, instr, &name),
                     "CREATEDATE" if from_template => current_date_text(doc, p, k, instr, &name),
                     "DOCPROPERTY" if from_template => {
                         let Some(property) = doc_property_arg(instr) else { continue };
@@ -731,6 +733,28 @@ fn refresh_stored_fields(doc: &mut wordcraft_doc::Document, from_template: bool)
     }
 }
 
+/// What an updated date field shows, or `None` to keep its `result`. DATE, TIME and PRINTDATE
+/// show now. CREATEDATE shows when the document was created and SAVEDATE when it was last saved
+/// (ECMA-376 §17.16.5.11, §17.16.5.54): the core properties' `created` and `modified`, not now.
+/// A new document, never saved, has neither yet and saving stamps now. A file opened without
+/// one, or with one that can't be read, keeps any result it already has; when inserted with
+/// none, it shows today's date (the date a save would stamp).
+fn date_field_text(s: &Session, name: &str, pic: &str, lang: Option<&str>, result: &str) -> Option<String> {
+    let stamp = match name {
+        "CREATEDATE" => Some(s.doc.core.created.trim()),
+        "SAVEDATE" => Some(s.doc.core.modified.trim()),
+        _ => None,
+    };
+    if let Some((unix, offset)) = stamp.and_then(stamp_at) {
+        Some(crate::cmd::insert::format_date_at_in(pic, lang, unix, offset))
+    } else if stamp.is_none_or(|stamp| result.is_empty() || (stamp.is_empty() && s.path.is_none())) {
+        Some(crate::cmd::insert::format_date_in(pic, lang))
+    } else {
+        None
+    }
+}
+
+/// Word's default picture when the code carries no `\@` switch, filled with now.
 fn current_date_text(doc: &wordcraft_doc::Document, p: &Paragraph, k: usize, instr: &str, name: &str) -> String {
     let lang = field_lang(doc, p, k);
     let pic = date_picture(instr).unwrap_or_else(|| default_picture(name, lang.as_deref()));
@@ -743,11 +767,11 @@ fn field_lang(doc: &wordcraft_doc::Document, p: &wordcraft_doc::Paragraph, k: us
     doc.styles.resolve_char(p.props.style.as_deref(), p.props_of_char(off)).lang
 }
 
-/// A core-properties creation date as seconds since the epoch and the UTC offset to show it at:
-/// an instant (`2019-05-05T12:00:00Z`, any offset or fraction, or without the seconds,
+/// A core-properties date (`created`, `modified`) as seconds since the epoch and the UTC offset to
+/// show it at: an instant (`2019-05-05T12:00:00Z`, any offset or fraction, or without the seconds,
 /// `2019-05-05T12:00Z`, as W3CDTF allows) at the local offset, or a calendar date (`2019-05-05`)
 /// at its own midnight, whatever the time zone. `None` for another form or a date before 1970.
-fn created_at(stamp: &str) -> Option<(u64, i64)> {
+pub(super) fn stamp_at(stamp: &str) -> Option<(u64, i64)> {
     let instant = chrono::DateTime::parse_from_rfc3339(stamp).ok().or_else(|| {
         // `%:z` takes `+01:00` but not `Z`.
         let utc = stamp.strip_suffix(['Z', 'z']).map(|t| format!("{t}+00:00"));

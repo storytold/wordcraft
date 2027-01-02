@@ -88,8 +88,8 @@ fn a_locked_date_field_keeps_its_stored_result() {
 
 #[test]
 fn other_date_fields_keep_their_stored_result() {
-    // These record when something happened; they are not "now", and Word does not refresh them
-    // on open either. Nor is any other field touched.
+    // These record when something happened; they are not "now". With no save time in the file,
+    // SAVEDATE has nothing to show but its stored result. Nor is any other field touched.
     let d = open_body(&format!(
         "<w:p>{}{}{}{}</w:p>",
         field(r#"CREATEDATE \@ "yyyy-MM-dd""#, "2019-05-05", false),
@@ -99,6 +99,25 @@ fn other_date_fields_keep_their_stored_result() {
     ));
     let results: Vec<String> = fields(&d).into_iter().map(|(_, r)| r).collect();
     assert_eq!(results, ["2019-05-05", "2019-06-06", "2019-07-07", "Ada Lovelace"]);
+}
+
+/// SAVEDATE is brought up to the file's last save when it is opened: the result cached in the
+/// file is from the last time the field was updated, which is before the save that wrote it
+/// (#11818). Noon UTC on the 15th is in June in every time zone.
+#[test]
+fn savedate_shows_the_files_last_save_on_open() {
+    let rels = r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/></Relationships>"#;
+    let core = r#"<?xml version="1.0" encoding="UTF-8"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dcterms:created xsi:type="dcterms:W3CDTF">2019-04-15T12:00:00Z</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">2019-06-15T12:00:00Z</dcterms:modified></cp:coreProperties>"#;
+    let doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{}{}<w:fldSimple w:instr=" SAVEDATE \@ &quot;MMMM yyyy&quot; "><w:r><w:t>May 2019</w:t></w:r></w:fldSimple></w:p></w:body></w:document>"#,
+        field(r#"SAVEDATE \@ "yyyy-MM""#, "2019-05", false),
+        field(r#"SAVEDATE \@ "yyyy-MM""#, "2019-05", true),
+    );
+    let d = wordcraft_engine::io::open_bytes("d.docx", &zip(&[("_rels/.rels", rels), ("word/document.xml", &doc), ("docProps/core.xml", core)]))
+        .expect("opens");
+    assert_eq!(d.core.modified, "2019-06-15T12:00:00Z");
+    let results: Vec<String> = fields(&d).into_iter().map(|(_, r)| r).collect();
+    assert_eq!(results, ["2019-06", "2019-05", "June 2019"], "the save's month; the locked field keeps its result");
 }
 
 #[test]
