@@ -9,6 +9,8 @@
 
 pub mod color;
 pub mod download;
+#[cfg(all(not(target_arch = "wasm32"), any(test, all(unix, not(target_os = "macos")))))]
+mod fontconfig;
 mod fontdb;
 pub mod math;
 mod script;

@@ -200,19 +200,26 @@ fn lookup_in<'f>(db: &wordcraft_fonts::FontDb, doc: &'f Document, font: &'f str,
         return font;
     }
     // Calibri has no list of its own because the generic sans list is its (Carlito first).
-    let drawable =
-        |f: &&str| !f.is_empty() && (installed(f) || wordcraft_fonts::word::has_installed_substitute_in(db, f) || f.eq_ignore_ascii_case("Calibri"));
+    let drawable = |f: &&str| {
+        !f.is_empty()
+            && (installed(f)
+                || wordcraft_fonts::word::has_installed_substitute_in(db, f)
+                || wordcraft_fonts::word::has_system_substitute(f)
+                || f.eq_ignore_ascii_case("Calibri"))
+    };
     // ECMA-376 calls the alternate a comma-separated list, but Word reads the whole value as one
     // name (MS-OE376 2.1.264), so a value with a comma names a font that isn't there.
     if let Some(alt) = alternate.map(str::trim).filter(drawable) {
         return alt;
     }
     let modern = listed(&settings.modern_fonts);
-    // Thai, symbol and fonts with substitutes of their own keep their name: those substitutes
-    // draw them, Cambria and Calibri wouldn't.
+    // Thai, symbol, fonts with substitutes of their own, and fonts explicitly aliased by the
+    // platform's font configuration keep their name so `word::resolve` draws them in those
+    // substitutes instead of Cambria or Calibri.
     let keeps_name = wordcraft_fonts::word::is_thai_family(font)
         || wordcraft_doc::symbol_fonts::is_symbol_font(font)
-        || wordcraft_fonts::word::has_named_substitutes(font);
+        || wordcraft_fonts::word::has_named_substitutes(font)
+        || wordcraft_fonts::word::has_system_substitute(font);
     if keeps_name {
         font
     } else if let Some(core) = run_font.then(|| core_font_named_by(font)).flatten() {
