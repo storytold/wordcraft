@@ -2826,6 +2826,52 @@ fn arrow_keys_skip_wholly_deleted_paragraphs_in_no_markup() {
 }
 
 #[test]
+fn document_start_skips_deleted_paragraphs_in_no_markup() {
+    let mut s = typed("Gone\nAlso gone\nHere");
+    let first = Pos::body(2, 0);
+    let end = Pos::body(2, 4);
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": first}));
+    run(&mut s, "text.delete", json!({}));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    for key in ["caret.docStart", "caret.pageUp"] {
+        for extend in [false, true] {
+            run(&mut s, "caret.docEnd", json!({}));
+            run(&mut s, key, json!({"extend": extend}));
+            assert_eq!(s.sel.focus, first, "{key}, extend={extend}");
+            assert_eq!(&s.sel.anchor, if extend { &end } else { &first });
+        }
+    }
+    // Select All still includes the stored paragraphs, even while they are hidden.
+    run(&mut s, "select.all", json!({}));
+    assert_eq!((&s.sel.anchor, &s.sel.focus), (&Pos::body(0, 0), &end));
+    // Showing the revisions inline restores the original first paragraph as a caret stop.
+    run(&mut s, "review.markup", json!({"value": "allMarkup"}));
+    run(&mut s, "review.trackingOptions", json!({"balloons": "inline"}));
+    run(&mut s, "caret.docStart", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, 0));
+}
+
+#[test]
+fn document_end_skips_deleted_paragraphs_in_no_markup() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, RevisionKind, para_block};
+
+    // A stored deletion can include the final paragraph mark as well as the text.
+    let mut s = Session::new(Document::from_text("Here"));
+    let del = Some(crate::cmd::new_revision(&mut s, RevisionKind::Delete));
+    s.doc.body.push(para_block(Paragraph::with_text("Gone", CharProps { del, ..Default::default() })));
+    run(&mut s, "review.markup", json!({"value": "noMarkup"}));
+    for key in ["caret.docEnd", "caret.pageDown"] {
+        for extend in [false, true] {
+            run(&mut s, "caret.docStart", json!({}));
+            run(&mut s, key, json!({"extend": extend}));
+            assert_eq!(s.sel.focus, Pos::body(0, "Here".len()), "{key}, extend={extend}");
+            assert_eq!(s.sel.anchor, Pos::body(0, if extend { 0 } else { "Here".len() }));
+        }
+    }
+}
+
+#[test]
 fn arrow_keys_stop_in_a_visible_empty_paragraph_in_no_markup() {
     let mut s = typed("AB\n\nEF");
     run(&mut s, "review.markup", json!({"value": "noMarkup"}));

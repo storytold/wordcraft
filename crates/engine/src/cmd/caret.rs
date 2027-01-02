@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(EXTEND)
             .pure(),
         CommandSpec::new("caret.docStart", "Document Start", "Navigation", |s, v| mv(s, v, doc_start)).key("Mod+Home").params(EXTEND).pure(),
-        CommandSpec::new("caret.docEnd", "Document End", "Navigation", |s, v| mv(s, v, |s, _| s.doc.end_of(s.sel.focus.story)))
+        CommandSpec::new("caret.docEnd", "Document End", "Navigation", |s, v| mv(s, v, |s, p| story_edge(s, p.story, true)))
             .key("Mod+End")
             .params(EXTEND)
             .pure(),
@@ -109,7 +109,14 @@ fn doc_start(s: &mut Session, from: &Pos) -> Pos {
     if from.story == StoryRef::Body {
         s.set_page_hint(0);
     }
-    s.doc.start_of(from.story)
+    story_edge(s, from.story, false)
+}
+
+/// A document jump stops at the first or last paragraph the arrows can enter. Only
+/// walk the story if its actual edge has no caret stop. Select All still takes it all.
+fn story_edge(s: &Session, story: StoryRef, end: bool) -> Pos {
+    let edge = if end { s.doc.end_of(story) } else { s.doc.start_of(story) };
+    if skip_paragraph(s, story, &edge.path, !s.view.show_markup) { step_to_neighbor(s, &edge, end, !s.view.show_markup) } else { edge }
 }
 
 /// Does the caret's paragraph read right to left?
@@ -415,13 +422,17 @@ fn wholly_deleted(s: &Session, story: StoryRef, path: &Path) -> bool {
     s.doc.para(story, path).is_some_and(|p| p.mark.del.is_some() && p.runs.iter().all(|r| r.props.del.is_some()))
 }
 
+fn skip_paragraph(s: &Session, story: StoryRef, path: &Path, skip_deleted: bool) -> bool {
+    super::references::in_merged_cell(&s.doc, story, path) || skip_deleted && wholly_deleted(s, story, path)
+}
+
 fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) -> Pos {
     let story = from.story;
     // A vertical merge's continuation has paragraphs in document order but no
     // caret stops. Skip them before using the neighbour's direction to choose a cell.
     let paths = s.doc.para_paths(story);
     let Ok(i) = paths.binary_search(&from.path) else { return from.clone() };
-    let visible = |path: &&Path| !(super::references::in_merged_cell(&s.doc, story, path) || skip_deleted && wholly_deleted(s, story, path));
+    let visible = |path: &&Path| !skip_paragraph(s, story, path, skip_deleted);
     let neighbor = if is_left { paths[..i].iter().rev().find(visible) } else { paths[i + 1..].iter().find(visible) };
     let Some(path) = neighbor else { return from.clone() };
     let off = if is_left { s.doc.para(story, path).map_or(0, Paragraph::len) } else { 0 };
@@ -555,7 +566,7 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
         }
         None => {
             // Top/bottom of the story: go to its start/end.
-            let p = if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) };
+            let p = story_edge(s, from.story, dir > 0);
             let hint = if from.story == StoryRef::Body { if dir < 0 { 0 } else { l.pages.len().saturating_sub(1) } } else { s.page_hint };
             let page = l.caret_on(&p, hint).map_or(s.page_hint, |c| c.page);
             (p, page)
@@ -607,11 +618,7 @@ fn page(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     }
     let Some(c) = l.caret_on(&from, s.page_hint) else { return sel_result(s) };
     let np = if dir < 0 { c.page.saturating_sub(1) } else { (c.page + 1).min(l.pages.len().saturating_sub(1)) };
-    let to = if np == c.page {
-        if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }
-    } else {
-        l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from)
-    };
+    let to = if np == c.page { story_edge(s, from.story, dir > 0) } else { l.hit(np, c.x, c.top + 1.0, from.story).unwrap_or(from) };
     s.set_page_hint(np);
     apply(s, to, ext);
     sel_result(s)
