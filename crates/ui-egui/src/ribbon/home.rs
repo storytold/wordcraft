@@ -734,6 +734,8 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                                 (["1", "1(a)", "1(a)(1)"], "statute"),
                                 (["Article I.", "Section 1.01", "(a)"], "article"),
                                 (["I.", "A.", "1."], "outlineHeadings"),
+                                (["Appendix A", "A.1", "A.1.1"], "appendix"),
+                                (["Part I", "I.1", "I.1.1"], "part"),
                                 (["Chapter 1", "", ""], "chapter"),
                             ] {
                                 let text = numbers
