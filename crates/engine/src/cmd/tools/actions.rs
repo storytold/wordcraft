@@ -225,6 +225,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
             }
         } else {
             frag.record_radio_origin(s.document_id());
+            frag.record_section_origin(s.document_id());
             s.building_blocks.insert(name.to_string(), frag);
         }
     }
@@ -236,11 +237,7 @@ pub(super) fn quick_parts(s: &mut Session, v: &Value, gallery: &str) -> CmdResul
     }
     if let Some(name) = p::str(v, "insert") {
         let frag = match s.building_blocks.get(name) {
-            Some(f) => {
-                let mut frag = f.clone();
-                s.remap_pasted_radio_forms(&mut frag)?;
-                frag
-            }
+            Some(f) => crate::cmd::paste::copied_fragment(s, f)?,
             None => {
                 let e = document_entry(&s.doc, name, gallery).and_then(|i| s.doc.glossary.get(i));
                 let e = e.ok_or_else(|| CmdError::Params(format!("no Quick Part `{name}`")))?;

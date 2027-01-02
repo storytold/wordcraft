@@ -343,6 +343,28 @@ fn same_content_sees_every_change() {
 }
 
 #[test]
+fn same_content_sees_every_change_to_a_shared_glossary_break() {
+    let mut d = Document::from_text("One\nTwo");
+    let header = Document::from_text("Heading").body;
+    let id = d.add_part(PartKind::Header, header.clone());
+    let mut section = SectionProps::default();
+    section.headers.default = Some(id);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(section));
+    let opening = |doc: &Document| {
+        let copy = doc.copy_range(&Pos::body(0, 0), &Pos::body(1, 0));
+        BuildingBlock { name: "Opening".into(), blocks: copy.blocks.into_iter().map(Arc::new).collect(), ..Default::default() }
+    };
+    d.glossary.push(opening(&d));
+    let mut e = d.clone();
+    assert!(d.same_content(&e));
+    e.parts.remove(&id);
+    assert_eq!(e.add_part(PartKind::Header, header), id);
+    assert!(!d.same_content(&e), "the shared entry now inherits only in the copy");
+    e.glossary[0] = opening(&e);
+    assert!(d.same_content(&e), "both entries link again, each to its own header");
+}
+
+#[test]
 fn json_round_trip() {
     let mut d = Document::from_text("Hello\nWorld");
     d.format_range(&Pos::body(0, 0), &Pos::body(0, 5), &|c| c.bold = Some(true)).unwrap();

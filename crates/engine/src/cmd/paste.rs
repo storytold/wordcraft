@@ -379,9 +379,10 @@ pub(super) fn paste_content_with_source(s: &mut Session, v: &Value) -> Result<(P
     Ok((pasted, external))
 }
 
-fn copied_fragment(s: &Session, source: &Fragment) -> Result<Fragment, CmdError> {
+pub(super) fn copied_fragment(s: &Session, source: &Fragment) -> Result<Fragment, CmdError> {
     let mut fragment = source.clone();
     s.remap_pasted_radio_forms(&mut fragment)?;
+    fragment.for_each_foreign_piece(s.document_id(), unlink_sections);
     Ok(fragment)
 }
 
@@ -830,6 +831,11 @@ fn replace_with_fragment(s: &mut Session, mut frag: Fragment, spaced: bool, norm
         at = s.sel.focus.clone();
     }
     let before_props = track.then(|| s.doc.para_at(&at).map(|p| p.props.clone())).flatten();
+    // A copy from another open document has that document's header and footer ids, just
+    // like a section imported from a file.
+    if frag.source.is_some_and(|id| id != s.document_id()) {
+        unlink_sections(&mut frag.blocks);
+    }
     // Cut from this document, a text box comes back linked as it was (#10051); a copy stands alone.
     let end = if frag.source == Some(s.document_id()) { s.doc.insert_fragment_linked(&at, &frag)? } else { s.doc.insert_fragment(&at, &frag)? };
     // The first of several pasted paragraphs brings its paragraph mark and formatting.
@@ -890,9 +896,7 @@ pub(crate) fn unlink_sections(blocks: &mut [Block]) {
     for b in blocks {
         each_para(b, 0, &mut |p| {
             if let Some(sec) = p.section.as_deref_mut() {
-                sec.headers = Default::default();
-                sec.footers = Default::default();
-                sec.title_page = false;
+                sec.unlink_stories();
             }
         });
     }

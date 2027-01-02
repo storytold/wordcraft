@@ -99,12 +99,15 @@ pub use text_walk::{PARA_WALK_DEPTH, count_chars, count_chars_no_spaces, count_w
 
 /// A document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", remote = "Self")]
 pub struct Document {
     pub body: Blocks,
     /// Properties of the last section (OOXML's body-level `w:sectPr`).
     pub last_section: SectionProps,
     pub parts: BTreeMap<u32, Part>,
+    /// The part table and the headers and footers added since load, for copied section breaks.
+    #[serde(skip, default = "section::SectionLinks::new")]
+    section_links: section::SectionLinks,
     /// Shared, like the blocks: an undo step copies it only when a command changes it (a full
     /// copy is kilobytes a style, so typing into a document with hundreds of styles cost megabytes
     /// a step).
@@ -132,7 +135,7 @@ pub struct Document {
     #[serde(skip_serializing_if = "BTreeMap::is_empty", with = "byte_store")]
     pub passthrough: BTreeMap<String, Arc<Vec<u8>>>,
     /// The document's own building blocks (its glossary document), in file order.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty", getter = "Document::saved_glossary")]
     pub glossary: Vec<BuildingBlock>,
     /// Lookup cache for [`Document::add_media`]; not part of the document (never saved, ignored
     /// by `==`).
@@ -153,6 +156,20 @@ pub struct Document {
     /// user-visible property.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare_hf: Option<CompareHfFlags>,
+}
+
+// A serde getter can see the whole document, unlike a field serializer. `remote = "Self"`
+// lets us use one for the glossary without declaring the document's fields a second time.
+impl Serialize for Document {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Document {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Self::deserialize(deserializer)
+    }
 }
 
 #[cfg(test)]

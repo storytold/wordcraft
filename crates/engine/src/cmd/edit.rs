@@ -333,8 +333,8 @@ fn spike(s: &mut Session, _: &Value) -> CmdResult {
 
 /// Ctrl+Shift+F3: insert everything the Spike collected, in order, and empty it.
 fn insert_spike(s: &mut Session, _: &Value) -> CmdResult {
-    let mut frag = s.building_blocks.get(SPIKE).cloned().ok_or_else(|| CmdError::Disabled("edit.insertSpike: the Spike is empty".into()))?;
-    s.remap_pasted_radio_forms(&mut frag)?;
+    let spike = s.building_blocks.get(SPIKE).ok_or_else(|| CmdError::Disabled("edit.insertSpike: the Spike is empty".into()))?;
+    let frag = super::paste::copied_fragment(s, spike)?;
     super::paste::insert(s, frag)?;
     s.building_blocks.remove(SPIKE);
     sel_result(s)
@@ -451,8 +451,10 @@ impl ClipHistory {
         if bytes > CLIP_ITEM_BYTES || f.blocks.is_empty() {
             return;
         }
-        // Copying the same thing again doesn't add a second item.
-        if self.items.first().is_some_and(|i| i.text == text && i.fragment == *f) {
+        // A second copy of the same content replaces the first: a section can have the same
+        // part numbers but now link to different stories. The stamps aren't document content.
+        if let Some(first) = self.items.first_mut().filter(|i| i.text == text && i.fragment == *f) {
+            first.fragment = f.clone();
             return;
         }
         self.items.insert(0, ClipItem { fragment: f.clone(), text: text.to_string(), bytes });

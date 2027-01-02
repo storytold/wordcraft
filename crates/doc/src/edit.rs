@@ -28,6 +28,10 @@ pub struct Fragment {
     /// A form ID in these blocks and the document and original ID it came from.
     #[serde(skip)]
     radio_origins: BTreeMap<u32, (u64, u32)>,
+    /// First block and source document of each piece in a session building block. The Spike
+    /// can mix documents, so a single `source` cannot say which section references are local.
+    #[serde(skip)]
+    section_origins: Vec<(usize, u64)>,
     /// The document it was copied from, as the program numbers its open documents (`None`
     /// when unknown). A paste into that same document may keep a moved text box's link (see
     /// [`Document::insert_fragment_linked`]).
@@ -55,6 +59,7 @@ impl Fragment {
             media,
             box_alloc: DeferredBoxAlloc::default(),
             radio_origins: BTreeMap::new(),
+            section_origins: Vec::new(),
             source: None,
             link_marks: BTreeMap::new(),
             link_in: BTreeMap::new(),
@@ -207,6 +212,24 @@ impl Fragment {
         }
         text
     }
+    /// Remember where a Quick Part or a single cut for the Spike got its section references.
+    pub fn record_section_origin(&mut self, document: u64) {
+        self.section_origins = vec![(0, document)];
+    }
+
+    /// Visit just the pieces whose header and footer ids belong to another document.
+    pub fn for_each_foreign_piece(&mut self, document: u64, mut visit: impl FnMut(&mut [Block])) {
+        let mut end = self.blocks.len();
+        for &(start, source) in self.section_origins.iter().rev() {
+            if source != document
+                && let Some(piece) = self.blocks.get_mut(start..end)
+            {
+                visit(piece);
+            }
+            end = start;
+        }
+    }
+
     /// Collect a cut for the Spike. Two pieces from the same form reuse one identity in the
     /// aggregate; a different source may have the same original number and needs its own.
     pub fn append_spike_piece(&mut self, mut piece: Fragment, document_id: u64) -> Result<()> {
@@ -228,6 +251,7 @@ impl Fragment {
             piece.apply_radio_form_mapping(&mapping);
             self.radio_origins = known.into_iter().map(|(origin, id)| (id, origin)).collect();
         }
+        piece.record_section_origin(document_id);
         self.append_piece(piece);
         Ok(())
     }
@@ -275,6 +299,8 @@ impl Fragment {
         if self.blocks.len() >= 2 && matches!(self.blocks.last(), Some(Block::Para(p)) if p.is_empty()) {
             self.blocks.pop();
         }
+        let offset = self.blocks.len();
+        self.section_origins.extend(piece.section_origins.into_iter().map(|(start, source)| (offset + start, source)));
         self.blocks.append(&mut piece.blocks);
     }
     /// A paragraph per line of `s`, with vertical tabs as manual line breaks.
@@ -1652,10 +1678,17 @@ impl Document {
         self.with_link_marks(Fragment::new(blocks, parts, media))
     }
 
-    /// `f`, built from this document's stories, with its boxes and the boxes they link to marked,
-    /// and the boxes that link to them noted, so a paste can tell them from later boxes given the
-    /// same ids and keep a cut box's links (#10051); [`Document::copy_range`] marks its own.
+    /// `f`, built from this document's stories, with its section links and linked boxes marked.
+    /// A paste can tell them from later stories given the same ids, and keep a cut box's links
+    /// (#10051); [`Document::copy_range`] marks its own.
     pub fn with_link_marks(&self, mut f: Fragment) -> Fragment {
+        for block in &mut f.blocks {
+            if let Block::Para(p) = block
+                && let Some(section) = p.section.as_deref_mut()
+            {
+                section.copy_links(self);
+            }
+        }
         let targets: Vec<u32> = f.parts.values().filter_map(|p| p.body.next).collect();
         for id in f.parts.keys().copied().chain(targets) {
             if let Some(mark) = link_mark(self, id) {
@@ -2498,7 +2531,12 @@ impl Document {
         // Tables that would nest deeper than the limit here become their paragraphs (#1596).
         let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
         let mut blocks = Vec::with_capacity(frag.blocks.len());
-        for b in frag.blocks.iter().cloned() {
+        for mut b in frag.blocks.iter().cloned() {
+            if let Block::Para(p) = &mut b
+                && let Some(section) = p.section.as_deref_mut()
+            {
+                section.paste_links(self);
+            }
             fit_tables(b, room, &mut blocks);
         }
         if blocks.is_empty() {
@@ -2577,7 +2615,11 @@ impl Document {
                 let keep_shading = keep.shading;
                 let mut p2 = p;
                 let pprops = p2.props.clone();
-                p2.section = None;
+                // Unlike a single-paragraph paste, this one includes the first paragraph's
+                // mark and its section break. Only the main text can take a section break.
+                if pos.story != crate::StoryRef::Body || pos.path.depth() > 0 {
+                    p2.section = None;
+                }
                 l.append(p2);
                 l.props = if keep_empty { pprops } else { keep };
                 if destination_shading.is_some() {
