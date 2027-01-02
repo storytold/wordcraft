@@ -1,7 +1,7 @@
 //! Right-to-left and bidirectional layout: Persian paragraphs, mixed Persian/Latin lines,
 //! numbers and punctuation, caret and selection geometry.
 
-use crate::para::{bidi_levels, result_rtl, visual_order};
+use crate::para::{bidi_levels, result_places, visual_order};
 #[allow(unused_imports)]
 use crate::*;
 use wordcraft_doc::props::{Align, ParaProps};
@@ -69,17 +69,34 @@ fn visual_order_follows_uax9_rule_l2() {
     assert_eq!(visual_order(&[125, 0, 125]).len(), 3);
 }
 
-/// A field result reads in the direction of its own text, not of the paragraph around it.
+/// A field result reads in the direction of its own text, not of the paragraph around it, and
+/// each character is placed where the result draws it.
 #[test]
 fn a_field_result_reads_in_its_own_direction() {
-    assert!(!result_rtl("12", true), "digits read left to right in a right-to-left paragraph");
-    assert!(!result_rtl("۱۴۰۳", true), "so do Persian digits");
-    assert!(result_rtl("אבג", false), "Hebrew reads right to left in a left-to-right paragraph");
-    assert!(!result_rtl("abc", true));
-    assert!(result_rtl("12 אבג", false), "the first strong letter sets the direction");
-    assert!(result_rtl("()", true), "without a strong letter or digit the text around decides");
-    assert!(!result_rtl("()", false));
-    assert!(!result_rtl("", true));
+    // (reads right to left, place from the left edge)
+    assert_eq!(result_places("12", true), [(false, 0), (false, 1)], "digits read left to right in a right-to-left paragraph");
+    assert_eq!(result_places("۱۴۰۳", true).iter().map(|p| p.0).collect::<Vec<_>>(), [false; 4], "so do Persian digits");
+    assert_eq!(result_places("אבג", false), [(true, 2), (true, 1), (true, 0)], "Hebrew reads right to left in a left-to-right paragraph");
+    assert_eq!(result_places("abc", true), [(false, 0), (false, 1), (false, 2)]);
+    assert!(result_places("", true).is_empty());
+}
+
+/// Digits keep their order next to brackets and Hebrew, whichever way the result as a whole reads.
+#[test]
+fn a_mixed_field_result_places_each_character_by_its_own_level() {
+    let places = result_places("(12)", true);
+    assert!(!places[1].0 && !places[2].0, "the digits read left to right: {places:?}");
+    assert!(places[1].1 < places[2].1, "1 lies left of 2 inside brackets: {places:?}");
+    let places = result_places("12 אבג", false);
+    assert!(!places[0].0 && !places[1].0 && places[3].0, "digits left to right, Hebrew right to left: {places:?}");
+    assert!(places[0].1 < places[1].1, "1 lies left of 2: {places:?}");
+    assert!(places[3].1 > places[5].1, "the first Hebrew letter lies right of the last: {places:?}");
+    let places = result_places("Part 1 (פרק)", false);
+    assert!(!places[0].0 && places[8].0, "Latin left to right, Hebrew right to left: {places:?}");
+    assert!(places[8].1 > places[10].1, "{places:?}");
+    let mut seen: Vec<usize> = places.iter().map(|p| p.1).collect();
+    seen.sort_unstable();
+    assert_eq!(seen, (0..places.len()).collect::<Vec<_>>(), "every place is taken once");
 }
 
 #[test]

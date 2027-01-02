@@ -26,16 +26,24 @@ pub(super) fn strong_rtl(c: char) -> Option<bool> {
     }
 }
 
-/// Does a field result's `text` read right to left as it is drawn? The result is laid out on its
-/// own, in the direction of its first strong letter, else of the text `around` it (`true`: right
-/// to left); so digits read left to right even in a right-to-left paragraph, and Hebrew reads
-/// right to left even in a left-to-right one. Without a strong letter the first character's own
-/// level decides.
-pub fn result_rtl(text: &str, around: bool) -> bool {
-    if let Some(strong) = text.chars().find_map(strong_rtl) {
-        return strong;
+/// How a field result's characters are drawn, one `(reads right to left, place)` per character in
+/// logical order; the place counts the characters from the left edge of the result. The result is
+/// laid out on its own, as `shape_atomic` does: its base direction is its first strong letter's,
+/// else that of the text `around` it (`true`: right to left), and each character takes its bidi
+/// level within it. So digits read left to right even in a right-to-left paragraph, a bracketed
+/// number keeps its digits in order between the brackets, and Hebrew inside a left-to-right result
+/// reads right to left while the text around it does not.
+pub fn result_places(text: &str, around: bool) -> Vec<(bool, usize)> {
+    let base = text.chars().find_map(strong_rtl).unwrap_or(around);
+    let levels = bidi_levels(text, base);
+    let per_char: Vec<u8> = text.char_indices().map(|(i, _)| levels.get(i).copied().unwrap_or(u8::from(base))).collect();
+    let mut places = vec![0usize; per_char.len()];
+    for (slot, logical) in visual_order(&per_char).into_iter().enumerate() {
+        if let Some(p) = places.get_mut(logical) {
+            *p = slot;
+        }
     }
-    bidi_levels(text, around).first().is_some_and(|l| l % 2 == 1)
+    per_char.iter().zip(places).map(|(l, slot)| (l % 2 == 1, slot)).collect()
 }
 
 /// Bidi embedding levels per byte of `text` (UAX #9 rules up to I2), or empty when the
