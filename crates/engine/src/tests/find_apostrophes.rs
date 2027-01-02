@@ -180,3 +180,18 @@ fn coded_quotes_and_smart_quotes_off_replace_with_straight_quotes() {
     assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "\"", "with": "\"", "regex": false}))["replaced"], 2);
     assert_eq!(text(&s), "\"hi\"");
 }
+
+#[test]
+fn language_quotes_in_replace_all_use_each_matches_own_run() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text": "Blue Zielony Blue"}));
+    run(&mut s, "select.text", json!({"text": "Zielony"}));
+    run(&mut s, "review.language", json!({"lang": "pl-PL"}));
+    run(&mut s, "caret.docStart", json!({}));
+    let replace = json!({"text": "[A-Za-z]@", "with": "\"^&\"", "wildcards": true});
+    assert_eq!(run(&mut s, "edit.replaceAll", replace)["replaced"], 3);
+    assert_eq!(text(&s), "“Blue” „Zielony” “Blue”");
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "\"Zielony\"", "wildcards": false}))["count"], 1);
+    assert_eq!(run(&mut s, "edit.find", json!({"text": "\"Zielony\"", "special": false}))["count"], 0);
+    assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "\"", "with": "\"", "special": true}))["replaced"], 0);
+}

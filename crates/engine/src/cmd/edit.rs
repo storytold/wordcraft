@@ -615,6 +615,28 @@ pub(crate) fn search_full(s: &Session, story: StoryRef, with_rep: bool) -> Resul
 
 const MAX_MATCHES: usize = 100_000;
 
+/// A replacement takes the language at the start of the match. Matches arrive in
+/// document order, so index only the current paragraph, once, even for many quotes.
+fn low_double_at(s: &Session) -> impl FnMut(&Pos) -> bool + '_ {
+    let mut path = None;
+    let mut ranges = Vec::new();
+    move |at| {
+        if path.as_ref() != Some(&at.path) {
+            let Some(p) = s.doc.para_at(at) else { return false };
+            path = Some(at.path.clone());
+            ranges.clear();
+            let mark = (p.len()..p.len() + 1, &p.mark);
+            for (range, props) in p.run_ranges().chain([mark]) {
+                if super::text::low_double_quotes(s, p.props.style.as_deref(), props) {
+                    ranges.push(range);
+                }
+            }
+        }
+        let i = ranges.partition_point(|r| r.end <= at.off);
+        ranges.get(i).is_some_and(|r| r.contains(&at.off))
+    }
+}
+
 enum SearchMode<'a> {
     Find,
     Replace,
@@ -668,6 +690,8 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
         }
     }
     let mut out = Vec::new();
+    let mut low_double = low_double_at(s);
+    let localize = smart && f.replace.contains('"');
     let mut caps = re.create_captures();
     let mut regions = match mode {
         SearchMode::ReplaceAll { editable, .. } => editable.map(|ranges| ranges.iter().peekable()),
@@ -772,7 +796,7 @@ fn search_matches(s: &Session, story: StoryRef, mode: SearchMode<'_>) -> Result<
                         if opts.regex { regex_capture(&hay, &segs, range) } else { std::borrow::Cow::Borrowed(hay.get(range).unwrap_or("")) }
                     };
                     let group = |n: usize| caps.get_group(n).map(|g| captured(g.range()).into_owned());
-                    find_pattern::expand(pc, &captured(m.range()), &group, &s.clipboard_text, quotes)
+                    find_pattern::expand_localized(pc, &captured(m.range()), &group, &s.clipboard_text, quotes, localize && low_double(&a))
                 });
                 let keep = smart && rep.as_deref().is_some_and(|r| find_pattern::already_curled(found, r));
                 if let SearchMode::ReplaceAll { limit, .. } = mode {

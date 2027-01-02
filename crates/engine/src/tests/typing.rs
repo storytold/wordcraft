@@ -6343,3 +6343,21 @@ fn undo_right_after_enter_undoes_only_the_autocorrect() {
     assert_eq!(exact(&s), ["hello", ""]);
     assert_eq!(s.sel.focus, Pos::body(1, 0));
 }
+
+/// #735: the quotation pairs reported by Hungarian and Polish writers.
+#[test]
+fn language_quotes_follow_the_style_and_pending_typing_language() {
+    let mut s = s();
+    run(&mut s, "styles.modify", json!({"style": "Normal", "chr": {"lang": "hu-HU"}}));
+    typ(&mut s, "\"Petőfi\" ");
+    run(&mut s, "review.language", json!({"lang": "en-GB"}));
+    typ(&mut s, "\"English\" ");
+    run(&mut s, "review.language", json!({"lang": "pl-PL"}));
+    typ(&mut s, "(\"Pan Tadeusz\") \"\" ");
+    run(&mut s, "text.insert", json!({"text": "\"", "raw": true}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "„Petőfi” “English” („Pan Tadeusz”) „” \"");
+    // Replacing a selection types at its start, even with the focus after the last letter.
+    run(&mut s, "select.text", json!({"text": "„Petőfi”"}));
+    typ(&mut s, "\"");
+    assert!(s.doc.plain_text(StoryRef::Body).starts_with("„ “English”"));
+}
