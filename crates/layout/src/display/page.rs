@@ -62,7 +62,7 @@ impl<'a> ItemDisplay<'a> {
             page.header.iter().chain(&page.footer).chain(&page.items).filter(|c| matches!(c, Placed::Cell { clip: true, .. })).cloned().collect();
         let mut warps: HashMap<u32, WarpedBox<'a>> = HashMap::new();
         for (id, rect, warp) in [&page.header, &page.footer, &page.items].into_iter().flat_map(|items| warped_boxes(doc, items)) {
-            warps.entry(id).or_insert(WarpedBox { rect, warp, lines: Vec::new() });
+            warps.entry(id).or_insert(WarpedBox { rect, warp, lines: Vec::new(), first: None });
         }
         if !warps.is_empty() {
             for it in page.header.iter().chain(&page.footer).chain(&page.items) {
@@ -75,40 +75,90 @@ impl<'a> ItemDisplay<'a> {
             }
         }
         let turned = [&page.items, &page.header, &page.footer].into_iter().flat_map(|items| text_frames(items)).collect();
-        ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), warps, turned }
+        let mut shown = ItemDisplay { doc, page, authors: Authors::new(doc), clips: clipped_cells(&cells), warps: HashMap::new(), turned };
+        for w in warps.values_mut() {
+            // Lines cut off by a clipped cell are drawn on their own, flat in its clip.
+            w.lines.retain(|l| !shown.in_clip(l));
+            w.first = w.lines.first().copied();
+        }
+        shown.warps = warps;
+        shown
     }
 
     /// The draw items of `it` alone, as [`page_display`] gives them for a page holding just it
-    /// (and, for a line in a clipped cell, the cell's clip).
+    /// (and, for a line in a clipped cell, the cell's clip). A copy of one of the page's items
+    /// draws as the item itself.
     pub fn draws(&self, it: &Placed, opts: &DisplayOptions) -> Vec<Draw> {
         let mut out = Vec::new();
         let items = std::slice::from_ref(it);
         let (_, ba) = dimming(opts);
-        if let Placed::Lines { story: StoryRef::Part(id), .. } = it
-            && let Some(w) = self.warps.get(id)
-        {
-            // A warped text box's lines are drawn together, bent, with its first one.
-            let page = self.page;
-            let on_page = [&page.header, &page.footer, &page.items].into_iter().any(|v| v.as_ptr_range().contains(&std::ptr::from_ref(it)));
-            if w.lines.first().is_some_and(|l| std::ptr::eq(*l, it)) {
-                let text = WarpedText { doc: self.doc, lines: &w.lines, rect: w.rect, warp: &w.warp, opts, authors: &self.authors, alpha: ba };
+        if let Some(w) = self.warp_of(it) {
+            // A warped text box's lines are drawn together, bent, with its first one outside a
+            // clipped cell; its other lines draw nothing.
+            let hidden = opts.hide_object.as_ref().is_some_and(|p| Hidden::new(self.doc, p).hides(it));
+            if !hidden && w.first.is_some_and(|l| same_line(l, it)) {
+                let text = WarpedText {
+                    doc: self.doc,
+                    lines: &w.lines,
+                    clips: &self.clips,
+                    rect: w.rect,
+                    warp: &w.warp,
+                    opts,
+                    authors: &self.authors,
+                    alpha: ba,
+                };
                 warped_text(text, &mut out);
-            } else if !on_page {
-                // Not one of the page's own items: drawn on its own, as before.
-                stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
             }
-            body_change_bars(self.doc, self.page, items, opts, ba, &mut out);
-            return out;
+        } else {
+            stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
         }
-        stories_display(self.doc, &[items], Some(&self.clips), opts, &self.authors, ba, &mut out);
         // A line of a turned text box turns with it (as `stories_display` turns them on a page).
-        if let Some((_, rect, spin)) = turned_frame(&self.turned, it).and_then(|k| self.turned.get(k)) {
+        if let Some((_, rect, spin)) = self.turn_of(it) {
             let mut turned = Vec::new();
             spun(*spin, *rect, std::mem::take(&mut out), &mut turned);
             out = turned;
         }
         body_change_bars(self.doc, self.page, items, opts, ba, &mut out);
         out
+    }
+
+    /// The warped box whose text `it` is a line of, unless the line is cut off by a clipped cell
+    /// (which `stories_display` draws flat, in its clip) or isn't on the page.
+    fn warp_of(&self, it: &Placed) -> Option<&WarpedBox<'a>> {
+        let Placed::Lines { story: StoryRef::Part(id), .. } = it else { return None };
+        let w = self.warps.get(id)?;
+        if self.in_clip(it) {
+            return None;
+        }
+        // One of the page's own items is known by its place, a copy of one by its lines.
+        let page = self.page;
+        let own = [&page.header, &page.footer, &page.items].into_iter().any(|v| v.as_ptr_range().contains(&std::ptr::from_ref(it)));
+        (own || w.lines.iter().any(|l| same_line(l, it))).then_some(w)
+    }
+
+    /// Whether line `it` is drawn on its own in a clipped cell's clip, as `stories_display` draws
+    /// it: in a clipped cell and not in a turned text box (whose lines are drawn together).
+    fn in_clip(&self, it: &Placed) -> bool {
+        let Placed::Lines { story, path, .. } = it else { return false };
+        cell_clip(&self.clips, *story, &path.0).is_some() && self.turn_of(it).is_none()
+    }
+
+    /// The turned text box line `it` was laid out in.
+    fn turn_of(&self, it: &Placed) -> Option<&(u32, Rect, Spin)> {
+        turned_frame(&self.turned, it).and_then(|k| self.turned.get(k))
+    }
+}
+
+/// Whether `a` and `b` are the same line run of a text box story: the same story, paragraph path,
+/// lines and place, so a copy of a page item matches the page's own. The place tells the lines of
+/// linked boxes apart: a paragraph set again in the next box has lines of the same numbers.
+fn same_line(a: &Placed, b: &Placed) -> bool {
+    match (a, b) {
+        (
+            Placed::Lines { story: StoryRef::Part(ia), path: pa, l0: a0, l1: a1, x: ax, y: ay, .. },
+            Placed::Lines { story: StoryRef::Part(ib), path: pb, l0: b0, l1: b1, x: bx, y: by, .. },
+        ) => ia == ib && pa == pb && a0 == b0 && a1 == b1 && ax == bx && ay == by,
+        _ => false,
     }
 }
 
@@ -186,9 +236,14 @@ fn stories_display(
                     }
                     done.push(*id);
                     if let Some((_, rect, warp)) = warps.iter().find(|(w, ..)| w == id) {
+                        // Not those of a clipped cell, drawn flat in its clip above.
+                        let flat = |i: &Placed| {
+                            matches!(i, Placed::Lines { story, path, .. } if cell_clip(clips, *story, &path.0).is_some())
+                                && turned_frame(&frames, i).is_none()
+                        };
                         let lines: Vec<&Placed> =
-                            items.iter().filter(|i| matches!(i, Placed::Lines { story: StoryRef::Part(s), .. } if s == id)).collect();
-                        warped_text(WarpedText { doc, lines: &lines, rect: *rect, warp, opts, authors, alpha: a }, out);
+                            items.iter().filter(|i| matches!(i, Placed::Lines { story: StoryRef::Part(s), .. } if s == id) && !flat(i)).collect();
+                        warped_text(WarpedText { doc, lines: &lines, clips, rect: *rect, warp, opts, authors, alpha: a }, out);
                     }
                 }
                 _ => match turned_frame(&frames, it) {
@@ -262,9 +317,10 @@ pub fn object_display(doc: &Document, page: &Page, o: &InlineObject, rect: Rect,
     for items in [&page.items, &page.header, &page.footer] {
         let lines: Vec<&Placed> = items.iter().filter(|i| matches!(i, Placed::Lines { story: StoryRef::Part(s), .. } if *s == id)).collect();
         match warped_boxes(doc, items).into_iter().find(|(w, ..)| *w == id) {
-            Some((_, rect, warp)) if !lines.is_empty() => {
-                warped_text(WarpedText { doc, lines: &lines, rect, warp: &warp, opts, authors: &authors, alpha: 1.0 }, &mut out)
-            }
+            Some((_, rect, warp)) if !lines.is_empty() => warped_text(
+                WarpedText { doc, lines: &lines, clips: &clipped_cells(items), rect, warp: &warp, opts, authors: &authors, alpha: 1.0 },
+                &mut out,
+            ),
             _ => lines.into_iter().for_each(|it| item(doc, it, opts, &authors, 1.0, &mut out)),
         }
     }
@@ -306,11 +362,13 @@ fn cell_clip(clips: &Clips, story: StoryRef, path: &[u32]) -> Option<Rect> {
         .map(|(_, r)| *r)
 }
 
-/// A warped text box of a page ([`ItemDisplay`]): its frame, its warp and its lines on the page.
+/// A warped text box of a page ([`ItemDisplay`]): its frame, its warp, its lines on the page and
+/// the first of them outside a clipped cell, where the bent text is drawn.
 struct WarpedBox<'a> {
     rect: Rect,
     warp: wordcraft_doc::wordart::TextWarp,
     lines: Vec<&'a Placed>,
+    first: Option<&'a Placed>,
 }
 
 /// The text boxes among `items` whose text is warped (Text Effects › Transform, drawn bent): their
@@ -369,10 +427,13 @@ fn warped_boxes(doc: &Document, items: &[Placed]) -> Vec<(u32, Rect, wordcraft_d
 
 /// The text of a warped text box at `rect`: its lines' letters as outlines bent by `warp`, the
 /// box's text stretched over the frame inside its margins (as WordArt is). Underlines, marks and
-/// other decorations are left out; a warp that is drawn flat leaves the text as it is.
+/// other decorations are left out; a warp that is drawn flat leaves the text as it is. Items the
+/// warp doesn't bend, such as a vertical table cell's turned lines, are drawn as laid out, and so
+/// are the lines of a cell that cuts them off, in its clip.
 struct WarpedText<'doc, 'opts, 'lines, 'placed, 'authors, 'author_doc> {
     doc: &'doc Document,
     lines: &'lines [&'placed Placed],
+    clips: &'lines Clips,
     rect: Rect,
     warp: &'lines wordcraft_doc::wordart::TextWarp,
     opts: &'opts DisplayOptions,
@@ -381,15 +442,25 @@ struct WarpedText<'doc, 'opts, 'lines, 'placed, 'authors, 'author_doc> {
 }
 
 fn warped_text(input: WarpedText<'_, '_, '_, '_, '_, '_>, out: &mut Vec<Draw>) {
-    let WarpedText { doc, lines, rect, warp, opts, authors, alpha } = input;
-    let mut raw = Vec::new();
+    let WarpedText { doc, lines, clips, rect, warp, opts, authors, alpha } = input;
+    // Each line's items, with the area of the clipped cell it is in.
+    let mut raw: Vec<(Option<Rect>, Vec<Draw>)> = Vec::new();
     for it in lines {
-        item(doc, it, opts, authors, alpha, &mut raw);
+        let clip = if let Placed::Lines { story, path, .. } = it { cell_clip(clips, *story, &path.0) } else { None };
+        let mut own = Vec::new();
+        item(doc, it, opts, authors, alpha, &mut own);
+        raw.push((clip, own));
     }
+    let clipped = |clip: Option<Rect>, items: Vec<Draw>, out: &mut Vec<Draw>| match clip {
+        Some(rect) => out.push(Draw::Clip { rect, items }),
+        None => out.extend(items),
+    };
     // The letters: runs with effects as they are, plain runs from their glyphs.
     let mut arts: Vec<(BezPath, Box<wordcraft_doc::wordart::TextEffects>, Rgb, f32)> = Vec::new();
     let mut hidden = Vec::new();
-    for d in &raw {
+    let mut kept = Vec::new();
+    // A clipped cell's lines in a turned box stay flat in the clip, as they do in a straight one.
+    for d in raw.iter().filter(|(clip, _)| clip.is_none()).flat_map(|(_, items)| items) {
         match d {
             Draw::Art { path, fx, color, alpha, .. } => arts.push((path.clone(), fx.clone(), *color, *alpha)),
             Draw::Glyphs { face, size, glyphs, color, alpha, synth_italic, .. } => {
@@ -402,6 +473,8 @@ fn warped_text(input: WarpedText<'_, '_, '_, '_, '_, '_>, out: &mut Vec<Draw>) {
                 }
                 hidden.push(g);
             }
+            // Not bent (a vertical cell's turned lines, turned objects): kept as laid out.
+            Draw::Turned { .. } | Draw::Rotated { .. } => kept.push(d.clone()),
             _ => {}
         }
     }
@@ -409,7 +482,9 @@ fn warped_text(input: WarpedText<'_, '_, '_, '_, '_, '_>, out: &mut Vec<Draw>) {
     let inset = Rect::new(rect.x + 7.2, rect.y + 3.6, (rect.w - 14.4).max(1.0), (rect.h - 7.2).max(1.0));
     let fitted = src.and_then(|b| crate::wordart::Warp::new(warp, inset, (b.height() / b.width().max(1e-3)) as f32).map(|w| (b, w)));
     let Some((src, w)) = fitted else {
-        out.extend(raw);
+        for (clip, items) in raw {
+            clipped(clip, items, out);
+        }
         return;
     };
     for (path, fx, color, alpha) in arts {
@@ -417,6 +492,12 @@ fn warped_text(input: WarpedText<'_, '_, '_, '_, '_, '_>, out: &mut Vec<Draw>) {
         out.push(Draw::Art { path: crate::wordart::warp_path(&path, src, &w), fx, color, alpha, text_bg: None });
     }
     out.extend(hidden);
+    out.extend(kept);
+    for (clip, items) in raw {
+        if clip.is_some() {
+            clipped(clip, items, out);
+        }
+    }
 }
 
 /// The automatic colour of the bars beside changed lines.
