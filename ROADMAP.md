@@ -1,5 +1,7 @@
 # WordCraft roadmap
 
+> **Last updated:** 2026-12-30 · Chinese interfaces use distinct arrows for paragraph endings and manual line breaks (#4037).
+
 > **Last updated:** 2026-12-25 · Document the separate AutoFit and wrap gap thresholds (#9142).
 
 > **Equation nesting update:** 2026-10-28 · New equation edits refuse excessive structure nesting before it can produce an unreadable or truncated save (#3618). Empty arguments, native matrix/list containers and enclosing table cells count toward the budget. Refusal preserves the document, caret and history. Existing deeper trees can be made shallower; table/content-control reader limits and equation grammar remain separate.
@@ -154,6 +156,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 
 ## Progress log
 
+- 2026-12-30 · Switching to Simplified or Traditional Chinese refreshes the paragraph and line break marks on the page (#4037).
 - 2026-12-25: Gujarati interface language (`gu`): File › Options › Interface language offers ગુજરાતી, and `gu`, `gu-IN` and `gu_IN.UTF-8` system locales pick it. The catalog is craft-i18n's `locales/gu/wordcraft.tsv` (`craft-i18n.rev` at 78b1108e); interface text is drawn by the embedded Noto Sans Gujarati face. The Gujarati interface doesn't set the language of new documents. The web build embeds no Gujarati, Devanagari, Arabic or Korean face, so there a Gujarati, Hindi, Arabic or Korean browser language doesn't pick the interface by itself; each stays a choice in Options. Readiness estimates unchanged.
 - 2026-12-24: Five Indian interface languages: File › Options › Interface language offers বাংলা, मराठी, తెలుగు, മലയാളം and ଓଡ଼ିଆ, and their system locales pick them. The catalogs are in craft-i18n. No proofing, so none sets the language of new documents. The web build has no font for these scripts and doesn't start in them (or in Hindi, Arabic or Korean) by itself. Readiness estimates unchanged.
 - 2026-12-25 · AutoFit replaces the grid by one of two paths (#9142). When the table's own point width differs from the grid total by more than 0.5 pt, complete point-width rows whose boundaries agree within 0.01 pt and add up to the table width within 0.5 pt replace it. When that does not apply (a difference of 0.5 pt or less, or a row total more than 0.5 pt from the table width), rows with consistent boundaries (agreeing within 0.01 pt) replace it only when their total also equals the grid total within 0.01 pt; otherwise the grid is kept, as it is when the rows' boundaries disagree.
@@ -1132,6 +1135,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-30 | trivial | Documented the Chinese paragraph mark and manual break sign (#4037). |
 | 2026-11-22 | trivial | Progress log: on desktop, Ctrl/⌘+click opens only links that parse as URLs (#3732) |
 | 2026-12-08 | trivial | Charts from Word, now drawn by craft-docx (storytold/craft-libs#2736): bubble charts instead of a placeholder (#5941); one-series charts vary colours by point (#5955); line, scatter and radar points (not a filled radar) take their `c:dPt` colours (#5960); automatic colours from six on are shaded and tinted as in Word (#5961); a one-series bar, line, scatter or radar chart lists its categories in the legend when its colours vary by point or one point is coloured on its own; area, filled radar and bubble charts keep their series entry (#5978) |
 | 2026-12-14 | minor | Deduplicated status lines, removed stray branch line, and synced Headline, By dimension, Features, Languages and Upcoming sections with `docs/target-app-parity.md`, `docs/roadmap.md` and main `5be69a2532` (v0.21.0); readiness estimates unchanged |

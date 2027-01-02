@@ -14,6 +14,10 @@ impl std::fmt::Write for HashFmt<'_> {
     }
 }
 
+fn chinese_break_marks() -> bool {
+    matches!(crate::i18n::current().code(), "zh-hans" | "zh-hant")
+}
+
 /// Fingerprint of everything outside the layout that changes how pages render: the view's
 /// marks and markup, dark mode, the page colour and watermark, header/body dimming, the media,
 /// and (while a drag lasts) the object left out of the page.
@@ -29,6 +33,7 @@ pub(super) fn view_key(app: &WordApp, dim_body: bool, hidden: Option<&Pos>) -> u
     (v.marks, app.session.prefs.marks, v.show_markup, v.dark_mode, wordcraft_render::DARK_PAPER, v.hide_ink, v.draw.replay).hash(&mut h);
     (v.read_mode, v.read_page_color, app.session.prefs.paper_color).hash(&mut h);
     app.session.prefs.markup.hash(&mut h);
+    chinese_break_marks().hash(&mut h);
     dim_body.hash(&mut h);
     app.session.doc.settings.page_color.map(|c| (c.0, c.1, c.2)).hash(&mut h);
     let _ = write!(HashFmt(&mut h), "{:?}|{:?}", app.session.doc.settings.page_picture, app.session.doc.settings.watermark);
@@ -183,6 +188,7 @@ pub(super) fn page_render_options(app: &WordApp, dim_body: bool) -> wordcraft_re
     crate::screen_text::current().apply(&mut opts);
     opts.display.marks = app.session.view.marks;
     opts.display.always = app.session.prefs.marks;
+    opts.display.chinese_break_marks = chinese_break_marks();
     opts.display.placeholders = true;
     opts.display.markup = app.session.view.show_markup;
     // Ink Replay draws the ink itself, stroke by stroke, over pages without it.
