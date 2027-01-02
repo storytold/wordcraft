@@ -472,6 +472,15 @@ pub(super) fn cover_page(s: &mut Session, v: &Value) -> CmdResult {
     let mut date = Paragraph::with_text(&format_date("MMMM d, yyyy"), CharProps::default());
     date.insert_text(date.len(), "\u{000C}", &CharProps::default())?;
     blocks.push(Block::Para(date));
+    // The Studio cover always goes at the start of the body, even if the
+    // insertion point is in a later section with a different reading order.
+    if s.doc.sections().first().is_some_and(|(_, section)| section.rtl) {
+        for block in &mut blocks {
+            if let Block::Para(para) = block {
+                para.props.bidi = Some(true);
+            }
+        }
+    }
     let frag = wordcraft_doc::edit::Fragment::new(blocks, Default::default(), Default::default());
     let start = s.doc.start_of(StoryRef::Body);
     let at = s.doc.split_paragraph(&start)?;
