@@ -269,16 +269,18 @@ impl<'a, 'o> Walk<'a, 'o> {
                 }
                 // Every run has a node of its own, so `position` can name any character in it: the limit
                 // splits runs here rather than leaving it to the builder.
-                let text: String = text.chars().take(MAX_RUN).collect();
-                let count = text.chars().count();
+                // Where each character sits is worked out from the whole text, so a letter past the limit still
+                // sets a field result's direction and the boxes keep their scale; only the first characters are kept.
+                let total = text.chars().count();
+                let count = total.min(MAX_RUN);
                 let link = links.iter().find(|(r, _)| r.contains(&cl.start)).map(|(_, u)| u.clone());
                 // A field result is drawn on its own: each of its characters reads in its own bidi level's
                 // direction and sits where the result draws it, whatever the placeholder cluster's level is
                 // ("12" reads left to right in a right-to-left paragraph, and so do its digits in "(12)").
                 let places: Vec<(bool, usize)> = match (cl.kind, shown) {
-                    (ClKind::LineBreak, _) => in_direction(line.rtl, count),
-                    (_, Some(_)) => result_places(&text, line.cl_rtl(k)),
-                    (_, None) => in_direction(line.cl_rtl(k), count),
+                    (ClKind::LineBreak, _) => in_direction(line.rtl, total),
+                    (_, Some(_)) => result_places(text, line.cl_rtl(k)),
+                    (_, None) => in_direction(line.cl_rtl(k), total),
                 };
                 let rtl = places.first().map_or(line.cl_rtl(k), |p| p.0);
                 if (rtl != cur.rtl || link != cur.link || cur.chars.len() + count > MAX_RUN) && !cur.chars.is_empty() {
@@ -295,8 +297,8 @@ impl<'a, 'o> Walk<'a, 'o> {
                     (x0.min(x1), (x1 - x0).abs())
                 };
                 let (x, w) = (if x.is_finite() { x } else { 0.0 }, if w.is_finite() { w } else { 0.0 });
-                let each = w / count as f32;
-                for (c, (rtl, slot)) in text.chars().zip(places) {
+                let each = w / total as f32;
+                for (c, (rtl, slot)) in text.chars().zip(places).take(MAX_RUN) {
                     // A change of direction inside the cluster (a mixed field result) starts a new run.
                     if rtl != cur.rtl && !cur.chars.is_empty() {
                         flush(&mut cur, &mut pieces, &mut runs, false);
@@ -682,6 +684,27 @@ mod tests {
                 assert_eq!(tree.run_of(key).map(|r| r.0), Some(RunDirection::RightToLeft), "{result:?}");
             }
         }
+    }
+
+    /// A field result longer than a run is cut for the description, but its direction comes from the whole result:
+    /// a Hebrew letter after the limit still makes the bracket before the digits read right to left.
+    #[test]
+    fn a_long_field_result_takes_its_direction_from_all_of_its_text() {
+        let digits = "1".repeat(MAX_RUN - 1);
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+        app.run("insert.field", json!({"instr": "MERGEFIELD Name", "result": format!("({digits}) אבג")})).unwrap();
+        let f = shown(&Rc::new(RefCell::new(app)), None);
+        let tree = f.tree();
+        let runs = tree.with_role(role(accesskit::Role::TextRun));
+        // The digits share their run with the paragraph mark that follows them.
+        let run = |text: &str| {
+            runs.iter()
+                .copied()
+                .find(|k| tree.value_of(*k).is_some_and(|s| s.starts_with(text) && s.len() <= text.len() + 1))
+                .unwrap_or_else(|| panic!("a run of {text:?}"))
+        };
+        assert_eq!(tree.run_of(run("(")).map(|r| r.0), Some(RunDirection::RightToLeft), "the bracket reads with the Hebrew text");
+        assert_eq!(tree.run_of(run(&digits)).map(|r| r.0), Some(RunDirection::LeftToRight));
     }
 
     /// #1119: a magnifier keeps the caret in view by the box of the character after it. On an empty line
