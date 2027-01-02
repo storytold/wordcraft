@@ -754,7 +754,8 @@ impl CharBox {
                 .reduce(|(up, down), (u, d)| (up.max(u), down.max(d)))
         };
         let (up, down) = reach(false).or_else(|| reach(true)).unwrap_or_default();
-        let (top, bottom) = ((ctx.base - up).max(ctx.top) + half, (ctx.base + down).min(ctx.bottom) - half);
+        let within = |y: f32| y.min(ctx.bottom - half).max(ctx.top + half);
+        let (top, bottom) = (within(ctx.base - up + half), within(ctx.base + down - half));
         char_box(&self.border, self.x0 + side(left), self.x1 - side(right), top, bottom, ctx.alpha, out);
     }
 }

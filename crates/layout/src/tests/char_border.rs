@@ -140,7 +140,9 @@ fn boxes(d: &Document) -> (std::sync::Arc<crate::ParaLayout>, Lines) {
     let mut lines: Lines = para.lines.iter().map(|l| ((y + l.top, y + l.top + l.height), Vec::new())).collect();
     let sides: Vec<Rect> = page_display(d, &l.pages[0], &DisplayOptions::default())
         .into_iter()
-        .filter_map(|i| if let Draw::Line { x0, y0, x1, y1, .. } = i { (x0 == x1).then_some(Rect::new(x0 - x, y0, 0.0, y1 - y0)) } else { None })
+        .filter_map(|i| {
+            if let Draw::Line { x0, y0, x1, y1, .. } = i { (x0 == x1).then_some(Rect::new(x0 - x, y0.min(y1), 0.0, (y1 - y0).abs())) } else { None }
+        })
         .collect();
     for sides in sides.chunks(2) {
         let around = Rect { w: sides[1].x - sides[0].x, ..sides[0] };
@@ -220,6 +222,9 @@ fn a_character_border_around_spaces_stays_in_its_line() {
 fn a_character_border_stays_in_a_line_of_exact_height() {
     let mut d = bordered("One two", 0..7, Border::single(WIDTH));
     d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.line_spacing = Some(LineSpacing::Exactly(9.0));
+    assert_eq!(heights_inside_lines(&d).len(), 1);
+    // Text lowered far enough puts the line's baseline above it, and the bordered text with it.
+    d.format_range(&Pos::body(0, 4), &Pos::body(0, 7), &|c| (c.border, c.position) = (None, Some(-40.0))).unwrap();
     assert_eq!(heights_inside_lines(&d).len(), 1);
 }
 
