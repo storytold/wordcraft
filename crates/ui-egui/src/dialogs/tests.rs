@@ -3270,6 +3270,36 @@ fn modify_style_rejects_unsupported_tab() {
     assert!(try_tab(&mut h, id, json!(0)).is_ok());
 }
 
+#[test]
+fn modify_style_chooses_the_paragraph_after_enter() {
+    use egui::accesskit::Role;
+    let mut app = app_with("Title");
+    app.run("para.style", json!({"style": "Heading1"})).unwrap();
+    app.run("caret.docEnd", json!({})).unwrap();
+    let mut h = app_harness(app);
+    crate::test_harness::frames(&mut h, 2);
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "Heading1"}));
+    set_field(&mut h, "modifyStyle", "tab", json!(1));
+    let picker = h.get_by_role_and_label(Role::ComboBox, "Style for following paragraph:");
+    assert_eq!(picker.accesskit_node().value().as_deref(), Some("Normal"));
+    picker.focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Home);
+    h.run_steps(2);
+    assert_ne!(fields_of(h.state(), "modifyStyle")["next"], "Normal");
+    set_field(&mut h, "modifyStyle", "next", json!("NoSpacing"));
+    let ctx = h.ctx.clone();
+    assert!(h.state_mut().dialog_host.set_json_field(&ctx, id, "next", json!("Strong")).is_err());
+    press(&mut h, "OK");
+    h.state_mut().run("text.newParagraph", json!({})).unwrap();
+    let doc = &h.state().session.doc;
+    assert_eq!(doc.body[0].as_para().unwrap().props.style.as_deref(), Some("Heading1"));
+    assert_eq!(doc.body[1].as_para().unwrap().props.style.as_deref(), Some("NoSpacing"));
+
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "Strong"}));
+    assert!(h.state_mut().dialog_host.set_json_field(&ctx, id, "next", json!("Normal")).is_err());
+}
+
 /// #5833: a style aligned `distribute` shows the translated `Distributed` label rather than raw `"distribute"`.
 #[test]
 fn modify_style_displays_distributed_alignment_label() {
