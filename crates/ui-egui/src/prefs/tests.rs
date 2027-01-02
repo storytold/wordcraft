@@ -336,6 +336,7 @@ fn add_entries(a: &mut WordApp, tag: &str, command: &str) {
     crate::bullet_library::add(&mut a.ui.bullet_library, &crate::dialogs_bullet::DefineBulletForm::plain(tag));
     let ac = &mut a.session.prefs.autocorrect;
     ac.entries.push((format!("{tag}{tag}"), tag.to_string()));
+    ac.immediate.insert(format!("{tag}{tag}"));
     for list in [&mut ac.removed, &mut ac.exceptions, &mut ac.exceptions_removed, &mut ac.initial_caps_exceptions] {
         list.push(format!("{tag}x"));
     }
@@ -356,6 +357,7 @@ fn entry_lists(p: &Prefs) -> Vec<(&'static str, Vec<String>)> {
         ("captionLabels", p.caption_labels.clone()),
         ("bulletLibrary", crate::bullet_library::shown(&p.bullet_library).into_iter().map(|d| d.ch).collect()),
         ("autocorrect.entries", ac.entries.iter().map(|(from, _)| from.clone()).collect()),
+        ("autocorrect.immediate", ac.immediate.iter().cloned().collect()),
         ("autocorrect.removed", ac.removed.clone()),
         ("autocorrect.exceptions", ac.exceptions.clone()),
         ("autocorrect.exceptionsRemoved", ac.exceptions_removed.clone()),

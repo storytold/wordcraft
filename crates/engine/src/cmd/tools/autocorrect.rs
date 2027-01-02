@@ -105,6 +105,8 @@ pub struct AutoCorrectPrefs {
     pub double_space_period: bool,
     /// The user's entries: added, or replacing a built-in one.
     pub entries: Vec<(String, String)>,
+    /// Custom entries that also expand before the user types a delimiter.
+    pub immediate: std::collections::BTreeSet<String>,
     /// Built-in entries the user deleted.
     pub removed: Vec<String>,
     /// Abbreviations the user added after which a sentence doesn't end ("approx.").
@@ -143,6 +145,7 @@ impl Default for AutoCorrectPrefs {
             heading_styles: false,
             double_space_period: false,
             entries: Vec::new(),
+            immediate: Default::default(),
             removed: Vec::new(),
             exceptions: Vec::new(),
             exceptions_removed: Vec::new(),
@@ -173,12 +176,27 @@ impl AutoCorrectPrefs {
         let mut seen = std::collections::HashSet::new();
         self.entries.retain(|(a, b)| ok(a, MAX_FROM) && b.chars().count() <= MAX_TO && !b.contains(['\n', '\r']) && seen.insert(a.clone()));
         self.entries.truncate(MAX_ENTRIES);
+        let keys: std::collections::HashSet<_> = self.entries.iter().map(|(from, _)| from.as_str()).collect();
+        self.immediate.retain(|key| keys.contains(key.as_str()) && plain_word(key));
         for list in [&mut self.removed, &mut self.exceptions, &mut self.exceptions_removed, &mut self.initial_caps_exceptions] {
             let mut seen = std::collections::HashSet::new();
             list.retain(|a| ok(a, MAX_FROM) && seen.insert(a.clone()));
             list.truncate(MAX_ENTRIES);
         }
         self
+    }
+
+    /// Look back at most one entry, even when typing in a long unbroken line.
+    pub(crate) fn immediate_replacement(&self, before: &str) -> Option<(usize, String)> {
+        if !self.enabled || !self.replace_text || self.immediate.is_empty() {
+            return None;
+        }
+        let start = before.char_indices().rev().take(MAX_FROM + 1).find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+        let word = before.get(start..)?;
+        if word.len() > MAX_FROM * 4 || !self.immediate.contains(word) {
+            return None;
+        }
+        self.entries.iter().find(|(from, to)| from == word && from != to).map(|(_, to)| (start, to.clone()))
     }
 
     /// The replacement for `word` in English text, if any: the user's entry, else a built-in
@@ -437,14 +455,26 @@ pub(super) fn autocorrect_options(s: &mut Session, v: &Value) -> CmdResult {
         if bad(f, MAX_FROM) || t.chars().count() > MAX_TO || t.contains(['\n', '\r']) {
             return Err(CmdError::Params(format!("an entry replaces 1–{MAX_FROM} characters (one line) with at most {MAX_TO}")));
         }
+        let immediate = match add.get("immediate") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) if plain_word(f) => true,
+            Some(Value::Bool(true)) => return Err(CmdError::Params("an immediate entry needs one token without spaces or objects".into())),
+            _ => return Err(CmdError::Params("immediate must be a boolean".into())),
+        };
         ac.entries.retain(|(a, _)| a != f);
         if ac.entries.len() >= MAX_ENTRIES {
             return Err(CmdError::Params("too many AutoCorrect entries".into()));
         }
         ac.entries.push((f.to_string(), t.to_string()));
+        if immediate {
+            ac.immediate.insert(f.to_string());
+        } else {
+            ac.immediate.remove(f);
+        }
         ac.removed.retain(|r| r != f);
     }
     if let Some(f) = p::str(v, "delete") {
+        ac.immediate.remove(f);
         let n = ac.entries.len();
         ac.entries.retain(|(a, _)| a != f);
         if AUTOCORRECT.iter().any(|(a, _)| *a == f) && !ac.removed.iter().any(|r| r == f) {
@@ -503,6 +533,7 @@ pub(super) fn autocorrect_options(s: &mut Session, v: &Value) -> CmdResult {
         "autoAddInitialCaps": ac.auto_add_initial_caps,
         "entries": ac.list().into_iter().map(|(a, b, builtin)| json!({"from": a, "to": b, "builtIn": builtin})).collect::<Vec<_>>(),
         "user": ac.entries,
+        "immediate": ac.immediate,
         "exceptions": ac.exception_list(),
         "initialCapsExceptions": INITIAL_CAPS_EXCEPTIONS.iter().map(|e| e.to_string()).chain(ac.initial_caps_exceptions.iter().cloned()).collect::<Vec<_>>(),
     }))

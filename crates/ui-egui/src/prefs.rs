@@ -292,7 +292,7 @@ impl Settings for Prefs {
             ["bulletLibrary"] => MergeRule::Recent { cap: crate::bullet_library::MAX_ENTRIES, key: whole_entry },
             ["editing", "autocorrect", "entries"] => MergeRule::Entries { key: replaced_text },
             ["ribbon", "tabs"] => MergeRule::Entries { key: tab_name },
-            ["editing", "autocorrect", "removed" | "exceptions" | "exceptionsRemoved" | "initialCapsExceptions"]
+            ["editing", "autocorrect", "removed" | "immediate" | "exceptions" | "exceptionsRemoved" | "initialCapsExceptions"]
             | ["fontPicker", "favorites"]
             | ["ribbon", "qat"]
             | ["captionLabels" | "inkPens" | "dictionary"] => MergeRule::Entries { key: whole_entry },

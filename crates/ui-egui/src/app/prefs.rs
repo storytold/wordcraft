@@ -186,6 +186,7 @@ impl WordApp {
         self.ui.bullet_library = merged.bullet_library;
         let (ours, theirs) = (&mut self.session.prefs.autocorrect, merged.editing.autocorrect);
         ours.entries = theirs.entries;
+        ours.immediate = theirs.immediate;
         ours.removed = theirs.removed;
         ours.exceptions = theirs.exceptions;
         ours.exceptions_removed = theirs.exceptions_removed;
