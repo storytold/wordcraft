@@ -129,7 +129,7 @@ pub fn start() {
                     if let Some(bridge) = &app_bridge {
                         bridge.connect(&mut services, sender.clone());
                     }
-                    let requests = crate::api::install(ctx.clone());
+                    let requests = crate::api::install(ctx.clone(), app_bridge.is_some());
                     let mut app =
                         WordApp::new(session, services).with_host(host).with_settings(settings.clone()).with_control(ControlChannel::new(requests));
                     app.autosave = false;

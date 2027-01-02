@@ -182,6 +182,21 @@ const { data } = await wordcraft.screenshot();            // the canvas as PNG (
 
 The API is there in every mode, with or without a host. Opening a file, handing a saved or exported file to the page, the file name and the unsaved flag stay with the host messages above.
 
+### Inserting a picture from the host
+
+After `wordcraft:ready`, a same-origin parent can call
+`frame.contentWindow.wordcraft.insertPicture(bytes, mimeType)`. A page hosting the canvas
+directly can call `window.wordcraft.insertPicture(bytes, mimeType)`. The helper is installed
+only in host mode. It takes a `Uint8Array` of up to 8 MiB and either `image/png` or
+`image/jpeg`. Pass the encoded image bytes, without a data URL or a base64 wrapper.
+
+The picture replaces the current selection when the editor processes the request. Wait for
+the intended document to open first. The call accepts no drop coordinates. Its Promise
+resolves to the inserted media key after the engine updates the document. Save separately
+to persist the change. Invalid input, a refused edit or a second call while the first is
+pending rejects the Promise. Wait for the reply before sending another picture. Unlike
+the general page calls, this helper keeps waiting while the editor is suspended.
+
 ## Renderer selection and fallback flags
 
 WordCraft renders with wgpu. It uses **WebGPU** when the browser has it and falls back to
