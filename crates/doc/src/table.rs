@@ -31,6 +31,11 @@ impl Cell {
     pub fn span(&self) -> usize {
         self.props.span.clamp(1, 63) as usize
     }
+    /// An empty cell formatted like this one, for a part split off it. A tracked merge or split and
+    /// the share of the table's width are this cell's own.
+    fn split_part(&self) -> Cell {
+        Cell { props: CellProps { merge_change: None, width_pct: None, ..self.props.clone() }, ..Cell::empty() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -549,6 +554,7 @@ impl Table {
                 a = b;
             }
         }
+        let Some(part) = row.cells.get(c).map(Cell::split_part) else { return Vec::new() };
         for (k, &(a, b)) in parts.iter().enumerate() {
             if k == 0 {
                 if let Some(cell) = row.cells.get_mut(c) {
@@ -556,7 +562,7 @@ impl Table {
                     cell.props.width = width(a, b);
                 }
             } else {
-                let mut nc = Cell::empty();
+                let mut nc = part.clone();
                 nc.props.span = (b - a) as u32;
                 nc.props.width = width(a, b);
                 row.cells.insert((c + k).min(row.cells.len()), nc);
@@ -668,7 +674,7 @@ impl Table {
                 let mut a = g;
                 let mut parts = Vec::with_capacity(spans.len());
                 for (n, &span) in spans.iter().enumerate() {
-                    let mut part = if n == 0 { cell.clone() } else { Cell::empty() };
+                    let mut part = if n == 0 { cell.clone() } else { cell.split_part() };
                     part.props.vmerge = cell.props.vmerge;
                     part.props.span = span as u32;
                     part.props.width = width(a, a + span);
@@ -953,6 +959,39 @@ mod tests {
         v.merge(0, 2, 0, 0);
         assert_eq!(v.rows[0].cells[0].props.vmerge, VMerge::Restart);
         assert_eq!(v.rows[2].cells[0].props.vmerge, VMerge::Continue);
+    }
+
+    /// The parts of a split cell are formatted like it, whether it is cut into columns, into rows
+    /// or was merged down. Its content stays in the first part.
+    #[test]
+    fn the_parts_of_a_split_cell_keep_its_formatting() {
+        use crate::props::{Border, Borders, Rgb, VAlign};
+        for (merged, cols, rows) in [(false, 3, 1), (false, 2, 2), (true, 2, 1), (true, 2, 2)] {
+            let mut t = Table::new(2, 2, 200.0);
+            for row in &mut t.rows {
+                let cell = &mut row.cells[0];
+                cell.props.shading = Some(Rgb(1, 2, 3));
+                cell.props.valign = Some(VAlign::Center);
+                cell.props.margins = Some([1.0, 2.0, 3.0, 4.0]);
+                cell.props.borders = Some(Borders { bottom: Some(Border::default()), ..Default::default() });
+            }
+            t.rows[0].cells[0].blocks = Cell::with_text("A").blocks;
+            if merged {
+                t.merge(0, 1, 0, 0);
+            }
+            let whole = t.rows[0].cells[0].clone();
+            assert!(t.split_cell_grid(0, 0, cols, rows));
+            // Its size and place in the table aside.
+            let look = |c: &Cell| CellProps { span: whole.props.span, width: whole.props.width, vmerge: whole.props.vmerge, ..c.props.clone() };
+            for (r, row) in t.rows.iter().take(if merged { 2 } else { rows }).enumerate() {
+                for (c, cell) in row.cells.iter().take(cols).enumerate() {
+                    let case = format!("{cols} x {rows}, merged {merged}: row {r}, cell {c}");
+                    assert_eq!(look(cell), whole.props, "{case}");
+                    let text = cell.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.text.as_str()).collect::<String>();
+                    assert_eq!(text, if (r, c) == (0, 0) { "A" } else { "" }, "{case}");
+                }
+            }
+        }
     }
 
     /// A tracked merge or split of a cell stays with that cell: a row inserted beside it, or the rows
