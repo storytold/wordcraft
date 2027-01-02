@@ -969,3 +969,38 @@ fn arabic_table_header_row_and_modified_styles_carry_complex_script_bold_and_ita
     let normal = s.doc.styles.get("Normal").unwrap();
     assert_eq!(normal.chr.italic_cs, None, "style keeps inheriting document default's distinct complex-script override");
 }
+
+#[test]
+fn tab_crosses_vertical_merges_in_table_order_and_appends_after_the_last_visible_cell() {
+    use wordcraft_doc::{Block, Document, Paragraph, Table, para_block};
+
+    for rtl in [true, false] {
+        let mut table = Table::new(3, 3, 360.0);
+        table.props.bidi_visual = rtl;
+        table.merge(0, 2, 0, 0);
+        table.merge(0, 2, 2, 2);
+        table.rows[2].cells[1].blocks = vec![para_block(Paragraph::with_text("last", Default::default()))];
+        let mut doc = Document::new();
+        doc.body = vec![Arc::new(Block::Table(table))];
+        let mut s = Session::new(doc);
+        run(&mut s, "caret.set", json!({"pos":{"story":"body","path":[0,1,1,0],"off":0}}));
+        let before = s.sel.focus.clone();
+        run(&mut s, "text.tab", json!({}));
+        assert_eq!(s.sel.anchor.path.0, [0, 2, 1, 0]);
+        assert_eq!(s.sel.focus.off, "last".len());
+        run(&mut s, "text.backTab", json!({}));
+        assert_eq!(s.sel.focus, before);
+
+        run(&mut s, "text.tab", json!({}));
+        run(&mut s, "text.tab", json!({}));
+        assert_eq!(s.sel.focus.path.0, [0, 3, 0, 0]);
+        run(&mut s, "text.insert", json!({"text":"new"}));
+        let table = s.doc.body[0].as_table().unwrap();
+        assert_eq!(table.rows.len(), 4);
+        let first = &table.rows[3].cells[0];
+        assert_eq!(first.props.vmerge, Default::default());
+        assert_eq!(first.blocks[0].as_para().unwrap().plain_text(), "new");
+        run(&mut s, "text.backTab", json!({}));
+        assert_eq!(s.sel.focus.path.0, [0, 2, 1, 0]);
+    }
+}

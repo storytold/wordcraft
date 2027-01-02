@@ -1,0 +1,1 @@
+- 2026-12-31 · Tab and Shift+Tab skip hidden cells in vertical merges in either table direction. Tab at the last visible cell adds an editable row (#66).
