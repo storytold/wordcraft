@@ -172,6 +172,8 @@ pub fn specs() -> Vec<CommandSpec> {
         .when(has_any_picture),
         CommandSpec::new("picture.reset", "Reset Picture", "Picture Format › Adjust", |s, v| each_picture(s, |s| reset(s, v))).when(has_any_picture),
         CommandSpec::new("picture.change", "Change Picture", "Picture Format › Adjust", |s, v| {
+            let (pos, _) = super::selected(s).ok_or_else(|| CmdError::Disabled("select a picture first".into()))?;
+            crate::cmd::controls::check_object_at(s, &pos)?;
             let bytes = if let Some(d) = p::str(v, "data") {
                 crate::cmd::insert::base64_decode(d).ok_or_else(|| CmdError::Params("bad base64".into()))?
             } else if let Some(path) = p::str(v, "path") {
