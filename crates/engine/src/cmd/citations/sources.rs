@@ -2,6 +2,7 @@ use super::generated::update_generated;
 use super::render::{authors, cite, corporate};
 use super::styles::{CiteStyle, Order, style};
 use super::{CmdError, CmdResult, Document, InlineObject, Selection, Session, Source, StoryRef, Value, delete_selection, json, p, sort_key};
+use crate::cmd::references::{field_arg, quoted};
 
 /// The tag a new source gets, as Word makes it: the first three letters of the first author's
 /// name and the last two digits of the year (`Smi20`), with `1`, `2`… added while it is taken.
@@ -150,7 +151,8 @@ pub(super) fn citation(s: &mut Session, v: &Value) -> CmdResult {
     let n = number_of(&s.doc, &bib_order(&s.doc, st, crate::cmd::default_lang(s)), &tag);
     let props = s.typing_props();
     let at = delete_selection(s)?;
-    let instr = if pages.is_empty() { format!("CITATION {tag}") } else { format!("CITATION {tag} \\p {pages}") };
+    let tag_arg = field_arg(&tag);
+    let instr = if pages.is_empty() { format!("CITATION {tag_arg}") } else { format!("CITATION {tag_arg} \\p {}", quoted(&pages)) };
     let end = s.doc.insert_object(
         &at,
         InlineObject::Field { instr, result: cite(&src, st.name, n, &pages), locked: false, dirty: false, code: false, form: String::new() },
@@ -164,29 +166,95 @@ pub(super) fn citation(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"tag": tag}))
 }
 
+/// The end of a complete quoted argument, using FieldCode's escape rules.
+fn quoted_argument_end(value: &str) -> Option<usize> {
+    let mut chars = value.strip_prefix('"')?.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => {
+                let end = at.checked_add(2)?;
+                let rest = value.get(end..)?;
+                return rest.chars().next().is_none_or(char::is_whitespace).then_some(end);
+            }
+            '\\' if chars.peek().is_some() => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Older insertions wrote tags verbatim. Resolve an exact stored literal tag without
+/// rewriting its instruction; an existing decoded quoted tag keeps its parsed meaning.
+fn citation_code(instr: &str, has_source: impl Fn(&str) -> bool) -> super::FieldCode {
+    let field = super::FieldCode::parse(instr);
+    if field.name != "CITATION" {
+        return field;
+    }
+    let trimmed = instr.trim_start();
+    let Some(rest) = trimmed.find(char::is_whitespace).and_then(|at| trimmed.get(at..)) else { return field };
+    let rest = rest.trim_start();
+    let quoted_end = quoted_argument_end(rest);
+    if quoted_end.is_none() {
+        // Older insertions also wrote multiword tags verbatim. Keep the whole tag up to
+        // the first switch, including when it is missing, rather than citing its prefix.
+        let switch = rest.char_indices().find(|(at, c)| {
+            *c == '\\'
+                && rest.get(*at..).and_then(|tail| tail.chars().nth(1)).is_some_and(|next| !next.is_whitespace())
+                && rest.get(..*at).is_some_and(|head| head.ends_with(char::is_whitespace))
+        });
+        let raw = rest.get(..switch.map_or(rest.len(), |(at, _)| at)).unwrap_or(rest).trim_end();
+        if raw.chars().any(char::is_whitespace) {
+            let Some(tail) = rest.get(raw.len()..) else { return field };
+            return super::FieldCode::parse(&format!("CITATION {}{tail}", quoted(raw)));
+        }
+    }
+    let end = quoted_end.or_else(|| rest.find(char::is_whitespace)).unwrap_or(rest.len());
+    let Some(raw) = rest.get(..end) else { return field };
+    let unquoted_literal = if raw.starts_with('"') { quoted_end.is_none() } else { raw.contains('"') || raw.starts_with('\\') };
+    if !unquoted_literal && field.args.first().is_some_and(|tag| has_source(tag)) {
+        return field;
+    }
+    // A missing legacy source must not resolve to a shorter parsed prefix, and a complete
+    // quoted argument must not resolve to its first raw word.
+    if !unquoted_literal && !has_source(raw) {
+        return field;
+    }
+    let Some(tail) = rest.get(end..) else { return field };
+    super::FieldCode::parse(&format!("CITATION {}{tail}", quoted(raw)))
+}
+
 /// The tag and `\p` pages of a CITATION field instruction.
-fn citation_field(instr: &str) -> Option<(&str, &str)> {
-    let mut words = instr.split_whitespace();
-    if words.next()? != "CITATION" {
+fn citation_field(instr: &str, has_source: impl Fn(&str) -> bool) -> Option<(String, String)> {
+    let field = citation_code(instr, has_source);
+    if field.name != "CITATION" {
         return None;
     }
-    let tag = words.next()?;
-    let pages = instr.split("\\p").nth(1).map(str::trim).unwrap_or("");
+    let tag = field.args.into_iter().next()?;
+    let pages = field.switches.into_iter().find(|(key, _)| *key == 'p').and_then(|(_, arg)| arg).unwrap_or_default();
     Some((tag, pages))
 }
 
-/// Tags cited in the body, in order of first citation.
+/// Tags cited in the body, including each `\m` source, in order of first citation.
 fn cited_tags(doc: &Document) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
+    let source_tags: std::collections::HashSet<_> = doc.sources.iter().map(|source| source.tag.as_str()).collect();
     for path in doc.para_paths(StoryRef::Body) {
         let Some(p) = doc.para(StoryRef::Body, &path) else { continue };
         for o in &p.objects {
-            if let InlineObject::Field { instr, .. } = o
-                && let Some((tag, _)) = citation_field(instr)
-                && seen.insert(tag.to_string())
-            {
-                out.push(tag.to_string());
+            let InlineObject::Field { instr, .. } = o else { continue };
+            let field = citation_code(instr, |tag| source_tags.contains(tag));
+            if field.name != "CITATION" {
+                continue;
+            }
+            let Some(primary) = field.args.first() else { continue };
+            let secondary = field.switches.iter().filter(|(key, _)| *key == 'm').filter_map(|(_, arg)| arg.as_ref());
+            for tag in std::iter::once(primary).chain(secondary) {
+                if seen.insert(tag.clone()) {
+                    out.push(tag.clone());
+                }
             }
         }
     }
@@ -268,10 +336,10 @@ fn refresh_citations(s: &mut Session) -> Result<(), CmdError> {
             .enumerate()
             .filter_map(|(k, o)| match o {
                 InlineObject::Field { instr, .. } => {
-                    let (tag, pages) = citation_field(instr)?;
-                    let &(i, number) = by_tag.get(tag)?;
+                    let (tag, pages) = citation_field(instr, |tag| by_tag.contains_key(tag))?;
+                    let &(i, number) = by_tag.get(&tag)?;
                     let src = s.doc.sources.get(i)?;
-                    Some((k, cite(src, st.name, number, pages)))
+                    Some((k, cite(src, st.name, number, &pages)))
                 }
                 _ => None,
             })

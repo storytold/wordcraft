@@ -190,21 +190,37 @@ pub fn field_arg(s: &str) -> String {
 
 impl FieldCode {
     pub fn parse(instr: &str) -> FieldCode {
-        let mut words = field_words(instr).into_iter().peekable();
-        let mut f =
-            FieldCode { name: words.next().map(|(w, _)| w.trim_start_matches('=').to_ascii_uppercase()).unwrap_or_default(), ..Default::default() };
-        while let Some((w, quoted)) = words.next() {
-            let sw = if quoted { None } else { w.strip_prefix('\\').and_then(|r| r.chars().next()) };
-            match sw {
-                Some(c) => {
-                    let arg = match words.peek() {
-                        Some((n, q)) if *q || !n.starts_with('\\') => words.next().map(|(n, _)| n),
-                        _ => None,
-                    };
-                    f.switches.push((c.to_ascii_lowercase(), arg));
+        let mut words = field_words_with_offsets(instr).peekable();
+        let name = words.next().map(|w| w.text.trim_start_matches('=').to_ascii_uppercase()).unwrap_or_default();
+        let mut f = FieldCode { name, ..Default::default() };
+        while let Some(word) = words.next() {
+            let switch = if word.quoted { None } else { word.text.strip_prefix('\\').and_then(|r| r.chars().next()) };
+            let Some(key) = switch else {
+                f.args.push(word.text);
+                continue;
+            };
+            let key = key.to_ascii_lowercase();
+            // Older citations wrote pages and secondary tags without quotes. Preserve the
+            // original spacing up to the next switch, including a standalone backslash.
+            let legacy = f.name == "CITATION" && matches!(key, 'p' | 'm');
+            let argument = |w: &FieldWord| w.quoted || !w.text.starts_with('\\') || (legacy && w.text == "\\");
+            let arg = words.next_if(argument).map(|first| {
+                if !legacy {
+                    return first.text;
                 }
-                None => f.args.push(w),
-            }
+                if first.quoted {
+                    // A suffix touching the closing quote belongs to a verbatim legacy
+                    // tag. Only a complete quoted argument denotes its decoded text.
+                    let attached = |w: &FieldWord| instr.get(..w.start).is_some_and(|s| s.ends_with('"'));
+                    if key != 'm' || words.next_if(attached).is_none() {
+                        return first.text;
+                    }
+                }
+                while words.next_if(argument).is_some() {}
+                let end = words.peek().map_or(instr.len(), |w| w.start);
+                instr.get(first.start..end).unwrap_or(&first.text).trim_end().to_string()
+            });
+            f.switches.push((key, arg));
         }
         f
     }
