@@ -3477,3 +3477,29 @@ fn showing_a_ribbon_tab_leaves_values_outside_a_fields_range_alone() {
     assert_eq!(widths(h.state()), before, "the column keeps its width");
     assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
 }
+
+#[test]
+fn paragraph_tools_applies_inline_and_block_code_from_the_menu_and_keyboard() {
+    use crate::test_harness::frames;
+    use egui::{Key, Modifiers, accesskit::Role};
+
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Run main now")), crate::Services::default());
+    let mut h = tab_harness(app, "Home");
+    h.state_mut().run("select.text", json!({"text":"main"})).unwrap();
+    let markdown = |h: &Harness| wordcraft_formats::markdown::export(&h.state().session.doc).unwrap();
+    for (label, key, expected) in [("Inline Code", Key::K, "Run `main` now"), ("Code Block", Key::B, "```\nRun main now\n```")] {
+        let button = h.get_by_role_and_label(Role::Button, "Paragraph Tools").rect().center();
+        pointer_click(&mut h, button);
+        h.get(menu_row(label)).click();
+        frames(&mut h, 3);
+        assert_eq!(markdown(&h).trim(), expected);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        frames(&mut h, 3);
+        assert_eq!(markdown(&h).trim(), "Run main now");
+        h.key_press_modifiers(Modifiers::COMMAND | Modifiers::ALT, key);
+        frames(&mut h, 3);
+        assert_eq!(markdown(&h).trim(), expected);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        frames(&mut h, 3);
+    }
+}

@@ -861,6 +861,9 @@ pub(super) fn home(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             run(ui, "Indents to Leading Spaces", "para.indentToSpaces", json!({}));
             run(ui, "Join Lines", "para.removeLineBreaks", json!({}));
             Divider::horizontal().show(ui);
+            run(ui, "Code Block", "para.codeBlock", json!({}));
+            run(ui, "Inline Code", "format.inlineCode", json!({}));
+            Divider::horizontal().show(ui);
             // The whole document, not just the selection.
             for (l, id) in [
                 ("Delete Blank Paragraphs in the Whole Document", "para.removeBlank"),

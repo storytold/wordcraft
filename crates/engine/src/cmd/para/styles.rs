@@ -180,6 +180,74 @@ fn reset_direct_formatting(s: &mut Session) -> Result<(), CmdError> {
     Ok(())
 }
 
+/// Make a document style on first use. Honour the author's definition on subsequent uses,
+/// including a style imported with a different id. Never repurpose another kind of style.
+fn code_style(s: &mut Session, name: &str, kind: StyleKind) -> Result<String, CmdError> {
+    if let Some(st) = s.doc.styles.find(name) {
+        if st.kind != kind {
+            return Err(CmdError::Failed(format!("a different kind of style already uses the name `{name}`")));
+        }
+        return Ok(st.id.clone());
+    }
+    let id = s.doc.styles.new_id(name);
+    if s.doc.styles.get(&id).is_some() {
+        return Err(CmdError::Failed(format!("no free style id for `{name}`")));
+    }
+    let font = wordcraft_formats::model::MONO_FONT;
+    let accent = s.doc.settings.theme_colors.get(4).copied().unwrap_or(wordcraft_doc::styles::HEADING_BLUE);
+    let shading = Some(accent.modified("tint", 0.1));
+    let mut st = Style {
+        id: id.clone(),
+        name: name.into(),
+        kind,
+        chr: CharProps { font: Some(font.into()), font_cs: Some(font.into()), ..Default::default() },
+        ..Default::default()
+    };
+    if kind == StyleKind::Paragraph {
+        st.based_on = Some("Normal".into());
+        st.next = Some(id.clone());
+        st.para = ParaProps { shading, space_before: Some(0.0), space_after: Some(0.0), ..Default::default() };
+    } else {
+        st.chr.shading = shading;
+    }
+    Arc::make_mut(&mut s.doc.styles).upsert(st);
+    Ok(id)
+}
+
+pub(super) fn inline_code(s: &mut Session, v: &Value) -> CmdResult {
+    p::only_keys(v, &[])?;
+    let id = code_style(s, "Inline Code", StyleKind::Character)?;
+    crate::cmd::format::apply(s, &|c| {
+        c.style = Some(id.clone());
+        c.font = None;
+        c.font_cs = None;
+    })
+}
+
+pub(super) fn code_block(s: &mut Session, v: &Value) -> CmdResult {
+    p::only_keys(v, &[])?;
+    let story = s.sel.focus.story;
+    let paths = crate::cmd::selected_paths(s);
+    super::tools::check_target_edits(s, story, &paths)?;
+    let id = code_style(s, "Code Block", StyleKind::Paragraph)?;
+    for path in paths {
+        let para = s.doc.para_mut(story, &path)?;
+        para.props.style = Some(id.clone());
+        // A numbered or heading paragraph exports as a list item or heading instead of a fence.
+        para.props.numbering = None;
+        para.props.outline_level = None;
+        let inherit_font = |c: &mut CharProps| {
+            c.font = None;
+            c.font_cs = None;
+        };
+        para.format(0, para.len(), &inherit_font)?;
+        inherit_font(&mut para.mark);
+        para.touch();
+    }
+    s.pending = None;
+    sel_result(s)
+}
+
 pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
     let name = p::req_str(v, "name")?.trim().to_string();
     if name.is_empty() {
@@ -699,6 +767,53 @@ pub(super) fn set_visibility(s: &mut Session, v: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_block_exports_one_fence_and_undo_restores_the_list() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("let x = 1;\n    run(x);"));
+        s.run("select.all", &json!({})).unwrap();
+        s.run("para.bullets", &json!({})).unwrap();
+        let before = wordcraft_formats::markdown::export(&s.doc).unwrap();
+        s.run("para.codeBlock", &json!({})).unwrap();
+        let md = wordcraft_formats::markdown::export(&s.doc).unwrap();
+        assert_eq!(md.trim(), "```\nlet x = 1;\n    run(x);\n```");
+        let doc = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        let p = doc.para_at(&s.sel.anchor).unwrap();
+        let style = doc.styles.get(p.props.style.as_deref().unwrap()).unwrap();
+        assert!(style.para.shading.is_some());
+        assert_eq!(wordcraft_formats::markdown::export(&doc).unwrap(), md);
+        assert!(s.undo());
+        assert_eq!(wordcraft_formats::markdown::export(&s.doc).unwrap(), before);
+        assert!(s.doc.styles.find("Code Block").is_none());
+    }
+
+    #[test]
+    fn code_block_checks_the_whole_paragraph_before_adding_a_style() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("prefix frozen"));
+        s.run("select.text", &json!({"text":"frozen"})).unwrap();
+        s.run("developer.richText", &json!({"tag":"locked"})).unwrap();
+        s.run("developer.properties", &json!({"control":"locked", "lockEdit":true})).unwrap();
+        s.run("select.text", &json!({"text":"prefix"})).unwrap();
+        let before = s.doc.clone();
+        assert!(s.run("para.codeBlock", &json!({})).is_err());
+        assert_eq!(s.doc, before);
+    }
+
+    #[test]
+    fn inline_code_overrides_the_selected_font_and_survives_docx() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("Run main now"));
+        s.run("select.text", &json!({"text":"main"})).unwrap();
+        s.run("format.font", &json!({"name":"Arial"})).unwrap();
+        s.run("format.inlineCode", &json!({})).unwrap();
+        let doc = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        assert_eq!(wordcraft_formats::markdown::export(&doc).unwrap().trim(), "Run `main` now");
+        let p = doc.para_at(&s.sel.anchor).unwrap();
+        let st = doc.styles.get(p.props_of_char(4).style.as_deref().unwrap()).unwrap();
+        assert_eq!(st.kind, StyleKind::Character);
+        assert!(st.chr.shading.is_some());
+        assert!(s.undo());
+        assert_eq!(wordcraft_formats::markdown::export(&s.doc).unwrap().trim(), "Run main now");
+    }
 
     #[test]
     fn nested_type_and_enum_errors_include_full_path() {

@@ -34,7 +34,7 @@ fn scope_all(s: &mut Session, v: &Value) -> Result<(), CmdError> {
 /// Refuse a paragraph rewrite that would touch content locked against editing. Commands operate
 /// on whole paragraphs, so checking each full paragraph also covers controls outside the exact
 /// selection offsets in a selected paragraph.
-fn check_target_edits(s: &mut Session, story: StoryRef, paths: &[Path]) -> Result<(), CmdError> {
+pub(super) fn check_target_edits(s: &mut Session, story: StoryRef, paths: &[Path]) -> Result<(), CmdError> {
     let ranges: Vec<(Pos, Pos)> = paths
         .iter()
         .filter_map(|path| {
