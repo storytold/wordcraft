@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
 use craft::keymap::Mods;
@@ -14,6 +15,8 @@ use serde_json::json;
 use wordcraft_doc::numbering::{Counters, LevelSuffix};
 use wordcraft_doc::section::NumFormat;
 use wordcraft_doc::{Document, Path, Pos, StoryRef};
+
+use wordcraft_engine::cmd::file::{Chapter, chapter_outline};
 
 use super::WordApp;
 
@@ -252,8 +255,28 @@ impl DisplayOrder<usize> for Outline<'_> {
 
 impl ItemSource<usize> for Outline<'_> {}
 
+/// Counting reads the whole manuscript. Keep only the current result per
+/// window and never use a stale path after editing or switching documents.
+fn chapters(app: &WordApp, ctx: &egui::Context) -> Arc<Vec<Chapter>> {
+    let key = app.window_id("navigation_chapters");
+    let stamp = (app.session.document_id(), app.session.rev());
+    if let Some((saved, rows)) = ctx.data(|d| d.get_temp::<((u64, u64), Arc<Vec<Chapter>>)>(key))
+        && saved == stamp
+    {
+        return rows;
+    }
+    let rows = Arc::new(chapter_outline(&app.session.doc));
+    ctx.data_mut(|d| d.insert_temp(key, (stamp, rows.clone())));
+    rows
+}
+
 fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
-    let items = nav_headings(&app.session.doc);
+    let mut items = nav_headings(&app.session.doc);
+    let chapters = chapters(app, ctx);
+    if chapters.first().is_some_and(|c| c.inferred) {
+        items.extend(chapters.iter().map(|c| (c.path.clone(), c.level, c.title.clone())));
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+    }
     if items.is_empty() {
         Text::new(tl!("Create an interactive outline of your document.\n\nIt's a great way to keep track of where you are or quickly move your content around.\n\nTo get started, go to the Home tab and apply Heading styles to the headings in your document.").to_owned()).show(ui);
         return;
@@ -267,8 +290,15 @@ fn headings(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
         .select(SelectMode::Single)
         .selection(Bind::given(current.map_or_else(Selection::default, Selection::single)))
         .show_items(ui, &outline, &mut |key, _| {
-            let Some((_, level, text)) = items.get(*key) else { return ListRow::new(String::new()) };
-            let row = ListRow::new(text.clone()).depth(usize::from(*level));
+            let Some((path, level, text)) = items.get(*key) else { return ListRow::new(String::new()) };
+            let mut row = ListRow::new(text.clone()).depth(usize::from(*level));
+            if let Ok(i) = chapters.binary_search_by(|c| c.path.cmp(path))
+                && let Some(n) = chapters[i].words
+            {
+                let count = n.to_string();
+                let label = crate::i18n::fmt(tl!("{words} words"), &[("words", &count)]);
+                row = row.trailing_named(count, label);
+            }
             if outline.has_children.get(*key).copied().unwrap_or(false) { row.group(outline.open.get(*key).copied().unwrap_or(true)) } else { row }
         });
     let groups: Vec<usize> = (0..items.len()).filter(|i| outline.has_children.get(*i).copied().unwrap_or(false)).collect();

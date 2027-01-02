@@ -1,5 +1,8 @@
 //! File tab (Backstage): new, open, save, export, print, properties; document inspection.
 
+mod chapters;
+pub use chapters::{Chapter, chapter_outline};
+
 use serde_json::{Value, json};
 use wordcraft_doc::{Block, Document, StoryRef};
 
@@ -184,6 +187,11 @@ pub fn specs() -> Vec<CommandSpec> {
             let story = super::story_param(s, v);
             Ok(json!({"text": s.doc.final_text(story)}))
         })
+        .pure(),
+        CommandSpec::new("document.chapters", "Document Chapters", "Agents", |s, _| {
+            Ok(json!({"chapters": chapter_outline(&s.doc)}))
+        })
+        .params(r#"{} → {"chapters": [{path, title, level (zero-based), words (body text after title, null for a part), inferred (from recurring styles if no top-level headings)}]}"#)
         .pure(),
         CommandSpec::new("document.paragraph", "Paragraph Details", "Agents", paragraph)
             .params(

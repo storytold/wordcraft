@@ -1274,3 +1274,30 @@ fn middle_clicking_a_style_in_styles_pane_applies_nothing() {
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
 }
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_chapters_jump_to_custom_titles_and_refresh_the_word_count() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use serde_json::json;
+    use wordcraft_doc::{CharProps, Document, Path, Pos, StoryRef, styles::Style};
+    let mut doc = Document::from_text("Dawn\nWe saw land.\nDusk\nNight falls.");
+    let chr = CharProps { size: Some(20.0), ..Default::default() };
+    std::sync::Arc::make_mut(&mut doc.styles).upsert(Style { id: "Chapter".into(), name: "Chapter".into(), chr, ..Default::default() });
+    for i in [0, 2] {
+        doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap().props.style = Some("Chapter".into());
+    }
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(doc), crate::Services::default());
+    app.run("view.navigationPane", json!({"value":true})).unwrap();
+    app.ui.nav_tab = "headings".into();
+    let mut h = pane_harness(app);
+    let dusk = h.get_by_label("Dusk");
+    assert!(dusk.accesskit_node().description().unwrap_or_default().contains("2 words"));
+    dusk.click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.sel.focus, Pos::body(2, 0));
+    h.state_mut().run("caret.set", json!({"pos":Pos::body(3,0)})).unwrap();
+    h.state_mut().run("text.insert", json!({"text":"Then "})).unwrap();
+    h.run_steps(3);
+    assert!(h.get_by_label("Dusk").accesskit_node().description().unwrap_or_default().contains("3 words"));
+}
