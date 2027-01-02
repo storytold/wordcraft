@@ -98,6 +98,8 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"path"?: string (required with `copy`), "password"?: string (encrypt this and later saves with it, as file.encrypt does), "markup"?: bool (Print Markup for a PDF, PNG, HTML, Markdown or text copy: comments shown; default file.printMarkup), "format"?: "wordml2003" (an .xml file as a Word 2003 XML Document) | "flatopc" (as a Word XML Document, the default; saving over a Word 2003 XML file keeps that format), "strict"?: bool (a .pdf or .png only: refuse, writing nothing, if a character can't be drawn or a picture is missing; see file.strictReport), "metricFontNotices"?: bool (for a native PDF save, include the output's [core family, drawn family] pairs in the result), "copy"?: bool (write a copy at `path`, as File › Export does: the document keeps its own file, unsaved changes and save stamps; not with `password`), "flattenRadioControls"?: bool (a Word package copy only: a document with radio groups, which Word and RTF files cannot keep editable, is refused unless this and `copy` are both set; the copy then holds locked labels. An .xml or .rtf file is always refused), "ifUnchanged"?: bool (AutoSave: refuse, writing nothing, if the document's own file was changed or removed by another program since it was opened or saved here)}"#)
             .pure(),
         CommandSpec::new("file.saveAs", "Save As", "File", save_as).key(super::mac_or("F12 / Mod+Shift+S", "F12 / Alt+F2")).params(r#"{"path": string, "password"?: string, "markup"?: bool, "format"?: string (as file.save), "strict"?: bool (as file.save), "copy"?: bool (as file.save), "flattenRadioControls"?: bool (as file.save: needed with `copy` to save radio groups to a Word package as locked labels)}"#).pure(),
+        CommandSpec::new("file.saveWordCopyWithoutUnusableMailMerge", "Save Word Copy Without Unusable Mail Merge", "File", save_word_copy_without_unusable_mail_merge)
+            .params(r#"{"path": string (a separate Word package; this action consents to omitting unusable mail-merge settings)}"#).pure(),
         // Pure: the password must not land in Repeat or a recorded macro, and it isn't an edit
         // to undo; it marks the document as changed itself.
         CommandSpec::new("file.encrypt", "Encrypt with Password", "File › Info › Protect Document", encrypt)
@@ -596,6 +598,25 @@ fn save_as(s: &mut Session, v: &Value) -> CmdResult {
     save(s, v)
 }
 
+fn save_word_copy_without_unusable_mail_merge(s: &mut Session, v: &Value) -> CmdResult {
+    let path = p::req_str(v, "path")?;
+    let destination = std::path::Path::new(path);
+    let ext = destination.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if !crate::io::is_word_package(&ext) {
+        return Err(CmdError::Params("choose a Word package (.docx, .docm, .dotx or .dotm) for the copy".into()));
+    }
+    if let Some(source) = s.path.as_deref()
+        && crate::io::save_path_matches(destination, source).map_err(CmdError::Failed)?
+    {
+        return Err(CmdError::Params("choose a different path for the Word copy".into()));
+    }
+    let opts = crate::io::ExportOptions { discard_unusable_mail_merge: true, ..Default::default() };
+    let password = s.password.as_ref().map(crate::io::Password::as_str);
+    let copy = super::insert::saved_copy(s);
+    crate::io::save_path_with(destination, copy.as_ref().unwrap_or(&s.doc), password, &opts).map_err(CmdError::Failed)?;
+    Ok(json!({"saved": true, "copy": true, "path": path}))
+}
+
 fn radio_copy_is_open_file(open: &std::path::Path, output: &std::path::Path) -> bool {
     if open == output {
         return true;
@@ -645,6 +666,7 @@ pub fn export_options(s: &Session, v: &Value) -> crate::io::ExportOptions {
         numeral: s.view.numeral.resolve(crate::session::system_locale()),
         revisions: s.prefs.markup.clone(),
         strict: p::bool(v, "strict").unwrap_or(false),
+        discard_unusable_mail_merge: false,
     }
 }
 

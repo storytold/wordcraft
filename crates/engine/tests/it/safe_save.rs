@@ -41,6 +41,69 @@ fn saved(path: &Path) {
     assert_eq!(io::open_path(path).unwrap().plain_text(StoryRef::Body), edited().plain_text(StoryRef::Body));
 }
 
+fn mail_merge_with_a_missing_source() -> Vec<u8> {
+    let mut zip = craft_zip::Writer::new();
+    for (path, xml) in [
+        (
+            "_rels/.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="main" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>"#,
+        ),
+        (
+            "word/document.xml",
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Original letter.</w:t></w:r></w:p></w:body></w:document>"#,
+        ),
+        (
+            "word/_rels/document.xml.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="settings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/></Relationships>"#,
+        ),
+        (
+            "word/settings.xml",
+            r#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:attachedTemplate r:id="template"/><w:mailMerge><w:mainDocumentType w:val="formLetters"/><w:dataType w:val="spreadsheet"/><w:dataSource r:id="source"/><w:odso><w:src r:id="missing"/></w:odso></w:mailMerge></w:settings>"#,
+        ),
+        (
+            "word/_rels/settings.xml.rels",
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="template" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/attachedTemplate" Target="file:///synthetic/letter.dotx" TargetMode="External"/><Relationship Id="source" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/mailMergeSource" Target="file:///synthetic/list.xlsx" TargetMode="External"/></Relationships>"#,
+        ),
+    ] {
+        zip.add(path, xml.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+    }
+    zip.finish().unwrap()
+}
+
+#[test]
+fn unusable_mail_merge_can_only_be_omitted_from_an_explicit_word_copy() {
+    let dir = Scratch::new();
+    let original = dir.path("original.docx");
+    let copy = dir.path("copy.docx");
+    let original_bytes = mail_merge_with_a_missing_source();
+    std::fs::write(&original, &original_bytes).unwrap();
+    let mut s = Session::new(Document::new());
+    s.run("file.open", &json!({"path": original})).unwrap();
+    s.run("text.insert", &json!({"text": "Edited. "})).unwrap();
+    let before = s.doc.clone();
+
+    let error = s.run("file.save", &json!({})).unwrap_err().to_string();
+    assert!(io::needs_mail_merge_consent(&error), "{error}");
+    assert!(s.run("file.saveAs", &json!({"path": copy})).is_err());
+    assert!(!copy.exists());
+    let command = "file.saveWordCopyWithoutUnusableMailMerge";
+    assert!(s.run(command, &json!({"path": original})).is_err());
+    assert_eq!(s.run(command, &json!({"path": copy})).unwrap()["copy"], true);
+
+    assert_eq!(s.path.as_deref(), Some(original.as_path()));
+    assert_eq!(s.doc, before);
+    assert!(s.dirty);
+    assert_eq!(std::fs::read(original).unwrap(), original_bytes);
+    assert_eq!(io::open_path(&copy).unwrap().plain_text(StoryRef::Body), "Edited. Original letter.");
+    let bytes = std::fs::read(copy).unwrap();
+    let mut zip = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 100, max_total_bytes: 1 << 20 }).unwrap();
+    let settings = zip.read("word/settings.xml", 1 << 16).unwrap().unwrap();
+    assert!(!String::from_utf8(settings).unwrap().contains("w:mailMerge"));
+    let rels = String::from_utf8(zip.read("word/_rels/settings.xml.rels", 1 << 16).unwrap().unwrap()).unwrap();
+    assert!(rels.contains("attachedTemplate"));
+    assert!(!rels.contains("mailMergeSource"));
+}
+
 #[test]
 fn an_existing_temporary_file_is_not_overwritten_or_removed() {
     let d = Scratch::new();
