@@ -97,7 +97,7 @@ pub struct Frame {
     pub keys: bool,
     /// A mouse button is down, or was pressed or released this frame.
     pub pointer: bool,
-    /// Seconds since the blink was restarted (by the last command or click).
+    /// Seconds since the last command, click or window activation restarted the blink.
     pub since_blink: f64,
 }
 
@@ -146,6 +146,11 @@ pub struct CaretGlide {
     frame_nr: u64,
     /// The monotonic time (ms) of the last [`CaretGlide::restart`]; 0 until one.
     restarted: f64,
+    /// Window activation restarts the blink without counting as activity for AutoSave.
+    blink_started: f64,
+    /// The time of the pass for tests that drive the blink by hand.
+    #[cfg(test)]
+    pub(crate) blink_now_ms: Option<f64>,
 }
 
 impl Default for CaretGlide {
@@ -171,6 +176,9 @@ impl CaretGlide {
             view: 0,
             frame_nr: 0,
             restarted: 0.0,
+            blink_started: 0.0,
+            #[cfg(test)]
+            blink_now_ms: None,
         }
     }
 
@@ -297,14 +305,24 @@ impl CaretGlide {
     /// activity. The drawn caret and its glide stay, unlike [`reset`](Self::reset).
     pub fn restart(&mut self, now_ms: f64) {
         self.restarted = now_ms;
+        self.restart_blink(now_ms);
+    }
+
+    /// Show the caret at once without changing the idle time that AutoSave reads.
+    pub(crate) fn restart_blink(&mut self, now_ms: f64) {
+        self.blink_started = now_ms;
         self.fade = None;
         if self.drawn.is_some() {
             self.opacity = 1.0;
         }
     }
 
-    /// Milliseconds from the last [`restart`](Self::restart) to `now_ms` (from creation when none):
-    /// the caret's idle time, which the blink and AutoSave's wait read.
+    /// Milliseconds into the blink, including a restart on window activation.
+    pub(crate) fn since_blink_ms(&self, now_ms: f64) -> f64 {
+        now_ms - self.blink_started
+    }
+
+    /// Milliseconds since the last caret activity ([`restart`](Self::restart)), for AutoSave.
     pub fn since_restart_ms(&self, now_ms: f64) -> f64 {
         now_ms - self.restarted
     }

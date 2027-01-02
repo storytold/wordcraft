@@ -1,0 +1,1 @@
+- 2026-12-28 · Switching back to a WordCraft window shows the caret at once instead of waiting for the next blink (follow-up to #7882).
