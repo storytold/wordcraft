@@ -462,6 +462,73 @@ fn toc1(s: &Session) -> Vec<String> {
     s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.props.style.as_deref() == Some("TOC1")).map(|p| p.plain_text()).collect()
 }
 
+#[test]
+fn toc_indexes_only_a_leading_linked_heading_span() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+
+    let mut doc = wordcraft_doc::Document::from_text("Café hours Body text\nSee also details\nLast paragraph");
+    std::sync::Arc::make_mut(&mut doc.styles).upsert(Style {
+        id: "Heading1Char".into(),
+        name: "Heading 1 Char".into(),
+        kind: StyleKind::Character,
+        linked: Some("Heading1".into()),
+        ..Default::default()
+    });
+    let mut s = Session::new(doc);
+    for text in ["Café hours", "also"] {
+        s.run("select.text", &json!({"text": text})).unwrap();
+        s.run("para.style", &json!({"style": "Heading1"})).unwrap();
+    }
+    // A direct formatting change splits the heading into two runs.
+    s.run("select.text", &json!({"text": "hours"})).unwrap();
+    s.run("format.bold", &json!({})).unwrap();
+    let bytes = crate::io::save_bytes("mixed.docx", &s.doc).unwrap();
+    let mut s = Session::new(crate::io::open_bytes("mixed.docx", &bytes).unwrap());
+    s.run("caret.docEnd", &json!({})).unwrap();
+    for command in ["references.toc", "references.updateToc"] {
+        s.run(command, &json!({})).unwrap();
+        let entries = toc1(&s);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].starts_with("Café hours\t"), "{entries:?}");
+    }
+}
+
+/// A leading linked-heading span that runs to the end of a paragraph whose mark is tracked-deleted
+/// goes on in the paragraph it joins, up to the first change of character style.
+#[test]
+fn toc_collects_a_linked_heading_span_across_a_deleted_paragraph_mark() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+
+    let mut doc = wordcraft_doc::Document::from_text("Café \nhours Body text\nLast paragraph");
+    std::sync::Arc::make_mut(&mut doc.styles).upsert(Style {
+        id: "Heading1Char".into(),
+        name: "Heading 1 Char".into(),
+        kind: StyleKind::Character,
+        linked: Some("Heading1".into()),
+        ..Default::default()
+    });
+    let mut s = Session::new(doc);
+    for text in ["Café ", "hours"] {
+        s.run("select.text", &json!({"text": text})).unwrap();
+        s.run("styles.apply", &json!({"style": "Heading1Char"})).unwrap();
+    }
+    let len = "Café ".len();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("select.range", &json!({"anchor": {"block": 0, "off": len}, "focus": {"block": 1, "off": 0}})).unwrap();
+    s.run("text.delete", &json!({})).unwrap();
+    assert!(s.doc.body[0].as_para().unwrap().mark.del.is_some(), "the first paragraph's mark is tracked-deleted");
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.toc", &json!({})).unwrap();
+    let entries = toc1(&s);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].starts_with("Café hours\t"), "{entries:?}");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    s.run("references.updateToc", &json!({})).unwrap();
+    let entries = toc1(&s);
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].starts_with("Café hours\t"), "{entries:?}");
+}
+
 /// Applies Heading 1 to the paragraphs with these texts and numbers every Heading 1 in a new list.
 fn numbered_headings(s: &mut Session, texts: &[&str]) -> u32 {
     for t in texts {

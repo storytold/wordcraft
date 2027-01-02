@@ -98,7 +98,64 @@ pub(crate) fn headings(s: &Session) -> Vec<(usize, u8, String, usize)> {
 
 /// The heading level (1–9) of a built-in heading style.
 pub(super) fn heading_style_level(p: &Paragraph) -> Option<u8> {
-    p.props.style.as_deref()?.strip_prefix("Heading")?.trim().parse::<u8>().ok().filter(|l| (1..=9).contains(l))
+    heading_id_level(p.props.style.as_deref()?)
+}
+
+fn heading_id_level(id: &str) -> Option<u8> {
+    id.strip_prefix("Heading")?.trim().parse::<u8>().ok().filter(|l| (1..=9).contains(l))
+}
+
+/// A run-in heading is the leading text in the character half of a linked heading
+/// style. Skip deleted text and empty marks (including the TOC's own bookmark). It is collected
+/// paragraph by paragraph: paragraphs joined by a tracked-deleted paragraph mark read as one once
+/// accepted, so a span that runs to the end of one continues into the next.
+#[derive(Default)]
+struct RunIn {
+    /// The character style of the span and the level of the heading style it links to.
+    heading: Option<(String, u8)>,
+    text: String,
+    /// The span ended, or no span can start: the paragraphs after add nothing.
+    done: bool,
+}
+
+/// Adds to `scan` what `p` holds of the span: the text from where the span starts (or goes on)
+/// to its first character-style change.
+fn scan_run_in(s: &Session, p: &Paragraph, scan: &mut RunIn) {
+    use wordcraft_doc::styles::StyleKind;
+
+    scan.done = true;
+    let mut objects = p.objects.iter();
+    for (range, props) in p.run_ranges() {
+        let Some(chars) = p.text.get(range) else { return };
+        for c in chars.chars() {
+            let mut buf = [0; 4];
+            let part = if c == OBJ {
+                let Some(o) = objects.next() else { return };
+                o.plain_text()
+            } else {
+                c.encode_utf8(&mut buf)
+            };
+            if props.del.is_some() || part.is_empty() || (scan.heading.is_none() && part.trim().is_empty()) {
+                continue;
+            }
+            if let Some((id, _)) = &scan.heading {
+                if props.style.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+            } else {
+                let Some(style) = props.style.as_deref().and_then(|id| s.doc.styles.get(id)) else { return };
+                let Some(linked) = style.linked.as_deref().and_then(|id| s.doc.styles.get(id)) else { return };
+                if style.kind != StyleKind::Character || linked.kind != StyleKind::Paragraph {
+                    return;
+                }
+                let Some(level) = heading_id_level(&linked.id) else { return };
+                scan.heading = Some((style.id.clone(), level));
+            }
+            scan.text.push_str(part);
+        }
+    }
+    // The span, if any, reaches the end of the paragraph.
+    scan.done = false;
 }
 
 /// The entries a TOC field collects from the body, in document order: built-in heading styles
@@ -128,6 +185,8 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
     // in, and the result keeps its properties. Before a table nothing can join.
     // The entry the paragraphs being joined add their text to: its index in `v`, number and text.
     let mut joined: Option<(usize, Option<String>, String)> = None;
+    // The same for a run-in heading: its entry's index in `v`, number, span so far and levels.
+    let mut joined_run_in: Option<(usize, Option<String>, RunIn, (u8, u8))> = None;
     let mut joining = false;
     for path in s.doc.para_paths(StoryRef::Body) {
         if std::mem::take(&mut section_ended) {
@@ -144,10 +203,30 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
             if let Some((_, _, text)) = joined.as_mut() {
                 text.push_str(&p.final_text());
             }
+            if let Some((_, _, scan, _)) = joined_run_in.as_mut()
+                && !scan.done
+            {
+                scan_run_in(s, p, scan);
+            }
             if !joins && let Some((at, number, text)) = joined.take() {
                 match entry_text(number, &text) {
                     Some(text) => {
                         if let Some(e) = v.get_mut(at) {
+                            e.text = text;
+                        }
+                    }
+                    None if at < v.len() => {
+                        v.remove(at);
+                    }
+                    None => {}
+                }
+            }
+            if !joins && let Some((at, number, scan, (a, b))) = joined_run_in.take() {
+                let entry = scan.heading.and_then(|(_, l)| Some((l, entry_text(number, &scan.text)?))).filter(|(l, _)| (a..=b).contains(l));
+                match entry {
+                    Some((l, text)) => {
+                        if let Some(e) = v.get_mut(at) {
+                            e.level = l - 1;
                             e.text = text;
                         }
                     }
@@ -192,16 +271,16 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
         // `Some(9)` direct outline level is body text: "Do Not Show in Table of Contents".
         let by_outline = f.has('u').then_some(p.props.outline_level).flatten().filter(|l| *l < 9).map(|l| l + 1).filter(|l| *l <= max);
         let hidden = f.has('u') && p.props.outline_level == Some(9);
-        let by_heading = o.and_then(|(a, b)| {
-            let l = heading_style_level(p).or_else(|| {
+        let heading = o.and_then(|_| {
+            heading_style_level(p).or_else(|| {
                 s.doc
                     .styles
                     .resolve_para(&wordcraft_doc::ParaProps { style: p.props.style.clone(), ..Default::default() })
                     .outline_level
                     .map(|l| l + 1)
-            })?;
-            (a..=b).contains(&l).then_some(l)
+            })
         });
+        let by_heading = heading.filter(|l| o.is_some_and(|(a, b)| (a..=b).contains(l)));
         if let Some(l) = by_style.or(by_outline).or(if hidden { None } else { by_heading }) {
             let lead = leading_breaks(&s.doc, &Pos::new(StoryRef::Body, path.clone(), 0));
             // The heading without its tracked-deleted text (#4535).
@@ -210,6 +289,24 @@ fn toc_entries(s: &Session, f: &FieldCode) -> Vec<TocEntry> {
                 joined = Some((v.len(), number, p.final_text()));
                 v.push(TocEntry { path: path.clone(), level: l - 1, text: String::new(), lead });
             } else if let Some(text) = entry_text(number, &p.final_text()) {
+                v.push(TocEntry { path: path.clone(), level: l - 1, text, lead });
+            }
+        } else if !hidden
+            && heading.is_none()
+            && let Some((a, b)) = o
+        {
+            // The entry's page is where the span's text lands: past the bookmarks and page breaks before it.
+            let lead = crate::cmd::citations::leading_breaks(&s.doc, &Pos { story: StoryRef::Body, path: path.clone(), off: 0 });
+            let mut scan = RunIn::default();
+            scan_run_in(s, p, &mut scan);
+            if joins && !scan.done {
+                // The span may go on in the paragraphs this one takes in; it keeps this place.
+                joined_run_in = Some((v.len(), number, scan, (a, b)));
+                v.push(TocEntry { path: path.clone(), level: 0, text: String::new(), lead });
+            } else if let Some((_, l)) = scan.heading
+                && (a..=b).contains(&l)
+                && let Some(text) = entry_text(number, &scan.text)
+            {
                 v.push(TocEntry { path: path.clone(), level: l - 1, text, lead });
             }
         }
