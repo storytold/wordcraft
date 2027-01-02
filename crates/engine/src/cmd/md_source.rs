@@ -765,6 +765,16 @@ mod tests {
         }
     }
 
+    /// Handed-over data that cannot be kept must not pick up unrelated text at the same path.
+    #[test]
+    fn oversized_or_empty_handed_over_markdown_does_not_keep_disk_text() {
+        for (dir, data) in [("empty", Vec::new()), ("large", vec![b' '; MAX_SOURCE_BYTES + 1])] {
+            let (s, path) = open_handed_over(dir, "own.markdown", &data);
+            assert!(s.md_file.is_empty(), "{dir}");
+            done(&path);
+        }
+    }
+
     /// Removes the temporary test folder created for `path`.
     fn done(path: &std::path::Path) {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

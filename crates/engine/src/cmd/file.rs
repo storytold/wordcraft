@@ -243,7 +243,8 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
         s.push_ui_request(json!({"open": "openFile"}));
         return sel_result(s);
     };
-    if p::str(v, "data").is_none()
+    let data = document_data(v)?;
+    if data.is_none()
         && let Some(id) = s.find_open(std::path::Path::new(path))
     {
         s.activate(id)?;
@@ -254,9 +255,12 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     let password = p::str(v, "password");
     // How the file looks before it is read (none for bytes passed in): one another program
     // replaces while it is being read then no longer matches, and AutoSave leaves it (#7069).
-    let disk_stamp = if p::str(v, "data").is_none() { crate::io::file_stamp(std::path::Path::new(path)) } else { None };
+    let disk_stamp = if data.is_none() { crate::io::file_stamp(std::path::Path::new(path)) } else { None };
     // An empty file opens as a new blank document that saves back to it (#1384).
-    let (doc, encrypted) = read_document(s, path, v)?;
+    let (doc, encrypted) = read_document(s, path, data.as_deref(), password)?;
+    // Keep the original Markdown for Source view and saving, then release the input buffer.
+    let source = super::md_source::is_markdown_file(std::path::Path::new(path)).then(|| markdown_file_text(path, data.as_deref()));
+    drop(data);
     match s.used_because() {
         None => s.set_document(doc),
         Some(why) => {
@@ -271,9 +275,8 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     }
     s.path = Some(path.into());
     s.disk_stamp = disk_stamp;
-    // A Markdown file's own text, for the view to show and Save to write back as it is.
-    if super::md_source::is_markdown_file(std::path::Path::new(path)) {
-        s.md_file = markdown_file_text(path, v);
+    if let Some(source) = source {
+        s.md_file = source;
     }
     // Like Word, a document opened with a password is saved with it again.
     if encrypted {
@@ -284,13 +287,16 @@ fn open(s: &mut Session, v: &Value) -> CmdResult {
     )
 }
 
-/// A Markdown file's own text as `file.open` finds it: the bytes the caller hands over (base64 in
-/// `data`, the same ones `read_document` decodes), else the head of the file at `path`.
-/// `FileText::from_bytes` keeps it only when it can be written back as it is.
-pub(crate) fn markdown_file_text(path: &str, v: &Value) -> super::md_source::FileText {
-    if let Some(data) = p::str(v, "data") {
-        // `read_document` has already refused a text it cannot decode.
-        return super::insert::base64_decode(data).map(|bytes| super::md_source::FileText::from_bytes(&bytes)).unwrap_or_default();
+/// Decode a supplied file once for both import and Markdown Source. Even an empty
+/// payload takes precedence over the file on disk.
+fn document_data(v: &Value) -> Result<Option<Vec<u8>>, CmdError> {
+    p::str(v, "data").map(|data| super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))).transpose()
+}
+
+/// A Markdown file's own text from the imported bytes or the head of the file at `path`.
+pub(crate) fn markdown_file_text(path: &str, data: Option<&[u8]>) -> super::md_source::FileText {
+    if let Some(bytes) = data {
+        return super::md_source::FileText::from_bytes(bytes);
     }
     // Without `data`, the file's own bytes; not reachable on the web, where a file only arrives
     // as `data`.
@@ -318,14 +324,12 @@ pub(crate) fn markdown_file_text(path: &str, v: &Value) -> super::md_source::Fil
 /// `file.newFromTemplate` read. An empty file (File Explorer's New › Microsoft Word Document makes
 /// one) is a new blank document (#1384). Plain text and Markdown carry no language, so they are
 /// in the editing language.
-fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bool), CmdError> {
-    let password = p::str(v, "password");
-    let (mut doc, encrypted) = if let Some(data) = p::str(v, "data") {
-        let bytes = super::insert::base64_decode(data).ok_or_else(|| CmdError::Params("bad base64".into()))?;
+fn read_document(s: &mut Session, path: &str, data: Option<&[u8]>, password: Option<&str>) -> Result<(Document, bool), CmdError> {
+    let (mut doc, encrypted) = if let Some(bytes) = data {
         if bytes.is_empty() {
             (s.normal_document(), false)
         } else {
-            crate::io::open_bytes_in(path, &bytes, password, &s.region()).map_err(CmdError::Failed)?
+            crate::io::open_bytes_in(path, bytes, password, &s.region()).map_err(CmdError::Failed)?
         }
     } else if crate::io::is_empty_file(std::path::Path::new(path)) {
         (s.normal_document(), false)
@@ -348,7 +352,7 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bo
 /// saving it asks where to write, and a protected template's password doesn't come along.
 pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     let path = p::req_str(v, "path")?;
-    let (mut doc, _) = read_document(s, path, v)?;
+    let (mut doc, _) = read_document(s, path, document_data(v)?.as_deref(), p::str(v, "password"))?;
     doc.settings.attached_template = Some(path.to_string());
     // A new document: not created when the template was. Saving stamps its creation date.
     doc.core.created.clear();
