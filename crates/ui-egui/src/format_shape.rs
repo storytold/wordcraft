@@ -30,7 +30,7 @@ use serde_json::json;
 use wordcraft_doc::Rgb;
 use wordcraft_doc::effects::{MAX_BLUR, MAX_DISTANCE, MAX_GLOW, ShapeEffects};
 use wordcraft_doc::fill::{Fill, Gradient, GradientKind, PathShape};
-use wordcraft_doc::para::InlineObject;
+use wordcraft_doc::para::{InlineObject, ShapeKind};
 use wordcraft_doc::wordart::GradStop;
 use wordcraft_engine::cmd::shape_fill::{self, LINEAR_DIRECTIONS, PATH_DIRECTIONS};
 
@@ -294,7 +294,18 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     }
 
     if let Some(layout) = current_layout(app) {
-        Section::fixed(tl!("Layout & Properties")).show(ui, |ui, _| layout_section(app, ui, &layout));
+        Section::fixed(tl!("Layout & Properties")).show(ui, |ui, _| {
+            // shape.change edits one object. Keep mixed selections on the shared size and text controls.
+            if shapes.len() == 1
+                && layout.is_text_box
+                && let Some((pos, InlineObject::Shape { kind, extra, story: Some(story), .. })) =
+                    wordcraft_engine::cmd::objects::selected_or_text_box(&app.session)
+            {
+                let target = egui::Id::unique((app.session.document_id(), pos, story));
+                box_shape(app, ui, target, kind, extra.corner);
+            }
+            layout_section(app, ui, &layout);
+        });
     }
     let (positions, effects): (Vec<_>, Vec<_>) = shapes
         .iter()
@@ -514,6 +525,29 @@ fn line_section(app: &mut WordApp, ui: &mut Ui, theme: &[Rgb], line: &CurrentLin
                 let _ = app.run("shape.outline", json!({"cap": cap}));
             }
         }
+    }
+}
+
+fn box_shape(app: &mut WordApp, ui: &mut Ui, target: egui::Id, kind: ShapeKind, corner: Option<u32>) {
+    const BOX_SHAPES: [(&str, &str); 4] =
+        [("Rectangle", "rectangle"), ("Rounded Rectangle", "roundedRectangle"), ("Ellipse", "ellipse"), ("Diamond", "diamond")];
+    let index = match kind {
+        ShapeKind::Rectangle | ShapeKind::TextBox => Some(0),
+        ShapeKind::RoundedRectangle => Some(1),
+        ShapeKind::Ellipse => Some(2),
+        ShapeKind::Diamond => Some(3),
+        _ => None,
+    };
+    if let Some(choice) = preset_select(ui, tl!("Box shape"), "format_shape.box", &BOX_SHAPES, index, false, Some(tl!("Other"))) {
+        let _ = app.run("shape.change", json!({"kind": choice}));
+        return;
+    }
+    if kind == ShapeKind::RoundedRectangle {
+        let percent = corner.map_or(f64::from(wordcraft_doc::connector::DEFAULT_CORNER) * 100.0, |v| f64::from(v) / 1000.0);
+        let out = SliderField::new(tl!("Corner radius"), Bind::given(percent), 0.0..=50.0).edit_target(target).unit_kind(UnitKind::Percent).show(ui);
+        crate::undo_marks::apply_edits(app, out.edit.events, |app, value| {
+            let _ = app.run("shape.change", json!({"kind": "roundedRectangle", "cornerPercent": value}));
+        });
     }
 }
 
@@ -953,6 +987,34 @@ mod tests {
         h.get_by_label("Solid line").click();
         h.run_steps(3);
         assert!(stroke(h.state()).is_some(), "Solid line restores the frame");
+    }
+
+    #[test]
+    fn text_box_frame_and_corner_radius_from_the_pane() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::NodeT;
+        use wordcraft_doc::para::ShapeKind;
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("insert.textBox", json!({"text": "Corners"})).unwrap();
+        a.run("view.formatShapePane", json!({"value": true})).unwrap();
+        let mut h = harness(a);
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::Slider, "Corner radius").is_none());
+        h.get_by_role_and_label(Role::ComboBox, "Box shape").click();
+        h.run_steps(3);
+        h.get_by_label("Rounded Rectangle").click();
+        h.run_steps(4);
+        let slider = h.get_by_role_and_label(Role::Slider, "Corner radius");
+        let start = slider.accesskit_node().numeric_value().unwrap();
+        slider.focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::ArrowRight);
+        h.run_steps(3);
+        let changed = h.get_by_role_and_label(Role::Slider, "Corner radius").accesskit_node().numeric_value().unwrap();
+        assert!(changed > start);
+        let Some((_, InlineObject::Shape { kind, extra, .. })) = super::current_object(h.state()) else { panic!("text box") };
+        assert_eq!(kind, ShapeKind::RoundedRectangle);
+        assert!((f64::from(extra.corner.unwrap()) / 1000.0 - changed).abs() < 0.001);
     }
 
     /// Format Shape pane displays layout and text box sections, allowing layout adjustments.

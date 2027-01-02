@@ -1742,6 +1742,38 @@ fn move_with_text_preserves_horizontal_anchor_relations_without_alignment() {
     }
 }
 
+/// #9948: changing the frame leaves the caret and its text story intact.
+#[test]
+fn text_box_corner_radius_survives_docx_and_undo() {
+    use wordcraft_doc::para::ShapeKind;
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.textBox", &json!({"text": "Around the bend"})).unwrap();
+    let caret = s.sel.clone();
+    let frame = |s: &Session| {
+        let (_, InlineObject::Shape { kind, extra, story: Some(id), .. }) = &all_objects(s)[0] else { panic!("text box") };
+        assert_eq!(s.doc.plain_text(StoryRef::Part(*id)), "Around the bend");
+        (*kind, extra.corner)
+    };
+    let original = frame(&s);
+    s.run("shape.change", &json!({"kind": "roundedRectangle", "cornerPercent": 12.5})).unwrap();
+    let rounded = (ShapeKind::RoundedRectangle, Some(12_500));
+    assert_eq!(frame(&s), rounded);
+    assert_eq!(s.sel, caret);
+    let reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    assert_eq!(frame(&reopened), rounded);
+
+    for bad in [json!({"kind": "ellipse", "cornerPercent": 10}), json!({"kind": "roundedRectangle", "cornerPercent": 51})] {
+        assert!(s.run("shape.change", &bad).is_err());
+        assert_eq!(frame(&s), rounded);
+    }
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(frame(&s), original);
+    s.run("edit.redo", &json!({})).unwrap();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("shape.change", &json!({"kind": "ellipse"})).unwrap();
+    assert_eq!(frame(&s), (ShapeKind::Ellipse, None));
+}
+
 /// Shape Format › Text (#369): direction and alignment on the box the caret is in, then
 /// Create Link to an empty box and Break Link, each one undo step.
 #[test]
