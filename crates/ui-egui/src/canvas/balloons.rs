@@ -108,6 +108,13 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
         crate::panes::bind_balloon_comment_draft(app);
     }
     app.canvas.balloon_rects = shown.cards.iter().filter_map(|(t, r)| Some((app_id(*t)?, *r))).collect();
+    if !ui.is_sizing_pass()
+        && ui.ctx().dragged_id().is_none()
+        && let Some((id, _)) =
+            app.canvas.balloon_rects.iter().find(|(_, rect)| ui.ctx().rect_contains_pointer(shown.response.layer_id, rect.intersect(view)))
+    {
+        app.canvas.comment_hit = Some((app.session.document_id(), *id));
+    }
     let edits: Vec<_> = shown
         .edits
         .into_iter()

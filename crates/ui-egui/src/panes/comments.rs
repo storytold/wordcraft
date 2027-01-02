@@ -34,7 +34,10 @@ pub(super) fn comments(app: &mut WordApp, ui: &mut Ui) {
         for c in list.as_array().cloned().unwrap_or_default() {
             let id = c.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).unwrap_or(0);
             let author = c.get("author").and_then(Value::as_str).unwrap_or("").to_owned();
-            GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c, kept_draft));
+            let group = GroupBox::new(author, None).show(ui, |ui, _| card(app, ui, &ctx, document, id, &c, kept_draft));
+            if !ui.is_sizing_pass() && group.output.response.container_hovered() {
+                app.canvas.comment_hit = Some((document, id));
+            }
         }
     });
 }

@@ -136,6 +136,12 @@ pub struct CanvasState {
     /// `(document_id, comment_id)` picked in the Comments pane: its range is outlined on the page while the pane shows
     /// (#10108). A click on the page drops it, as it does a selected balloon.
     pub(crate) pane_comment: Option<(u64, u32)>,
+    /// The card under the pointer, separate from the picked comment and any open draft.
+    pub(crate) hovered_comment: Option<(u64, u32)>,
+    /// Both comment surfaces contribute hits to the current pass. A hidden pane contributes none.
+    pub(crate) comment_hit: Option<(u64, u32)>,
+    /// A keyboard selection supersedes hover until the pointer moves.
+    comment_focus_pointer: Option<egui::Pos2>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
@@ -321,6 +327,24 @@ struct LayoutPreview {
 }
 
 impl CanvasState {
+    /// Commit the pass once both the pane and balloons have had a chance to report a hit.
+    pub(crate) fn finish_comment_hover(&mut self, ui: &Ui, picked: bool) {
+        if ui.is_sizing_pass() {
+            return;
+        }
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        if picked {
+            self.comment_focus_pointer = pointer;
+        } else if pointer != self.comment_focus_pointer {
+            self.comment_focus_pointer = None;
+        }
+        let hover = self.comment_hit.filter(|_| self.comment_focus_pointer.is_none());
+        if self.hovered_comment != hover {
+            self.hovered_comment = hover;
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn shown_preview(&self) -> Option<&PreviewPage> {
         self.layout_preview.as_ref()?.shown.as_ref()
     }
@@ -491,6 +515,9 @@ impl Default for CanvasState {
             comment_draft_id: None,
             pending_comment_focus: None,
             pane_comment: None,
+            hovered_comment: None,
+            comment_hit: None,
+            comment_focus_pointer: None,
             context_request: None,
             ruler_gesture: None,
             control_popup: None,
