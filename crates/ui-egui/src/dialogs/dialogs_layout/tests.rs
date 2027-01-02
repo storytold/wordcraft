@@ -48,6 +48,37 @@ fn line_numbers_and_hyphenation_options_apply() {
     assert!((s.hyphenation_zone - 18.0).abs() < 0.01, "zone untouched: {}", s.hyphenation_zone);
 }
 
+#[test]
+fn hyphenation_dialog_applies_typed_counts_without_switching_on_automatic_breaks() {
+    use crate::test_harness::frames;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut a = app();
+    a.run("ui.dialog", json!({"name": "hyphenation"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        a,
+    );
+    frames(&mut h, 4);
+    for (name, value) in [("Minimum word length:", "8"), ("Minimum letters before the hyphen:", "4"), ("Minimum letters after the hyphen:", "3")] {
+        h.get_by_role_and_label(Role::SpinButton, name).click();
+        frames(&mut h, 2);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        frames(&mut h, 1);
+        h.get_by_role_and_label(Role::SpinButton, name).type_text(value);
+        frames(&mut h, 2);
+    }
+    h.key_press(egui::Key::Enter);
+    frames(&mut h, 3);
+    let form = HyphenationForm::read(h.state());
+    assert_eq!((form.min_word_length, form.min_before, form.min_after), (8, 4, 3));
+    assert!(!form.auto);
+}
+
 /// #1113: Format Page Numbers opens with the section's numbering, OK sets the format and
 /// start, and "Continue from previous section" numbers on from the section before; a plain
 /// command call without `start` keeps the section's start.

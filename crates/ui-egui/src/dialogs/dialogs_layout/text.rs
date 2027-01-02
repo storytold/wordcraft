@@ -133,6 +133,9 @@ pub struct HyphenationForm {
     pub caps: bool,
     pub zone: f32,
     pub limit: u32,
+    pub min_word_length: u32,
+    pub min_before: u32,
+    pub min_after: u32,
     /// The user's length unit, which only the app knows; read with the form.
     #[serde(skip)]
     lengths: Option<LengthUnits>,
@@ -141,7 +144,11 @@ pub struct HyphenationForm {
 impl HyphenationForm {
     pub fn read(app: &WordApp) -> HyphenationForm {
         let s = &app.session.doc.settings;
+        let counts = wordcraft_layout::hyphenation::limits(&app.session.doc);
         HyphenationForm {
+            min_word_length: counts.min_word as u32,
+            min_before: counts.after_first as u32,
+            min_after: counts.before_last as u32,
             auto: s.auto_hyphenation,
             caps: s.hyphenate_caps,
             zone: s.hyphenation_zone.max(0.0),
@@ -152,7 +159,10 @@ impl HyphenationForm {
 
     /// `layout.hyphenation` parameters.
     pub fn params(&self) -> Value {
-        json!({"value": self.auto, "caps": self.caps, "zone": self.zone.max(0.0), "limit": self.limit})
+        json!({
+            "value": self.auto, "caps": self.caps, "zone": self.zone.max(0.0), "limit": self.limit,
+            "minWordLength": self.min_word_length, "minBefore": self.min_before, "minAfter": self.min_after,
+        })
     }
 }
 
@@ -173,6 +183,9 @@ impl WordForm for HyphenationForm {
         let mut limit = if self.limit == 0 { NamedOr::Named(NoLimit::NoLimit) } else { NamedOr::Number(f64::from(self.limit)) };
         named_field(ui, tl!("Limit consecutive hyphens to:"), &mut limit, (NoLimit::NoLimit, tl!("No limit")), None, 1.0..=99.0, true);
         self.limit = number_or_zero(&limit).round().clamp(0.0, 99.0) as u32;
+        count_field(ui, tl!("Minimum word length:"), &mut self.min_word_length, 2..=99, true);
+        count_field(ui, tl!("Minimum letters before the hyphen:"), &mut self.min_before, 1..=99, true);
+        count_field(ui, tl!("Minimum letters after the hyphen:"), &mut self.min_after, 1..=99, true);
         // Manual… keeps what was set here and moves on to manual hyphenation, over this dialog.
         if Button::new(tl!("Manual…").to_string()).show(ui).clicked() {
             asks.push(Asks::Run("layout.hyphenation".to_string(), self.params()));

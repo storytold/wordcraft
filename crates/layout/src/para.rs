@@ -373,6 +373,7 @@ mod label_spacing_tests {
         let fields = FieldCtx::default();
         let level = Level { chr: CharProps { size: Some(24.0), ..Default::default() }, suffix: LevelSuffix::Nothing, ..Default::default() };
         let env = ParaEnv {
+            hyphenation: Default::default(),
             doc: &doc,
             fields: &fields,
             width: 100.0,
@@ -591,6 +592,7 @@ mod tests {
         d.settings.compat_mode = Some(15);
         let fields = FieldCtx::default();
         let env = ParaEnv {
+            hyphenation: Default::default(),
             doc: &d,
             fields: &fields,
             width: 468.0,

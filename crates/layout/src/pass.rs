@@ -79,6 +79,7 @@ fn new_ctx<'a>(
     });
     Ctx {
         doc,
+        hyphenation: crate::hyphenation::limits(doc),
         numbering: wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering),
         cache,
         opts,

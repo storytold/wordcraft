@@ -96,13 +96,13 @@ pub(super) fn hyphenation_points(
     pl: &ParaLayout,
     auto: bool,
     caps: bool,
+    lim: &wordcraft_proof::hyphen::Limits,
     runs: &[ProofRun],
 ) -> Vec<u32> {
     let mut bytes: Vec<usize> = text.char_indices().filter(|(_, c)| *c == SOFT_HYPHEN).map(|(i, c)| i + c.len_utf8()).collect();
     // Vietnamese words are single syllables and never take a hyphen: no automatic hyphenation in
     // a Vietnamese paragraph, nor in a word written with a Vietnamese-only letter (`Nguyễn`).
     if auto && !wordcraft_proof::vi::looks_vietnamese(text) {
-        let lim = wordcraft_proof::hyphen::Limits::default();
         let mut start: Option<usize> = None;
         for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
             let word_char = c.is_alphabetic() || c == '\'' || c == '\u{2019}';
@@ -122,7 +122,7 @@ pub(super) fn hyphenation_points(
                         let first = w.chars().next().map_or(1, char::len_utf8);
                         let lang = to_para(a + first).map(|e| lang_at(runs, e.saturating_sub(first))).unwrap_or_default();
                         let offs: Vec<usize> = w.char_indices().map(|(o, _)| o).collect();
-                        for pt in wordcraft_proof::hyphen::hyphen_points_in(w, &lim, lang) {
+                        for pt in wordcraft_proof::hyphen::hyphen_points_in(w, lim, lang) {
                             if let Some(o) = offs.get(pt) {
                                 bytes.push(a + o);
                             }

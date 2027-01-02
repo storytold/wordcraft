@@ -26,6 +26,7 @@ pub(crate) enum Pass {
 /// Walk state while paginating.
 pub(crate) struct Ctx<'a> {
     pub(crate) doc: &'a Document,
+    pub(crate) hyphenation: wordcraft_proof::hyphen::Limits,
     pub(crate) numbering: wordcraft_doc::numbering::NumberingIndex<'a>,
     pub(crate) cache: &'a mut LayoutCache,
     pub(crate) opts: &'a LayoutOptions,
@@ -274,6 +275,7 @@ impl Ctx<'_> {
         p.props.space_before = Some(0.0);
         (p.props.space_before_lines, p.props.space_after_lines) = (Some(0.0), Some(0.0));
         let env = para::ParaEnv {
+            hyphenation: self.hyphenation,
             doc: self.doc,
             width: 60.0,
             label: None,
@@ -566,6 +568,7 @@ impl Ctx<'_> {
     fn para_env<'b>(&'b self, input: ParaEnvInput<'b>) -> para::ParaEnv<'b> {
         let ParaEnvInput { width, label, table, exclusions, space_before, eq_number, typing_word, fitted, joined } = input;
         para::ParaEnv {
+            hyphenation: self.hyphenation,
             doc: self.doc,
             width,
             label,
@@ -647,6 +650,7 @@ mod tests {
         let mut cache = LayoutCache::new();
         let mut ctx = Ctx {
             doc: &doc,
+            hyphenation: crate::hyphenation::limits(&doc),
             numbering: wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering),
             cache: &mut cache,
             opts: &opts,

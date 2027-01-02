@@ -408,6 +408,49 @@ fn line_numbering_options() {
     assert!(s.run("layout.lineNumbers", &json!({"value": "sometimes"})).is_err());
 }
 
+#[test]
+fn hyphenation_counts_change_existing_lines_and_manual_candidates() {
+    if crate::tests::no_language_data("hyphenation_counts_change_existing_lines_and_manual_candidates") {
+        return;
+    }
+    let text = "a extraordinarily be uncharacteristic of responsibilities the considerations ".repeat(12);
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&text));
+    let has_break = |s: &mut Session| {
+        s.layout()
+            .pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .any(|it| matches!(it, wordcraft_layout::Placed::Lines { para, .. } if para.lines.iter().any(|line| line.hyphen.is_some())))
+    };
+    assert!(s.run("layout.manualHyphenation", &json!({})).unwrap()["word"].is_string());
+    s.run("layout.hyphenation", &json!({"value": true, "zone": 0})).unwrap();
+    assert!(has_break(&mut s));
+    for option in ["minWordLength", "minBefore", "minAfter"] {
+        s.run("layout.hyphenation", &json!({(option): 25})).unwrap();
+        assert!(s.doc.settings.auto_hyphenation);
+        assert!(!has_break(&mut s), "{option}");
+        assert_eq!(s.run("layout.manualHyphenation", &json!({})).unwrap()["done"], true);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(has_break(&mut s), "undo {option}");
+    }
+}
+
+#[test]
+fn hyphenation_counts_round_trip_and_reject_invalid_updates_together() {
+    let mut s = doc();
+    let options = json!({"minWordLength": 8, "minBefore": 4, "minAfter": 3});
+    s.run("layout.hyphenation", &options).unwrap();
+    assert!(!s.doc.settings.auto_hyphenation);
+    let bytes = crate::io::save_bytes("counts.docx", &s.doc).unwrap();
+    let mut s = Session::new(crate::io::open_bytes("counts.docx", &bytes).unwrap());
+    assert!(s.run("layout.hyphenation", &json!({"value": true, "minAfter": 5, "minBefore": 0})).is_err());
+    let saved = s.run("layout.hyphenation", &json!({"caps": false})).unwrap();
+    assert_eq!(saved["value"], false);
+    for key in ["minWordLength", "minBefore", "minAfter"] {
+        assert_eq!(saved[key], options[key], "{key}");
+    }
+}
+
 /// #407 Hyphenation Options: options don't toggle automatic hyphenation; Manual finds a
 /// word at a line start that would fit hyphenated on the line above, and an optional hyphen
 /// there breaks the word.

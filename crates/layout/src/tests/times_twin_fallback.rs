@@ -89,6 +89,7 @@ fn fake_tinos(db: &wordcraft_fonts::FontDb) -> &'static str {
 
 pub(super) fn test_env<'a>(doc: &'a Document, fields: &'a FieldCtx) -> ParaEnv<'a> {
     ParaEnv {
+        hyphenation: crate::hyphenation::limits(doc),
         doc,
         width: 468.0,
         label: None,

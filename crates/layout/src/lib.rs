@@ -25,6 +25,7 @@ mod contour;
 pub mod display;
 pub mod fields;
 pub mod hit;
+pub mod hyphenation;
 pub mod kinsoku;
 pub mod math;
 pub mod outline;

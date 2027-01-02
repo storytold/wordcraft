@@ -6,6 +6,7 @@ use wordcraft_doc::section::{
     Columns, DocGrid, DocGridType, LineNumbering, MAX_CHAR_SPACE, MAX_GRID_PITCH, MAX_NOTE_START, MIN_GRID_PITCH, SectionProps, SectionStart,
 };
 use wordcraft_doc::{Block, Pos, StoryRef};
+use wordcraft_layout::hyphenation::{MIN_AFTER, MIN_BEFORE, MIN_WORD, limits};
 
 use super::sel_result;
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
@@ -36,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             r#"{"value"?: "none|continuous|restartPage|restartSection", "start"?: 1-32767, "countBy"?: 1-100, "distance"?: pt (0 = auto)}"#,
         ),
         CommandSpec::new("layout.hyphenation", "Hyphenation", "Layout › Page Setup", hyphenation)
-            .params(r#"{"value"?: bool (automatic; toggles when nothing is given), "zone"?: pt, "caps"?: bool (hyphenate words in capitals), "limit"?: n (consecutive hyphens, 0 = no limit)}"#),
+            .params(r#"{"value"?: bool (automatic; toggles when nothing is given), "zone"?: pt, "caps"?: bool (hyphenate words in capitals), "limit"?: n (consecutive hyphens, 0 = no limit), "minWordLength"?: 2..99, "minBefore"?: 1..99, "minAfter"?: 1..99 (letter counts for automatic and manual hyphenation, stored as custom document properties)}"#),
         CommandSpec::new("layout.manualHyphenation", "Manual Hyphenation", "Layout › Page Setup › Hyphenation", manual_hyphenation)
             .params(r#"{"from"?: Pos (default: the caret)} → the next word at a line end that could be hyphenated: {"word", "pos", "points": [char index], "suggest": char index} or {"done": true}"#)
             .pure(),
@@ -144,8 +145,32 @@ fn line_numbers(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Hyphenation: automatic on or off, and its options (Hyphenation Options).
 fn hyphenation(s: &mut Session, v: &Value) -> CmdResult {
+    let defaults = wordcraft_proof::hyphen::Limits::default();
+    let mut counts = limits(&s.doc);
+    let mut updates = Vec::new();
+    for (key, prop, min, count, default) in [
+        ("minWordLength", MIN_WORD, 2, &mut counts.min_word, defaults.min_word),
+        ("minBefore", MIN_BEFORE, 1, &mut counts.after_first, defaults.after_first),
+        ("minAfter", MIN_AFTER, 1, &mut counts.before_last, defaults.before_last),
+    ] {
+        if let Some(value) = v.get(key).filter(|x| !x.is_null()) {
+            let n = value
+                .as_u64()
+                .filter(|n| (min..=99).contains(n))
+                .ok_or_else(|| CmdError::Params(format!("`{key}` must be an integer from {min} to 99")))?;
+            *count = n as usize;
+            updates.push((prop, (*count != default).then_some(*count)));
+        }
+    }
+    for (prop, count) in &updates {
+        if let Some(n) = count {
+            s.doc.set_custom_prop(prop, &n.to_string());
+        } else {
+            s.doc.remove_custom_prop(prop);
+        }
+    }
     let st = &mut s.doc.settings;
-    let options = ["zone", "caps", "limit"].iter().any(|k| v.get(*k).is_some_and(|x| !x.is_null()));
+    let options = !updates.is_empty() || ["zone", "caps", "limit"].iter().any(|k| v.get(*k).is_some_and(|x| !x.is_null()));
     match p::bool(v, "value") {
         Some(on) => st.auto_hyphenation = on,
         None if !options => st.auto_hyphenation = !st.auto_hyphenation,
@@ -160,7 +185,19 @@ fn hyphenation(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(n) = p::u64(v, "limit") {
         st.consecutive_hyphen_limit = n.min(32_767) as u32;
     }
-    Ok(json!({"value": st.auto_hyphenation, "zone": st.hyphenation_zone, "caps": st.hyphenate_caps, "limit": st.consecutive_hyphen_limit}))
+    let mut result =
+        json!({"value": st.auto_hyphenation, "zone": st.hyphenation_zone, "caps": st.hyphenate_caps, "limit": st.consecutive_hyphen_limit});
+    // Keep the original reply for callers using only the standard options.
+    if !updates.is_empty()
+        || counts.min_word != defaults.min_word
+        || counts.after_first != defaults.after_first
+        || counts.before_last != defaults.before_last
+    {
+        result["minWordLength"] = json!(counts.min_word);
+        result["minBefore"] = json!(counts.after_first);
+        result["minAfter"] = json!(counts.before_last);
+    }
+    Ok(result)
 }
 
 /// Manual hyphenation: the next word after `from` that starts a line after a line wrapped at a
@@ -172,7 +209,7 @@ fn manual_hyphenation(s: &mut Session, v: &Value) -> CmdResult {
         Some(f) if !f.is_null() => super::parse_pos(f).ok_or_else(|| CmdError::Params("bad `from`".into()))?,
         _ => s.sel.ordered().0,
     };
-    let lim = wordcraft_proof::hyphen::Limits::default();
+    let lim = limits(&s.doc);
     let caps = s.doc.settings.hyphenate_caps;
     let layout = s.layout();
     let mut best: Option<(Pos, Value)> = None;

@@ -393,6 +393,8 @@ pub struct CellText {
 
 /// Inputs that change a paragraph's layout beyond its own content.
 pub struct ParaEnv<'a> {
+    /// Automatic breaks use the document’s letter counts, shared by every paragraph.
+    pub hyphenation: wordcraft_proof::hyphen::Limits,
     pub doc: &'a Document,
     /// Column width, points.
     pub width: f32,

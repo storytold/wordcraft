@@ -172,6 +172,8 @@ pub(crate) fn env_hash(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOpt
     opts.proof.hash(&mut h);
     wordcraft_proof::dictionary_generation().hash(&mut h);
     hyphenation_key(doc).hash(&mut h);
+    let limits = crate::hyphenation::limits(doc);
+    (limits.min_word, limits.after_first, limits.before_last).hash(&mut h);
     outline.hash(&mut h);
     opts.filename.hash(&mut h);
     opts.filepath.hash(&mut h);
