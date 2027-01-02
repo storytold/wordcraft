@@ -52,7 +52,10 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
     if kept_draft == Some(id) {
         Text::new(tl!("Reopen this comment to recover its draft.").to_owned()).show(ui);
     }
-    comment_field(app, ui, document, id, resolved, kept_draft.is_some());
+    // A resolved card stays readable. A new edit must not replace a draft waiting for Reopen.
+    let editable = !resolved && kept_draft.is_none() && crate::app::command_board::command_enabled(app, "review.editComment");
+    let field = ui.make_persistent_id(("comment_edit", document, id));
+    comment_field(app, ui, document, id, field, resolved, editable);
     let open_key = reply_open_key(document, id);
     let mut replying = ui.data(|d| d.get_temp::<bool>(open_key)).unwrap_or(false);
     Row::new().wrap(true).show(ui, |ui, _| {
@@ -62,6 +65,9 @@ fn card(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context, document: u64, id: 
                 let _ = app.run("caret.set", json!({"pos": wordcraft_engine::cmd::pos_json(&pos)}));
             }
             crate::canvas::select_pane_comment(app, id, true);
+        }
+        if Button::new(tl!("Edit").to_owned()).enabled(editable).show(ui).clicked() {
+            focus::request(ctx, FocusTarget::Id(field));
         }
         if Button::new(tl!("Reply").to_owned()).show(ui).clicked() {
             replying = true;
@@ -206,14 +212,10 @@ const FIELD_LINES: usize = 2;
 /// An open comment's text is editable in place. Typing stays in a draft until the field's value lands (focus leaves it);
 /// then [`commit_comment`] writes it back with one `review.editComment`, so each editing session is one undo step.
 /// Escape gives back the text from before, so the draft goes.
-fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, resolved: bool, draft_blocked: bool) {
+fn comment_field(app: &mut WordApp, ui: &mut Ui, document: u64, id: u32, field: egui::Id, resolved: bool, editable: bool) {
     let Some(part) = app.session.doc.comments.get(&id).map(|c| c.part) else { return };
     let draft = if resolved { None } else { draft_of(app, id) };
     let shown = draft.unwrap_or_else(|| app.session.doc.plain_text(StoryRef::Part(part)));
-    // Resolved text stays visible, but the card cannot start or commit an edit until reopened.
-    // There is room for one edit draft. A new field must not replace one waiting for Reopen.
-    let editable = !resolved && !draft_blocked && crate::app::command_board::command_enabled(app, "review.editComment");
-    let field = ui.make_persistent_id(("comment_edit", document, id));
     if app.canvas.pending_comment_focus == Some((document, id)) && editable && focus::request(ui.ctx(), FocusTarget::Id(field)) {
         app.canvas.pending_comment_focus = None;
         app.canvas.focus_pending = false;
