@@ -750,6 +750,33 @@ fn alt_j_t_and_alt_j_l_open_the_table_tabs() {
     }
 }
 
+/// #6461: the Text Highlight Color KeyTip does what a click on the button does: at a caret it
+/// turns highlighter mode on, rather than setting a colour for what is typed next.
+#[test]
+fn the_text_highlight_color_keytip_turns_highlighter_mode_on() {
+    let mut a = app();
+    a.run("text.insert", serde_json::json!({"text": "Alpha"})).unwrap();
+    let reserved = reserved_letters(&a);
+    let cache = KeytipCache::new(&a, "Home");
+    let idx = cache.tab_controls.iter().position(|c| c.label == "Text Highlight Color").expect("Home has Text Highlight Color");
+    let labels: Vec<(&str, Option<&str>)> = cache.tab_controls.iter().map(|c| (c.label, c.letters)).collect();
+    let badge = craft::keymap::mnemonic::assign_keytips(&labels, &reserved, &craft::i18n::Folder::new("en"))[idx].clone();
+    let mut h = harness(a);
+    h.input_mut().events.push(key_event(egui::Key::F10, true, egui::Modifiers::NONE));
+    crate::test_harness::frame(&mut h);
+    h.input_mut().events.extend([key_event(egui::Key::H, true, egui::Modifiers::NONE), egui::Event::Text("h".into())]);
+    crate::test_harness::frames(&mut h, 2);
+    for ch in badge.chars() {
+        let key = egui::Key::from_name(&ch.to_string()).expect("a letter key");
+        h.input_mut().events.extend([key_event(key, true, egui::Modifiers::NONE), egui::Event::Text(ch.to_lowercase().to_string())]);
+        crate::test_harness::frame(&mut h);
+    }
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.state().canvas.highlighter.is_some(), "Alt, H, {badge} turns highlighter mode on");
+    assert!(h.state().session.pending.as_ref().is_none_or(|p| p.highlight.is_none()), "not a colour for what is typed next");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Alpha", "no letter typed");
+}
+
 #[test]
 fn qat_keytips_follow_custom_order_and_skip_disabled_commands() {
     let mut a = app();

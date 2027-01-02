@@ -12,6 +12,9 @@ use super::{
 const LINE_NUMBER_STYLE: &str = "LineNumber";
 const LINE_NUMBER_STYLE_NAME: &str = "line number";
 
+/// The page-field state a page-dependent layout depends on ([`FieldCtx::page_key`]).
+pub(crate) type PageKey = (u32, u32, u32, u32, u64, wordcraft_doc::section::NumFormat);
+
 /// A layout pass: finished, or to be done again with the page totals it found, or with the
 /// floats placed above their anchors it found ([`EarlyFloats`]).
 pub(crate) enum Pass {
@@ -27,6 +30,14 @@ pub(crate) struct Ctx<'a> {
     pub(crate) cache: &'a mut LayoutCache,
     pub(crate) opts: &'a LayoutOptions,
     pub(crate) counters: Counters,
+    /// The body block that starts the latest keep-with-next chain, with the list counters as
+    /// they stood before it was counted: measuring the chain again from its start gives its
+    /// paragraphs the labels they were placed with (#6593).
+    pub(crate) chain_start: Option<(usize, Counters)>,
+    /// The room the table ending that chain needs to start, measured once for all its paragraphs:
+    /// the table's block, the width, the look-ahead's list counters, and the equation count and
+    /// page-field state it was measured with, and the room.
+    pub(crate) chain_table: Option<(usize, u32, Counters, (u32, PageKey), f32)>,
     /// List `num` ids touched while laying out a turned cell, to keep only their counter state.
     pub(crate) num_log: Option<Vec<u32>>,
     pub(crate) fields: FieldCtx,
@@ -38,6 +49,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) boxes: wordcraft_doc::BoxBudget,
     /// Linked text boxes (Create Link).
     pub(crate) chains: textbox::Chains,
+    pub(crate) cell_pages: Arc<super::table_flow::CellPages>,
     /// The current section's document grid (body text only: none for headers and footers).
     pub(crate) grid: para::Grid,
     /// Whether tracked deletions are left out in the story being laid out
@@ -467,7 +479,11 @@ impl Ctx<'_> {
         if let Some(h) = self.fitted.get(&key) {
             return *h;
         }
+        // The box's own text isn't on the pages of the paragraph holding it (drawing it sees no
+        // page map either), and the key above leaves the map out.
+        let outer = std::mem::take(&mut self.fields.page_from);
         let h = textbox::fitted_height(self, id, w);
+        self.fields.page_from = outer;
         self.fitted.insert(key, h);
         h
     }
@@ -635,6 +651,8 @@ mod tests {
             cache: &mut cache,
             opts: &opts,
             counters: Default::default(),
+            chain_start: None,
+            chain_table: None,
             num_log: None,
             fields: FieldCtx::default(),
             notes_hash: 0,
@@ -642,6 +660,7 @@ mod tests {
             eq_count: 0,
             boxes: Default::default(),
             chains: Default::default(),
+            cell_pages: Default::default(),
             grid: Default::default(),
             hide_deleted: opts.hides_deleted(StoryRef::Body),
             uses_totals: false,

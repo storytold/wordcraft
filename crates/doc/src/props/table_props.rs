@@ -20,6 +20,9 @@ pub enum TextDirection {
     #[default]
     Horizontal,
     /// Turned 90° clockwise: lines read top to bottom and stack from right to left (`tbRl`).
+    /// The shared model keeps left-to-right vertical text (`tbLrV`, #9942) apart since craft-libs fbf7e7045b;
+    /// WordCraft turns it this way until it lays it out.
+    #[serde(alias = "downLeftToRight")]
     Down,
     /// Turned 90° counter-clockwise: lines read bottom to top and stack from left to right (`btLr`).
     Up,
@@ -65,6 +68,9 @@ pub enum TextVert {
     #[default]
     Horz,
     /// Turned 90° clockwise (`vert`).
+    /// The shared model keeps `mongolianVert` (left-to-right vertical text, #9942) apart since craft-libs
+    /// fbf7e7045b; WordCraft turns it this way until it lays it out.
+    #[serde(alias = "vertLeftToRight")]
     Vert,
     /// Turned 270° (`vert270`).
     Vert270,

@@ -70,7 +70,8 @@ changes.
 **Admission timing.** The candidate check reads the newest CI run on the candidate commit and
 main's latest finished Sonar analysis, so pick a quiet main, wait for its CI and SonarCloud analysis
 to finish green, then dispatch the producer and, once it succeeds, the signer, before another main
-push lands a newer analysis.
+push lands a newer analysis. CI's nightly build from source (05:41 UTC) counts as well: if it ran on
+the candidate commit after the push, it must have finished green too.
 
 **Platform rows.** The producer caller lists
 `platforms: '["windows-x86_64","linux-x86_64","macos-aarch64","macos-x86_64"]'` on its single job:

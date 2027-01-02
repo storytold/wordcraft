@@ -338,6 +338,9 @@ pub struct Label {
     pub runs: Vec<LabelRun>,
     pub x: f32,
     pub width: f32,
+    /// Where the text after the label starts, from the line's start edge and before the paragraph's
+    /// alignment moves it: past the label's own alignment and its tab or space.
+    pub(crate) text_x: f32,
 }
 
 /// Ruby text laid out over its base text's cluster.

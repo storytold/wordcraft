@@ -43,8 +43,8 @@ pub struct FieldCtx {
     /// empty).
     pub bookmark_error: Arc<str>,
     /// Where a paragraph runs onto later pages: from text offset `.0` on, its fields are on page
-    /// `.1` (ascending offsets). Empty except during the layout of a body paragraph split across
-    /// pages, for its later pages (#1352); nothing else laid out meanwhile sees it.
+    /// `.1` (ascending offsets). Used for a split body paragraph (#1352) or a cell whose
+    /// placement was found on the preceding pass (#12284).
     pub page_from: Vec<(usize, u32)>,
 }
 

@@ -95,6 +95,78 @@ fn browser_recent_hides_old_names_on_home_and_open() {
     }
 }
 
+fn announces_open_failure(h: &egui_kittest::Harness<'_, WordApp>, name: &str, cause: &str) -> bool {
+    use egui::accesskit::{Live, Role};
+    use egui_kittest::kittest::NodeT;
+
+    h.query_all_by_role(Role::Alert).any(|n| {
+        let node = n.accesskit_node();
+        node.live() == Live::Assertive && node.label().is_some_and(|text| text.contains(name) && text.contains(cause))
+    })
+}
+
+/// #1464: a failed Browse must say why even before there is a document to carry a status bar.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn browse_from_start_explains_a_failed_open_and_allows_retry() {
+    use wordcraft_doc::{Document, StoryRef};
+
+    // An interrupted copy and the complete file, both from the same synthetic document.
+    let dir = craft_testkit::TempDir::new("browse").unwrap();
+    let name = "partial.docx";
+    let partial = dir.file(name).unwrap();
+    let complete = dir.file("plain.docx").unwrap();
+    let text = "Pine/elm/oak";
+    let bytes = wordcraft_engine::io::save_bytes("plain.docx", &Document::from_text(text)).unwrap();
+    std::fs::write(&partial, &bytes[..bytes.len() / 2]).unwrap();
+    std::fs::write(&complete, bytes).unwrap();
+    let cause = wordcraft_engine::io::open_path(&partial).expect_err("incomplete DOCX");
+
+    let files = Arc::new(ScriptedFiles::held());
+    let mut app = app_with_files(&files);
+    assert!(app.start_screen());
+    let mut h = harness(app, egui::vec2(1440.0, 900.0));
+    assert!(!h.state().has_document());
+    h.get_by_label("Open").click();
+    h.run_steps(4);
+    let browse = |h: &mut egui_kittest::Harness<'_, WordApp>, answer| {
+        h.get_by_label("Browse…").focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        assert!(files.answer(answer).is_some(), "Browse requested a file");
+        h.run_steps(4);
+    };
+    let shows = |h: &egui_kittest::Harness<'_, WordApp>, text: &str| h.query_all_by_label_contains(text).next().is_some();
+
+    browse(&mut h, Picked::Cancelled);
+    assert!(h.state().ui.backstage && h.state().ui.backstage_page == "open", "Cancel left File > Open available");
+    assert!(!h.state().has_document() && h.state().session.path.is_none());
+    browse(&mut h, Picked::Paths(vec![partial.clone()]));
+    assert!(!h.state().has_document() && h.state().session.path.is_none());
+    assert!(h.state().ui.recent.is_empty());
+    let announced = announces_open_failure(&h, name, &cause);
+    let focused = h.get_by_label("Browse…").is_focused();
+
+    // Retry from the UI the failed open actually left us, without reopening File.
+    browse(&mut h, Picked::Paths(vec![complete.clone()]));
+    assert!(h.state().has_document() && !h.state().ui.backstage);
+    assert_eq!(h.state().session.path.as_deref(), Some(complete.as_path()));
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), text);
+    assert!(!shows(&h, name) && !shows(&h, &cause), "the failure did not follow the retry");
+
+    // Check the same tree queries with a document open before judging the Start screen.
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "open"})).unwrap();
+    h.run_steps(4);
+    browse(&mut h, Picked::Paths(vec![partial]));
+    assert!(!h.state().ui.backstage);
+    assert_eq!(h.state().session.path.as_deref(), Some(complete.as_path()));
+    assert_eq!(h.state().session.doc.plain_text(StoryRef::Body), text);
+    assert!(shows(&h, name) && shows(&h, &cause), "with a document open, Browse should expose {name} and {cause}");
+    assert!(announced, "from Start, Browse should announce {name} and {cause}");
+    assert!(focused, "Browse kept keyboard focus for the retry");
+}
+
 /// #2938: opening a deleted file from Recent keeps File open and the page shows the error instead
 /// of closing it on a greyed-out window.
 #[test]
@@ -113,6 +185,43 @@ fn opening_a_missing_recent_file_keeps_file_open_with_the_error() {
     let err = h.state().backstage_state.open_error.clone().expect("the page kept the error");
     assert!(!err.is_empty());
     h.get_by_label(err.as_str());
+}
+
+/// The empty window's Browse has no File page behind it. A host handing over named bytes
+/// instead of a path must still leave one live explanation, until Back or another attempt.
+#[test]
+fn browse_from_the_empty_window_announces_and_retires_a_failed_open() {
+    let files = Arc::new(ScriptedFiles::held().in_browser());
+    let mut app = app_with_files(&files);
+    assert!(app.start_screen());
+    let mut h = harness(app, egui::vec2(1440.0, 900.0));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(!h.state().ui.backstage && !h.state().has_document());
+
+    let name = "interrupted.docx";
+    let bytes = b"PK\x03\x04"; // Only a ZIP local header signature, not a complete document.
+    let cause = wordcraft_engine::io::open_bytes(name, bytes).expect_err("incomplete DOCX");
+    let interrupted = || Picked::Contents(vec![(name.into(), bytes.to_vec())]);
+    let browse = |h: &mut egui_kittest::Harness<'_, WordApp>, answer| {
+        h.get_by_label("Browse…").click();
+        h.run_steps(4);
+        assert!(files.answer(answer).is_some());
+        h.run_steps(4);
+    };
+    browse(&mut h, interrupted());
+    assert!(!h.state().has_document() && h.state().ui.backstage && h.state().ui.backstage_page == "open");
+    assert!(announces_open_failure(&h, name, &cause));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(4);
+    assert!(!h.state().ui.backstage && !h.state().has_document());
+    h.state_mut().run("ui.backstage", json!({"value": true, "page": "open"})).unwrap();
+    h.run_steps(4);
+    assert!(h.query_all_by_label_contains(name).next().is_none(), "Back retired the notice");
+    browse(&mut h, interrupted());
+    assert!(h.query_all_by_label_contains(name).next().is_some());
+    browse(&mut h, Picked::Cancelled);
+    assert!(h.state().ui.backstage && h.query_all_by_label_contains(name).next().is_none(), "cancelled retry");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -549,6 +658,38 @@ fn an_unusable_saved_folder_falls_back_to_the_apps_own() {
     a.session.prefs.user_templates_folder = Some(own.to_string_lossy().into_owned());
     assert_eq!(a.user_templates_dir(), Some(own.clone()));
     let _ = std::fs::remove_dir_all(&own);
+}
+
+/// #4913: the context menu acts on the row it was opened for, even when another
+/// document was previously focused. The full path is plain text, not a document copy.
+#[test]
+fn recent_menu_copies_the_right_clicked_path_on_home_and_open() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::ClipboardHandle;
+
+    for page in ["home", "open"] {
+        let mut a = new_app();
+        a.start_screen();
+        a.ui.recent = vec!["/tmp/first.docx".into(), "/tmp/Reports/Quarterly plan.docx".into()];
+        let list = a.ui.recent.clone();
+        a.run("ui.backstage", json!({"value": true, "page": page})).unwrap();
+        let mut h = crate::test_harness::builder_with(|| crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default())))
+            .with_size(egui::vec2(1440.0, 900.0))
+            .build_eframe(move |_| a);
+        h.run_steps(4);
+        recent_row(&h, "first.docx").unwrap().focus();
+        h.run_steps(2);
+        recent_row(&h, "Quarterly plan.docx").unwrap().click_secondary();
+        h.run_steps(3);
+        h.get_by_label("Copy path").click();
+        h.run_steps(4);
+        let clip = ClipboardHandle::of(&h.ctx);
+        assert_eq!(clip.read_text().unwrap().as_deref(), Some(list[1].as_str()), "{page}");
+        assert_eq!(h.state().ui.recent, list);
+        assert!(h.state().ui.backstage && !h.state().has_document(), "{page}: copying does not open a file");
+        assert!(h.state_mut().run("ui.recentCopyPath", json!({"path": "/tmp/unlisted.docx"})).is_err());
+        assert_eq!(clip.read_text().unwrap().as_deref(), Some(list[1].as_str()), "an unlisted path cannot overwrite the clipboard");
+    }
 }
 
 /// A recent row's Remove (the Delete key on the focused row) and Clear Recent Files (the row's

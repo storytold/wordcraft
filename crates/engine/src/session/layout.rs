@@ -15,11 +15,13 @@ impl Session {
 
     /// [`Session::layout`] as Print Layout lays the document out, whatever view is showing: where
     /// page numbers stored in the document come from (#9871), since Web Layout, Draft and Outline
-    /// have one continuous page. The view's own layout stays cached beside it.
+    /// have one continuous page. Showing hidden text or field codes is also a display choice
+    /// (#9899). The view's own layout stays cached beside it.
     pub(crate) fn page_layout(&mut self) -> Arc<DocLayout> {
         let (mode, read_mode) = (self.view.mode, self.view.read_mode);
         (self.view.mode, self.view.read_mode) = (ViewMode::Print, false);
-        let l = self.layout();
+        let typing = self.typing_word();
+        let l = self.layout_with_visibility(typing, (false, false));
         (self.view.mode, self.view.read_mode) = (mode, read_mode);
         l
     }
@@ -57,6 +59,11 @@ impl Session {
     }
     /// [`Session::layout`] with `typing` as the word being typed.
     fn layout_with(&mut self, typing: Option<wordcraft_layout::TypingWord>) -> Arc<DocLayout> {
+        let shown = (self.view.marks || self.prefs.marks.hidden, self.view.field_codes);
+        self.layout_with_visibility(typing, shown)
+    }
+
+    fn layout_with_visibility(&mut self, typing: Option<wordcraft_layout::TypingWord>, shown: (bool, bool)) -> Arc<DocLayout> {
         let LayoutOptions { view: mode, web_width: width, read_height: height, .. } = self.view_layout_options();
         let spacing = if self.view.read_mode { self.view.read_line_spacing.map(f32::to_bits) } else { None };
         // Deletions in balloons depend on the view (the Comments pane, Read Mode, side by side), so
@@ -64,7 +71,6 @@ impl Session {
         let revisions = self.revision_layout_options();
         let deleted = (revisions.hide_deleted, revisions.hide_marked, revisions.deletions_in_balloons);
         let outline = (mode == ViewMode::Outline).then(|| self.view.outline.view());
-        let shown = (self.view.marks || self.prefs.marks.hidden, self.view.field_codes);
         // A dictionary or Language pack installed, removed or edited (in this document's window or
         // any other) proofs it again, open or parked.
         let rev = (self.rev, wordcraft_proof::dictionary_generation());

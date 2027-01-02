@@ -5,7 +5,7 @@ use wordcraft_engine::Session;
 
 use super::*;
 use crate::Services;
-use crate::dialogs::host::{FormHost, WordForm, close_all, open_form};
+use crate::dialogs::host::{Filed, FormHost, WordForm, close_all, open_form};
 
 fn app(text: &str) -> WordApp {
     WordApp::new(Session::new(wordcraft_doc::Document::from_text(text)), Services::default())
@@ -63,6 +63,24 @@ fn caption_dialog_numbers_with_chapters() {
     // The label is offered next time and saved with the preferences.
     assert!(CaptionForm::read(&a).labels.contains(&"Plate".to_string()));
     assert_eq!(a.prefs().caption_labels, vec!["Plate".to_string()]);
+}
+
+/// Delete Label drops the label the form deleted, not a custom label that the app took in (from
+/// another WordCraft process) after the form opened.
+#[test]
+fn delete_label_keeps_a_label_added_after_the_form_opened() {
+    let mut a = app("A chart");
+    a.ui.caption_labels = vec!["Plate".into(), "Chart".into()];
+    let mut f = CaptionForm::read(&a);
+    a.ui.caption_labels.push("Map".into());
+    // Delete Label on "Plate", as the button does.
+    f.labels.retain(|l| l != "Plate");
+    f.deleted.push("Plate".into());
+    f.applied(&mut a, Filed::Act(caption::DELETE_LABEL), Ok(&[]));
+    assert_eq!(a.ui.caption_labels, vec!["Chart".to_string(), "Map".to_string()]);
+    // A second Delete Label with nothing new to delete changes nothing.
+    f.applied(&mut a, Filed::Act(caption::DELETE_LABEL), Ok(&[]));
+    assert_eq!(a.ui.caption_labels, vec!["Chart".to_string(), "Map".to_string()]);
 }
 
 #[test]
@@ -244,6 +262,43 @@ fn cross_reference_dialog_lists_targets_and_inserts_a_ref_field() {
     assert!(a.session.doc.plain_text(StoryRef::Body).ends_with("See Equation 1"));
     // Nothing to pick: nothing to insert.
     assert_eq!(CrossRefForm::read(&a, "table").params(), None);
+}
+
+/// The dialog stays beside the document: editing the heading that is picked keeps that target
+/// picked, and a target that is gone leaves the first one picked.
+#[test]
+fn cross_reference_dialog_keeps_the_picked_heading_when_its_text_is_edited() {
+    let mut a = app("Alpha\nBeta\nGamma\nSee ");
+    for word in ["Alpha", "Beta", "Gamma"] {
+        a.run("select.text", json!({"text": word})).unwrap();
+        a.run("styles.apply", json!({"style": "Heading 1"})).unwrap();
+    }
+    a.run("caret.docEnd", json!({})).unwrap();
+    a.run("insert.crossReference", json!({})).unwrap();
+    assert_eq!(form::<CrossRefForm>(&a).targets, ["Alpha", "Beta", "Gamma"]);
+    a.dialog_host.get_mut::<FormHost<CrossRefForm>>().expect("the dialog is open").form_mut().selected = Some(1);
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(4);
+    // Typing in the picked heading changes its text, not which target is picked.
+    h.state_mut().run("select.text", json!({"text": "Beta"})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "Beta two"})).unwrap();
+    h.run_steps(4);
+    let f = form::<CrossRefForm>(h.state());
+    assert_eq!(f.targets, ["Alpha", "Beta two", "Gamma"]);
+    assert_eq!(f.selected, Some(1));
+    assert_eq!(f.params().unwrap()["target"], "Beta two");
+    // Another heading edited: the picked one stays.
+    h.state_mut().run("select.text", json!({"text": "Gamma"})).unwrap();
+    h.state_mut().run("text.insert", json!({"text": "Gamma two"})).unwrap();
+    h.run_steps(4);
+    assert_eq!(form::<CrossRefForm>(h.state()).selected, Some(1));
 }
 
 /// #2940: a label made with Insert Caption › New Label is a Reference type of the

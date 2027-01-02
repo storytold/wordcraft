@@ -6,6 +6,34 @@ use wordcraft_doc::{Document, Pos};
 
 use super::*;
 
+/// #7960: a press on plain text still checks for a draggable shape behind it.
+/// A miss on this page must not inspect unrelated pages.
+#[test]
+fn a_missed_behind_text_drag_only_searches_the_pointer_page() {
+    let measure = |extra: usize| {
+        let mut doc = Document::from_text(&vec!["Text"; extra + 1].join("\n"));
+        for i in 1..=extra {
+            doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap().props.page_break_before = Some(true);
+        }
+        let mut app = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+        app.run("insert.shape", json!({"kind": "rectangle", "width": 100, "height": 60})).unwrap();
+        app.run("arrange.wrap", json!({"wrap": "behindText"})).unwrap();
+        app.run("arrange.bounds", json!({"page": 0, "x": 200, "y": 300})).unwrap();
+        app.run("caret.docStart", json!({})).unwrap();
+        let layout = app.session.layout();
+        assert!(layout.pages.len() > extra);
+        let drag_at = |point| behind_drag_on_page(&app, &layout, StoryRef::Body, 0, point, EDGE);
+        let hit = drag_at((250.0, 330.0)).unwrap();
+        assert_eq!(hit.pos(), Pos::body(0, 0));
+        wordcraft_doc::work::count(|| {
+            assert!(drag_at((120.0, 100.0)).is_none());
+        })
+    };
+    let small = measure(0);
+    let large = measure(200);
+    assert_eq!(small, large, "the same first page should take the same work");
+}
+
 /// #4764: Ctrl+Shift drags the selected object into an aligned copy, without changing
 /// the original or clipboard, and the whole drop is one undo step.
 #[test]
@@ -1698,6 +1726,15 @@ fn rotation_drag_turns_picture_pixels_live_and_commits_once_or_cancels() {
     }
 }
 
+/// How many meshes the frame paints, also inside a replayed bar. The status bar is one group of shapes until something
+/// that it depends on changes; then its icons are shapes of their own for one frame. A test beside this one can change
+/// the dictionary, which is such a thing, between the two frames that are compared (#11878).
+fn meshes(h: &crate::table_resize::tests::H) -> usize {
+    let mut shapes = Vec::new();
+    crate::chrome::tests::collect_shapes(&h.output().shapes, &mut shapes);
+    shapes.iter().filter(|s| matches!(s, egui::Shape::Mesh(_))).count()
+}
+
 #[test]
 fn rotation_drag_keeps_text_boxes_outline_only_until_their_text_can_rotate() {
     use crate::table_resize::tests::{button, steps};
@@ -1717,7 +1754,6 @@ fn rotation_drag_keeps_text_boxes_outline_only_until_their_text_can_rotate() {
     let (start, end) = (center - egui::vec2(0.0, radius), center + egui::vec2(radius, 0.0));
     // The frame's textured meshes at rest: a preview texture would add one. The pictures of the pages render on the
     // host's jobs, so run the queue and take a frame to upload them before sampling (#9821).
-    let meshes = |h: &crate::table_resize::tests::H| h.output().shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
     jobs.run_all();
     steps(&mut h, 1);
     let at_rest = meshes(&h);
@@ -1773,7 +1809,6 @@ fn dragging_a_large_picture_renders_a_preview_within_the_gpu_texture_limit() {
     let max_side = h.ctx.input(|i| i.max_texture_side);
     assert!(hit.bounds().w * h.ctx.pixels_per_point() > max_side as f32, "unclamped picture exceeds the texture limit");
     let at = crate::canvas::page_to_screen(h.state_mut(), hit.page, hit.rect.x + 10.0, hit.rect.y + 10.0).expect("the picture center is visible");
-    let meshes = |h: &H| h.output().shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count();
     let at_rest = meshes(&h);
     h.event(Event::PointerMoved(at));
     button(&h, at, true);
