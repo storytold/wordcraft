@@ -6,8 +6,10 @@ use super::model::{ClKind, Line, VisCl};
 pub(super) enum Dir<'l> {
     /// Paragraph text: the paragraph's levels at the piece's offset.
     Para,
-    /// Text laid out on its own (a field result): these levels, by byte of the text.
-    Own(&'l [u8]),
+    /// Text laid out on its own (a field result, a list label): these levels, by byte of the
+    /// text, and the fallback direction for digits in Context numeral mode when no non-number
+    /// character sits beside them in the text.
+    Own(&'l [u8], bool),
     /// Each strong run in its own direction (list labels, ruby, left-to-right results).
     Guess,
 }
