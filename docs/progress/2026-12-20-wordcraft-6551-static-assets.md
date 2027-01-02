@@ -1,0 +1,1 @@
+- 2026-12-20 · The web build stages its description, crawler policy and a standalone missing-page response (#6551, partial). Viewport and input accessibility and Lighthouse measurements remain open.

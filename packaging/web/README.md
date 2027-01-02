@@ -8,6 +8,7 @@ static site in `wordcraft-web-<version>/`:
 | `index.html` | The page. It loads everything through relative URLs. |
 | `wordcraft-web-<hash>.js` | wasm-bindgen glue (generated, ES module) |
 | `wordcraft-web-<hash>_bg.wasm` | The app, about 13 MB, or 5 MB with compression |
+| `robots.txt`, `404.html` | Crawler policy and a standalone page for missing routes or assets |
 | `_headers`, `.htaccess` | Sample header rules for Netlify/Cloudflare Pages and Apache |
 
 There is no server-side code. Upload the folder's contents anywhere that serves static files.
@@ -17,7 +18,12 @@ There is no server-side code. Upload the folder's contents anywhere that serves 
 All URLs in `index.html` are relative (`public_url = "./"` in `apps/wordcraft-web/Trunk.toml`),
 so the site works at a domain root (`https://example.com/`), under a prefix
 (`https://example.com/tools/wordcraft/`) and from a CDN bucket. The asset names carry a content
-hash, so they can be cached forever. Only `index.html` needs revalidation.
+hash, so they can be cached forever. The unfingerprinted HTML and crawler policy can be revalidated.
+
+Trunk copies `robots.txt` and `404.html` into the site without fingerprinting their names.
+Hosts such as Cloudflare Pages recognize a root-level `404.html` and return their missing-page
+response for an unknown asset instead of falling back to the editor shell. When hosting under
+a path prefix, the domain's root `robots.txt` remains the crawler policy for that domain.
 
 ## Required server settings
 
@@ -36,10 +42,16 @@ hash, so they can be cached forever. Only `index.html` needs revalidation.
   COEP `require-corp`, also send `Cross-Origin-Resource-Policy: same-origin` (or `cross-origin`
   when the files live on a CDN) on the app's files.
 
-nginx example:
+On Apache, add `ErrorDocument 404 /wordcraft/404.html` to the supplied `.htaccess`
+when serving the app under `/wordcraft/`. For a site at the domain root, use
+`ErrorDocument 404 /404.html`. The path must start with a slash so Apache serves
+the local page with the original 404 status.
+
+The nginx example below serves the same page. Adjust both paths if you mount the app elsewhere.
 
 ```nginx
 location /wordcraft/ {
+    error_page 404 /wordcraft/404.html;
     types { application/wasm wasm; text/javascript js; text/html html; }
     gzip on;
     gzip_types application/wasm text/javascript text/html;
