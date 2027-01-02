@@ -479,8 +479,9 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
     // Where the items of this table's current fragment start; none before a body row is placed.
     let page_from = std::cell::Cell::new(None::<usize>);
     let pending_end: std::cell::RefCell<Vec<Placed>> = std::cell::RefCell::new(Vec::new());
-    let pending_spans: std::cell::RefCell<Vec<(f32, f32)>> = std::cell::RefCell::new(Vec::new());
-    let in_spans = |spans: &[(f32, f32)], rect: &Rect| spans.iter().any(|&(sx, sw)| (rect.x - sx).abs() < 0.01 && (rect.w - sw).abs() < 0.01);
+    let pending_spans: std::cell::RefCell<Vec<table::MergeSpan>> = std::cell::RefCell::new(Vec::new());
+    let span_of =
+        |spans: &[table::MergeSpan], rect: &Rect| spans.iter().find(|s| (rect.x - s.x).abs() < 0.01 && (rect.w - s.w).abs() < 0.01).copied();
     let place = |pb: &mut PageBuilder, row: &table::RowLayout, (x, bottom): (f32, f32), body: bool| {
         let y = pb.y;
         let limit = pb.bottom.min(bottom).max(y + row.height);
@@ -499,7 +500,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                     it
                 })
                 .collect();
-            *pending_spans.borrow_mut() = row.merge.spans.iter().map(|&(mx, mw)| (x + mx, mw)).collect();
+            *pending_spans.borrow_mut() = row.merge.spans.iter().map(|s| table::MergeSpan { x: x + s.x, ..*s }).collect();
         }
         if let Some(pg) = pb.page() {
             if starts_fragment {
@@ -511,10 +512,11 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             let is_background = |it: &&Placed| matches!(it, Placed::Fill { .. } | Placed::Clip { .. });
             let backgrounds = top.iter().filter(is_background);
             let rules = top.iter().filter(|it| !is_background(it));
-            for it in backgrounds.chain(&row.items).chain(rules) {
+            let joins: &[Placed] = if starts_fragment { &[] } else { &row.merge.joins };
+            for it in backgrounds.chain(&row.items).chain(rules).chain(joins) {
                 let mut it = it.clone();
                 let is_merge = match &it {
-                    Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } => in_spans(&row.merge.spans, rect),
+                    Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } => span_of(&row.merge.spans, rect).is_some(),
                     _ => false,
                 };
                 it.translate(x, y);
@@ -539,14 +541,18 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         if let Some(pg) = pb.page() {
             // Only merged cell areas end with the last row of this fragment (#9191).
             for it in pg.items.iter_mut().skip(page_from.get().unwrap_or(usize::MAX)) {
+                let covered = matches!(it, Placed::Cell { covered: true, .. });
                 if let Placed::Fill { rect, .. } | Placed::Clip { rect, .. } | Placed::Cell { rect, .. } = it
-                    && in_spans(&spans, rect)
+                    && let Some(span) = span_of(&spans, rect)
                     && rect.y < bottom
                     && rect.bottom() > bottom
                 {
-                    rect.h = bottom - rect.y;
+                    // With cell spacing the cell closes above the bottom of its row.
+                    rect.h = (bottom - if covered { 0.0 } else { span.inset } - rect.y).max(0.0);
                 }
             }
+            let under = |s: &table::MergeSpan| s.under.map(|color| Placed::Fill { rect: Rect::new(s.x, bottom - s.inset, s.w, s.inset), color });
+            pg.items.extend(spans.iter().filter_map(under));
             pg.items.extend(end);
         }
         page_from.set(None);
@@ -776,7 +782,7 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
         if let Some(pg) = pb.page() {
             let mut y = r.y;
             for row in &tl.rows {
-                for it in &row.items {
+                for it in row.whole() {
                     let mut it = it.clone();
                     it.translate(r.x, y);
                     pg.items.push(it);

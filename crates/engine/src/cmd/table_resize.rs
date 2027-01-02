@@ -466,9 +466,31 @@ fn geometry(t: &Table, boxes: &[&CellBox]) -> Option<(Vec<f32>, Vec<DrawnRow>)> 
     Some((cols, rows))
 }
 
+/// [`cell_boxes`], each as big as its rows and columns: with cell spacing, that is the cell's box and
+/// the space around it, so its sides are the grid lines.
+fn grid_boxes(l: &DocLayout, doc: &Document, page: usize) -> Vec<CellBox> {
+    let mut boxes = cell_boxes(l, page);
+    let mut spaced: Vec<(StoryRef, Path, Option<wordcraft_layout::CellBorders<'_>>)> = Vec::new();
+    for b in &mut boxes {
+        let i = match spaced.iter().position(|(s, p, _)| *s == b.story && *p == b.table) {
+            Some(i) => i,
+            None => {
+                let t = doc.table(b.story, &b.table).filter(|t| t.props.cell_spacing.is_some());
+                spaced.push((b.story, b.table.clone(), t.map(|t| wordcraft_layout::CellBorders::new(doc, t))));
+                spaced.len() - 1
+            }
+        };
+        if let Some([left, top, right, bottom]) = spaced.get(i).and_then(|(_, _, c)| c.as_ref()).and_then(|c| c.spacing_around(b.row, b.cell)) {
+            let r = b.rect;
+            b.rect = Rect::new(r.x - left, r.y - top, r.w + left + right, r.h + top + bottom);
+        }
+    }
+    boxes
+}
+
 /// Every table drawn on a page, with its geometry there (`edge` is a placeholder).
 pub(crate) fn tables_on(l: &DocLayout, doc: &Document, page: usize) -> Vec<ResizeTarget> {
-    let boxes = cell_boxes(l, page);
+    let boxes = grid_boxes(l, doc, page);
     let mut tables: Vec<(StoryRef, &Path)> = Vec::new();
     for b in &boxes {
         if !tables.iter().any(|(s, p)| *s == b.story && **p == b.table) {
@@ -632,7 +654,7 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
     // anchor): measure how far in it came and put it right once.
     if moved
         && let Some(d) = plan.indent_by
-        && let Some(got) = drawn_start_in(&s.layout(), page, &target)
+        && let Some(got) = drawn_start_in(&s.layout(), &s.doc, page, &target)
         && (got - d).abs() > 0.05
     {
         move_start_edge(s.doc.table_mut(target.story, &target.table)?, d - got, false);
@@ -784,7 +806,7 @@ pub(crate) fn keep_start_edge(s: &mut Session, page: usize, target: &ResizeTarge
     if !target.rtl {
         return Ok(());
     }
-    if let Some(now) = drawn_width(&s.layout(), page, target)
+    if let Some(now) = drawn_width(&s.layout(), &s.doc, page, target)
         && let grew = now - (target.right() - target.left())
         && grew.abs() > 0.05
     {
@@ -796,8 +818,8 @@ pub(crate) fn keep_start_edge(s: &mut Session, page: usize, target: &ResizeTarge
 }
 
 /// How wide `target`'s table is drawn now, on `page` or the page a change moved it to.
-fn drawn_width(l: &DocLayout, page: usize, target: &ResizeTarget) -> Option<f32> {
-    let boxes = cell_boxes(l, drawn_page(l, page, target));
+fn drawn_width(l: &DocLayout, doc: &Document, page: usize, target: &ResizeTarget) -> Option<f32> {
+    let boxes = grid_boxes(l, doc, drawn_page(l, page, target));
     let mine: Vec<_> = boxes.iter().filter(|b| b.story == target.story && b.table == target.table).collect();
     let left = mine.iter().map(|b| b.rect.x).min_by(f32::total_cmp)?;
     let right = mine.iter().map(|b| b.rect.right()).max_by(f32::total_cmp)?;
@@ -821,8 +843,8 @@ fn drawn_page(l: &DocLayout, page: usize, target: &ResizeTarget) -> usize {
 
 /// How far in from where `target` had it the table's start edge (left, or a right-to-left
 /// table's right) is drawn now: on `page`, or the page the change moved it to.
-fn drawn_start_in(l: &DocLayout, page: usize, target: &ResizeTarget) -> Option<f32> {
-    let boxes = cell_boxes(l, drawn_page(l, page, target));
+fn drawn_start_in(l: &DocLayout, doc: &Document, page: usize, target: &ResizeTarget) -> Option<f32> {
+    let boxes = grid_boxes(l, doc, drawn_page(l, page, target));
     let mine = boxes.iter().filter(|b| b.story == target.story && b.table == target.table);
     if target.rtl {
         mine.map(|b| b.rect.right()).max_by(f32::total_cmp).map(|right| target.right() - right)

@@ -176,7 +176,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
     };
     let mut row_y = ty;
     for row in &layout.rows {
-        for item in &row.items {
+        for item in row.whole() {
             let mut item = item.clone();
             item.translate(tx, row_y);
             items.push(item);
