@@ -51,6 +51,15 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
             if level_row(ui, "Direct formatting", &txt, empty, "Clear Character Formatting", empty) {
                 clear = Some("characterFormatting");
             }
+            if !chr["range"].is_null()
+                && Button::new(tl!("Select This Text Run").to_owned())
+                    .tooltip(tl!("Select the text in this formatting run up to an object or a change in formatting"))
+                    .show(ui)
+                    .clicked()
+            {
+                let _ = app.run("select.range", chr["range"].clone());
+                app.canvas.focus_page(&ctx);
+            }
         });
         Row::new().wrap(true).show(ui, |ui, _| {
             // PLAN: assumed `Props::tooltip(impl Into<Label>)` on the common props.

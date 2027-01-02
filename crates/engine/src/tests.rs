@@ -11822,6 +11822,41 @@ fn style_inspector_reports_and_clears_levels() {
 }
 
 #[test]
+fn inspector_range_follows_the_character_shown_on_either_side_of_a_run_boundary() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("左café右"));
+    run(&mut s, "select.text", json!({"text":"café"}));
+    run(&mut s, "format.bold", json!({"value":true}));
+    let start = "左".len();
+    let end = "左café".len();
+    let select_run = |s: &mut Session| {
+        let inspected = run(s, "styles.inspect", json!({}));
+        run(s, "select.range", inspected["character"]["range"].clone());
+        s.selected_text()
+    };
+    run(&mut s, "caret.set", json!({"pos":{"block":0,"off":start}}));
+    assert_eq!(select_run(&mut s), "左");
+    run(&mut s, "select.range", json!({"anchor":{"block":0,"off":end+3},"focus":{"block":0,"off":start}}));
+    assert_eq!(select_run(&mut s), "café");
+    run(&mut s, "caret.set", json!({"pos":{"block":0,"off":end}}));
+    assert_eq!(select_run(&mut s), "café");
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "format.italic", json!({"value":true}));
+    assert!(run(&mut s, "styles.inspect", json!({}))["character"]["range"].is_null());
+}
+
+#[test]
+fn inspector_range_stops_at_fields() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"Before"}));
+    run(&mut s, "insert.field", json!({"instr":"PAGE"}));
+    run(&mut s, "text.insert", json!({"text":"After"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    let inspected = run(&mut s, "styles.inspect", json!({}));
+    run(&mut s, "select.range", inspected["character"]["range"].clone());
+    assert_eq!(s.selected_text(), "After");
+}
+
+#[test]
 fn style_inspector_pane_and_hostile_params() {
     let mut s = Session::new(crate::sample::sample_document());
     let r = run(&mut s, "styles.inspector", json!({}));
