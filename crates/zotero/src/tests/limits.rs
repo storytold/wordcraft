@@ -75,6 +75,15 @@ fn rich_text_with_many_runs_is_linear() {
     assert_eq!(p.props_of_char(1).italic, Some(true));
 }
 
+// Rows pasted without their table are read as a table; their cell text is kept, not dropped.
+#[test]
+fn rich_text_keeps_table_cell_text() {
+    let frag = crate::rich::fragment("<tr><td>a</td><td>b</td></tr>", true, &CharProps::default());
+    let text: Vec<&str> = frag.blocks.iter().filter_map(|b| b.as_para()).map(|p| p.text.as_str()).collect();
+    let (a, b) = (text.iter().position(|t| t.contains('a')), text.iter().position(|t| t.contains('b')));
+    assert!(a.is_some() && b.is_some() && a <= b, "{text:?}");
+}
+
 /// Call `method` on a bridge over `s`.
 fn call(b: &mut Bridge, s: &mut Session, method: &str, args: Value) -> Result<Value, String> {
     let Value::Array(args) = args else { return Err("args must be an array".into()) };
