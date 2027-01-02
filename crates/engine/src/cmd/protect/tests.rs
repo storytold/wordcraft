@@ -45,7 +45,11 @@ fn replace_all_in_a_protected_document_skips_protected_matches() {
     select(&mut s, "Fill [NAME] in.");
     s.run("review.restrict", &json!({"exception": "add"})).unwrap();
     s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
-    let r = s.run("edit.replaceAll", &json!({"text": "[NAME]", "with": "Jane"})).unwrap();
+    let args = json!({"text": "[NAME]", "with": "Jane"});
+    let preview = s.run("edit.previewReplaceAll", &args).unwrap();
+    assert_eq!(preview["stories"], json!([{"story": StoryRef::Body, "kind":"body", "count":1}]));
+    let r = s.run("edit.replaceAll", &args).unwrap();
+    assert_eq!(preview["total"], r["replaced"]);
     assert_eq!(r["replaced"], 1, "{r}");
     let body = s.doc.plain_text(StoryRef::Body).replace(OBJ, "");
     assert!(body.contains("Locked [NAME]."), "{body}");
