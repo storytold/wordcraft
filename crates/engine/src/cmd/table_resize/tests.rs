@@ -203,6 +203,11 @@ fn a_selected_whole_table_scales_rows_on_earlier_pages_too() {
 #[test]
 fn whole_table_heights_trim_a_collapsed_merge_start_in_the_same_column() {
     let mut s = table_session(2, 1);
+    let (path, _, _) = s.sel.focus.path.cell().unwrap();
+    let table = s.doc.table_mut(s.sel.focus.story, &path).unwrap();
+    table.rows[0].cells[0].props.vmerge = VMerge::Restart;
+    table.rows[1].cells[0].props.vmerge = VMerge::Continue;
+    s.touch();
     let mut layout = (*s.layout()).clone();
     let target = tables_on(&layout, &s.doc, 0).into_iter().next().unwrap();
     for item in &mut layout.pages[0].items {
@@ -224,7 +229,8 @@ fn whole_table_heights_separate_rows_at_the_same_top_in_adjacent_columns() {
     section.columns.count = 2;
     let (path, _, _) = s.sel.focus.path.cell().unwrap();
     let table = s.doc.table_mut(s.sel.focus.story, &path).unwrap();
-    set_widths(table, vec![120.0]);
+    // Wider than its 216pt column, so the rows in the two columns overlap horizontally.
+    set_widths(table, vec![300.0]);
     for row in &mut table.rows {
         row.props.height = Some(180.0);
         row.props.height_rule = HeightRule::Exact;

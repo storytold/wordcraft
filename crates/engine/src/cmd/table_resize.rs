@@ -885,17 +885,18 @@ fn whole_table_heights(l: &DocLayout, doc: &Document, target: &ResizeTarget) -> 
         // A page may contain several flow regions, for instance in a multicolumn section.
         // Cells arrive in row/cell order within each fragment, restarting at the header or a
         // continuation row, or moving back to the top at a column break.
-        // Equal tops in the same column can be a zero-height merge start.
-        // Keep those rows together so geometry trims the spanning cell.
-        let mut extent: Option<(f32, f32)> = None;
+        // Equal tops can be a zero-height row whose every cell is part of a vertical merge, or
+        // the first row of another flow region. A table wider than its column overlaps the
+        // neighbouring column, so horizontal extents can't tell them apart: keep rows together
+        // at an equal top only when the table's own merges make the first one collapse, so
+        // geometry trims the spanning cell.
+        let merged_row =
+            |r: usize| t.rows.get(r).is_some_and(|row| !row.cells.is_empty() && row.cells.iter().all(|c| c.props.vmerge != VMerge::None));
         for fragment in mine.chunk_by(|a, b| {
-            let (left, right) = extent.take().unwrap_or((a.rect.x, a.rect.right()));
             if a.row == b.row && a.cell < b.cell {
-                extent = Some((left.min(b.rect.x), right.max(b.rect.right())));
                 return true;
             }
-            let overlaps = b.rect.x < right && b.rect.right() > left;
-            a.row < b.row && (a.rect.y < b.rect.y || (a.rect.y == b.rect.y && overlaps))
+            a.row < b.row && (a.rect.y < b.rect.y || (a.rect.y == b.rect.y && (a.row..b.row).all(merged_row)))
         }) {
             let (_, rows) = geometry(t, fragment);
             for row in rows {
