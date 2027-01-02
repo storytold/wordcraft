@@ -304,7 +304,9 @@ fn apply_plan(
     formatting: CellFormatting,
 ) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>), CmdError> {
     // The clipboard may outlive its source document. Resolve media keys before moving the cells.
-    let blocks = s.doc.adopt_fragment(frag);
+    let mut frag = frag.clone();
+    super::paste::share_media(s, &mut frag);
+    let blocks = s.doc.adopt_fragment(&frag);
     let src = lone_table(&blocks).ok_or_else(|| CmdError::Failed("the copied table is missing".into()))?;
     let src_rows = src.rows.len();
     // Inserted rows may hold merged cells, so rows can differ in cell count; the widest row

@@ -828,6 +828,77 @@ fn picture_pipeline() {
     assert!(s.run("picture.crop", &json!({"left": 0.1})).is_err());
 }
 
+/// A picture from elsewhere never takes on the Reset Picture or look history of one with the same bytes.
+#[test]
+fn a_pasted_picture_does_not_take_on_the_history_of_a_stored_copy() {
+    for route in ["paste", "cells"] {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(20, 10))})).unwrap();
+        s.run("picture.border", &json!({"width": 3})).unwrap();
+        let mut picture = selected(&s).unwrap().1;
+        let InlineObject::Image { media, .. } = &mut picture else { panic!("a picture") };
+        assert!(s.originals.contains_key(media) && s.picture_looks.contains_key(media), "the picture carries its history");
+        let bytes = std::collections::BTreeMap::from([("image99.png".to_string(), s.doc.media[media.as_str()].clone())]);
+        *media = "image99.png".into();
+        let mut p = wordcraft_doc::Paragraph::new();
+        p.insert_object(0, picture, &Default::default()).unwrap();
+        let mut block = wordcraft_doc::Block::Para(p.clone());
+        s.run("caret.docEnd", &json!({})).unwrap();
+        if route == "cells" {
+            let mut t = wordcraft_doc::Table::new(1, 1, 100.0);
+            t.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(p)];
+            block = wordcraft_doc::Block::Table(t);
+            s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+        }
+        let mut frag = wordcraft_doc::edit::Fragment::new(vec![block], Default::default(), bytes);
+        frag.source = Some(s.document_id() + 1);
+        super::super::paste::insert_spaced(&mut s, frag).unwrap();
+        assert!(s.doc.media.contains_key("image99.png"), "{route}: the picture keeps a key of its own");
+        assert!(!s.originals.contains_key("image99.png") && !s.picture_looks.contains_key("image99.png"), "{route}");
+    }
+}
+
+/// A picture this document already has is not stored again when it is pasted from another one.
+#[test]
+fn a_picture_copied_between_documents_is_stored_once() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let insert = |s: &mut Session, w| s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(w, 10))})).unwrap();
+    insert(&mut s, 20);
+    insert(&mut s, 30);
+    // The second picture alone: the other document has its bytes, and nothing under its key.
+    let second = all_objects(&s).pop().unwrap().0;
+    select_object(&mut s, &second);
+    s.run("edit.copy", &json!({})).unwrap();
+    s.run("file.new", &json!({})).unwrap();
+    insert(&mut s, 30);
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    assert_eq!((all_objects(&s).len(), s.doc.media.len()), (2, 1));
+}
+
+/// A picture copied here keeps its own history when it is pasted after the edit was undone.
+#[test]
+fn a_picture_pasted_after_an_undo_keeps_its_own_history() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.picture", &json!({"data": super::super::insert::base64_encode(&png(20, 10))})).unwrap();
+    let media = |s: &Session| match selected(s).unwrap().1 {
+        InlineObject::Image { media, .. } => media,
+        _ => panic!("a picture"),
+    };
+    let original = s.doc.media[&media(&s)].clone();
+    s.run("picture.border", &json!({"width": 3})).unwrap();
+    let bordered = s.doc.media[&media(&s)].clone();
+    s.run("select.all", &json!({})).unwrap();
+    s.run("edit.copy", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    let pasted = all_objects(&s).into_iter().find(|(_, o)| matches!(o, InlineObject::Image { media, .. } if s.doc.media[media] == bordered));
+    select_object(&mut s, &pasted.expect("the bordered copy").0);
+    s.run("picture.reset", &json!({})).unwrap();
+    assert_eq!(s.doc.media[&media(&s)], original, "Reset takes the border off");
+}
+
 /// A `sharpen` too small to be a normal blur width must not reach the blur, which asserts on it.
 #[test]
 fn a_tiny_sharpen_value_does_not_panic() {
