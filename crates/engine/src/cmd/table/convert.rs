@@ -126,7 +126,8 @@ pub(super) fn to_text(s: &mut Session, v: &Value) -> CmdResult {
         wrap_block_open(first, open)?;
     }
     if let Some(last) = blocks.last_mut() {
-        wrap_block_close(last, close)?;
+        // The table-level count is read from the file; at most 1,024 ends go onto the text.
+        wrap_block_close(last, close.min(1024))?;
     }
     s.doc.remove_block(story, &tp)?;
     for (k, b) in blocks.into_iter().enumerate() {
@@ -162,8 +163,7 @@ fn wrap_block_close(block: &mut Block, close: u32) -> Result<(), CmdError> {
     }
     match block {
         Block::Para(p) => {
-            // The count is read from the file; at most 1,024 ends go onto the text.
-            for _ in 0..close.min(1024) {
+            for _ in 0..close {
                 let end = p.len();
                 p.insert_object(end, InlineObject::ControlEnd, &Default::default())?;
             }
@@ -279,7 +279,7 @@ fn close_in_row(line: &mut Option<Paragraph>, row_out: &mut [Block], count: usiz
         return Ok(());
     }
     if let Some(p) = line.as_mut() {
-        for _ in 0..count.min(1024) {
+        for _ in 0..count {
             let end = p.len();
             p.insert_object(end, InlineObject::ControlEnd, &Default::default())?;
         }

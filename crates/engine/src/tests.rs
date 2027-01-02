@@ -14839,6 +14839,36 @@ fn convert_to_text_preserves_unlocked_row_and_cell_controls() {
     assert_eq!(reopened.control_text(&range_by_tag(&reopened, "adj1")), "B2");
 }
 
+#[test]
+fn convert_to_text_closes_more_than_1024_row_and_cell_controls() {
+    use wordcraft_doc::{ContentControl, ControlWrap, InlineObject};
+
+    const DEPTH: usize = 1025;
+    let controls =
+        |prefix: &str| -> Vec<ContentControl> { (0..DEPTH).map(|i| ContentControl { tag: format!("{prefix}{i}"), ..Default::default() }).collect() };
+
+    for sep in ["tab", "paragraph"] {
+        let mut s = typed_table(2, &["a", "b"]);
+        let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+        {
+            let table = s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap();
+            table.rows[0].controls = ControlWrap { open: controls("r"), close: DEPTH as u32 };
+            table.rows[0].cells[0].controls = ControlWrap { open: controls("c"), close: DEPTH as u32 };
+        }
+        run(&mut s, "table.toText", json!({"separator": sep}));
+        assert!(!s.doc.has_unbalanced_controls(), "{sep}: unbalanced controls above 1024 wrappers");
+        assert_eq!(s.doc.control_ranges(StoryRef::Body).len(), DEPTH * 2, "{sep}: every row and cell wrapper should be closed");
+    }
+
+    // Unchecked file-provided table close counts remain capped at 1,024.
+    let mut s = typed_table(1, &["a"]);
+    let t = s.doc.body.iter().position(|b| b.as_table().is_some()).unwrap() as u32;
+    s.doc.table_mut(StoryRef::Body, &wordcraft_doc::Path(vec![t])).unwrap().controls.close = 5000;
+    run(&mut s, "table.toText", json!({"separator": "tab"}));
+    let ends = s.doc.body[t as usize].as_para().unwrap().objects.iter().filter(|o| matches!(o, InlineObject::ControlEnd)).count();
+    assert_eq!(ends, 1024, "unchecked table close count stays capped at 1,024");
+}
+
 /// The text keeps its formatting, and a table nested in a cell stays a table.
 #[test]
 fn convert_to_text_keeps_formatting_and_nested_tables() {
