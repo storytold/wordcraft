@@ -4895,8 +4895,14 @@ fn draw_tools_preview_the_highlighter_before_a_stroke() {
     h.state_mut().run("draw.highlighter", json!({"width": 16, "color": "22DF88"})).unwrap();
     h.run_steps(2);
     let wide = nib(&h);
-    assert!(wide.0 > thin.0);
-    assert_ne!(wide.1, thin.1);
+    // The dot is the chosen width at the page's scale, in the chosen colour at the
+    // highlighter's opacity.
+    let scale = h.state().canvas.shown.pages[0].scale as f32;
+    let alpha = (wordcraft_doc::freeform::InkTool::Highlighter.alpha() * 255.0).round() as u8;
+    assert_eq!(thin.0, 4.0 * scale / 2.0);
+    assert_eq!(wide.0, 16.0 * scale / 2.0);
+    assert_eq!(thin.1, egui::Color32::from_rgba_unmultiplied(0xDF, 0x22, 0x88, alpha));
+    assert_eq!(wide.1, egui::Color32::from_rgba_unmultiplied(0x22, 0xDF, 0x88, alpha));
     assert!(!h.state().session.dirty);
     h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
     h.run_steps(2);
