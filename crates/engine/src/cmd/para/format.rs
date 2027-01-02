@@ -25,13 +25,23 @@ fn table_style_para(doc: &wordcraft_doc::Document, story: wordcraft_doc::StoryRe
     Some(doc.styles.table_style(table.props.style.as_deref()?)?.para)
 }
 
+/// A note selection can cover several stories with identical paragraph paths.
+fn selected_paragraphs(s: &Session) -> Vec<(wordcraft_doc::StoryRef, wordcraft_doc::Path)> {
+    let story = s.sel.focus.story;
+    if let Some(rows) = s.column_segments()
+        && rows.iter().any(|(start, _)| start.story != story)
+    {
+        return rows.iter().map(|(start, _)| (start.story, start.path.clone())).collect();
+    }
+    crate::cmd::selected_paths(s).into_iter().map(|path| (story, path)).collect()
+}
+
 /// After setting the space before/after in points in the selected paragraphs: keep spacing in
 /// lines (each paragraph's own or inherited, from its style or its table's style) from winning
 /// over it, as Word does (`w:beforeLines="0"`). Paragraphs without spacing in lines are left as
 /// they are.
 pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
+    for (story, path) in selected_paragraphs(s) {
         let Some(para) = s.doc.para(story, &path) else { continue };
         let table = table_style_para(&s.doc, story, &path);
         let [b, a] = s.doc.styles.resolve_para_in(&para.props, table.as_ref()).space_lines;
@@ -50,8 +60,7 @@ pub(super) fn cancel_line_spacing(s: &mut Session, before: bool, after: bool) ->
 }
 
 pub fn fmt(s: &mut Session, f: &dyn Fn(&mut ParaProps)) -> CmdResult {
-    let story = s.sel.focus.story;
-    for path in crate::cmd::selected_paths(s) {
+    for (story, path) in selected_paragraphs(s) {
         let para = s.doc.para_mut(story, &path)?;
         f(&mut para.props);
         para.touch();

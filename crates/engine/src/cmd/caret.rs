@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .pure(),
         CommandSpec::new("select.all", "Select All", "Home › Editing › Select", select_all)
             .key("Mod+A")
-            .params(r#"{"whole"?: bool (default true: select the whole story; false: grow through the cell, row and table first)}"#)
+            .params(r#"{"whole"?: bool (omit: all footnote or endnote text when in a note, otherwise the whole story; true: only this story; false: grow through the cell, row and table first)}"#)
             .pure(),
         CommandSpec::new("select.range", "Select Range", "Navigation", select_range).params(r#"{"anchor": Pos, "focus": Pos}"#).pure(),
         CommandSpec::new("select.word", "Select Word", "Navigation", select_word).pure(),
@@ -646,7 +646,60 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
+/// The notes of one kind form a discontinuous selection. Keep the stream endpoints
+/// inside one note so caret movement never spans stories. Each selected paragraph
+/// supplies its own range to the same editing and painting paths as a column block.
+fn select_notes(s: &mut Session) -> Option<CmdResult> {
+    let active = s.sel.focus.story;
+    let StoryRef::Part(id) = active else { return None };
+    let kind = s.doc.parts.get(&id)?.kind;
+    if !matches!(kind, wordcraft_doc::PartKind::Footnote | wordcraft_doc::PartKind::Endnote) {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut anchor = None;
+    for story in s.doc.counted_stories() {
+        let StoryRef::Part(id) = story else { continue };
+        if s.doc.parts.get(&id).is_none_or(|part| part.kind != kind) {
+            continue;
+        }
+        for path in s.doc.para_paths(story) {
+            let para = s.doc.para(story, &path)?;
+            // A note starts with its own number and normally one separating space.
+            // Copying or replacing the text must leave the number in its note.
+            let off = if matches!(para.object_at(0), Some(InlineObject::NoteRef { id: mark, .. }) if *mark == id) {
+                OBJ.len_utf8() + usize::from(para.text[OBJ.len_utf8()..].starts_with(' '))
+            } else {
+                0
+            };
+            let start = Pos { story, path, off };
+            let end = Pos { off: para.len(), ..start.clone() };
+            if story == active && anchor.is_none() {
+                anchor = Some(start.clone());
+            }
+            segments.push((start, end));
+        }
+    }
+    let mut sel = Selection { anchor: anchor?, focus: s.doc.end_of(active) };
+    // A collapsed stream selection hides all the highlights, even for the other notes.
+    if sel.is_collapsed()
+        && let Some((a, b)) = segments.iter().find(|(a, b)| a != b)
+    {
+        sel = Selection { anchor: a.clone(), focus: b.clone() };
+    }
+    s.sel = sel;
+    s.pending = None;
+    s.column_mode = false;
+    s.column = Some(crate::ColumnBlock { sel: s.sel.clone(), anchor_x: 0.0, focus_x: 0.0, segments, cells: None });
+    Some(sel_result(s))
+}
+
 fn select_all(s: &mut Session, v: &Value) -> CmdResult {
+    if v.get("whole").is_none()
+        && let Some(result) = select_notes(s)
+    {
+        return result;
+    }
     if s.selects_whole_story() {
         s.column = None;
         s.column_mode = false;
@@ -669,6 +722,9 @@ fn select_range(s: &mut Session, v: &Value) -> CmdResult {
     let a = v.get("anchor").and_then(parse_pos).ok_or_else(|| CmdError::Params("bad `anchor`".into()))?;
     let b = v.get("focus").and_then(parse_pos).ok_or_else(|| CmdError::Params("bad `focus`".into()))?;
     s.sel = Selection { anchor: s.doc.clamp(&a), focus: s.doc.clamp(&b) };
+    // A script can pick just the active note using the same two endpoints.
+    s.column = None;
+    s.column_mode = false;
     s.pending = None;
     sel_result(s)
 }

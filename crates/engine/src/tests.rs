@@ -15138,6 +15138,77 @@ fn note_options_per_section_and_convert_notes() {
 }
 
 #[test]
+fn select_all_notes_copies_and_formats_only_referenced_notes_of_the_same_kind() {
+    for (command, other) in [("references.footnote", "references.endnote"), ("references.endnote", "references.footnote")] {
+        let mut s = s();
+        run(&mut s, command, json!({"text":"Last"}));
+        let last = s.sel.focus.story;
+        s.sel = crate::Selection::caret(Pos::body(0, 0));
+        run(&mut s, other, json!({"text":"Other"}));
+        let excluded = s.sel.focus.story;
+        s.sel = crate::Selection::caret(Pos::body(0, 0));
+        run(&mut s, command, json!({"text":"First"}));
+        run(&mut s, "text.newParagraph", json!({}));
+        run(&mut s, "text.insert", json!({"text":"Second"}));
+        let first = s.sel.focus.story;
+        s.sel = crate::Selection::caret(s.doc.end_of(last));
+        run(&mut s, "select.all", json!({}));
+        assert_eq!(s.selected_text(), "First\nSecond\nLast");
+        assert_eq!(s.sel.focus.story, last);
+        assert_eq!(run(&mut s, "edit.copy", json!({}))["text"], s.selected_text());
+        run(&mut s, "select.all", json!({}));
+        run(&mut s, "format.size", json!({"size":17}));
+        run(&mut s, "review.language", json!({"lang":"lt-LT"}));
+        run(&mut s, "para.spacing", json!({"after":13}));
+        for story in [first, last, excluded] {
+            for path in s.doc.para_paths(story) {
+                let p = s.doc.para(story, &path).unwrap();
+                assert_eq!(p.props_of_char(p.len() - 1).size == Some(17.0), story != excluded);
+                assert_eq!(p.props.space_after == Some(13.0), story != excluded);
+                assert_eq!(p.props_of_char(p.len() - 1).lang.as_deref() == Some("lt-LT"), story != excluded);
+            }
+        }
+        run(&mut s, "select.all", json!({"whole":true}));
+        assert!(s.selects_whole_story());
+        assert!(s.column_segments().is_none());
+        assert!(!s.selected_text().contains("First"));
+    }
+}
+
+#[test]
+fn select_all_notes_from_an_empty_note_can_be_narrowed_to_the_active_range() {
+    let mut s = s();
+    for note in ["First", "Second", ""] {
+        s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+        run(&mut s, "references.footnote", json!({"text":note}));
+    }
+    let range = run(&mut s, "select.all", json!({}));
+    assert!(!s.sel.is_collapsed());
+    assert_eq!(s.selected_text(), "First\nSecond\n");
+    run(&mut s, "select.range", range);
+    assert_eq!(s.selected_text(), "First");
+}
+
+#[test]
+fn select_all_notes_delete_preserves_the_note_numbers_and_undo_restores_the_text() {
+    let mut s = s();
+    run(&mut s, "references.footnote", json!({"text":"Keep"}));
+    s.sel = crate::Selection::caret(s.doc.end_of(StoryRef::Body));
+    run(&mut s, "references.footnote", json!({"text":"Both"}));
+    let before = s.doc.counted_stories();
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "text.delete", json!({}));
+    assert_eq!(s.doc.counted_stories(), before);
+    for story in before.into_iter().skip(1) {
+        let p = s.doc.para_at(&s.doc.start_of(story)).unwrap();
+        assert!(matches!(p.object_at(0), Some(wordcraft_doc::InlineObject::NoteRef { .. })));
+        assert!(p.plain_text().trim().is_empty());
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.selected_text(), "Keep\nBoth");
+}
+
+#[test]
 fn next_footnote_skips_endnotes() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "A"}));
