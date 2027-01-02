@@ -270,6 +270,48 @@ fn tate_chu_yoko_stands_upright_across_a_top_to_bottom_line() {
     assert!(hdraws.iter().all(|d| !matches!(d, display::Draw::Rotated { .. })), "horizontal text draws no upright glyphs of its own");
 }
 
+/// Trailing line-end spaces in a `vert` run do not get a slot of their own: `"12 "` at the end
+/// of a top-to-bottom line places `"1"` and `"2"` at the same positions as `"12"`, matching how
+/// `decorated_end` skips trailing spaces.
+#[test]
+fn tate_chu_yoko_ignores_trailing_line_spaces() {
+    let vert_doc = |text: &str| -> Document {
+        let mut d = Document::from_text(text);
+        d.last_section.text_direction = TextDirection::Down;
+        d.para_mut(StoryRef::Body, &Path::top(0))
+            .unwrap()
+            .format(0, text.len(), &|c: &mut CharProps| {
+                c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+            })
+            .unwrap();
+        d
+    };
+    let plain = vert_doc("12");
+    let pl = lay(&plain);
+    let pm = rotated_marks(&display::page_display(&plain, &pl.pages[0], &Default::default()));
+    for text in ["12 ", "12  "] {
+        let spaced = vert_doc(text);
+        let sl = lay(&spaced);
+        let draws = display::page_display(&spaced, &sl.pages[0], &Default::default());
+        let sm = rotated_marks(&draws);
+        assert_eq!(sm.len(), 2, "{text:?}: trailing space must not allocate an upright slot: {sm:?}");
+        for ch in ["1", "2"] {
+            let a = pm.iter().find(|m| m.0 == ch).expect("digit in plain");
+            let b = sm.iter().find(|m| m.0 == ch).expect("digit in spaced");
+            assert!((a.1 - b.1).abs() < 0.01 && (a.2 - b.2).abs() < 0.01, "{text:?} {ch}: {a:?} vs {b:?}");
+        }
+        let has_space_text = draws.iter().any(|d| match d {
+            display::Draw::Turned { items, .. } => items.iter().any(|i| matches!(i, display::Draw::Glyphs { text: t, .. } if t == &text[2..])),
+            _ => false,
+        });
+        assert!(has_space_text, "{text:?}: trailing spaces stay in the glyph stream for PDF text");
+    }
+    let only_space = vert_doc(" ");
+    let ol = lay(&only_space);
+    let om = rotated_marks(&display::page_display(&only_space, &ol.pages[0], &Default::default()));
+    assert!(om.is_empty(), "a space-only vert run allocates no upright slot: {om:?}");
+}
+
 /// A `vert` run keeps its decorations and tracked-change marks: its underline, strikethrough and
 /// double strike, a deleted run's strike and an inserted run's underline each still emit a
 /// [`display::Draw::Line`]. Drawn along the run's line span (Word draws them under each upright

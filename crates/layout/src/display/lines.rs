@@ -358,11 +358,51 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
         x_scale: rc.scale / 100.0,
         link: rc.link.clone(),
     };
+    let end_k = decorated_end(ctx.pl, ctx.line, start, end);
     if !run.glyphs.is_empty() {
         if ctx.down && rc.vert {
-            // 縦中横: the run across the line, upright (see [`tate_chu_yoko`]).
-            let at = placement(ctx, start, end);
-            out.extend(tate_chu_yoko(&paint, run, at));
+            // 縦中横: the run across the line, upright (see [`tate_chu_yoko`]). Trailing
+            // line-end spaces do not get slots of their own, but remain emitted for PDF text.
+            let mut vert_end = end_k;
+            if end == ctx.line.c1 {
+                while vert_end > start
+                    && ctx.pl.clusters.get(vert_end - 1).is_some_and(|c| matches!(c.kind, ClKind::Space | ClKind::Marker | ClKind::LineBreak))
+                {
+                    vert_end -= 1;
+                }
+            }
+            let keep_g: usize = (start..vert_end)
+                .filter_map(|k| ctx.pl.clusters.get(k))
+                .filter(|c| matches!(c.kind, ClKind::Text | ClKind::Space))
+                .map(|c| c.g1.saturating_sub(c.g0) as usize)
+                .sum();
+            let tail = if keep_g < run.glyphs.len() {
+                let tail_glyphs = run.glyphs.split_off(keep_g);
+                let mut tail_ranges = run.ranges.split_off(keep_g);
+                let split_b = tail_ranges.iter().map(|r| r.start).min().unwrap_or(run.text.len()).min(run.text.len());
+                let tail_text = if run.text.is_char_boundary(split_b) {
+                    for r in &mut tail_ranges {
+                        r.start = r.start.saturating_sub(split_b);
+                        r.end = r.end.saturating_sub(split_b);
+                    }
+                    run.text.split_off(split_b)
+                } else {
+                    for r in &mut tail_ranges {
+                        *r = 0..0;
+                    }
+                    String::new()
+                };
+                Some((tail_glyphs, tail_text, tail_ranges))
+            } else {
+                None
+            };
+            if !run.glyphs.is_empty() {
+                let at = placement(ctx, start, vert_end);
+                out.extend(tate_chu_yoko(&paint, run, at));
+            }
+            if let Some((tail_glyphs, tail_text, tail_ranges)) = tail {
+                out.push(paint.glyphs(tail_glyphs, tail_text, tail_ranges));
+            }
         } else {
             out.push(paint.glyphs(run.glyphs, run.text, run.ranges));
         }
@@ -372,7 +412,6 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
     // done, or the run loses its underline, strikethrough and tracked-change marks.
     // Decorations across the run (underline skips trailing spaces of the line). Right-to-left
     // text inside a run can split it into several visual spans.
-    let end_k = decorated_end(ctx.pl, ctx.line, start, end);
     draw_run_decorations(ctx, (start, end_k), st, &marks, out);
     draw_emphasis_marks(ctx, (start, end_k), st, &marks, out);
 }
