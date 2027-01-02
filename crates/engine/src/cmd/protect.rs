@@ -739,7 +739,7 @@ pub(crate) fn typing_pos(s: &Session, p: &Pos) -> Pos {
 /// lets this author edit; `None` when the protection doesn't limit where edits may land. A command
 /// that searches the whole document keeps only its matches inside them, so a match in protected
 /// content (a header repeating a placeholder) is left alone instead of failing the command.
-pub(crate) fn editable_ranges(s: &Session) -> Option<Vec<(Pos, Pos)>> {
+pub fn editable_ranges(s: &Session) -> Option<Vec<(Pos, Pos)>> {
     match s.doc.settings.protection.as_deref()? {
         "forms" => {
             let stories = std::iter::once(StoryRef::Body).chain(s.doc.parts.keys().map(|k| StoryRef::Part(*k)));
