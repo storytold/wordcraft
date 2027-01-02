@@ -122,7 +122,7 @@ pub(crate) fn tick(app: &mut WordApp) {
     }
     remember(app, id);
     // A new document has no file: its fonts are WordCraft's choice, not a document's from elsewhere.
-    if !app.ui.font_download_notice || app.session.path.is_none() {
+    if !app.ui.font_download_notice || (app.session.path.is_none() && app.session.import_name().is_none()) {
         return;
     }
     if !rows(app).is_empty() {

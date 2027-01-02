@@ -86,6 +86,7 @@ const FIELDS: &[Field] = &[
     ("versions", Only(REPLACES), |s| format!("{:?}", s.versions.len()), |s| s.versions.clear()),
     ("path", Only(REPLACES), |s| format!("{:?}", s.path), |s| s.path = None),
     ("file_name", Only(REPLACES), |s| format!("{:?}", s.file_name), |s| s.file_name = None),
+    ("import_name", Only(REPLACES), |s| format!("{:?}", s.import_name), |s| s.import_name = None),
     ("password", Only(REPLACES), |s| format!("{:?}", s.password.is_some()), |s| s.password = None),
     ("building_blocks", Only(SPIKE), |s| format!("{:?}", s.building_blocks.len()), |s| s.building_blocks.clear()),
 ];
@@ -161,6 +162,7 @@ fn full_session() -> Session {
     s.versions.push(("saved".into(), String::new(), Document::new()));
     s.path = Some("file.docx".into());
     s.file_name = Some("name".into());
+    s.import_name = Some("import.docx".into());
     s.password = Some(crate::io::Password::new("secret"));
     s.merge.record = 2;
     s.merge.preview = true;

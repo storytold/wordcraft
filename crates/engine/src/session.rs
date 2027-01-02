@@ -60,6 +60,14 @@ pub struct Session {
     /// Last highlighter choice for the shortcut; palette state, outside document undo.
     pub(crate) last_highlight: wordcraft_doc::props::Highlight,
     pub path: Option<std::path::PathBuf>,
+    /// Identity of this session's native file; never part of document JSON or undo history.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) file_version: Option<crate::io::FileVersion>,
+    /// Weak request records: native hosts own each deferred Open's lifetime.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) native_opens: std::collections::BTreeMap<u64, std::sync::Weak<crate::cmd::file::NativeRead>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) native_open_sequence: u64,
     /// How `path` looked on disk (size and modified time) when the document was read from it or
     /// last saved to it: AutoSave writes it only while it still looks so (#7069). `None` when the
     /// document didn't come from that file here.
@@ -67,6 +75,10 @@ pub struct Session {
     /// Name given to a document not saved yet (File › Info › Rename): what Save suggests. A file
     /// name, not document metadata, so it is not part of the document or its undo history.
     pub file_name: Option<String>,
+    /// Suggested file name from a byte-only import (`file.open` with `data`, no verified disk
+    /// file). Preserves the display name and extension for titles and Save As without adopting a
+    /// disk save destination.
+    pub(crate) import_name: Option<String>,
     pub dirty: bool,
     /// Where the custom dictionary is kept on disk, if the host wired one up. Only the desktop
     /// app does: headless sessions (MCP, `wordcraft-cli run`), tests and the web build leave
@@ -318,6 +330,11 @@ impl Session {
     /// The user's keyboard shortcut changes.
     pub fn keymap(&self) -> &craft_keymap::Overrides {
         &self.keymap
+    }
+
+    /// Suggested filename from a byte-only import (`file.open` with `data`), if any.
+    pub fn import_name(&self) -> Option<&str> {
+        self.import_name.as_deref()
     }
 
     /// The user's keyboard shortcut changes, to replace or edit (the saved preferences).

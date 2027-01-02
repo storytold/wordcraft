@@ -553,7 +553,7 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                         && let Some((unix, offset)) = created_at(created)
                     {
                         crate::cmd::insert::format_date_at_in(&pic, lang.as_deref(), unix, offset)
-                    } else if name != "CREATEDATE" || result.is_empty() || (created.is_empty() && s.path.is_none()) {
+                    } else if name != "CREATEDATE" || result.is_empty() || (created.is_empty() && s.path.is_none() && s.import_name.is_none()) {
                         crate::cmd::insert::format_date_in(&pic, lang.as_deref())
                     } else {
                         continue;

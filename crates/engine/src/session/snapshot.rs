@@ -18,7 +18,12 @@ impl Session {
         self.doc = doc;
         self.doc.ensure_nonempty();
         self.password = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.file_version = None;
+        }
         self.file_name = None;
+        self.import_name = None;
         // The file the old document was read from or saved to is not this one's (file.open stamps its own).
         self.disk_stamp = None;
         // The old document's equation is gone: its editing session cannot carry over.
@@ -94,9 +99,16 @@ impl Session {
             pending_at,
             last_highlight: _,
             path: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                file_version: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                native_opens: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                native_open_sequence: _,
             // How the file looked when read or saved: like the file path, not an edit.
             disk_stamp: _,
             file_name: _,
+            import_name: _,
             // The custom dictionary file, like the file path: host wiring, not an edit.
             user_dict_path: _,
             // Host wiring, like the dictionary file.

@@ -136,12 +136,14 @@ pub fn specs() -> Vec<CommandSpec> {
             // A .dotm keeps its name (#2852); anything else becomes a .dotx.
             let path = if crate::cmd::user_templates::is_template_name(path) { path.to_string() } else { format!("{path}.dotx") };
             let written = std::path::Path::new(&path);
-            let stamp = crate::io::save_path_checked(written, &s.doc, None, &Default::default(), None).map_err(CmdError::Failed)?;
-            // A template over the document's own file is the file now: what AutoSave checks against
-            // (#9865), as for a copy saved there.
-            if s.path.as_deref() == Some(written) {
-                s.disk_stamp = Some(stamp);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let target = crate::io::DocumentSaveTarget { expected: s.file_version.as_ref(), ..Default::default() };
+                let saved = crate::io::save_path_checked_for_document(written, &s.doc, None, &Default::default(), None, target)?;
+                s.note_written_copy(saved);
             }
+            #[cfg(target_arch = "wasm32")]
+            crate::io::save_path_checked(written, &s.doc, None, &Default::default(), None).map_err(CmdError::Failed)?;
             Ok(json!({"path": path}))
         })
         .params(r#"{"path": string}"#)

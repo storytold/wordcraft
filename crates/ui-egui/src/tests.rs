@@ -20,6 +20,9 @@ mod chrome_tests;
 mod control_tests;
 #[path = "tests/dialogs.rs"]
 mod dialogs_tests;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests_file_conflict.rs"]
+mod file_conflict;
 #[path = "tests/ribbon.rs"]
 mod ribbon_tests;
 
@@ -1673,7 +1676,7 @@ fn prompt(a: &WordApp) -> Option<&'static str> {
         return Some("saveChanges");
     }
     let (key, _) = open_dialog(a)?;
-    ["password", "mergeRecords", "printRecords"].into_iter().find(|k| *k == key)
+    ["password", "mergeRecords", "printRecords", "saveConflict"].into_iter().find(|k| *k == key)
 }
 
 /// Cut and Copy reach the system clipboard however they are run — the ribbon, a context menu,
@@ -2952,6 +2955,12 @@ impl HostSaves {
 fn host_open(a: &mut WordApp, name: &str) {
     let bytes = wordcraft_engine::io::save_bytes_with(name, &typed().session.doc, None, &Default::default()).unwrap();
     a.execute("file.open", json!({"path": name, "data": wordcraft_engine::cmd::insert::base64_encode(&bytes)})).unwrap();
+    // On wasm, `finish_open` records the host display name as `session.path`; native tests simulating
+    // the browser host mirror that state here instead of changing production desktop behavior.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        a.session.path = Some(std::path::PathBuf::from(name));
+    }
     a.run("text.insert", json!({"text": "Edited "})).unwrap();
     assert!(a.session.dirty);
 }
@@ -3913,8 +3922,8 @@ fn the_autosave_switch_refuses_a_document_opened_from_bytes() {
     let mut b = app_with_files(files.clone());
     let data = wordcraft_engine::cmd::insert::base64_encode(&on_disk);
     b.execute("file.open", json!({"path": path.to_string_lossy(), "data": data})).unwrap();
-    assert_eq!(b.autosave_block(), Some(AutoSaveBlock::NotSavedHere));
-    assert_eq!(b.autosave_switch_block(), Some(AutoSaveBlock::NotSavedHere), "the switch shows the block");
+    assert_eq!(b.autosave_block(), Some(AutoSaveBlock::Unsaved));
+    assert_eq!(b.autosave_switch_block(), Some(AutoSaveBlock::Unsaved), "the switch shows the block");
     assert!(b.run("file.autosave", json!({"value": true})).is_err());
     b.status = None;
     let err = b.run("file.autosave", json!({})).unwrap_err();
@@ -3931,8 +3940,13 @@ fn the_autosave_switch_refuses_a_document_opened_from_bytes() {
     let mut c = app();
     c.run("file.open", json!({"path": path.to_string_lossy(), "data": null})).unwrap();
     assert!(c.run("file.autosave", json!({"value": true})).is_ok(), "read from disk");
-    // Saving is still the way: then AutoSave covers the file.
-    b.run("file.save", json!({})).unwrap();
+    // First Save asks for Save As prefilled with the display name, leaving the same-named file untouched.
+    let saved = dir.join("saved.docx");
+    script_pick(&files, Some(saved.to_string_lossy().into_owned()));
+    assert_eq!(b.run("file.save", json!({})).unwrap()["saved"], false);
+    assert_eq!(files.requests().last().and_then(|r| r.file_name.as_deref()), Some("other.docx"));
+    assert_eq!(std::fs::read(&path).unwrap(), on_disk, "the named file is untouched");
+    assert!(saved.is_file(), "Save As wrote the chosen destination");
     assert!(b.autosaves());
     let _ = std::fs::remove_dir_all(&dir);
 }

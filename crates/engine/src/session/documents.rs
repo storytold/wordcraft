@@ -45,8 +45,11 @@ pub struct DocState {
     pub(super) pending: Option<CharProps>,
     pub(super) pending_at: Option<Pos>,
     pub(super) path: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) file_version: Option<crate::io::FileVersion>,
     pub(super) disk_stamp: Option<crate::io::FileStamp>,
     pub(super) file_name: Option<String>,
+    pub(super) import_name: Option<String>,
     pub(super) dirty: bool,
     pub(super) pending_move: Option<crate::cmd::moves::PendingMove>,
     pub(super) find: FindState,
@@ -106,8 +109,11 @@ impl DocState {
             pending: None,
             pending_at: None,
             path: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            file_version: None,
             disk_stamp: None,
             file_name: None,
+            import_name: None,
             dirty: false,
             pending_move: None,
             find: FindState::default(),
@@ -164,7 +170,7 @@ impl DocState {
     fn info(&self) -> DocInfo {
         DocInfo {
             id: self.document_id,
-            title: title(self.path.as_deref(), self.file_name.as_deref(), &self.doc, self.untitled),
+            title: title(self.path.as_deref(), self.file_name.as_deref(), self.import_name.as_deref(), &self.doc, self.untitled),
             path: self.path.clone(),
             dirty: self.dirty,
             active: false,
@@ -189,12 +195,13 @@ pub struct DocInfo {
     pub active: bool,
 }
 
-fn title(path: Option<&FsPath>, file_name: Option<&str>, doc: &Document, untitled: u32) -> String {
-    match (path, file_name) {
-        (Some(p), _) => p.file_stem().map_or_else(|| p.to_string_lossy().to_string(), |s| s.to_string_lossy().to_string()),
-        (None, Some(name)) => name.to_string(),
-        (None, None) if !doc.core.title.is_empty() => doc.core.title.clone(),
-        (None, None) => untitled_name(untitled),
+fn title(path: Option<&FsPath>, file_name: Option<&str>, import_name: Option<&str>, doc: &Document, untitled: u32) -> String {
+    match (path, file_name, import_name) {
+        (Some(p), _, _) => p.file_stem().map_or_else(|| p.to_string_lossy().to_string(), |s| s.to_string_lossy().to_string()),
+        (None, Some(name), _) => name.to_string(),
+        (None, None, Some(name)) => FsPath::new(name).file_stem().map_or_else(|| name.to_string(), |s| s.to_string_lossy().to_string()),
+        (None, None, None) if !doc.core.title.is_empty() => doc.core.title.clone(),
+        (None, None, None) => untitled_name(untitled),
     }
 }
 
@@ -214,8 +221,11 @@ impl Session {
             pending: _,
             pending_at: _,
             path: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                file_version: _,
             disk_stamp: _,
             file_name: _,
+            import_name: _,
             dirty: _,
             pending_move: _,
             find: _,
@@ -265,6 +275,10 @@ impl Session {
             // Names the document it belongs to, so it never applies to another one.
             review_target: _,
             user_dict_path: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                native_opens: _,
+            #[cfg(not(target_arch = "wasm32"))]
+                native_open_sequence: _,
             normal_store: _,
             pending_template: _,
             run_depth: _,
@@ -328,8 +342,11 @@ impl Session {
             pending,
             pending_at,
             path,
+            #[cfg(not(target_arch = "wasm32"))]
+            file_version,
             disk_stamp,
             file_name,
+            import_name,
             dirty,
             pending_move,
             find,
@@ -382,8 +399,11 @@ impl Session {
         swap(&mut self.pending, pending);
         swap(&mut self.pending_at, pending_at);
         swap(&mut self.path, path);
+        #[cfg(not(target_arch = "wasm32"))]
+        swap(&mut self.file_version, file_version);
         swap(&mut self.disk_stamp, disk_stamp);
         swap(&mut self.file_name, file_name);
+        swap(&mut self.import_name, import_name);
         swap(&mut self.dirty, dirty);
         swap(&mut self.pending_move, pending_move);
         swap(&mut self.find, find);
@@ -473,7 +493,7 @@ impl Session {
                 if id == self.document_id {
                     Some(DocInfo {
                         id,
-                        title: title(self.path.as_deref(), self.file_name.as_deref(), &self.doc, self.untitled),
+                        title: title(self.path.as_deref(), self.file_name.as_deref(), self.import_name.as_deref(), &self.doc, self.untitled),
                         path: self.path.clone(),
                         dirty: self.dirty,
                         active: true,
@@ -638,7 +658,7 @@ impl Session {
     pub(crate) fn used_because(&self) -> Option<&'static str> {
         if self.path.is_some() {
             Some("it has a file")
-        } else if self.file_name.is_some() {
+        } else if self.file_name.is_some() || self.import_name.is_some() {
             Some("it has a name")
         } else if self.dirty {
             Some("it has unsaved changes")

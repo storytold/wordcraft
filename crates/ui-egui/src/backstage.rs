@@ -109,6 +109,8 @@ pub(crate) struct BackstageState {
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
     /// status bar, so a failed write (no permission, disk full, a bad path) says why here.
     pub(crate) save_as_error: Option<String>,
+    /// The Save As page's non-error notice (such as a copy-only write to an unreadable destination).
+    pub(crate) save_as_notice: Option<String>,
     /// Why the last attempt to open a personal template failed.
     pub(crate) personal_error: Option<String>,
     /// The personal templates as last read (when New was shown, the folder setting changed, or
@@ -124,6 +126,7 @@ impl BackstageState {
         self.open_error = None;
         self.browse_error = None;
         self.save_as_error = None;
+        self.save_as_notice = None;
         self.personal_error = None;
     }
 }
@@ -149,6 +152,11 @@ fn subheading(ui: &mut Ui, text: &str) {
 /// An error message on a page.
 fn error_line(ui: &mut Ui, text: &str) {
     let _ = Notice::new(Tone::Bad, text.to_owned()).show(ui);
+}
+
+/// An informational notice on a page.
+fn info_line(ui: &mut Ui, text: &str) {
+    let _ = Notice::new(Tone::Info, text.to_owned()).show(ui);
 }
 
 /// The keys a collection's events activated, in order.

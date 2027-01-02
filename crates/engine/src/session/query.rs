@@ -274,6 +274,8 @@ impl Session {
             (name, full)
         } else if let Some(name) = &self.file_name {
             (name.clone(), name.clone())
+        } else if let Some(name) = &self.import_name {
+            (name.clone(), name.clone())
         } else {
             let name = untitled_name(self.untitled);
             (name.clone(), name)

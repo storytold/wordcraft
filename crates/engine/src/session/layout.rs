@@ -189,6 +189,7 @@ impl Session {
         copy.prefs = self.prefs.clone();
         copy.path = self.path.clone();
         copy.file_name = self.file_name.clone();
+        copy.import_name = self.import_name.clone();
         copy.author = self.author.clone();
         copy.last_highlight = self.last_highlight;
         copy.system_region = self.system_region.clone();
@@ -311,7 +312,7 @@ impl Session {
             return;
         }
         self.editing_lang = tag;
-        let untouched = self.path.is_none() && !self.dirty && self.history.is_empty() && self.redo.is_empty();
+        let untouched = self.path.is_none() && self.import_name.is_none() && !self.dirty && self.history.is_empty() && self.redo.is_empty();
         if untouched && self.doc.plain_text(StoryRef::Body).trim().is_empty() && self.doc.paragraph_count() <= 1 {
             Arc::make_mut(&mut self.doc.styles).default_chr.lang = Some(self.editing_lang.clone().unwrap_or_else(|| "en-US".into()));
             self.rev = self.rev.wrapping_add(1);

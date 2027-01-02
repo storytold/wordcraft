@@ -139,9 +139,9 @@ pub fn is_markdown_file(path: &std::path::Path) -> bool {
     path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
-/// Whether the current session's path points to a Markdown file.
+/// Whether the current session's path or byte-import suggestion points to a Markdown file.
 fn is_markdown_path(s: &Session) -> bool {
-    s.path.as_deref().is_some_and(is_markdown_file)
+    s.path.as_deref().is_some_and(is_markdown_file) || s.import_name().map(std::path::Path::new).is_some_and(is_markdown_file)
 }
 
 /// Checks whether the Markdown Source view can currently be toggled in `s`.
@@ -752,15 +752,21 @@ mod tests {
         (s, path)
     }
 
-    /// Verifies a Markdown file opened from handed-over bytes keeps its own text and saves it back
-    /// byte-for-byte, as one opened from its path does.
+    /// Verifies a Markdown file opened from handed-over bytes keeps its own text without
+    /// overwriting a same-named file on ordinary Save, and writes byte-for-byte once saved via
+    /// Save As.
     #[test]
     fn a_file_opened_from_handed_over_bytes_keeps_its_own_text() {
         for (dir, text) in [("plain", OWN.to_string()), ("crlf", OWN.replace('\n', "\r\n"))] {
             let (mut s, path) = open_handed_over(dir, "own.md", text.as_bytes());
             assert!(!s.md_file.is_empty(), "{dir}: the opened text must be kept");
-            assert_eq!(save(&mut s)["rewritten"], false, "{dir}");
-            assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes(), "{dir}");
+            assert!(s.path.is_none(), "{dir}: byte-only import must not adopt the display name as a save path");
+            assert_eq!(save(&mut s)["saved"], false, "{dir}: first Save asks for Save As");
+            assert_eq!(std::fs::read(&path).unwrap(), b"not the opened text", "{dir}: same-named file stays untouched");
+            let out = path.with_file_name("saved.md");
+            assert_eq!(s.run("file.saveAs", &json!({"path": out.to_string_lossy()})).unwrap()["rewritten"], false, "{dir}");
+            assert_eq!(std::fs::read(&out).unwrap(), text.as_bytes(), "{dir}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"not the opened text", "{dir}");
             done(&path);
         }
     }

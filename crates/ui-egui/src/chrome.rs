@@ -316,6 +316,7 @@ impl WordApp {
         self.session.dirty.hash(&mut h);
         self.session.path.hash(&mut h);
         self.session.file_name.hash(&mut h);
+        self.session.import_name().hash(&mut h);
         self.session.md_source.is_some().hash(&mut h);
         self.autosaves().hash(&mut h);
         self.autosave_block().map(|b| std::mem::discriminant(&b)).hash(&mut h);

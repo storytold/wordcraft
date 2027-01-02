@@ -4,6 +4,8 @@ mod content_controls;
 mod date_fields;
 mod drop_cap;
 mod empty_paragraph_merge;
+#[cfg(not(target_arch = "wasm32"))]
+mod file_conflict;
 mod find_validation;
 mod leading_tabs;
 mod macro_packages;

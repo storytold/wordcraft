@@ -470,3 +470,10 @@ The profile picker tests use original CC0-1.0 synthetic TrueType and CFF OpenTyp
 outlines. [The test generator](apps/wordcraft/src/prefs/test_fonts.rs) builds both
 fonts in memory from the same synthetic contour. The generated fonts are used
 only in disposable test profiles.
+
+## Native document identity
+
+The engine uses [sha2 0.11.1](https://crates.io/crates/sha2/0.11.1) (MIT OR Apache-2.0)
+and [same-file 1.0.6](https://crates.io/crates/same-file/1.0.6) (Unlicense/MIT)
+under MIT. It uses [unicode-normalization 0.1.26](https://crates.io/crates/unicode-normalization/0.1.26)
+((MIT OR Apache-2.0) AND Unicode-3.0) under MIT and Unicode-3.0.

@@ -20,6 +20,8 @@ pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
             let ask = Ask::Open {
                 name: text("name").to_owned(),
                 then: text("then").to_owned(),
+                #[cfg(not(target_arch = "wasm32"))]
+                read: params.get("params").and_then(|p| app.session.retain_native_open(p)),
                 params: params.get("params").cloned().unwrap_or(Value::Null),
             };
             Some(open_prompt(app, parent, ask, None))
@@ -35,7 +37,13 @@ pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
 #[derive(Clone)]
 enum Ask {
     /// The password of file `name`; `then` runs again with `params` and the password.
-    Open { name: String, then: String, params: Value },
+    Open {
+        name: String,
+        then: String,
+        params: Value,
+        #[cfg(not(target_arch = "wasm32"))]
+        read: Option<wordcraft_engine::cmd::file::NativeOpen>,
+    },
     /// The password the document is saved with, or none to remove it.
     Encrypt,
 }
@@ -91,7 +99,7 @@ impl StackDialog for PasswordPrompt {
 
     fn json_fields(&self) -> Option<Value> {
         Some(match &self.ask {
-            Ask::Open { name, then, params } => json!({"name": name, "then": then, "params": params, "error": self.error}),
+            Ask::Open { name, then, params, .. } => json!({"name": name, "then": then, "params": params, "error": self.error}),
             Ask::Encrypt => json!({"error": self.error}),
         })
     }
@@ -103,7 +111,14 @@ fn open_prompt(app: &mut WordApp, parent: Option<DialogId>, ask: Ask, error: Opt
 
 /// Asks for the password of `name`; once given, `then` runs again with `params` and the password.
 pub(crate) fn open_password(app: &mut WordApp, name: &str, then: &str, params: Value) -> DialogId {
-    open_prompt(app, None, Ask::Open { name: name.to_owned(), then: then.to_owned(), params }, None)
+    let ask = Ask::Open {
+        name: name.to_owned(),
+        then: then.to_owned(),
+        #[cfg(not(target_arch = "wasm32"))]
+        read: app.session.retain_native_open(&params),
+        params,
+    };
+    open_prompt(app, None, ask, None)
 }
 
 fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
@@ -114,7 +129,13 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
         return Settle::Done;
     };
     match ask {
-        Ask::Open { name, then, params } => {
+        Ask::Open {
+            name,
+            then,
+            params,
+            #[cfg(not(target_arch = "wasm32"))]
+            read,
+        } => {
             let mut p = params.clone();
             if let Some(o) = p.as_object_mut() {
                 o.insert("password".into(), json!(secret.expose()));
@@ -129,7 +150,18 @@ fn settle_password(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
                     } else {
                         e
                     };
-                    open_prompt(app, None, Ask::Open { name, then, params }, Some(error));
+                    open_prompt(
+                        app,
+                        None,
+                        Ask::Open {
+                            name,
+                            then,
+                            params,
+                            #[cfg(not(target_arch = "wasm32"))]
+                            read,
+                        },
+                        Some(error),
+                    );
                 }
             }
         }
@@ -282,4 +314,77 @@ fn settle_embedded(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Set
         _ => {}
     }
     Settle::Done
+}
+
+/// A refused save keeps the open document and the external file intact.
+pub(crate) fn open_save_conflict(app: &mut WordApp, conflict: wordcraft_engine::io::FileConflict) {
+    let name = conflict.path.file_name().unwrap_or(conflict.path.as_os_str()).to_string_lossy();
+    let question = crate::i18n::fmt(tl!("{name} changed or is unavailable."), &[("name", &name)]);
+    let mut prompt = StandardPrompt::custom(question)
+        .title(tl!("Save conflict"))
+        .paragraph(tl!("Your edits are still here. Save them to a different file to keep both versions."));
+    if let Some(detail) = conflict.detail.as_deref().filter(|d| !d.is_empty()) {
+        prompt = prompt.paragraph(detail.to_owned());
+    }
+    let prompt = prompt
+        .button(PromptChoice::Cancel, tl!("Keep editing"))
+        .button(PromptChoice::Proceed, tl!("Save copy…"))
+        .tag((app.session.document_id(), conflict));
+    open_with(app, None, Keyed::new("saveConflict", prompt), DialogHooks { prepare: None, settle: settle_save_conflict });
+}
+
+fn take_save_conflict(app: &mut WordApp, id: DialogId) -> Option<Result<Value, String>> {
+    let result = app.dialog_host.take_by_id::<Keyed<StandardPrompt>>(id)?;
+    if let DialogResult::Ok(mut answer) = result
+        && matches!(answer.choice, PromptChoice::Proceed)
+        && let Some((document, conflict)) = answer.take_tag::<(u64, wordcraft_engine::io::FileConflict)>()
+    {
+        if app.session.document_id() != document {
+            return Some(Err(tl!("The document has been replaced.").into()));
+        }
+        return Some(match app.pick_conflict_copy(document) {
+            crate::file_dialogs::Asked::Done(r) => r,
+            crate::file_dialogs::Asked::Pending => Ok(json!({"pending": "saveCopy"})),
+            crate::file_dialogs::Asked::Busy => {
+                open_save_conflict(app, conflict);
+                Err(tl!("A file dialog is already open.").into())
+            }
+        });
+    }
+    Some(Ok(json!({"saved": false})))
+}
+
+fn settle_save_conflict(app: &mut WordApp, _: &egui::Context, id: DialogId) -> Settle {
+    match take_save_conflict(app, id) {
+        None => Settle::Keep,
+        Some(result) => {
+            if let Err(message) = result {
+                app.status(message);
+            }
+            // A busy picker can reopen this prompt under the same id.
+            Settle::Keep
+        }
+    }
+}
+
+pub(crate) fn answer_save_conflict(app: &mut WordApp, answer: Option<&str>) -> Result<Value, String> {
+    if answer == Some("copy") && app.file_dialog_open() {
+        return Err(tl!("A file dialog is already open.").into());
+    }
+    let id = dialog_id("saveConflict");
+    let ctx = app.ctx.clone().unwrap_or_default();
+    let Some(prompt) = app.dialog_host.get_mut_by_id::<Keyed<StandardPrompt>>(id) else {
+        return Err("no save conflict dialog is open".into());
+    };
+    match answer {
+        Some("cancel") => {
+            app.dialog_host.cancel_by_id(&ctx, id);
+        }
+        Some("copy") => {
+            prompt.inner_mut().set_choice(PromptChoice::Proceed);
+            app.dialog_host.confirm_by_id(&ctx, id);
+        }
+        _ => return Err("`answer` must be copy or cancel".into()),
+    }
+    take_save_conflict(app, id).unwrap_or_else(|| Err("the save conflict dialog could not be answered".into()))
 }

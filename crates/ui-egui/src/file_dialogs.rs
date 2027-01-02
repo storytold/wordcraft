@@ -125,6 +125,8 @@ pub(crate) enum AfterPick {
     Object { document: u64 },
     /// Save the document there, then carry on.
     SaveAs { after: AfterSave, document: u64 },
+    /// A conflict copy stays bound to the document that opened the picker.
+    SaveCopy { document: u64 },
     /// Save a copy there in this format (`pdf`, `docx`, `png`…).
     Export { ext: String },
     /// Write the PDF of these print settings there (File › Print › Save these pages as PDF).
@@ -279,6 +281,21 @@ impl WordApp {
 
     /// Finishes what the dialog `d` was for with its answer `picked`.
     fn finish_dialog(&mut self, d: PendingDialog, picked: Picked) -> Option<Result<Value, String>> {
+        // The picker confirmed replacement only for the exact path it returned. A lossy
+        // conversion to the save command's JSON string could overwrite a different file.
+        if matches!(d.after, AfterPick::SaveAs { .. } | AfterPick::SaveCopy { .. }) && picked.first_path().is_some_and(|path| path.to_str().is_none())
+        {
+            let error = tl!("This path contains invalid Unicode. Choose a different file name or folder.");
+            if let AfterPick::SaveAs { after, .. } = d.after {
+                if matches!(after, AfterSave::Closing) {
+                    return Some(self.continue_after_save(Some(Err(error.into())), false));
+                }
+                self.fail_save_as(error);
+                return Some(Ok(json!({"saved": false})));
+            }
+            self.status_long(error);
+            return Some(Err(error.into()));
+        }
         match picked {
             Picked::Cancelled => Some(self.finish_pick(d.after, None)),
             Picked::Unavailable(cause) => {
@@ -583,6 +600,18 @@ impl WordApp {
                 }
                 r
             }
+            AfterPick::SaveCopy { document } => {
+                let Some(path) = picked else { return Ok(json!({"saved": false})) };
+                if document != self.session.document_id() {
+                    if !self.session.is_open(document) {
+                        let error = tl!("The document for this copy was closed.");
+                        self.status_long(error);
+                        return Err(error.into());
+                    }
+                    self.show_document(document)?;
+                }
+                self.run("file.saveAs", json!({"path": path}))
+            }
             AfterPick::SaveAs { after, document } => {
                 // The document it was for may wait behind another one: it is shown and saved.
                 if document != self.session.document_id() {
@@ -597,6 +626,15 @@ impl WordApp {
                 // since its own render loop skips the status bar while Backstage is open.
                 // `fail_save_as` reaches both.
                 let result = picked.map(|path| self.run("file.save", json!({"path": path})));
+                if matches!(&result, Some(Ok(v)) if v.get("copyOnly").and_then(Value::as_bool) == Some(true)) {
+                    self.clear_save_as_error();
+                    self.backstage_state.save_as_notice =
+                        Some(tl!("Saved a copy. To use it for Save or AutoSave, choose a location WordCraft can read.").to_string());
+                    return match after {
+                        AfterSave::Closing => self.continue_after_save(result, false),
+                        _ => Ok(json!({"saved": true, "copyOnly": true})),
+                    };
+                }
                 let saved = matches!(&result, Some(Ok(v)) if v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some());
                 if saved {
                     self.ui.backstage = false;
@@ -651,6 +689,7 @@ impl WordApp {
     /// and on the Save As page, whose render loop skips the status bar while Backstage is open.
     fn fail_save_as(&mut self, error: &str) {
         self.status(error.to_string());
+        self.backstage_state.save_as_notice = None;
         self.backstage_state.save_as_error = Some(error.to_string());
     }
 
@@ -705,6 +744,20 @@ impl WordApp {
     /// Drop a Save As page error once a later attempt has actually saved.
     fn clear_save_as_error(&mut self) {
         self.backstage_state.clear_errors();
+    }
+
+    pub(crate) fn pick_conflict_copy(&mut self, document: u64) -> Asked {
+        let name = self.default_save_name();
+        let path = std::path::Path::new(&name);
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(&name);
+        let mut copy = crate::i18n::fmt_plain(tl!("{name} copy"), &[("name", stem)]);
+        if let Some(ext) = path.extension().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) {
+            copy.push('.');
+            copy.push_str(ext);
+        }
+        let mut req = PickRequest::save("document").file_name(copy).save_as(true);
+        req.filters = crate::save_types::save_filters(&name);
+        self.ask_file(self.in_document_folder(req), AfterPick::SaveCopy { document })
     }
 
     /// Ask where to save, save there, then do `after`.

@@ -117,7 +117,7 @@ impl WordApp {
         let previous = std::mem::replace(&mut self.user_origin, true);
         // Find goes to a match to show it, from the dialog, the ribbon or a shortcut alike.
         let searched = matches!(id, "edit.find" | "edit.findNext" | "edit.findPrevious" | "edit.replace").then(|| self.session.sel.clone());
-        let r = if bitmap_if_empty { self.execute_command(id, params, true) } else { self.execute_user(id, params) };
+        let r = if bitmap_if_empty { self.execute_command(id, params, true, true) } else { self.execute_user(id, params) };
         self.user_origin = previous;
         if let Some(before) = searched {
             crate::mini_toolbar::put_away_if_moved(self, &before);
@@ -229,7 +229,7 @@ impl WordApp {
     /// Run a command for a script or an agent (control channel, MCP bridge): never asks first.
     /// UI-level commands (`ui.*`) are handled here, the rest by the engine.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        self.execute_command(id, params, false)
+        self.execute_command(id, params, false, false)
     }
 
     /// Resolving a comment saves the text typed in an open edit of its thread first and flushes
@@ -268,7 +268,7 @@ impl WordApp {
         }
     }
 
-    fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool) -> Result<Value, String> {
+    fn execute_command(&mut self, id: &str, params: Value, bitmap_if_empty: bool, interactive: bool) -> Result<Value, String> {
         self.clear_command_targets(id);
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
@@ -436,6 +436,7 @@ impl WordApp {
         let old_path = self.session.path.clone();
         let stroke_history_keeps_view = self.stroke_history_keeps_view(id, &params);
         let r = if self.ime_origin { self.session.run_ime(id, &params) } else { self.session.run(id, &params) };
+        self.handle_file_conflict(&r, interactive);
         // Only the engine's no-content result can fall back. Protection and insertion failures
         // still report their own error, and the empty paste did not create an undo step.
         if bitmap_if_empty
@@ -572,7 +573,7 @@ impl WordApp {
         // Opening a file, or a new document from a template, reads a file that may be protected.
         let retry = matches!(id, "file.open" | "file.newFromTemplate").then(|| params.clone());
         let retry_path = retry.clone();
-        let r = self.execute(id, params);
+        let r = self.execute_command(id, params, false, true);
         if let (Err(e), Some(params)) = (&r, retry)
             && wordcraft_engine::io::needs_password(e)
         {
@@ -600,13 +601,23 @@ impl WordApp {
         r
     }
 
+    /// Pause AutoSave on a save conflict and offer to save a copy for interactive commands.
+    fn handle_file_conflict(&mut self, result: &Result<Value, wordcraft_engine::CmdError>, interactive: bool) {
+        if let Err(wordcraft_engine::CmdError::FileConflict(conflict)) = result {
+            self.autosave_path = None;
+            self.autosave_choice = None;
+            if interactive && self.closing.is_none() {
+                self.pending_autosave_conflict = None;
+                dialogs::prompts::open_save_conflict(self, conflict.clone());
+            }
+        }
+    }
+
     /// Which file on disk the document is in, after `file.save`, `file.saveAs` or `file.open`.
     fn note_file_on_disk(&mut self, id: &str, params: &Value, v: &Value) {
         // A save makes the file eligible for AutoSave without changing the document's switch choice.
-        if matches!(id, "file.save" | "file.saveAs")
-            && v.get("saved").and_then(Value::as_bool) == Some(true)
-            && v.get("path").and_then(Value::as_str).map(std::path::Path::new) == self.session.path.as_deref()
-        {
+        if matches!(id, "file.save" | "file.saveAs") && v.get("savedDocument").and_then(Value::as_bool) == Some(true) {
+            self.pending_autosave_conflict = None;
             self.autosave_path = self.session.path.clone();
             self.read_from = self.session.path.clone();
         }
@@ -615,7 +626,14 @@ impl WordApp {
         // `file.open` without a path only asks for the picker, and `data` that isn't a string is
         // ignored (the file is read from disk).
         if id == "file.open" && params.get("path").and_then(Value::as_str).is_some() && v.get("alreadyOpen").and_then(Value::as_bool) == Some(false) {
-            self.read_from = if params.get("data").and_then(Value::as_str).is_some() { None } else { self.session.path.clone() };
+            self.read_from = if params.get("nativeRead").is_none() && params.get("data").and_then(Value::as_str).is_some() {
+                None
+            } else {
+                self.session.path.clone()
+            };
+        }
+        if v.get("copyOnly").and_then(Value::as_bool) == Some(true) {
+            self.status_long(tl!("Saved a copy. To use it for Save or AutoSave, choose a location WordCraft can read."));
         }
     }
 
@@ -1170,6 +1188,7 @@ impl WordApp {
                 }
             }
             "ui.recoveryReclaim" => return Some(self.recovery_reclaim_command(s("answer"))),
+            "ui.saveConflict" => return Some(dialogs::prompts::answer_save_conflict(self, s("answer"))),
             "ui.saveChanges" => {
                 let answer = match s("answer") {
                     Some("save") => CloseAnswer::Save,
@@ -1671,6 +1690,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.resetInterfaceSize"
             | "ui.animations"
             | "ui.language"
+            | "ui.saveConflict"
             | "ui.saveChanges"
             | "ui.quit"
             | "ui.openFileDialog"

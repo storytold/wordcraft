@@ -151,11 +151,12 @@ fn clicking_autosave_on_an_opened_file_turns_it_on() {
 fn clicking_autosave_on_a_document_opened_from_bytes_asks_for_save_as() {
     let files = std::sync::Arc::new(craft::host::ScriptedFiles::new());
     let (mut h, dir) = autosave_harness(Reopen::FromBytes, &files);
-    assert_eq!(h.state().autosave_switch_block(), Some(crate::AutoSaveBlock::NotSavedHere));
+    assert_eq!(h.state().autosave_switch_block(), Some(crate::AutoSaveBlock::Unsaved));
     let copy = dir.join("copy.docx");
     files.queue(craft::host::Picked::Paths(vec![copy.clone()]));
     h.get_by_label("AutoSave").click();
     crate::test_harness::frames(&mut h, 2);
+    assert_eq!(files.requests().first().and_then(|r| r.file_name.as_deref()), Some("draft.docx"));
     assert!(copy.is_file(), "Save As saved a copy");
     assert!(h.state().autosaves(), "AutoSave covers the copy");
     let _ = std::fs::remove_dir_all(&dir);

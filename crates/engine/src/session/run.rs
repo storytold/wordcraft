@@ -205,7 +205,16 @@ impl Session {
                 .then(|| self.building_blocks.clone()),
             md: self.md_snapshot(id),
             noted: noted_before,
-            replaced: replaces_document.then(|| (self.versions.clone(), self.path.clone(), self.file_name.clone(), self.password.clone())),
+            replaced: replaces_document.then(|| Replaced {
+                versions: self.versions.clone(),
+                path: self.path.clone(),
+                file_name: self.file_name.clone(),
+                import_name: self.import_name.clone(),
+                password: self.password.clone(),
+                disk_stamp: self.disk_stamp,
+                #[cfg(not(target_arch = "wasm32"))]
+                file_version: self.file_version.clone(),
+            }),
             ..Before::of(self, before_doc)
         };
         let typing = spec.id == "text.insert" || spec.id == "equation.type";
@@ -420,11 +429,17 @@ impl Session {
         if before.pushed {
             self.join_anchor = false;
         }
-        if let Some((versions, path, file_name, password)) = before.replaced {
-            self.versions = versions;
-            self.path = path;
-            self.file_name = file_name;
-            self.password = password;
+        if let Some(saved) = before.replaced {
+            self.versions = saved.versions;
+            self.path = saved.path;
+            self.file_name = saved.file_name;
+            self.import_name = saved.import_name;
+            self.password = saved.password;
+            self.disk_stamp = saved.disk_stamp;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.file_version = saved.file_version;
+            }
         }
         (self.merge.record, self.merge.preview) = before.merge;
         self.bib_style = before.bib_style;
@@ -833,7 +848,16 @@ struct Before {
 type Noted = (Option<(String, Value)>, Option<usize>);
 type Painter = Option<(CharProps, Option<wordcraft_doc::props::ParaProps>, bool)>;
 type Pictures = (Arc<HashMap<String, String>>, Arc<HashMap<String, crate::cmd::objects::PictureLook>>);
-type Replaced = (Vec<(String, String, Document)>, Option<std::path::PathBuf>, Option<String>, Option<crate::io::Password>);
+struct Replaced {
+    versions: Vec<(String, String, Document)>,
+    path: Option<std::path::PathBuf>,
+    file_name: Option<String>,
+    import_name: Option<String>,
+    password: Option<crate::io::Password>,
+    disk_stamp: Option<crate::io::FileStamp>,
+    #[cfg(not(target_arch = "wasm32"))]
+    file_version: Option<crate::io::FileVersion>,
+}
 
 impl Before {
     /// The session as it is now, with `doc` its document snapshot. What depends on the command

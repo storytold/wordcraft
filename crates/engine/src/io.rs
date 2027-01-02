@@ -13,6 +13,56 @@ pub(crate) use safe_save::backup_open_file_fingerprint;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use safe_save::recovery_record_events;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod file_version;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use file_version::FileVersion;
+
+/// A refused native save. The caller retains edits and can choose a separate destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileConflict {
+    pub path: std::path::PathBuf,
+    pub detail: Option<String>,
+}
+
+impl FileConflict {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into(), detail: None }
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        if !detail.is_empty() {
+            self.detail = Some(detail);
+        }
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_optional_detail(self, detail: Option<String>) -> Self {
+        match detail {
+            Some(detail) => self.with_detail(detail),
+            None => self,
+        }
+    }
+}
+
+impl std::fmt::Display for FileConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: file changed or is unavailable. It may have been changed or removed by another program. Save a copy to keep your edits.",
+            self.path.display()
+        )?;
+        if let Some(detail) = self.detail.as_deref().filter(|d| !d.is_empty()) {
+            write!(f, " ({detail})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for FileConflict {}
+
 /// Formats WordCraft opens.
 pub const OPEN_EXTS: &[&str] = &[
     "docx",
@@ -603,17 +653,34 @@ pub fn open_path_with(path: &std::path::Path, password: Option<&str>) -> Result<
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wordcraft_geom::Region) -> Result<(Document, bool), String> {
     let bytes = read_document(path)?;
+    open_path_bytes_in(path, &bytes, password, region)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_path_bytes_in(
+    path: &std::path::Path,
+    bytes: &[u8],
+    password: Option<&str>,
+    region: &wordcraft_geom::Region,
+) -> Result<(Document, bool), String> {
     let name = path.to_string_lossy();
     if matches!(ext_of(&name).as_str(), "html" | "htm" | "xhtml") {
         // Pictures referenced by a relative path load from beside the HTML file.
         let images = LocalImages::new(path.parent().unwrap_or(std::path::Path::new("")));
-        let html = wordcraft_formats::html::decode(&bytes);
+        let html = wordcraft_formats::html::decode(bytes);
         let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region))?;
         fit_pictures(&mut doc);
         opened(&mut doc);
         return Ok((doc, false));
     }
-    open_bytes_in(&name, &bytes, password, region)
+    open_bytes_in(&name, bytes, password, region)
+}
+
+/// Read one bounded regular native file and record exactly those bytes for a later UI open.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_native_file_versioned(path: &std::path::Path) -> Result<(Vec<u8>, FileVersion), String> {
+    crate::file_access::check_read(&path.to_string_lossy())?;
+    FileVersion::read(path)
 }
 
 /// Largest document file opened by path.
@@ -1024,42 +1091,117 @@ impl std::fmt::Display for ChangedOnDisk {
 impl std::error::Error for ChangedOnDisk {}
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct DocumentSaveTarget<'a> {
+    pub(crate) expected: Option<&'a FileVersion>,
     pub(crate) allow_in_place: bool,
     pub(crate) recovery_root: Option<&'a std::path::Path>,
 }
 
-/// Write `bytes` to `path` as [`save_path_with`] does, and return the written file's stamp. With
-/// `unchanged`, only while the file at `path` still has that stamp, checked once the new bytes
-/// are ready, just before they replace it (AutoSave, #7069): otherwise nothing is written.
+/// Refuse an already conflicting password-save request before any recovery purge barrier.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn check_save_destination(path: &std::path::Path, expected: Option<&FileVersion>) -> Result<(), crate::CmdError> {
+    crate::file_access::check_write(&path.to_string_lossy()).map_err(crate::CmdError::Failed)?;
+    if let Some(expected) = expected
+        && expected.owns(path).map_err(crate::CmdError::FileConflict)?
+    {
+        expected.verify(path).map_err(crate::CmdError::FileConflict)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+std::thread_local! {
+    // A deterministic path change between initial ownership and preparation.
+    pub(crate) static BEFORE_SAVE_PREPARATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    // A deterministic external writer at the final verification boundary.
+    pub(crate) static BEFORE_SAVE_VERSION_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct SavedFile {
+    pub(crate) stamp: FileStamp,
+    pub(crate) version: Option<FileVersion>,
+}
+
+/// AutoSave checks its pre-read stamp as well as the content check for native saves.
+/// Repeat the ownership check before each replacement: a Save As destination can
+/// become an alias while the new file is being prepared.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_checked(
     path: &std::path::Path,
     bytes: &[u8],
     unchanged: Option<FileStamp>,
     policy: safe_save::FallbackPolicy,
-    recovery_root: Option<&std::path::Path>,
-) -> Result<FileStamp, String> {
-    let name = || path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()).to_string();
-    let check = |meta: Option<&std::fs::Metadata>| match unchanged {
-        Some(stamp) => {
-            let current = match meta {
-                Some(meta) if meta.is_file() => Some(FileStamp::of(meta)),
+    target: DocumentSaveTarget<'_>,
+) -> Result<SavedFile, crate::CmdError> {
+    write_checked_with_ops(path, bytes, unchanged, policy, target, &mut safe_save::RealOps)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_checked_with_ops(
+    path: &std::path::Path,
+    bytes: &[u8],
+    unchanged: Option<FileStamp>,
+    policy: safe_save::FallbackPolicy,
+    target: DocumentSaveTarget<'_>,
+    ops: &mut impl safe_save::SaveOps,
+) -> Result<SavedFile, crate::CmdError> {
+    use crate::CmdError;
+    let mut owned = target.expected.map(|v| v.owns(path)).transpose().map_err(CmdError::FileConflict)?.unwrap_or(false);
+    #[cfg(test)]
+    BEFORE_SAVE_PREPARATION.with(|hook| {
+        if let Some(change) = hook.borrow_mut().take() {
+            change();
+        }
+    });
+    let check = |original: Option<(&std::path::Path, &std::fs::Metadata)>| {
+        #[cfg(test)]
+        BEFORE_SAVE_VERSION_CHECK.with(|hook| {
+            if let Some(change) = hook.borrow_mut().take() {
+                change();
+            }
+        });
+        if let Some(stamp) = unchanged {
+            let current = match original {
+                Some((_, meta)) if meta.is_file() => Some(FileStamp::of(meta)),
                 Some(_) => None,
                 None => file_stamp(path),
             };
             if current != Some(stamp) {
-                return Err(std::io::Error::other(ChangedOnDisk(name())));
+                let name = path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
+                return Err(std::io::Error::other(ChangedOnDisk(name.into_owned())));
             }
-            Ok(())
         }
-        None => Ok(()),
+        if let Some(version) = target.expected {
+            let current = original.map_or(path, |(p, _)| p);
+            owned = owned || version.owns(current).map_err(std::io::Error::other)?;
+            if owned {
+                version.verify(current).map_err(std::io::Error::other)?;
+            }
+        }
+        Ok(())
     };
-    match safe_save::write_checked(path, bytes, policy, unchanged.is_some(), recovery_root, check) {
-        Ok(meta) => Ok(FileStamp::of(&meta)),
-        Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) => Err(e.to_string()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+    let save = safe_save::SavePolicy { fallback: policy, conditional: unchanged.is_some(), recovery_root: target.recovery_root };
+    match safe_save::write_checked_with_ops(path, bytes, save, check, ops) {
+        Ok(meta) => Ok(SavedFile { stamp: FileStamp::of(&meta), version: FileVersion::saved(path, bytes) }),
+        Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) && owned => {
+            Err(CmdError::FileConflict(FileConflict::new(path).with_optional_detail(safe_save::error_context(&e))))
+        }
+        Err(e) if safe_save::has_error::<ChangedOnDisk>(&e) => Err(CmdError::Failed(e.to_string())),
+        Err(e) if safe_save::has_error::<FileConflict>(&e) => {
+            Err(CmdError::FileConflict(FileConflict::new(path).with_optional_detail(safe_save::error_context(&e))))
+        }
+        Err(e) => {
+            // Preparation can fail before the first callback if the destination disappeared.
+            if owned
+                && let Some(version) = target.expected
+                && let Err(conflict) = version.verify(path)
+            {
+                return Err(CmdError::FileConflict(conflict.with_detail(e.to_string())));
+            }
+            Err(CmdError::Failed(format!("{}: {e}", path.display())))
+        }
     }
 }
 
@@ -1258,7 +1400,9 @@ pub fn save_path_checked(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
 ) -> Result<FileStamp, String> {
-    save_path_checked_for_document(path, doc, password, opts, unchanged, DocumentSaveTarget { allow_in_place: false, recovery_root: None })
+    save_path_checked_for_document(path, doc, password, opts, unchanged, DocumentSaveTarget::default())
+        .map(|saved| saved.stamp)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1269,7 +1413,7 @@ pub(crate) fn save_path_checked_for_document(
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
     target: DocumentSaveTarget<'_>,
-) -> Result<FileStamp, String> {
+) -> Result<SavedFile, crate::CmdError> {
     let policy = if password.is_some() && can_encrypt(&path.to_string_lossy()) {
         safe_save::FallbackPolicy::AtomicOnly
     } else if target.allow_in_place {
@@ -1277,7 +1421,7 @@ pub(crate) fn save_path_checked_for_document(
     } else {
         safe_save::FallbackPolicy::ReplaceOnly
     };
-    save_generated_path(path, unchanged, policy, target.recovery_root, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
+    save_generated_path(path, unchanged, policy, target, || save_bytes_with(&path.to_string_lossy(), doc, password, opts))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1293,22 +1437,19 @@ pub(crate) fn save_path_checked_for_document(
 }
 
 /// Write a PDF and report the non-metric substitutions used in that output.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn save_pdf_with_font_notices(
     path: &std::path::Path,
     doc: &Document,
     opts: &ExportOptions,
     unchanged: Option<FileStamp>,
-) -> Result<(FileStamp, Vec<(&'static str, String)>), String> {
+    target: DocumentSaveTarget<'_>,
+) -> Result<(SavedFile, Vec<(&'static str, String)>), crate::CmdError> {
     let mut notices = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
-    let stamp = save_generated_path(path, unchanged, safe_save::FallbackPolicy::ReplaceOnly, None, || {
+    let saved = save_generated_path(path, unchanged, safe_save::FallbackPolicy::ReplaceOnly, target, || {
         crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
     })?;
-    #[cfg(target_arch = "wasm32")]
-    let stamp = save_generated_path(path, unchanged, || {
-        crate::io_ext::export_pdf(doc, opts, |layout| notices = crate::cmd::font::output_metric_font_notices(&layout.pages))
-    })?;
-    Ok((stamp, notices))
+    Ok((saved, notices))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1316,21 +1457,12 @@ fn save_generated_path(
     path: &std::path::Path,
     unchanged: Option<FileStamp>,
     policy: safe_save::FallbackPolicy,
-    recovery_root: Option<&std::path::Path>,
+    target: DocumentSaveTarget<'_>,
     generate: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<FileStamp, String> {
-    crate::file_access::check_write(&path.to_string_lossy())?;
-    let bytes = generate()?;
-    write_checked(path, &bytes, unchanged, policy, recovery_root)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn save_generated_path(
-    path: &std::path::Path,
-    _unchanged: Option<FileStamp>,
-    _generate: impl FnOnce() -> Result<Vec<u8>, String>,
-) -> Result<FileStamp, String> {
-    Err(format!("{}: files are saved through the browser on the web", path.display()))
+) -> Result<SavedFile, crate::CmdError> {
+    crate::file_access::check_write(&path.to_string_lossy()).map_err(crate::CmdError::Failed)?;
+    let bytes = generate().map_err(crate::CmdError::Failed)?;
+    write_checked(path, &bytes, unchanged, policy, target)
 }
 
 /// Saves a document to `path` with optional password and export options on web targets.
@@ -1349,7 +1481,7 @@ pub fn save_text_path(path: &std::path::Path, text: &str) -> Result<(), String> 
 /// file that still has that stamp (see [`write_checked`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_text_path_checked(path: &std::path::Path, text: &str, unchanged: Option<FileStamp>) -> Result<FileStamp, String> {
-    save_text_path_checked_for_document(path, text, unchanged, DocumentSaveTarget { allow_in_place: false, recovery_root: None })
+    save_text_path_checked_for_document(path, text, unchanged, DocumentSaveTarget::default()).map(|saved| saved.stamp).map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1358,10 +1490,10 @@ pub(crate) fn save_text_path_checked_for_document(
     text: &str,
     unchanged: Option<FileStamp>,
     target: DocumentSaveTarget<'_>,
-) -> Result<FileStamp, String> {
-    crate::file_access::check_write(&path.to_string_lossy())?;
+) -> Result<SavedFile, crate::CmdError> {
+    crate::file_access::check_write(&path.to_string_lossy()).map_err(crate::CmdError::Failed)?;
     let policy = if target.allow_in_place { safe_save::FallbackPolicy::AllowInPlace } else { safe_save::FallbackPolicy::ReplaceOnly };
-    write_checked(path, text.as_bytes(), unchanged, policy, target.recovery_root)
+    write_checked(path, text.as_bytes(), unchanged, policy, target)
 }
 
 #[cfg(target_arch = "wasm32")]

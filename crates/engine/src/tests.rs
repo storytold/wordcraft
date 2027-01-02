@@ -20362,11 +20362,14 @@ fn captured_warnings<R>(prefix: &str, f: impl FnOnce() -> R) -> (R, Vec<String>)
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn markdown_head_read_failure_logs_no_path_and_falls_back() {
-    let path = std::env::temp_dir().join("wordcraft-secret-client-name/missing.md").to_string_lossy().into_owned();
-    let (text, logs) = captured_warnings("file.open:", || cmd::file::markdown_file_text(&path, &json!({})));
-    assert!(text.is_empty(), "falls back to no kept text");
-    assert_eq!(logs, ["WARN: file.open: cannot read the head of the Markdown file"]);
+fn markdown_read_failure_logs_no_path_and_keeps_the_document() {
+    let path = std::env::temp_dir().join(format!("wordcraft-secret-client-name-{}/missing.md", std::process::id()));
+    let mut s = Session::new(wordcraft_doc::Document::from_text("kept"));
+    let (result, logs) = captured_warnings("file.open:", || s.run("file.open", &json!({"path": path})));
+    assert!(result.is_err());
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "kept");
+    assert!(s.md_file.is_empty());
+    assert_eq!(logs, ["WARN: file.open: cannot read the Markdown file"]);
     for l in &logs {
         assert!(!l.contains("secret-client-name") && !l.contains("missing.md"), "{l}");
     }
@@ -20421,8 +20424,8 @@ fn opening_open_document_files_reports_section_conversion_errors_without_replaci
 }
 
 /// #7069: AutoSave's save (`ifUnchanged`) leaves the document's own file alone once another
-/// program has changed or removed it since the document was opened or saved here. A save the user
-/// asks for still writes it, and AutoSave goes on from there.
+/// program has changed or removed it since the document was opened or saved here. Manual Save
+/// checks the content and AutoSave resumes when that original content is restored and saved.
 #[test]
 fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     use serde_json::json;
@@ -20445,6 +20448,7 @@ fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     s.run("text.insert", &json!({"text": "more "})).unwrap();
     s.run("file.save", &json!({"ifUnchanged": true})).expect("the file is as we saved it");
     assert!(!s.dirty);
+    let ours = std::fs::read(&path).unwrap();
 
     write_theirs();
     s.run("text.insert", &json!({"text": "again "})).unwrap();
@@ -20457,8 +20461,14 @@ fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     assert!(s.run("file.save", &json!({"ifUnchanged": true})).is_err());
     assert!(!path.exists());
 
-    // The user's own Save writes it, and AutoSave goes on from there.
+    // Manual Save also protects a removed or replaced file. Once the original
+    // content is restored, a different timestamp alone does not block manual Save.
+    assert!(matches!(s.run("file.save", &json!({})), Err(crate::CmdError::FileConflict(_))));
+    assert!(!path.exists());
     write_theirs();
+    assert!(matches!(s.run("file.save", &json!({})), Err(crate::CmdError::FileConflict(_))));
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    std::fs::write(&path, &ours).unwrap();
     s.run("file.save", &json!({})).unwrap();
     assert_ne!(std::fs::read(&path).unwrap(), theirs);
     s.run("text.insert", &json!({"text": "on "})).unwrap();

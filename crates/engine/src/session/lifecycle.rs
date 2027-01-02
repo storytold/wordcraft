@@ -47,8 +47,11 @@ impl Session {
             pending,
             pending_at,
             path,
+            #[cfg(not(target_arch = "wasm32"))]
+            file_version,
             disk_stamp,
             file_name,
+            import_name,
             dirty,
             pending_move,
             find,
@@ -103,8 +106,15 @@ impl Session {
             pending_at,
             last_highlight: wordcraft_doc::props::Highlight::Yellow,
             path,
+            #[cfg(not(target_arch = "wasm32"))]
+            file_version,
             disk_stamp,
             file_name,
+            import_name,
+            #[cfg(not(target_arch = "wasm32"))]
+            native_opens: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            native_open_sequence: 0,
             user_dict_path: None,
             normal_store: None,
             pending_template: Vec::new(),

@@ -189,7 +189,13 @@ fn compare_impl(s: &mut Session, v: &Value, accept_deletions: bool) -> CmdResult
     if show_in != "original" || p::str(v, "original").is_some() {
         // The result is a new, untitled document: saving it never overwrites either file.
         s.path = None;
+        s.disk_stamp = None;
         s.file_name = None;
+        s.import_name = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            s.file_version = None;
+        }
         // Version snapshots belong to the document they were taken from, including when
         // Compare creates an untitled result from the current document.
         s.clear_versions();

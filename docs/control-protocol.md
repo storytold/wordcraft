@@ -359,3 +359,13 @@ default from the document and Normal style, or `null` if unset. Body paragraphs 
 has `start` and `end` byte offsets in the stored paragraph and a `lang` tag. The inspector
 checks up to 50 nonempty runs per paragraph. `languageRunsTruncated` is true if the
 paragraph has more runs. The existing `runs` array continues to report raw formatting.
+
+### Native save conflicts
+
+`ui.saveConflict` answers the native Save conflict dialog. `{"answer":"cancel"}` keeps editing, and `{"answer":"copy"}` opens a Save Copy picker for the same document. Picker cancellation or a failed copy keeps the unsaved edits. A busy picker reports an error and leaves the conflict dialog open.
+An AutoSave conflict waits for other dialogs to close, then appears for the affected document.
+If another document becomes active while the Save Copy picker is open, a selected destination still saves the originating document if it is open.
+A successful native `file.save` or `file.saveAs` can return `{"saved":true,"copyOnly":true}` if WordCraft cannot read the saved file.
+The output exists and the open document keeps its previous path, save baseline, and dirty state.
+
+`savedDocument` is true when the save updated the active document, including a native path that cannot be represented losslessly in JSON.

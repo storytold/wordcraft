@@ -21,6 +21,7 @@ pub(crate) struct Parked {
     /// [`WordApp`]'s `autosave_path`: the file this document was explicitly saved to.
     autosave_path: Option<std::path::PathBuf>,
     autosave_choice: Option<bool>,
+    pending_autosave_conflict: Option<wordcraft_engine::io::FileConflict>,
     /// [`WordApp`]'s `read_from`: the file on disk this document was read from or saved to.
     read_from: Option<std::path::PathBuf>,
     /// The comment panel's selection and the comment and reply text typed in this document and not
@@ -74,6 +75,7 @@ impl WordApp {
         self.spelling_review = None;
         self.restrict = crate::restrict_pane::RestrictPane { open: self.restrict.open, ..Default::default() };
         self.status = None;
+        self.backstage_state.clear_errors();
         self.change_picture_target = None;
         self.recipient_list_pending = false;
         self.nav_search_focus = false;
@@ -115,6 +117,7 @@ impl WordApp {
         let leaving = Parked {
             autosave_path: self.autosave_path.take(),
             autosave_choice: self.autosave_choice.take(),
+            pending_autosave_conflict: self.pending_autosave_conflict.take(),
             read_from: self.read_from.take(),
             comments: std::mem::take(&mut self.canvas.comments),
             comment_draft_id: self.canvas.comment_draft_id.take(),
@@ -127,6 +130,7 @@ impl WordApp {
         let back = back.unwrap_or_default();
         self.autosave_path = back.autosave_path;
         self.autosave_choice = back.autosave_choice;
+        self.pending_autosave_conflict = back.pending_autosave_conflict;
         self.read_from = back.read_from;
         self.canvas.comments = back.comments;
         self.canvas.comment_draft_id = back.comment_draft_id;
@@ -170,6 +174,19 @@ impl WordApp {
         match data {
             Some(_) => self.run("file.open", params),
             None => self.open_file(path, None),
+        }
+    }
+
+    /// A native filename that JSON cannot carry. A password prompt takes its
+    /// own lease on the same read before this command returns.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_native_path(&mut self, path: &std::path::Path) -> Result<Value, String> {
+        let (mut params, _read) = self.session.prepare_native_open(path)?;
+        if is_word_template(&path.to_string_lossy()) {
+            params["replaceBlank"] = json!(true);
+            self.run("file.newFromTemplate", params)
+        } else {
+            self.run("file.open", params)
         }
     }
 

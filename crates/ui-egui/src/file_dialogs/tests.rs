@@ -230,6 +230,34 @@ fn imported_word_close_waits_for_save_as_and_keeps_failed_or_cancelled_drafts() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn saving_before_quit_refuses_a_path_that_would_change_in_the_save_command() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = scratch("non-unicode-save");
+    let other = dir.join("novel-\u{fffd}.docx");
+    std::fs::write(&other, b"Unrelated").unwrap();
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    assert!(!a.quit());
+    a.run("ui.saveChanges", json!({"answer": "save"})).unwrap();
+    let path = dir.join(std::ffi::OsString::from_vec(b"novel-\xff.docx".to_vec()));
+    files.answer(Picked::Saved { path, file_type: None });
+    let error = a.poll_file_dialog().unwrap().unwrap_err();
+    assert!(error.contains("Unicode"), "{error}");
+    assert_eq!(std::fs::read(&other).unwrap(), b"Unrelated");
+    assert!(!a.quit_requested && a.session.dirty && a.session.path.is_none());
+    assert_eq!(body_text(&a), UNSAVED);
+    a.run("ui.saveChanges", json!({"answer": "save"})).unwrap();
+    let saved = dir.join("novel.docx");
+    answer(&files, Some(&saved.to_string_lossy()));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["quit"], true);
+    assert!(a.quit_requested);
+    assert_eq!(saved_text(&saved), UNSAVED);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Spec rules 5 and 6: cancelling the Save As a quit's Save opened cancels the quit.
 #[test]
 fn cancelling_save_as_cancels_the_quit() {
@@ -474,6 +502,124 @@ fn a_failed_autosave_switch_save_as_says_so_and_leaves_autosave_off() {
     assert!(a.has_document() && body_text(&a).contains(UNSAVED), "the document and its text are kept");
     assert!(!status_text(&a).is_empty(), "the failure is no longer silent");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_as_and_autosave_require_the_exact_name_confirmed_by_the_picker() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = scratch("exact-save-name");
+    let other = dir.join("draft-\u{fffd}.docx");
+    std::fs::write(&other, b"Another draft").unwrap();
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    for after in [AfterSave::Nothing, AfterSave::AutoSave] {
+        a.save_as(after);
+        let path = dir.join(std::ffi::OsString::from_vec(b"draft-\xff.docx".to_vec()));
+        files.answer(Picked::Paths(vec![path]));
+        assert_eq!(a.poll_file_dialog().unwrap().unwrap()["saved"], false);
+        assert!(status_text(&a).contains("Unicode"));
+        assert_eq!(a.backstage_state.save_as_error.as_deref(), Some(status_text(&a).as_str()));
+        assert!(a.session.path.is_none() && a.session.dirty && !a.autosaves());
+        assert_eq!(std::fs::read(&other).unwrap(), b"Another draft");
+    }
+
+    // U+FFFD is itself a valid character when explicitly chosen.
+    a.save_as(AfterSave::Nothing);
+    files.answer(Picked::Saved { path: other.clone(), file_type: None });
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["saved"], true);
+    assert!(a.backstage_state.save_as_error.is_none());
+    assert_eq!(saved_text(&other), UNSAVED);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn write_only_autosave_picker_writes_a_copy_and_keeps_the_document_unsaved() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("autosave-switch-write-only");
+    let target = dir.join("copy.docx");
+    std::fs::write(&target, b"Unrelated destination").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o200)).unwrap();
+    if std::fs::File::open(&target).is_ok() {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+
+    let (mut a, shown) = async_app();
+    typed(&mut a);
+    a.save_as(AfterSave::AutoSave);
+    answer(&shown, Some(&target.to_string_lossy()));
+    let result = a.poll_file_dialog().unwrap().unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(result, json!({"saved": true, "copyOnly": true}));
+    assert!(a.session.path.is_none() && a.session.dirty);
+    assert!(!a.autosaves());
+    assert!(saved_text(&target).contains(UNSAVED));
+    assert!(status_text(&a).contains("WordCraft can read"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_only_save_as_clears_stale_error_and_shows_notice_on_backstage() {
+    use egui_kittest::kittest::Queryable;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("backstage-save-as-copy-only-clears-error");
+    let bogus = dir.join("does-not-exist").join("out.docx");
+    let target = dir.join("copy.docx");
+    std::fs::write(&target, b"Unrelated destination").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o200)).unwrap();
+    if std::fs::File::open(&target).is_ok() {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+
+    let (mut a, shown) = async_app();
+    typed(&mut a);
+    a.ui.backstage = true;
+    a.ui.backstage_page = "saveAs".into();
+
+    // First Save As fails and leaves an error on the Save As page.
+    a.save_as(AfterSave::Nothing);
+    answer(&shown, Some(&bogus.to_string_lossy()));
+    assert_eq!(a.poll_file_dialog().unwrap().unwrap()["saved"], false);
+    let old_error = a.backstage_state.save_as_error.clone().expect("failed Save As records error");
+    assert!(a.ui.backstage);
+
+    // Retry succeeds as copy-only on an unreadable destination.
+    a.save_as(AfterSave::Nothing);
+    answer(&shown, Some(&target.to_string_lossy()));
+    let result = a.poll_file_dialog().unwrap().unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(result, json!({"saved": true, "copyOnly": true}));
+    assert!(a.backstage_state.save_as_error.is_none(), "stale Save As error must be cleared");
+    assert!(a.ui.backstage, "Backstage stays open on copy-only write");
+    assert!(a.session.path.is_none() && a.session.dirty);
+    assert!(!a.autosaves());
+    assert!(saved_text(&target).contains(UNSAVED));
+
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|_| a);
+    h.run_steps(4);
+    assert!(h.query_by_label_contains(&old_error).is_none(), "stale failure must not remain visible");
+    assert!(
+        h.query_by_label_contains("Saved a copy. To use it for Save or AutoSave, choose a location WordCraft can read.").is_some(),
+        "copy-only explanation must be visible on the Save As page"
+    );
+    // A subsequent readable Save As clears the notice and closes Backstage.
+    let readable = dir.join("saved.docx");
+    h.state_mut().save_as(AfterSave::Nothing);
+    answer(&shown, Some(&readable.to_string_lossy()));
+    assert_eq!(h.state_mut().poll_file_dialog().unwrap().unwrap()["saved"], true);
+    assert!(h.state().backstage_state.save_as_error.is_none());
+    assert!(h.state().backstage_state.save_as_notice.is_none());
+    assert!(!h.state().ui.backstage);
+    assert_eq!(h.state().session.path.as_deref(), Some(readable.as_path()));
+    assert!(!h.state().session.dirty);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// While a dialog is open, more Save As / Open / Export / Picture clicks don't open a second one.
@@ -1764,4 +1910,62 @@ fn print_to_pdf_never_prints_a_different_document_after_a_switch() {
     assert!(a.poll_file_dialog().unwrap().is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"keep");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A native Save As refusal stays readable on File, where the editor status bar is absent.
+#[test]
+fn native_save_as_failure_remains_visible_until_retry_or_document_change() {
+    use egui_kittest::kittest::Queryable;
+    for dark in [false, true] {
+        let dir = scratch(if dark { "save-error-dark" } else { "save-error-light" });
+        let failed = dir.join("missing").join("draft.docx");
+        let saved = dir.join("retry.docx");
+        let (mut a, shown) = async_app();
+        typed(&mut a);
+        a.run("ui.backstage", json!({"value": true, "page": "saveAs"})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+        h.ctx.set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        h.run_steps(4);
+        h.get_by_label("Browse…").click();
+        h.run_steps(4);
+        answer(&shown, Some(&failed.to_string_lossy()));
+        h.run_steps(4);
+        let error = status_text(h.state());
+        assert!(error.contains("draft.docx"), "{error}");
+        assert!(h.state().ui.backstage && h.state().session.dirty);
+        assert!(!failed.exists());
+        assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), UNSAVED);
+        h.state_mut().status.as_mut().unwrap().until -= 10_000.0;
+        h.run_steps(4);
+        assert!(h.query_by_label(&error).is_some(), "the save refusal stays visible after the editor status expires: {error}");
+
+        h.get_by_label("Browse…").click();
+        h.run_steps(4);
+        answer(&shown, None);
+        h.run_steps(4);
+        assert!(h.state().ui.backstage && h.state().session.dirty);
+        assert!(!failed.exists() && !saved.exists());
+
+        h.get_by_label("Browse…").click();
+        h.run_steps(4);
+        answer(&shown, Some(&saved.to_string_lossy()));
+        h.run_steps(4);
+        assert!(!h.state().ui.backstage && !h.state().session.dirty);
+        assert!(saved_text(&saved).contains(UNSAVED));
+        h.state_mut().run("ui.backstage", json!({"value": true, "page": "saveAs"})).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_label(&error).is_none(), "a successful retry clears the old error");
+
+        h.get_by_label("Browse…").click();
+        h.run_steps(4);
+        answer(&shown, Some(&failed.to_string_lossy()));
+        h.run_steps(4);
+        let error = status_text(h.state());
+        assert!(h.query_by_label(&error).is_some());
+        h.state_mut().execute("file.new", json!({})).unwrap();
+        h.state_mut().run("ui.backstage", json!({"value": true, "page": "saveAs"})).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_label(&error).is_none(), "a new document does not inherit another document error");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

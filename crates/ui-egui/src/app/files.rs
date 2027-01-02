@@ -365,7 +365,7 @@ impl WordApp {
     fn save_for_prompt(&mut self) -> Result<PromptSave, String> {
         let v = self.execute("file.save", json!({}))?;
         let saved = v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some();
-        if !self.safely_saved(saved) {
+        if v.get("copyOnly").and_then(Value::as_bool) == Some(true) || !self.safely_saved(saved) {
             return Ok(PromptSave::NotSaved);
         }
         Ok(match v.get("pendingSave").and_then(Value::as_u64) {
@@ -392,7 +392,13 @@ impl WordApp {
 
     /// The document's name as the Save Changes prompt shows it: its file's name, else its title.
     pub(super) fn prompt_name(&self) -> String {
-        self.session.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| self.title_stem())
+        self.session
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .or_else(|| self.session.file_name.is_none().then(|| self.session.import_name().map(str::to_string)).flatten())
+            .unwrap_or_else(|| self.title_stem())
     }
 
     /// Save (or Save As) from the Save Changes prompt failed (#1445): say so plainly on the status
@@ -747,11 +753,12 @@ impl WordApp {
     /// .docx), otherwise .docx. A document never saved and without a title of its own is named after
     /// its first words, as Word suggests them (#5793), instead of `Document1`.
     pub(crate) fn default_save_name(&self) -> String {
-        let ext = self.session.path.as_ref().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_string());
-        let unnamed = self.session.path.is_none() && self.session.file_name.is_none() && self.session.doc.core.title.trim().is_empty();
+        let named = self.session.path.as_deref().or_else(|| self.session.import_name().map(std::path::Path::new));
+        let ext = named.and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_string());
+        let unnamed = named.is_none() && self.session.file_name.is_none() && self.session.doc.core.title.trim().is_empty();
         let first = || self.session.doc.body.iter().filter_map(|b| b.as_para()).map(|p| p.plain_text()).find_map(|t| suggested_stem(&t));
         let stem = unnamed.then(first).flatten().unwrap_or_else(|| self.title_stem());
-        let markdown = !self.browser_saves() && self.session.path.as_deref().is_some_and(wordcraft_engine::cmd::md_source::is_markdown_file);
+        let markdown = !self.browser_saves() && named.is_some_and(wordcraft_engine::cmd::md_source::is_markdown_file);
         match ext {
             Some(e) if markdown || wordcraft_engine::io::is_word_package(&e) => format!("{stem}.{e}"),
             _ => format!("{stem}.docx"),
@@ -853,12 +860,37 @@ impl WordApp {
     pub(crate) fn autosave_tick(&mut self, now: f64) {
         if self.autosaves() && self.session.dirty && now - self.last_autosave > 2500.0 && self.canvas.glide.since_restart_ms(now) > 1500.0 {
             self.last_autosave = now;
-            if let Err(e) = self.session.run("file.save", &json!({"ifUnchanged": true})) {
-                log::warn!("AutoSave failed: {e}");
-                self.autosave_path = None;
-                self.autosave_choice = None;
-                self.status(i18n::fmt(tl!("AutoSave failed: {error}. Save the document to turn AutoSave back on."), &[("error", &e.to_string())]));
+            match self.session.run("file.save", &json!({"ifUnchanged": true})) {
+                Err(e) => {
+                    self.autosave_path = None;
+                    self.autosave_choice = None;
+                    self.status(i18n::fmt(
+                        tl!("AutoSave failed: {error}. Save the document to turn AutoSave back on."),
+                        &[("error", &e.to_string())],
+                    ));
+                    if let wordcraft_engine::CmdError::FileConflict(conflict) = e {
+                        self.pending_autosave_conflict = Some(conflict);
+                    }
+                }
+                Ok(v) if v.get("copyOnly").and_then(Value::as_bool) == Some(true) => {
+                    self.autosave_path = None;
+                    self.autosave_choice = None;
+                    self.status_long(tl!("Saved a copy. To use it for Save or AutoSave, choose a location WordCraft can read."));
+                }
+                Ok(v) if v.get("savedDocument").and_then(Value::as_bool) == Some(true) => {
+                    self.pending_autosave_conflict = None;
+                }
+                Ok(_) => {}
             }
+        }
+        // A failed AutoSave pauses future writes. Still check on subsequent frames
+        // so an existing Save Changes prompt can finish first.
+        if self.closing.is_none()
+            && self.dialog_host.is_empty()
+            && !self.file_dialog_open()
+            && let Some(conflict) = self.pending_autosave_conflict.take()
+        {
+            crate::dialogs::prompts::open_save_conflict(self, conflict);
         }
     }
 
