@@ -84,8 +84,10 @@ struct App {
 impl App {
     fn before_input(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "macos")]
-        if let Some(menu) = &mut self.native_menu {
+        if let Some(menu) = self.native_menu.take() {
+            let mut menu = native_menu::with_clipboard_mode(menu, &self.app, ctx);
             menu.poll(ctx);
+            self.native_menu = Some(menu);
         }
         embed::before_input(ctx, |out| self.app.frame_input(out));
     }

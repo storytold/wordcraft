@@ -3,7 +3,9 @@
 //! Copy/Cut/Paste and macOS panels keep working (#7712).
 
 use craft::keymap::{Chord, Key, Keymap, Mods};
-use craft::menu::{CommandRef, Gate, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, ModalRules, NativeMenu, Node, mac_layout};
+use craft::menu::{
+    ClipboardKeys, CommandRef, Gate, Item, ItemRole, Layout, LayoutOptions, Menu, MenuBar, MenuRole, ModalRules, NativeMenu, Node, mac_layout,
+};
 #[cfg(target_os = "macos")]
 use craft::ui::runtime::commands::ClipboardHandle;
 use craft::ui::runtime::windows::KeyEquivalent;
@@ -201,6 +203,16 @@ fn field_focused(ctx: &egui::Context, app: &WordApp) -> bool {
     in_field(host.typing(), app.page_has_keys(host.key_window()))
 }
 
+/// Text fields need egui's clipboard events; the page runs its own commands from the keys.
+fn clipboard_mode(field: bool) -> ClipboardKeys {
+    if field { ClipboardKeys::Egui } else { ClipboardKeys::Raw }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn with_clipboard_mode(menu: NativeMenu, app: &WordApp, ctx: &egui::Context) -> NativeMenu {
+    menu.clipboard_keys(clipboard_mode(field_focused(ctx, app)))
+}
+
 /// Sends `input` to the window that has the keys, as craft's menu driver sends key equivalents and ⌘V.
 #[cfg(target_os = "macos")]
 fn send_to_field(ctx: &egui::Context, input: FieldInput) {
@@ -283,6 +295,12 @@ impl craft::menu::Backend for FakeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_text_fields_use_egui_clipboard_events() {
+        assert_eq!(clipboard_mode(true), ClipboardKeys::Egui);
+        assert_eq!(clipboard_mode(false), ClipboardKeys::Raw);
+    }
 
     /// The catalogs translate "About WordCraft" and have no "About {app}" row.
     #[test]
