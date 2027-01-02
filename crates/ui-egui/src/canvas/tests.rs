@@ -60,6 +60,57 @@ fn double_clicking_body_while_editing_header_clears_drag_state() {
     assert!(h.state().canvas.unit_drag.is_none(), "unit drag state has ended");
 }
 
+#[test]
+fn watermark_presets_preview_on_the_page_until_dismissed_or_applied() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable as _;
+
+    let mut doc = wordcraft_doc::Document::from_text("Lanterns");
+    doc.settings.watermark = Some(wordcraft_doc::Watermark { text: "Original".into(), diagonal: false, ..Default::default() });
+    let mut app = WordApp::new(wordcraft_engine::Session::new(doc.clone()), Default::default());
+    app.run("ui.tab", json!({"tab": "Design"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(2560.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    steps(&mut h, 5);
+    let initial = view_key(h.state(), false, None);
+    let rev = h.state().session.rev();
+    h.get_by_role_and_label(Role::Button, "Watermark").click();
+    steps(&mut h, 4);
+    h.get_by_role_and_label(Role::MenuItem, "SAMPLE").hover();
+    steps(&mut h, 4);
+    assert_eq!(page_doc(h.state()).settings.watermark.as_ref().unwrap().text, "SAMPLE");
+    let sample = view_key(h.state(), false, None);
+    assert_ne!(sample, initial, "the page raster must change even when no text reflows");
+
+    h.key_press(egui::Key::Home);
+    steps(&mut h, 4);
+    assert!(h.get_by_role_and_label(Role::MenuItem, "DRAFT").is_focused());
+    assert_eq!(page_doc(h.state()).settings.watermark.as_ref().unwrap().text, "DRAFT");
+    assert_ne!(view_key(h.state(), false, None), sample);
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 4);
+    assert_eq!(view_key(h.state(), false, None), initial);
+    let session = &h.state().session;
+    assert_eq!((&session.doc, session.rev(), session.can_undo()), (&doc, rev, false));
+
+    h.get_by_role_and_label(Role::Button, "Watermark").click();
+    steps(&mut h, 4);
+    h.get_by_role_and_label(Role::MenuItem, "URGENT").hover();
+    steps(&mut h, 4);
+    let preview = page_doc(h.state()).settings.watermark.clone().unwrap();
+    assert_eq!(preview.text, "URGENT");
+    assert!(!preview.diagonal);
+    h.get_by_role_and_label(Role::MenuItem, "URGENT").click();
+    steps(&mut h, 4);
+    assert_eq!(h.state().session.doc.settings.watermark, Some(preview));
+}
+
 /// #3931: while Insert › Table's grid asks for a preview the page is laid out with that
 /// table; the document, its revision and undo history stay as they were, and without a
 /// request the page is the document's own again.
