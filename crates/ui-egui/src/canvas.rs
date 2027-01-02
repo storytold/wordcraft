@@ -663,7 +663,14 @@ fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wo
     if let Some(sel) = preview_sel(app) {
         let (a, b) = sel.ordered();
         if a == b { Vec::new() } else { wordcraft_engine::cmd::table_mouse::selection_rects(layout, page_doc(app), &a, &b, app.session.page_hint) }
-    } else if crate::objects::selected(app).is_some() {
+    } else {
+        live_selection_page_rects(app, layout)
+    }
+}
+
+/// A preview can move lines from under the pointer. The toolbar needs the live selection in the original layout.
+fn live_selection_page_rects(app: &WordApp, layout: &DocLayout) -> Vec<(usize, wordcraft_geom::Rect)> {
+    if crate::objects::selected(app).is_some() {
         Vec::new()
     } else if let Some(range) = app.session.cell_range() {
         wordcraft_engine::cmd::table_mouse::cell_rects(layout, &app.session.doc, range)
@@ -680,39 +687,18 @@ fn selection_page_rects(app: &mut WordApp, layout: &DocLayout) -> Vec<(usize, wo
     }
 }
 
-/// The live selection's rects on screen, from the document's own layout rather than a command
-/// preview's, which can move the lines (Align Right) from under the mini toolbar's pointer.
-fn live_selection_screen_rects(app: &mut WordApp, pages: &[PlacedPage]) -> Vec<Rect> {
-    let layout = app.session.layout();
-    let selected: Vec<_> = if crate::objects::selected(app).is_some() {
-        Vec::new()
-    } else if let Some(range) = app.session.cell_range() {
-        wordcraft_engine::cmd::table_mouse::cell_rects(&layout, &app.session.doc, range)
-    } else if !app.session.sel.is_collapsed() {
-        match app.session.column_segments() {
-            Some(segs) => segs.iter().flat_map(|(a, b)| layout.selection_rects(&app.session.doc, a, b, app.session.page_hint)).collect(),
-            None => {
-                let (a, b) = app.session.sel.ordered();
-                wordcraft_engine::cmd::table_mouse::selection_rects(&layout, &app.session.doc, &a, &b, app.session.page_hint)
-            }
-        }
-    } else {
-        Vec::new()
-    };
-    screen_rects(&selected, pages)
-}
-
 /// Page-point rects on the pages that are on screen, as screen rects.
 fn screen_rects(rects: &[(usize, wordcraft_geom::Rect)], pages: &[PlacedPage]) -> Vec<Rect> {
-    rects
-        .iter()
-        .filter_map(|(page, r)| {
-            let placed = pages.iter().find(|p| p.page == *page)?;
-            let a = placed.to_screen(Point::new(f64::from(r.x), f64::from(r.y)));
-            let b = placed.to_screen(Point::new(f64::from(r.x + r.w), f64::from(r.y + r.h)));
-            Some(Rect::from_two_pos(a, b))
-        })
-        .collect()
+    iter_screen_rects(rects, pages).collect()
+}
+
+fn iter_screen_rects<'a>(rects: &'a [(usize, wordcraft_geom::Rect)], pages: &'a [PlacedPage]) -> impl Iterator<Item = Rect> + 'a {
+    rects.iter().filter_map(move |(page, r)| {
+        let placed = pages.iter().find(|p| p.page == *page)?;
+        let a = placed.to_screen(Point::new(f64::from(r.x), f64::from(r.y)));
+        let b = placed.to_screen(Point::new(f64::from(r.x + r.w), f64::from(r.y + r.h)));
+        Some(Rect::from_two_pos(a, b))
+    })
 }
 
 /// A page-point rect as a mark area.
@@ -1036,14 +1022,19 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
                 }
                 // The mini toolbar's anchor is settled in the pass that shows it. Anchor only to visible
                 // selection geometry, and to the live selection while a preview moves the text.
+                let live;
                 let anchor_rects = if app.canvas.command_previewed.is_some() {
-                    live_selection_screen_rects(app, body.pages)
+                    let layout = app.session.layout();
+                    live = live_selection_page_rects(app, &layout);
+                    &live
                 } else {
-                    screen_rects(&selected, body.pages)
+                    &selected
                 };
-                app.canvas.mini_anchor = crate::mini_toolbar::visible_anchor(anchor_rects, body.view.rect, crate::mini_toolbar::starts_rtl(app));
+                // A caret has no anchor. Avoid resolving the paragraph style on every scroll or typing pass.
+                let rtl = !anchor_rects.is_empty() && crate::mini_toolbar::starts_rtl(app);
+                app.canvas.mini_anchor = crate::mini_toolbar::visible_anchor(iter_screen_rects(anchor_rects, body.pages), body.view.rect, rtl);
                 // The bar is its own floating layer: shown after the host, it keeps its buttons' presses (S-L410).
-                crate::mini_toolbar::show(app, ui, body);
+                crate::mini_toolbar::show(app, ui, body, rtl);
             }
         });
     let caret = caret_after.or(caret);
