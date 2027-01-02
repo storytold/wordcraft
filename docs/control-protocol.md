@@ -337,6 +337,17 @@ and parameter descriptions. Listing commands never discovers printers, submits a
 a dialog. Settings inspection is always available; submission becomes enabled when the native
 printer is ready, or when the browser host provides its print flow.
 
+### Print margins
+
+`ui.printPage` sets the Print Margins selector. Use `{"margins":"narrow"}` for example.
+`ui.printSubmit`, `ui.print` and `file.printPdf` take the same parameter. The default,
+`document`, preserves each section’s settings. The presets `normal`, `narrow`, `moderate`
+and `wide` use the corresponding Layout margins. The `mirrored` print preset uses 1 inch
+above and below, 1¼ inches inside and ½ inch outside. The gutter stays in place.
+
+Presets repaginate the print copy before selecting pages and arranging them on sheets.
+A preset must leave room for text in every section. Print settings leave Page Setup unchanged.
+
 ### Physical print sheet layout
 
 `ui.printSubmit`, `ui.print` and `file.printPdf` accept `pagesPerSheet`: the integer

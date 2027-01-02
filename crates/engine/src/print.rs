@@ -202,7 +202,64 @@ pub fn sheets(v: &Value, lay: &DocLayout, current: (usize, usize)) -> Result<Vec
     imposition(v)?.sheets(lay, &pages, imposed_paper(v, lay, &pages)?).map_err(|e| CmdError::Failed(e.to_string()))
 }
 
+/// The margin preset for the whole print job, in points. Check even the earlier sections
+/// before paginating, since a preset can change which section lands on a selected page.
+pub fn print_margins(doc: &wordcraft_doc::Document, v: &Value) -> Result<Option<[f32; 4]>, CmdError> {
+    use crate::cmd::page::{MARGIN_PRESETS, margins_fit};
+    let Some(value) = v.get("margins") else { return Ok(None) };
+    let preset = match value.as_str() {
+        Some("document") => return Ok(None),
+        // The print preset uses a half-inch outside margin (#5342).
+        Some("mirrored") => [72.0, 72.0, 90.0, 36.0],
+        Some(name @ ("normal" | "narrow" | "moderate" | "wide")) => MARGIN_PRESETS
+            .iter()
+            .find_map(|(id, sides)| (*id == name).then_some(*sides))
+            .ok_or_else(|| CmdError::Params("unknown margin preset".into()))?,
+        _ => return Err(CmdError::Params("margins must be document, normal, narrow, moderate, wide or mirrored".into())),
+    };
+    let [t, b, l, r] = preset;
+    if doc.sections().iter().any(|(_, sec)| !margins_fit((sec.page_w, sec.page_h), (t, b, l, r), sec.gutter)) {
+        return Err(CmdError::Params("The print margins leave no room for text in one or more sections.".into()));
+    }
+    Ok(Some(preset))
+}
+
+/// Reuse the output copy made for fields. Only section breaks and the last section need
+/// their own page settings. Changing the source document would also change the undo history.
+fn print_document<'a>(source: &'a wordcraft_doc::Document, v: &Value) -> Result<std::borrow::Cow<'a, wordcraft_doc::Document>, CmdError> {
+    use std::borrow::Cow;
+    let margins = print_margins(source, v)?;
+    let mut doc = crate::cmd::references::output_fields(source).map_or(Cow::Borrowed(source), Cow::Owned);
+    if let Some([top, bottom, left, right]) = margins {
+        let doc = doc.to_mut();
+        let apply = |sec: &mut wordcraft_doc::SectionProps| {
+            sec.margin_top = top;
+            sec.margin_bottom = bottom;
+            sec.margin_left = left;
+            sec.margin_right = right;
+        };
+        doc.settings.mirror_margins = v["margins"] == "mirrored";
+        for block in &mut doc.body {
+            if matches!(&**block, wordcraft_doc::Block::Para(p) if p.section.is_some())
+                && let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(block)
+                && let Some(section) = p.section.as_mut()
+            {
+                apply(section);
+            }
+        }
+        apply(&mut doc.last_section);
+    }
+    Ok(doc)
+}
+
 impl Session {
+    /// Preview and spooler geometry for the same margin and markup choices as the print PDF.
+    pub fn print_layout_for(&self, v: &Value) -> Result<std::sync::Arc<DocLayout>, CmdError> {
+        let markup = crate::cmd::file::export_options(self, v).markup;
+        let doc = print_document(&self.doc, v)?;
+        Ok(self.output_layout_of(&doc, markup, !markup))
+    }
+
     /// The pages the caret (or selection) is on, in the output layout: (first, last).
     pub fn current_pages(&self, lay: &DocLayout) -> (usize, usize) {
         let (a, b) = self.sel.ordered();
@@ -232,8 +289,8 @@ impl Session {
         }
         // Print Markup (File › Print) decides whether tracked changes and comments print.
         let markup = crate::cmd::file::export_options(self, v);
-        let out = crate::cmd::references::output_fields(&self.doc);
-        let doc = out.as_ref().unwrap_or(&self.doc);
+        let output = print_document(&self.doc, v)?;
+        let doc = output.as_ref();
         let lay = self.output_layout_of(doc, markup.markup, !markup.markup);
         let plan = plan(v, lay.pages.len(), self.current_pages(&lay))?;
         let mut single = v.clone();
@@ -418,6 +475,31 @@ mod tests {
 mod imposition_tests {
     use super::*;
     /// Sheet printing leaves document bytes, dirty state, selection and undo history untouched.
+    #[test]
+    fn print_margins_repaginate_both_outputs_without_changing_the_document() {
+        let s = Session::new(wordcraft_doc::Document::from_text(&"Words across a line. ".repeat(380)));
+        let before = (s.rev(), s.dirty, s.sel.clone(), serde_json::to_value(&s.doc).unwrap());
+        let pages = |preset| s.print_pdf(&json!({"margins":preset})).unwrap().1.chosen;
+        let wide = pages("wide");
+        assert!(wide > pages("narrow"));
+        assert_eq!(wide, s.print_job_pdf(&json!({"margins":"wide"})).unwrap().1.chosen);
+        assert_eq!(pages("document"), s.print_layout(s.prefs.print_markup).pages.len());
+        assert_eq!((s.rev(), s.dirty, s.sel.clone(), serde_json::to_value(&s.doc).unwrap()), before);
+    }
+
+    #[test]
+    fn print_margins_must_fit_every_section() {
+        let mut doc = wordcraft_doc::Document::from_text("small\nlarge");
+        let mut small = doc.last_section.clone();
+        small.page_w = 260.0;
+        doc.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().section = Some(Box::new(small));
+        let s = Session::new(doc);
+        assert!(s.print_pdf(&json!({"margins":"narrow"})).is_ok());
+        for invalid in [json!("wide"), json!("missing"), json!(true)] {
+            assert!(s.print_pdf(&json!({"margins":invalid})).is_err(), "{invalid}");
+        }
+    }
+
     #[test]
     fn print_imposition_is_pure_and_rejects_hostile_modes() {
         let s = Session::new(wordcraft_doc::Document::from_text("one\u{c}two\u{c}three\u{c}four\u{c}five"));

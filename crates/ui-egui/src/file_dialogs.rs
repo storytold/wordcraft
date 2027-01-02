@@ -861,6 +861,10 @@ impl WordApp {
     }
 
     pub(crate) fn pick_print_pdf(&mut self) -> Result<Value, String> {
+        self.pick_print_pdf_with_margins(None)
+    }
+
+    pub(crate) fn pick_print_pdf_with_margins(&mut self, margins: Option<&Value>) -> Result<Value, String> {
         let name = format!("{}.pdf", self.title_stem());
         let mut settings = match self.print.pdf_params(crate::printing::printer_name(&self.printing.settings)) {
             Ok(settings) => settings,
@@ -869,6 +873,10 @@ impl WordApp {
                 return Err(error);
             }
         };
+        if let Some(margins) = margins {
+            settings["margins"] = margins.clone();
+        }
+        wordcraft_engine::print::print_margins(&self.session.doc, &settings).map_err(|error| error.to_string())?;
         // Print Markup is a print setting too: keep the choice the dialog opened with, so a
         // later change can't put tracked changes or comments into a copy asked for without them.
         settings["markup"] = json!(self.session.prefs.print_markup);

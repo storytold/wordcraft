@@ -2,7 +2,7 @@
 pub use craft::print::ui::{Destination, Discover, Duplex, Feedback, Printer, Settings, State};
 use serde_json::{Value, json};
 
-use crate::print_page::{NO_SCALING, ORIENTATIONS, PAGES_PER_SHEET, PARITIES, PrintPage, RANGES};
+use crate::print_page::{NO_SCALING, ORIENTATIONS, PAGES_PER_SHEET, PARITIES, PRINT_MARGINS, PrintPage, RANGES};
 
 mod papers;
 #[cfg(any(windows, unix))]
@@ -16,13 +16,13 @@ pub fn commands(app: &crate::WordApp) -> Vec<Value> {
         Some(_) => true,
         None => false,
     };
-    let submit_params = "pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; copies?: integer 1..999; collate?: bool; orientation?: auto|portrait|landscape; paper?: none|Layout › Size name|form ID from ui.printPage. Scales the output and keeps the document’s size. Native uses the selected printer, duplex and grayscale from ui.printSettings; omitted copies/collation use current settings. Browser printing opens its dialog. Submits only when explicitly executed.";
+    let submit_params = "margins?: document|normal|narrow|moderate|wide|mirrored; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; copies?: integer 1..999; collate?: bool; orientation?: auto|portrait|landscape; paper?: none|Layout › Size name|form ID from ui.printPage. Scales the output and keeps the document’s size. Native uses the selected printer, duplex and grayscale from ui.printSettings; omitted copies/collation use current settings. Browser printing opens its dialog. Submits only when explicitly executed.";
     vec![
         json!({"id":"ui.printSettings", "label":"Print settings", "location":"File › Print", "shortcut":null,
             "params":"printer?: discovered name; copies?: integer 1..999; duplex?: printerDefault|off|longEdge|shortEdge|null; grayscale?: bool; refresh?: bool. Empty params inspect printer/copies/duplex/grayscale, printers, busy/discovering/ready and status/detail. Updates are atomic; refresh discovers only on native hosts. Never submits or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printPage", "label":"Print page settings", "location":"File › Print", "shortcut":null,
-            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name|form ID from printerPapers; preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect, including the selected printer’s available forms. Updates are atomic. Never prints or opens a dialog.",
+            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; margins?: document|normal|narrow|moderate|wide|mirrored; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name|form ID from printerPapers; preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect, including the selected printer’s available forms. Updates are atomic. Never prints or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printSubmit", "label":"Submit print job", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
         json!({"id":"ui.print", "label":"Print (alias of ui.printSubmit)", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
@@ -110,9 +110,9 @@ fn one_of<'a>(object: &'a serde_json::Map<String, Value>, key: &str, ids: impl I
 /// Never prints or opens a dialog. Paper discovery runs on a separate worker.
 pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Value, String> {
     let object = params.as_object().ok_or("print page settings must be an object")?;
-    const KEYS: [&str; 8] = ["range", "pages", "parity", "orientation", "pagesPerSheet", "paper", "preview", "zoom"];
+    const KEYS: [&str; 9] = ["margins", "range", "pages", "parity", "orientation", "pagesPerSheet", "paper", "preview", "zoom"];
     if object.keys().any(|key| !KEYS.contains(&key.as_str())) {
-        return Err("unknown print page setting; use range, pages, parity, orientation, pagesPerSheet, paper, preview or zoom".into());
+        return Err("unknown print page setting; use margins, range, pages, parity, orientation, pagesPerSheet, paper, preview or zoom".into());
     }
     update_papers(app, false, None);
     let mut next = app.print.settings.clone();
@@ -125,6 +125,10 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
     }
     if let Some(orientation) = one_of(object, "orientation", ORIENTATIONS.iter().map(|(id, _)| *id))? {
         next.orientation = orientation;
+    }
+    if let Some(margins) = one_of(object, "margins", PRINT_MARGINS.iter().map(|(id, _)| *id))? {
+        wordcraft_engine::print::print_margins(&app.session.doc, params).map_err(|error| error.to_string())?;
+        next.margins = margins;
     }
     if let Some(value) = object.get("pagesPerSheet") {
         let text = value.as_u64().map_or_else(|| value.as_str().map(str::to_owned), |n| Some(n.to_string()));
@@ -146,7 +150,10 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
         let pages = value.as_str().filter(|pages| pages.chars().count() <= wordcraft_engine::print::MAX_SPEC_CHARS);
         next.pages = pages.ok_or("pages must be a page list of at most 500 characters")?.to_owned();
     }
-    let restarts = next.range != app.print.settings.range || next.pages != app.print.settings.pages || next.parity != app.print.settings.parity;
+    let restarts = next.margins != app.print.settings.margins
+        || next.range != app.print.settings.range
+        || next.pages != app.print.settings.pages
+        || next.parity != app.print.settings.parity;
     if restarts {
         // As on the page: a new range starts at its first sheet.
         next.preview = 0;
@@ -166,7 +173,7 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
     let settings = &app.print.settings;
     Ok(json!({
         "range": settings.range, "pages": settings.pages, "parity": settings.parity, "orientation": settings.orientation,
-        "pagesPerSheet": settings.pages_per_sheet, "paper": settings.paper, "preview": settings.preview,
+        "margins": settings.margins, "pagesPerSheet": settings.pages_per_sheet, "paper": settings.paper, "preview": settings.preview,
         "printerPapers": app.print.papers.forms.iter().map(|(id, form)| json!({"id": id, "name": form.name, "size": form.size})).collect::<Vec<_>>(),
         "zoom": if app.print.view.fit { Value::Null } else { json!(app.print.view.transform.scale) },
     }))
@@ -387,7 +394,7 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
     };
     // Save as PDF is WordCraft's own route, not the spooler's.
     if app.printing.settings.destination == Destination::File {
-        app.print_pdf_dialog();
+        app.pick_print_pdf_with_margins(params.get("margins"))?;
         return Ok(json!({"saveAsPdf": true}));
     }
     let chooses = spool.chooses_printer();
@@ -418,6 +425,8 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         // the copies twice, and duplex could put the end of one copy behind the next.
         object.insert("copies".into(), json!(1));
     }
+    // Reject invalid presets before a print-time field update can edit the document.
+    wordcraft_engine::print::print_margins(&app.session.doc, &pdf_params).map_err(|error| error.to_string())?;
     if app.ui.update_fields_before_print
         && let Err(error) = app.session.run("references.updateFields", &json!({"all": true}))
     {
@@ -440,9 +449,8 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         let mut print_options = Vec::new();
         let orientation = params.get("orientation").and_then(|v| v.as_str()).unwrap_or(&app.print.settings.orientation);
         let mode = wordcraft_engine::print::imposition(params).map_err(|e| e.to_string())?;
-        let markup = wordcraft_engine::cmd::file::export_options(&app.session, &pdf_params).markup;
         // The plan indexes the printed text. With No Markup, hidden deletions can move a section break (#8443).
-        let lay = app.session.print_layout(markup);
+        let lay = app.session.print_layout_for(&pdf_params).map_err(|error| error.to_string())?;
         // The job's first physical sheet, in points: the paper the printer must load. A queue form
         // was resolved into `pdf_params` as its physical size, so the sheet is planned from that.
         let sheet = if mode != wordcraft_engine::print::Imposition::Single {

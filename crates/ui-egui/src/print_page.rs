@@ -44,6 +44,8 @@ pub struct PrintSettings {
     pub orientation: String,
     /// Scale to paper size (#2108): `none`, a Layout › Size name, or a form from the selected queue.
     pub paper: String,
+    /// Page margins for print only. "document" keeps each section's own settings.
+    pub margins: String,
     /// Physical grid size or booklet binding, independent of document page setup.
     pub pages_per_sheet: String,
 }
@@ -60,6 +62,7 @@ impl Default for PrintSettings {
             preview: 0,
             orientation: "auto".into(),
             paper: NO_SCALING.into(),
+            margins: "document".into(),
             pages_per_sheet: "1".into(),
         }
     }
@@ -76,6 +79,9 @@ impl PrintSettings {
             "orientation": self.orientation,
             "pagesPerSheet": self.pages_per_sheet.parse::<u32>().map_or_else(|_| json!(self.pages_per_sheet), |n| json!(n)),
         });
+        if self.margins != "document" {
+            v["margins"] = json!(self.margins);
+        }
         if self.range == "custom" {
             v["pages"] = json!(self.pages);
         }
@@ -109,7 +115,7 @@ pub struct PrintPage {
     /// The preview's zoom and pan; it follows the pane until the user zooms or pans.
     pub(crate) view: PreviewView,
     /// The output layout, kept while what it is made from ([`LayoutKey`]) is unchanged.
-    layout: Option<(LayoutKey, Arc<DocLayout>)>,
+    layout: Option<(LayoutKey, PreviewLayout)>,
 }
 
 impl PrintPage {
@@ -150,6 +156,14 @@ pub(crate) const PARITIES: [(&str, &str); 3] = [("all", "All pages in the range"
 /// The Scale to paper size choice that keeps each page's own size.
 pub(crate) const NO_SCALING: &str = "none";
 pub(crate) const ORIENTATIONS: [(&str, &str); 3] = [("auto", "Auto orientation"), ("portrait", "Portrait"), ("landscape", "Landscape")];
+pub(crate) const PRINT_MARGINS: [(&str, &str); 6] = [
+    ("document", "Document Margins"),
+    ("normal", "Normal"),
+    ("narrow", "Narrow"),
+    ("moderate", "Moderate"),
+    ("wide", "Wide"),
+    ("mirrored", "Mirrored"),
+];
 /// The Pages per sheet choices: grids and the two booklet bindings.
 pub(crate) const PAGES_PER_SHEET: [(&str, &str); 8] = [
     ("1", "1"),
@@ -171,28 +185,38 @@ fn markup_key(app: &WordApp) -> MarkupKey {
     (app.session.prefs.print_markup, app.session.prefs.markup.clone())
 }
 
+type PreviewLayout = Result<Arc<DocLayout>, wordcraft_engine::CmdError>;
+
 /// What the preview's layout is made from besides the document's text: the document id, the
-/// revision, Print Markup and Track Changes Options, the file name and path FILENAME fields show
+/// revision, print margins, Print Markup and Track Changes Options, the file name and path FILENAME fields show
 /// (#6282: Save As and Rename change them without an edit), the numeral mode (#6265: it changes
 /// the display without an edit or a revision), and the font database generation the app has seen
 /// (#6283: `WordApp::watch_fonts` moves it when fonts are added or removed).
-type LayoutKey = (u64, u64, MarkupKey, wordcraft_layout::NumeralMode, (String, String), u64);
+type LayoutKey = (u64, u64, MarkupKey, wordcraft_layout::NumeralMode, (String, String), u64, String);
 
 /// The [`LayoutKey`] now.
 fn layout_key(app: &WordApp) -> LayoutKey {
-    (app.session.document_id(), app.session.rev(), markup_key(app), app.session.view.numeral, app.session.resolved_filenames(), app.font_generation)
+    (
+        app.session.document_id(),
+        app.session.rev(),
+        markup_key(app),
+        app.session.view.numeral,
+        app.session.resolved_filenames(),
+        app.font_generation,
+        app.print.settings.margins.clone(),
+    )
 }
 
 /// The output layout, kept in `cache` while what it is made from ([`LayoutKey`]) is unchanged.
 // lean: keyed on the app's own inputs until the engine has an export/layout generation (#6282, #6283).
-fn layout_of(app: &WordApp, cache: &mut Option<(LayoutKey, Arc<DocLayout>)>) -> Arc<DocLayout> {
+fn layout_of(app: &WordApp, cache: &mut Option<(LayoutKey, PreviewLayout)>) -> PreviewLayout {
     let key = layout_key(app);
     if let Some((k, l)) = cache
         && *k == key
     {
         return l.clone();
     }
-    let l = app.session.print_layout(app.session.prefs.print_markup);
+    let l = app.session.print_layout_for(&app.print.settings.params());
     *cache = Some((key, l.clone()));
     l
 }
@@ -236,7 +260,8 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
     let mut cache = app.print.layout.take();
     let lay = layout_of(app, &mut cache);
     app.print.layout = cache;
-    let total = lay.pages.len();
+    let margins = app.print.settings.margins.clone();
+    let total = lay.as_ref().map_or(0, |l| l.pages.len());
     app.print.settings.preview = app.print.settings.preview.min(total.saturating_sub(1));
     let chooses = app.services.print.as_ref().is_some_and(|spool| spool.chooses_printer());
     let can_print = app.services.print.is_some();
@@ -272,7 +297,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
             // Shown here, so the next opening needn't repeat it.
             app.print.said = result(&message).then_some(generation);
         }
-        let ready = !chooses || (app.printing.ready() && app.properties_error().is_none());
+        let ready = lay.is_ok() && (!chooses || (app.printing.ready() && app.properties_error().is_none()));
         // The row takes the page, so the preview beside the settings column fills the room left (production: the
         // preview takes the page's height beside a 380 pt column).
         Row::new().fill().gap(Gap::Section).show(ui, |ui, _| {
@@ -286,8 +311,22 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
                 .scroll(Scroll::vertical())
                 .label(Label::from(tl!("Print").to_owned()))
                 .gap(Gap::Stack)
-                .show(ui, |ui, _| settings(app, ui, &lay, hide_message, chooses, can_print, ready));
-            preview::show(app, ui, &lay);
+                .show(ui, |ui, _| settings(app, ui, lay.as_deref().ok(), hide_message, chooses, can_print, ready));
+            // Never cache the previous layout's pixels under a newly chosen preset.
+            if margins != app.print.settings.margins {
+                ui.ctx().request_repaint();
+            } else {
+                match &lay {
+                    Ok(layout) => preview::show(app, ui, layout),
+                    Err(error) => {
+                        let message = match error {
+                            wordcraft_engine::CmdError::Params(reason) => tl!(reason.as_str()).to_string(),
+                            other => other.to_string(),
+                        };
+                        Text::new(message).tone(Tone::Bad).show(ui);
+                    }
+                }
+            }
         });
     });
 }
@@ -304,9 +343,7 @@ pub(crate) fn print_requested(app: &mut WordApp, _ctx: &egui::Context) {
 }
 
 /// The settings column: the page's action first, the printer controls, the choices and the export formats.
-fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: bool, chooses: bool, can_print: bool, ready: bool) {
-    let total = lay.pages.len();
-    let current = app.session.current_pages(lay);
+fn settings(app: &mut WordApp, ui: &mut Ui, lay: Option<&DocLayout>, hide_message: bool, chooses: bool, can_print: bool, ready: bool) {
     // #2958: as in Word, the page's action leads the settings, in the accent of a dialog's primary button.
     if can_print && clicked(&Button::new(tl!("Print")).variant(Variant::PRIMARY).enabled(ready).id_salt("print").show(ui)) {
         let params = app.print.settings.params();
@@ -407,15 +444,23 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
     }
     choice(ui, tl!("Scale to paper size"), "print_paper", &mut sheet.paper, &papers);
 
-    match wordcraft_engine::print::plan(&app.print.settings.params(), total, current) {
-        Ok(plan) => {
-            let msg =
-                crate::i18n::fmt(tl!("{count} of {total} pages will print"), &[("count", &plan.chosen.to_string()), ("total", &total.to_string())]);
-            // Production's count is dim, a note under the choices rather than one of them.
-            Text::new(msg).shade(Shade::Muted).show(ui);
-        }
-        Err(e) => {
-            Text::new(e.to_string()).tone(Tone::Bad).show(ui);
+    if choice(ui, tl!("Print Margins"), "print_margins", &mut sheet.margins, &PRINT_MARGINS) {
+        sheet.preview = 0;
+    } else if let Some(lay) = lay {
+        let total = lay.pages.len();
+        let current = app.session.current_pages(lay);
+        match wordcraft_engine::print::plan(&app.print.settings.params(), total, current) {
+            Ok(plan) => {
+                let msg = crate::i18n::fmt(
+                    tl!("{count} of {total} pages will print"),
+                    &[("count", &plan.chosen.to_string()), ("total", &total.to_string())],
+                );
+                // Production's count is dim, a note under the choices rather than one of them.
+                Text::new(msg).shade(Shade::Muted).show(ui);
+            }
+            Err(e) => {
+                Text::new(e.to_string()).tone(Tone::Bad).show(ui);
+            }
         }
     }
     // A rule sets the export formats apart from the print settings, as production's.
@@ -508,6 +553,24 @@ mod tests {
     use crate::Services;
     use wordcraft_engine::Session;
 
+    #[test]
+    fn print_margins_change_the_preview_and_the_job_together() {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text(&"Words across a line. ".repeat(380))), Services::default());
+        let mut cache = None;
+        let before = layout_of(&app, &mut cache).unwrap();
+        let revision = preview::inputs(&app);
+        app.run("ui.printPage", json!({"margins":"wide"})).unwrap();
+        let wide = layout_of(&app, &mut cache).unwrap();
+        assert!(wide.pages.len() > before.pages.len());
+        assert_ne!(preview::inputs(&app), revision);
+        let params = app.print.pdf_params("").unwrap();
+        assert_eq!(wide.pages.len(), app.session.print_pdf(&params).unwrap().1.chosen);
+        assert!(app.run("ui.printPage", json!({"margins":"bogus"})).is_err());
+        assert!(Arc::ptr_eq(&wide, &layout_of(&app, &mut cache).unwrap()));
+        app.run("ui.printPage", json!({"margins":"document"})).unwrap();
+        assert_eq!(before.pages.len(), layout_of(&app, &mut cache).unwrap().pages.len());
+    }
+
     /// Print Markup changes layout and pixels without changing the document revision.
     #[test]
     fn preview_refreshes_layout_and_texture_when_print_markup_toggles() {
@@ -522,9 +585,9 @@ mod tests {
         let mut previous = None;
         for markup in [false, true, false] {
             app.session.run("file.printMarkup", &json!({"value": markup})).unwrap();
-            let layout = layout_of(&app, &mut cache);
+            let layout = layout_of(&app, &mut cache).unwrap();
             assert_eq!(layout.pages[0].markup > 0.0, markup);
-            assert!(Arc::ptr_eq(&layout, &layout_of(&app, &mut cache)), "unchanged layout is reused");
+            assert!(Arc::ptr_eq(&layout, &layout_of(&app, &mut cache).unwrap()), "unchanged layout is reused");
             let revision = preview::inputs(&app);
             assert_eq!(revision, preview::inputs(&app));
             if let Some((old_layout, old_revision)) = previous.take() {
@@ -548,8 +611,8 @@ mod tests {
         let mut previous = None;
         for mode in ["arabic", "hindi", "arabic"] {
             app.session.run("view.numeral", &json!({ "value": mode })).unwrap();
-            let layout = layout_of(&app, &mut cache);
-            assert!(Arc::ptr_eq(&layout, &layout_of(&app, &mut cache)), "unchanged layout is reused");
+            let layout = layout_of(&app, &mut cache).unwrap();
+            assert!(Arc::ptr_eq(&layout, &layout_of(&app, &mut cache).unwrap()), "unchanged layout is reused");
             let revision = preview::inputs(&app);
             assert_eq!(revision, preview::inputs(&app));
             if let Some((old_layout, old_revision)) = previous.take() {
@@ -598,13 +661,13 @@ mod tests {
                 })
                 .collect()
         };
-        let before = layout_of(&app, &mut cache);
+        let before = layout_of(&app, &mut cache).unwrap();
         assert_eq!(shown(&before), app.session.resolved_filenames().0, "the untitled document's name");
         let revision = preview::inputs(&app);
         let rev = app.session.rev();
         app.session.run("file.rename", &json!({"name": "Quarterly report"})).unwrap();
         assert_eq!(app.session.rev(), rev, "renaming is no edit");
-        let after = layout_of(&app, &mut cache);
+        let after = layout_of(&app, &mut cache).unwrap();
         assert_eq!(shown(&after), "Quarterly report");
         assert_ne!(preview::inputs(&app), revision);
     }
@@ -615,14 +678,14 @@ mod tests {
     fn preview_follows_the_fonts() {
         let (mut app, _) = synthetic_app();
         let mut cache = None;
-        let before = layout_of(&app, &mut cache);
+        let before = layout_of(&app, &mut cache).unwrap();
         let revision = preview::inputs(&app);
         // What `watch_fonts` records when a font is added: not the shared database itself, which
         // tests running alongside change.
         app.font_generation = app.font_generation.wrapping_add(1);
-        let after = layout_of(&app, &mut cache);
+        let after = layout_of(&app, &mut cache).unwrap();
         assert!(!Arc::ptr_eq(&before, &after), "laid out again with the new fonts");
-        assert!(Arc::ptr_eq(&after, &layout_of(&app, &mut cache)), "and kept while the fonts stay");
+        assert!(Arc::ptr_eq(&after, &layout_of(&app, &mut cache).unwrap()), "and kept while the fonts stay");
         assert_ne!(preview::inputs(&app), revision);
     }
 
@@ -633,6 +696,21 @@ mod tests {
             .with_size(egui::vec2(1000.0, 800.0))
             .with_pixels_per_point(ppp)
             .build_ui_state(|ui, app: &mut WordApp| show(app, ui), app)
+    }
+
+    #[test]
+    fn print_margins_selector_changes_the_draft_from_the_keyboard() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = harness(1.0);
+        h.run_steps(5);
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Print Margins").click();
+        h.run_steps(3);
+        h.key_press(egui::Key::End);
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        assert_eq!(h.state().print.settings.params()["margins"], "mirrored");
+        assert!(!h.state().session.doc.settings.mirror_margins);
     }
 
     /// The texture bytes the preview holds in the store of the context's current texture limit.
@@ -682,7 +760,7 @@ mod tests {
         app.run("text.insert", json!({"text": "Kept"})).unwrap();
         // The preview is the printed page: headers and footers draw at full strength (#6267).
         assert!(!preview_options(&app).display.dim_header);
-        let mut pages = |app: &crate::WordApp| (layout_of(app, &mut cache).pages.len(), app.session.print_pdf(&json!({})).unwrap().1.chosen);
+        let mut pages = |app: &crate::WordApp| (layout_of(app, &mut cache).unwrap().pages.len(), app.session.print_pdf(&json!({})).unwrap().1.chosen);
         app.run("file.printMarkup", json!({"value": true})).unwrap();
         let (marked, job) = pages(&app);
         assert!(marked > 1 && marked == job, "{marked} vs {job}");
@@ -708,7 +786,7 @@ mod tests {
         let (long, short) = (app(&long.join("\n")), app("One line"));
         assert_eq!(long.session.rev(), short.session.rev(), "the test needs equal revisions");
         let mut cache = None;
-        assert!(layout_of(&long, &mut cache).pages.len() > 1);
-        assert_eq!(layout_of(&short, &mut cache).pages.len(), 1);
+        assert!(layout_of(&long, &mut cache).unwrap().pages.len() > 1);
+        assert_eq!(layout_of(&short, &mut cache).unwrap().pages.len(), 1);
     }
 }
