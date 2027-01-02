@@ -842,7 +842,8 @@ fn neutrals_at_the_edges_of_a_latin_run_read_left_to_right() {
 /// " 50%" in a `w:rtl` run reads as UAX #9 reads it after the explicit controls before it: the
 /// Arabic letter before an isolate its PDI has closed still makes the digits Arabic, whatever the
 /// isolate holds (an embedding left open, a stray PDF), a PDF or PDI with nothing to close changes
-/// nothing, and an embedding that has ended hides what came before it (rule W2).
+/// nothing, and an embedding that has ended hides what came before it (rule W2), unless nothing
+/// in it is left once rule X9 removes the controls.
 #[test]
 fn explicit_controls_keep_the_arabic_context_as_uax9_does() {
     let tails = |before: &str| {
@@ -852,9 +853,21 @@ fn explicit_controls_keep_the_arabic_context_as_uax9_does() {
         (bidi_levels_in(&s, true, &hints)[n..].to_vec(), unicode_levels(&s, true)[n..].to_vec())
     };
     assert_ne!(tails("ب").0, tails("א").0, "the Arabic letter changes the number's order");
-    for before in
-        ["ب", "ب\u{2067}\u{2069}", "ب\u{2067}א\u{202A}a\u{2069}", "ب\u{2067}א\u{202C}\u{2069}", "ب\u{202C}", "ب\u{2069}", "ب\u{202A}a\u{202C}"]
-    {
+    for before in [
+        "ب",
+        "ب\u{2067}\u{2069}",
+        "ب\u{2067}א\u{202A}a\u{2069}",
+        "ب\u{2067}א\u{202C}\u{2069}",
+        "ب\u{202C}",
+        "ب\u{2069}",
+        "ب\u{202A}a\u{202C}",
+        "ب\u{202A}\u{202C}",
+        "ب\u{202A}\u{202B}\u{202C}\u{202C}",
+        "ب\u{202A}\u{202B}a\u{202C}\u{202C}",
+        "ب\u{202A}\u{202B}\u{202C}a\u{202C}",
+        "ب\u{202A}\u{2067}\u{2069}\u{202C}",
+        "ب\u{202A}\u{200D}\u{202C}",
+    ] {
         let (ours, uax) = tails(before);
         assert_eq!(ours, uax, "{before:?}: the number reads as UAX #9 reads it");
     }

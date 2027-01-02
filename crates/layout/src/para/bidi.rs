@@ -322,7 +322,7 @@ fn run_orders(chars: &[Ch], hints: &DirectionHints) -> Vec<RunOrder> {
 /// replaced. Each character gets one stand-in, so the shadow has as many characters as `text`.
 /// Linear in the text's length (see [`run_orders`]).
 fn direction_shadow(text: &str, hints: &DirectionHints) -> Option<String> {
-    use unicode_bidi::BidiClass::{AL, B, FSI, L, LRE, LRI, LRO, PDF, PDI, R, RLE, RLI, RLO};
+    use unicode_bidi::BidiClass::{AL, B, BN, FSI, L, LRE, LRI, LRO, PDF, PDI, R, RLE, RLI, RLO};
     let directed = hints.runs.iter().any(|(_, rtl)| *rtl);
     if !directed && hints.unshown.is_empty() {
         return None;
@@ -346,13 +346,14 @@ fn direction_shadow(text: &str, hints: &DirectionHints) -> Option<String> {
     // and separators join it. So a right-to-left stand-in after Arabic text (or for an ALM) is an
     // Arabic letter, and the digits after it keep the type they had; elsewhere it is a Hebrew
     // letter, which keeps them European. W2 looks back no further than the start of an embedding
-    // or isolate, nor past the end of an embedding (the text after it is a new level run), but it
-    // does look past an isolate its PDI has closed (rules X6a, X7, BD13). `open` holds, for each
-    // open embedding or isolate, whether it is an isolate and what was before it; a PDF or PDI
-    // with nothing to close is ignored. `isolates` counts the open isolates, so a stray PDI
-    // doesn't search the stack: each entry is searched at most once, when a PDI closes it.
+    // or isolate, nor past the end of an embedding that held anything rule X9 leaves (the text
+    // after it is a new level run), but it does look past an empty one and past an isolate its PDI
+    // has closed (rules X6a, X7, X9, BD13). `open` holds an entry per open embedding or isolate;
+    // a PDF or PDI with nothing to close is ignored. `isolates` counts the open isolates, so a
+    // stray PDI doesn't search the stack: each entry is searched at most once, when a PDI closes
+    // it.
     let mut after_arabic = false;
-    let mut open: Vec<(bool, bool)> = Vec::new();
+    let mut open: Vec<Opened> = Vec::new();
     let mut isolates = 0usize;
     for (ch, s) in chars.iter().zip(&stand_in) {
         let c = match *s {
@@ -360,7 +361,14 @@ fn direction_shadow(text: &str, hints: &DirectionHints) -> Option<String> {
             Some(s) => s,
             None => ch.c,
         };
-        match if s.is_some() { unicode_bidi::bidi_class(c) } else { ch.class } {
+        let class = if s.is_some() { unicode_bidi::bidi_class(c) } else { ch.class };
+        // What rule X9 leaves is content of the innermost open embedding or isolate; an isolate's
+        // initiator and its PDI are at the level around it.
+        let kept = !matches!(class, BN | LRE | RLE | LRO | RLO | PDF | PDI);
+        if kept && let Some(top) = open.last_mut() {
+            top.content = true;
+        }
+        match class {
             AL => after_arabic = true,
             L | R => after_arabic = false,
             B => {
@@ -369,32 +377,50 @@ fn direction_shadow(text: &str, hints: &DirectionHints) -> Option<String> {
                 after_arabic = false;
             }
             LRE | RLE | LRO | RLO => {
-                open.push((false, after_arabic));
+                open.push(Opened { isolate: false, before: after_arabic, content: false });
                 after_arabic = false;
             }
             LRI | RLI | FSI => {
-                open.push((true, after_arabic));
+                open.push(Opened { isolate: true, before: after_arabic, content: false });
                 isolates += 1;
                 after_arabic = false;
             }
             PDF => {
-                if open.last().is_some_and(|(isolate, _)| !isolate) {
-                    open.pop();
-                    after_arabic = false;
+                if let Some(e) = open.pop_if(|e| !e.isolate) {
+                    after_arabic = !e.content && e.before;
+                    if let Some(top) = open.last_mut() {
+                        top.content |= e.content;
+                    }
                 }
             }
-            PDI if isolates > 0 => {
-                if let Some(n) = open.iter().rposition(|(isolate, _)| *isolate) {
-                    after_arabic = open.get(n).is_some_and(|(_, before)| *before);
+            PDI => {
+                if isolates > 0
+                    && let Some(n) = open.iter().rposition(|e| e.isolate)
+                    && let Some(e) = open.get(n).copied()
+                {
+                    after_arabic = e.before;
                     open.truncate(n);
+                    isolates -= 1;
                 }
-                isolates -= 1;
+                // The PDI itself is at the level around the isolate (or a stray one, where it is).
+                if let Some(top) = open.last_mut() {
+                    top.content = true;
+                }
             }
             _ => {}
         }
         shadow.push(c);
     }
     Some(shadow)
+}
+
+/// An embedding or isolate open in [`direction_shadow`]: whether it is an isolate, whether the
+/// text before it ended in Arabic, and whether it holds anything rule X9 leaves.
+#[derive(Clone, Copy)]
+struct Opened {
+    isolate: bool,
+    before: bool,
+    content: bool,
 }
 
 /// The level each of `clusters` takes when it ends a line that wraps or breaks in Word 2013
