@@ -56,6 +56,43 @@ fn new_opens_another_document_and_each_keeps_its_own_text_and_undo() {
     assert_eq!(s.documents()[2].title, "Document3");
 }
 
+#[test]
+fn repeat_keeps_picture_bytes_with_the_document_that_inserted_them() {
+    let mut s = s();
+    let pictures = s.document_id();
+    let data = crate::cmd::insert::base64_encode(&super::tiny_png());
+    run(&mut s, "insert.picture", json!({"data": data}));
+    run(&mut s, "file.new", json!({}));
+    assert!(s.run("edit.repeat", &json!({})).is_err());
+    assert!(s.doc.media.is_empty() && !s.can_undo());
+    run(&mut s, "text.insert", json!({"text": "Hi"}));
+
+    s.with_document(pictures, |s| {
+        s.sel = Selection::caret(Pos::body(0, 0));
+        run(s, "edit.repeat", json!({}));
+        assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().objects.len(), 2);
+    })
+    .unwrap();
+    run(&mut s, "edit.repeat", json!({}));
+    assert_eq!(text(&s), "HiHi");
+}
+
+#[test]
+fn repeat_leaves_a_comparison_with_its_source_and_drops_it_on_replacement() {
+    let mut s = Session::new(Document::from_text("Original"));
+    let source = s.document_id();
+    let comparison = run(&mut s, "review.compare", json!({"text": "Revised"}));
+    run(&mut s, "edit.undo", json!({}));
+    s.add_document(Document::from_text("Unrelated"));
+    assert!(s.run("edit.repeat", &json!({})).is_err(), "another document must not inherit the comparison");
+    assert!(!s.can_undo());
+    s.activate(source).unwrap();
+    assert_eq!(run(&mut s, "edit.repeat", json!({}))["changes"], comparison["changes"]);
+    s.set_document(Document::from_text("Replacement"));
+    assert!(s.run("edit.repeat", &json!({})).is_err());
+    assert_eq!(text(&s), "Replacement");
+}
+
 /// Undo goes with its document: edit A, edit B, back to A, Undo takes A's edit back and leaves
 /// B alone; Redo puts it back. Find state stays with its document too.
 #[test]

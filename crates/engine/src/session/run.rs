@@ -321,8 +321,6 @@ impl Session {
         // A failed command must not persist a new proofing default, whatever becomes of its edits.
         self.prefs.default_language = before.default_language;
         self.prefs.detect_language = before.detect_language;
-        // Repeat and the macro being recorded go back to before the command noted itself.
-        self.forget_note(before.mutates, before.noted);
         // Nor may what it asked the front end for still happen (Close, a dialog): its requests
         // are in the queue of their own `run_command` made for it, and the ones from before are
         // not in it.
@@ -333,13 +331,14 @@ impl Session {
         if let Some(blocks) = before.blocks {
             self.building_blocks = blocks;
         }
-        // The document it started in is gone when a file was opened in place of an untouched blank
-        // one: there is nothing to go back to.
-        if self.switch_to(before.home).is_err() {
-            self.autocap = None;
+        // Repeat belongs to the document the command started in. If opening a file replaced
+        // that document, only the session-wide macro recording needs its steps taken back.
+        let back = self.switch_to(before.home).is_ok();
+        self.forget_note(back && before.mutates, before.noted);
+        self.autocap = None;
+        if !back {
             return;
         }
-        self.autocap = None;
         // Every edit moves the revision on, so an unmoved one means no position in the document moved.
         let rolled_back = before.mutates || self.rev == before.rev;
         if rolled_back || !succeeded {
@@ -456,8 +455,8 @@ impl Session {
 
     /// Restore the previous Repeat target and discard macro steps for an edit that rolled back.
     /// A failed caret or selection command only needs to discard its macro step.
-    fn forget_note(&mut self, mutates: bool, (last_command, steps): Noted) {
-        if mutates {
+    fn forget_note(&mut self, restore_repeat: bool, (last_command, steps): Noted) {
+        if restore_repeat {
             self.last_command = last_command;
         }
         if let (Some(len), Some((_, recorded))) = (steps, self.recording.as_mut())

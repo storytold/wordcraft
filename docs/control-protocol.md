@@ -230,6 +230,13 @@ window); in the browser, the one the window shows. Commands work on it unless to
 that isn't a whole number from 0 up, is an error and nothing runs. Window commands (`ui.*`) work
 on the active window only: with the id of another document they are an error.
 
+`edit.repeat` (F4) uses the last repeatable command in the addressed document. Each open
+document keeps one command and its parameters, including byte inputs such as picture data.
+Switching documents and running a command with `doc` both leave the other documents' Repeat
+commands intact. For example, after inserting a picture in one document and typing in another,
+Repeat inserts the picture in the first and types the text again in the second. Closing or
+replacing a document discards its command. A new document has nothing to repeat.
+
 ### The active window
 
 Input and window methods go to the active window, the one focused last: `ui.click`, `ui.key`,

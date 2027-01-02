@@ -226,7 +226,7 @@ pub struct Session {
     /// Picture effects, styles and borders: drawn media key → what was drawn on which bitmap,
     /// so the next one replaces them instead of drawing over them (#2052).
     pub picture_looks: std::sync::Arc<std::collections::HashMap<String, crate::cmd::objects::PictureLook>>,
-    /// Last mutating command (Repeat).
+    /// The active document's Repeat command and parameters, including any byte inputs.
     pub last_command: Option<(String, Value)>,
     /// Macro being recorded: (name, steps).
     pub recording: Option<(String, Vec<(String, Value)>)>,
