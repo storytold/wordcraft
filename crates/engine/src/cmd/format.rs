@@ -691,7 +691,8 @@ fn change_case(s: &mut Session, v: &Value) -> CmdResult {
                     is_turkic(lang.as_deref().or(s.editing_lang.as_deref()))
                 })
                 .collect();
-            case_groups(p, &chars, &convert_chars(&src, &mode, from == 0, &turkic))
+            let neighbours = if src.starts_with('Σ') || src.ends_with('Σ') { case_neighbours(p, from, to) } else { (None, None) };
+            case_groups(p, &chars, &convert_chars(&src, &mode, from == 0, &turkic, neighbours))
         };
         if groups.is_empty() {
             continue;
@@ -780,6 +781,24 @@ fn live_chars(p: &wordcraft_doc::Paragraph, from: usize, to: usize) -> Vec<(usiz
     out
 }
 
+/// A selection boundary need not be a word boundary. Look just outside it in the
+/// same live text as Change Case, without making the neighbours part of the edit.
+fn case_neighbours(p: &wordcraft_doc::Paragraph, from: usize, to: usize) -> (Option<char>, Option<char>) {
+    let mut before = None;
+    for (r, props) in p.run_ranges() {
+        if props.del.is_some() {
+            continue;
+        }
+        if r.start < from {
+            before = p.text.get(r.start..r.end.min(from)).and_then(|t| t.chars().next_back());
+        }
+        if r.end > to {
+            return (before, p.text.get(r.start.max(to)..r.end).and_then(|t| t.chars().next()));
+        }
+    }
+    (before, None)
+}
+
 /// Group the characters `chars` (offsets in `p`) whose converted form `conv` differs into
 /// stretches of adjacent characters that stay inside one run: `(start, end, replacement)`, in
 /// text order.
@@ -826,7 +845,7 @@ fn is_title(t: &str) -> bool {
 #[cfg(test)]
 fn convert(src: &str, mode: &str, para_start: bool) -> String {
     let turkic = vec![false; src.chars().count()];
-    convert_chars(src, mode, para_start, &turkic).concat()
+    convert_chars(src, mode, para_start, &turkic, (None, None)).concat()
 }
 
 fn convert_title_char(c: char, i: usize, up: &mut bool, upper: impl Fn(char) -> String, lower: impl Fn(usize, char) -> String) -> String {
@@ -868,13 +887,13 @@ fn convert_sentence_char(
 /// The case-converted form of each character of `src`, in order (one entry per char, so a
 /// change of length such as ß → SS or İ → i̇ can be applied run by run). `turkic` is one flag
 /// per char: true when that character's run is Turkish, Azerbaijani or Crimean Tatar.
-fn convert_chars(src: &str, mode: &str, para_start: bool, turkic: &[bool]) -> Vec<String> {
+fn convert_chars(src: &str, mode: &str, para_start: bool, turkic: &[bool], (before, after): (Option<char>, Option<char>)) -> Vec<String> {
     let chars: Vec<char> = src.chars().collect();
     // Greek capital sigma lowers to the final form at the end of a word (as `str::to_lowercase`).
     let lower = |i: usize, c: char| -> String {
-        let prev = i.checked_sub(1).and_then(|j| chars.get(j)).is_some_and(|p| p.is_alphabetic());
-        let next = chars.get(i + 1).is_some_and(|n| n.is_alphabetic());
-        if c == 'Σ' && prev && !next {
+        let prev = i.checked_sub(1).and_then(|j| chars.get(j)).copied().or(before);
+        let next = chars.get(i + 1).copied().or(after);
+        if c == 'Σ' && prev.is_some_and(char::is_alphabetic) && !next.is_some_and(char::is_alphabetic) {
             "ς".to_string()
         } else if turkic.get(i).copied().unwrap_or(false) {
             lower_char(c, true)

@@ -4255,6 +4255,39 @@ fn autocorrect_capitalisation_follows_turkic_case_mapping() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "Wird ", "caps-lock slip fixes wİRD to Wird in English");
 }
 
+/// Selecting part of a Greek word must give sigma the same form as converting the whole word.
+#[test]
+fn change_case_uses_the_word_around_a_selected_sigma() {
+    for (text, prefix, selected, expected) in [("ΟΔΟΣ", "ΟΔΟ", "Σ", "ΟΔΟς"), ("ΜΕΣΑ", "", "ΜΕΣ", "μεσΑ"), ("ΟΔΟΣ ΜΕΣΑ", "ΟΔΟ", "Σ ΜΕΣ", "ΟΔΟς μεσΑ")]
+    {
+        let mut s = typed(text);
+        let (a, b) = (Pos::body(0, prefix.len()), Pos::body(0, prefix.len() + selected.len()));
+        run(&mut s, "select.range", json!({"anchor": b, "focus": a}));
+        run(&mut s, "format.bold", json!({"value": true}));
+        let before = s.doc.clone();
+        let selection = s.sel.clone();
+        run(&mut s, "format.changeCase", json!({"mode":"lower"}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
+        assert_eq!(s.sel, selection);
+        assert!(bold_at(&s, prefix.len()));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc, before);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.plain_text(StoryRef::Body), expected);
+    }
+}
+
+#[test]
+fn change_case_uses_live_neighbours_for_sigma() {
+    let mut s = typed("ΟΔΟΣΑ");
+    run(&mut s, "review.trackChanges", json!({"value":true}));
+    run(&mut s, "text.backspace", json!({}));
+    run(&mut s, "select.range", json!({"anchor": Pos::body(0, "ΟΔΟ".len()), "focus": Pos::body(0, "ΟΔΟΣ".len())}));
+    run(&mut s, "format.changeCase", json!({"mode":"toggle"}));
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "ΟΔΟς");
+}
+
 /// #3479: Format > Change Case follows the same Turkic case mapping as AutoCorrect, using
 /// each run's own language; other languages keep the Unicode default.
 #[test]
