@@ -12,6 +12,8 @@ pub struct PrintPaper {
 /// reach the app through the framework's host, not through here.
 #[derive(Default)]
 pub struct Services {
+    /// An embedding page supplies its own file controls. This applies only to the current host.
+    pub hide_file_tab: bool,
     /// Printing: the print job layer over the host's jobs (desktop printers, the browser's print
     /// dialog on the web).
     pub print: Option<craft::print::spool::Spool>,
