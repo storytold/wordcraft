@@ -4,7 +4,7 @@ name: Nightly build check
 # packaging/windows/package.ps1 -Nightly, packaging/macos/nightly.sh) and checks each archive as the
 # Launcher unpacks it. No secrets and no environment: the real Nightly is signed by the shared
 # release-ref signer (craft-common-actions), which calls packaging/macos/nightly-sign.sh and the
-# app's sign.ps1.
+# shared sign.ps1.
 on:
   # The platform runners are shared with release builds: pull requests run this only with the
   # `full-ci` label, never by changed paths. `labeled` so adding it starts a run.

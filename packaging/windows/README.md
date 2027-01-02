@@ -11,11 +11,12 @@ internal intermediate, not the final feed artifact. There is no unsigned
 publication switch.
 
 The separate trusted producer signing job safely unpacks that new intermediate,
-checks its exact identity/inventory, then invokes the existing backend:
+checks its exact identity/inventory, then invokes the shared craft-common-actions script
+(`actions/setup-windows-signing/sign.ps1`):
 
 ```powershell
-pwsh packaging/windows/sign.ps1 -Required -CheckOnly
-pwsh packaging/windows/sign.ps1 -Required -Files <stage>/wordcraft.exe
+pwsh "$env:CRAFT_SIGN_SCRIPT" -Required -CheckOnly
+pwsh "$env:CRAFT_SIGN_SCRIPT" -Required -Files <stage>/wordcraft.exe
 ```
 
 Missing or partial configuration fails. `-Required` verifies Authenticode and
