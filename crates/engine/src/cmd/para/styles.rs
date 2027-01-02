@@ -589,8 +589,10 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
     };
     let chr = retarget(&target.chr, &base_c, &have_c, &want_c, CHAR_KEEP, |k, _| neutral_char(k, &want_c))?;
     let pp = if target.kind == StyleKind::Paragraph {
-        // Numbered styles keep the list level's indents unless this style's parent chain already
-        // overrides them over the list; an explicit opt-out (`num == 0`) has no active list.
+        // Numbered styles keep the list level's indents when the selection sets no point indent,
+        // unless this style's parent chain already overrides them over the list; an explicit
+        // opt-out (`num == 0`) has no active list. When the selection sets a point indent, allow
+        // neutralizing any inherited character-unit indent so the point indent wins.
         let (cancel_left, cancel_first) = if have_p.numbering.is_none_or(|n| n.num == 0) {
             (true, true)
         } else if target.para.numbering.is_some() {
@@ -599,7 +601,9 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
             parent.map_or((false, false), |base| sheet.indents_over_list(base))
         };
         let mut pp = retarget(&target.para, &base_p, &have_p, &want_p, PARA_RETARGET_KEEP, |k, bv| {
-            if (!cancel_left && matches!(k, "indentLeft" | "indentLeftChars")) || (!cancel_first && matches!(k, "indentFirst" | "indentFirstChars")) {
+            if (!cancel_left && want_p.indent_left.is_none() && matches!(k, "indentLeft" | "indentLeftChars"))
+                || (!cancel_first && want_p.indent_first.is_none() && matches!(k, "indentFirst" | "indentFirstChars"))
+            {
                 return None;
             }
             neutral_para(k, bv)
@@ -738,17 +742,19 @@ fn retarget_tabs(base: &[wordcraft_doc::props::TabStop], want: &[wordcraft_doc::
     use wordcraft_doc::props::{TAB_POS_EPS, TabAlign, TabLeader, TabStop};
     let near = |a: f32, b: f32| (a - b).abs() < TAB_POS_EPS;
     let base_active: Vec<TabStop> = base.iter().copied().filter(|t| t.align != TabAlign::Clear && t.pos.is_finite()).collect();
-    let mut list = Vec::new();
+    let mut clears = Vec::new();
     for b in &base_active {
         if !want.iter().any(|w| near(w.pos, b.pos)) {
-            list.push(TabStop { pos: b.pos, align: TabAlign::Clear, leader: TabLeader::None });
+            clears.push(TabStop { pos: b.pos, align: TabAlign::Clear, leader: TabLeader::None });
         }
     }
+    let mut list = clears.clone();
     for (i, w) in want.iter().enumerate() {
         let mut close = base_active.iter().filter(|b| near(b.pos, w.pos));
         let inherited = close.next().filter(|_| close.next().is_none()).is_some_and(|b| {
             b.align == w.align
                 && b.leader == w.leader
+                && !clears.iter().any(|c| near(c.pos, b.pos))
                 && !want.iter().enumerate().any(|(j, other)| j != i && (near(other.pos, b.pos) || near(other.pos, w.pos)))
         });
         if !inherited {

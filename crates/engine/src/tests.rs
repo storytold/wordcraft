@@ -11687,15 +11687,12 @@ fn update_to_match_overrides_inherited_properties_of_derived_styles() {
             }
         }),
     );
-    let h1_ligatures = Some(Ligatures { standard: true, contextual: true, historical: true, discretional: true });
-    let h1_dir = Some(ParagraphTextDirection::TbRl);
-    let h1_align = Some(TextAlignment::Top);
     if let Some(h1) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
-        h1.chr.ligatures = h1_ligatures;
+        h1.chr.ligatures = Some(Ligatures { standard: true, contextual: true, historical: true, discretional: true });
         h1.para.frame =
             Some(TextFrame { w: Some(144.0), wrap: "around".into(), h_anchor: "margin".into(), v_anchor: "text".into(), ..Default::default() });
-        h1.para.text_direction = h1_dir;
-        h1.para.text_alignment = h1_align;
+        h1.para.text_direction = Some(ParagraphTextDirection::TbRl);
+        h1.para.text_alignment = Some(TextAlignment::Top);
     }
     run(&mut s, "styles.create", json!({"name": "Lead", "basedOn": "Heading1", "fromSelection": false}));
     run(&mut s, "document.setText", json!({"text": "Plain bold word"}));
@@ -11703,8 +11700,18 @@ fn update_to_match_overrides_inherited_properties_of_derived_styles() {
     run(&mut s, "select.text", json!({"text": "bold"}));
     run(&mut s, "format.bold", json!({}));
     run(&mut s, "caret.docStart", json!({}));
-    let want_c = s.doc.styles.resolve_char(Some("Normal"), &CharProps::default());
-    let want_p = s.doc.styles.resolve_para(&ParaProps::default());
+    let sel_para = s.doc.para_at(&s.sel.focus).unwrap().clone();
+    let sel_style = sel_para.props.style.as_deref().unwrap_or("Normal");
+    let (sel_pp, _) = s.doc.styles.para_style_props(sel_style);
+    let want_c = s.doc.styles.resolve_char(Some(sel_style), sel_para.props_at(s.sel.focus.off));
+    let want_p = s.doc.styles.resolve_para(&sel_para.props);
+    let default_ligatures = Ligatures { standard: true, contextual: true, historical: false, discretional: false };
+    let eff_ligatures = |l: Option<Ligatures>| l.unwrap_or(default_ligatures);
+    let eff_dir = |d: Option<ParagraphTextDirection>| d.unwrap_or(ParagraphTextDirection::LrTb);
+    let eff_align = |a: Option<TextAlignment>| a.unwrap_or(TextAlignment::Auto);
+    let want_ligatures = eff_ligatures(want_c.ligatures);
+    let want_dir = eff_dir(sel_para.props.text_direction.or(sel_pp.text_direction));
+    let want_align = eff_align(sel_para.props.text_alignment.or(sel_pp.text_alignment));
     let undo_before = s.undo_depth();
 
     run(&mut s, "styles.updateToMatch", json!({"style": "Lead"}));
@@ -11722,21 +11729,14 @@ fn update_to_match_overrides_inherited_properties_of_derived_styles() {
         assert_eq!((p.keep_next, p.keep_lines), (want_p.keep_next, want_p.keep_lines), "{label}: inherited keep flags must match selection");
         assert_eq!(p.borders, want_p.borders, "{label}: inherited bottom border must match selection");
         assert_eq!(p.tabs, want_p.tabs, "{label}: inherited tab stop must match selection: {:?}", p.tabs);
-        assert!(
-            c.ligatures.is_some_and(|l| !l.historical && !l.discretional) && c.ligatures != h1_ligatures,
-            "{label}: inherited ligatures must be overridden: {:?}",
-            c.ligatures
-        );
+        assert_eq!(eff_ligatures(c.ligatures), want_ligatures, "{label}: inherited ligatures must match selection: {:?}", c.ligatures);
         assert_eq!(p.frame, want_p.frame, "{label}: inherited frame must match selection");
         let (lead_pp, _) = doc.styles.para_style_props("Lead");
-        assert!(
-            lead_pp.text_direction.is_some() && lead_pp.text_direction != h1_dir,
-            "{label}: inherited textDirection must be overridden: {:?}",
-            lead_pp.text_direction
-        );
-        assert!(
-            lead_pp.text_alignment.is_some() && lead_pp.text_alignment != h1_align,
-            "{label}: inherited textAlignment must be overridden: {:?}",
+        assert_eq!(eff_dir(lead_pp.text_direction), want_dir, "{label}: inherited textDirection must match selection: {:?}", lead_pp.text_direction);
+        assert_eq!(
+            eff_align(lead_pp.text_alignment),
+            want_align,
+            "{label}: inherited textAlignment must match selection: {:?}",
             lead_pp.text_alignment
         );
     };
@@ -12038,6 +12038,159 @@ fn update_to_match_preserves_list_indents_on_numbered_styles() {
         normal_left3,
         "explicit num=0 opt-out has no active list, so inherited left indent must be overridden"
     );
+}
+
+#[test]
+fn update_to_match_clears_inherited_char_indents_on_numbered_style_when_selection_sets_point_indent() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+    use wordcraft_doc::{ParaProps, Path};
+
+    // 1. Left indent: numbered style based on parent with indent_left_chars = 2, updated from
+    //    Normal paragraph with direct indentLeft = 72 pt -> style and paragraph resolve to 72 pt
+    //    and indent_chars[0] == 0, including after DOCX round-trip.
+    let mut s1 = s();
+    run(&mut s1, "document.setText", json!({"text": "Plain"}));
+    run(&mut s1, "para.bullets", json!({}));
+    let list_ref1 = s1.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.expect("bullet numbering");
+    let p0 = s1.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props = ParaProps::default();
+    p0.touch();
+    Arc::make_mut(&mut s1.doc.styles).upsert(Style {
+        id: "CharLeftBase".into(),
+        name: "Char Left Base".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: ParaProps { indent_left_chars: Some(2.0), ..Default::default() },
+        ..Default::default()
+    });
+    Arc::make_mut(&mut s1.doc.styles).upsert(Style {
+        id: "NumLeft".into(),
+        name: "Num Left".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("CharLeftBase".into()),
+        para: ParaProps { numbering: Some(list_ref1), ..Default::default() },
+        ..Default::default()
+    });
+    run(&mut s1, "para.set", json!({"props": {"indentLeft": 72.0}}));
+    run(&mut s1, "styles.updateToMatch", json!({"style": "NumLeft"}));
+    let check_left = |doc: &wordcraft_doc::Document, label: &str| {
+        let style_rp = doc.styles.resolve_para(&ParaProps { style: Some("NumLeft".into()), ..Default::default() });
+        assert!((style_rp.indent_left - 72.0).abs() < 0.05, "{label}: style indent_left {:?}", style_rp.indent_left);
+        assert_eq!(style_rp.indent_chars[0], 0.0, "{label}: style indent_chars {:?}", style_rp.indent_chars);
+        let p0 = doc.para_at(&Pos::body(0, 0)).unwrap();
+        let para_rp = doc.styles.resolve_para(&p0.props);
+        assert!((para_rp.indent_left - 72.0).abs() < 0.05, "{label}: para indent_left {:?}", para_rp.indent_left);
+        assert_eq!(para_rp.indent_chars[0], 0.0, "{label}: para indent_chars {:?}", para_rp.indent_chars);
+    };
+    check_left(&s1.doc, "in-memory");
+    let reopened1 = wordcraft_docx::read(&wordcraft_docx::write(&s1.doc).unwrap()).unwrap();
+    check_left(&reopened1, "docx-roundtrip");
+
+    // 2. First-line indent: same for indent_first_chars = 2 and direct indentFirst = 24 pt.
+    let mut s2 = s();
+    run(&mut s2, "document.setText", json!({"text": "Plain"}));
+    run(&mut s2, "para.bullets", json!({}));
+    let list_ref2 = s2.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.expect("bullet numbering");
+    let p0 = s2.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props = ParaProps::default();
+    p0.touch();
+    Arc::make_mut(&mut s2.doc.styles).upsert(Style {
+        id: "CharFirstBase".into(),
+        name: "Char First Base".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: ParaProps { indent_first_chars: Some(2.0), ..Default::default() },
+        ..Default::default()
+    });
+    Arc::make_mut(&mut s2.doc.styles).upsert(Style {
+        id: "NumFirst".into(),
+        name: "Num First".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("CharFirstBase".into()),
+        para: ParaProps { numbering: Some(list_ref2), ..Default::default() },
+        ..Default::default()
+    });
+    run(&mut s2, "para.set", json!({"props": {"indentFirst": 24.0}}));
+    run(&mut s2, "styles.updateToMatch", json!({"style": "NumFirst"}));
+    let check_first = |doc: &wordcraft_doc::Document, label: &str| {
+        let style_rp = doc.styles.resolve_para(&ParaProps { style: Some("NumFirst".into()), ..Default::default() });
+        assert!((style_rp.indent_first - 24.0).abs() < 0.05, "{label}: style indent_first {:?}", style_rp.indent_first);
+        assert_eq!(style_rp.indent_chars[2], 0.0, "{label}: style indent_chars {:?}", style_rp.indent_chars);
+        let p0 = doc.para_at(&Pos::body(0, 0)).unwrap();
+        let para_rp = doc.styles.resolve_para(&p0.props);
+        assert!((para_rp.indent_first - 24.0).abs() < 0.05, "{label}: para indent_first {:?}", para_rp.indent_first);
+        assert_eq!(para_rp.indent_chars[2], 0.0, "{label}: para indent_chars {:?}", para_rp.indent_chars);
+    };
+    check_first(&s2.doc, "in-memory");
+    let reopened2 = wordcraft_docx::read(&wordcraft_docx::write(&s2.doc).unwrap()).unwrap();
+    check_first(&reopened2, "docx-roundtrip");
+
+    // 3. Counter-probe: when the selection sets no point indent, list-level indents stay intact.
+    let mut s3 = s();
+    run(&mut s3, "document.setText", json!({"text": "Item\nPlain"}));
+    run(&mut s3, "caret.docStart", json!({}));
+    run(&mut s3, "para.bullets", json!({}));
+    let list_ref3 = s3.doc.para_at(&Pos::body(0, 0)).unwrap().props.numbering.expect("bullet numbering");
+    Arc::make_mut(&mut s3.doc.styles).upsert(Style {
+        id: "CharBothBase".into(),
+        name: "Char Both Base".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("Normal".into()),
+        para: ParaProps { indent_left_chars: Some(2.0), indent_first_chars: Some(2.0), ..Default::default() },
+        ..Default::default()
+    });
+    Arc::make_mut(&mut s3.doc.styles).upsert(Style {
+        id: "NumNoPt".into(),
+        name: "Num No Pt".into(),
+        kind: StyleKind::Paragraph,
+        based_on: Some("CharBothBase".into()),
+        para: ParaProps { numbering: Some(list_ref3), ..Default::default() },
+        ..Default::default()
+    });
+    let p0 = s3.doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p0.props = ParaProps { style: Some("NumNoPt".into()), ..Default::default() };
+    p0.touch();
+    let layout_indents = |s: &mut Session| {
+        let l = s.layout();
+        let rp = l.para_props_at(&Pos::body(0, 0), 0).expect("laid out paragraph 0");
+        (rp.indent_left, rp.indent_first)
+    };
+    let indents_before = layout_indents(&mut s3);
+    assert!(indents_before.0 > 0.0 && indents_before.1 < 0.0, "list level indents: {indents_before:?}");
+    run(&mut s3, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut s3, "styles.updateToMatch", json!({"style": "NumNoPt"}));
+    assert_eq!(layout_indents(&mut s3), indents_before, "without point indents on selection, list indents stay intact");
+    assert_eq!(s3.doc.styles.indents_over_list("NumNoPt"), (false, false));
+}
+
+#[test]
+fn update_to_match_emits_wanted_tab_stop_when_nearby_clear_would_remove_match() {
+    use wordcraft_doc::ParaProps;
+    use wordcraft_doc::props::{TabAlign, TabLeader, TabStop};
+
+    let mut s = s();
+    if let Some(h1) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        h1.para.tabs = Some(vec![
+            TabStop { pos: 100.0, align: TabAlign::Left, leader: TabLeader::None },
+            TabStop { pos: 100.375, align: TabAlign::Right, leader: TabLeader::None },
+        ]);
+    }
+    run(&mut s, "styles.create", json!({"name": "ClearNearTab", "basedOn": "Heading1", "fromSelection": false}));
+    run(&mut s, "document.setText", json!({"text": "Row\tVal"}));
+    run(&mut s, "para.tabs", json!({"set": [{"pos": 100.75, "align": "right"}]}));
+    run(&mut s, "styles.updateToMatch", json!({"style": "ClearNearTab"}));
+
+    let check = |doc: &wordcraft_doc::Document, label: &str| {
+        let rp = doc.styles.resolve_para(&ParaProps { style: Some("ClearNearTab".into()), ..Default::default() });
+        assert_eq!(rp.tabs.len(), 1, "{label}: expected exactly one right stop at 100.75 pt, got {:?}", rp.tabs);
+        assert_eq!(rp.tabs[0].align, TabAlign::Right, "{label}: {:?}", rp.tabs);
+        assert!((rp.tabs[0].pos - 100.75).abs() < 0.05, "{label}: {:?}", rp.tabs);
+    };
+    check(&s.doc, "in-memory");
+
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    let reopened = wordcraft_docx::read(&bytes).unwrap();
+    check(&reopened, "docx-roundtrip");
 }
 
 #[test]
