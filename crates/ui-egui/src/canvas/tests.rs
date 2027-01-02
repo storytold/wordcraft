@@ -4918,3 +4918,28 @@ fn format_painter_click_or_drag_delivered_in_one_frame_paints_the_target() {
         assert!(s.painter.is_none(), "drag={drag}: the painter is used up");
     }
 }
+
+/// #6551: a browser sends individual touches and a primary pointer for a pinch over the page.
+#[test]
+fn spreading_two_touches_over_the_page_zooms_the_document() {
+    use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
+
+    let app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1024.0, 768.0)).build_eframe(|_| app);
+    h.run_steps(2);
+    let at = h.state().canvas.shown.rect.center();
+    let before = h.state().session.view.zoom;
+    for (phase, distance) in [(TouchPhase::Start, 40.0), (TouchPhase::Move, 50.0), (TouchPhase::Move, 60.0)] {
+        let offset = egui::vec2(distance, 0.0);
+        if phase == TouchPhase::Start {
+            h.event(Event::PointerButton { pos: at - offset, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        } else {
+            h.event(Event::PointerMoved(at - offset));
+        }
+        for (id, pos) in [(TouchId(1), at - offset), (TouchId(2), at + offset)] {
+            h.event(Event::Touch { device_id: TouchDeviceId(0), id, phase, pos, force: None });
+        }
+        h.run_steps(1);
+    }
+    assert!(h.state().session.view.zoom > before, "the document zoom should increase");
+}
