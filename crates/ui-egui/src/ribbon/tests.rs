@@ -3418,6 +3418,20 @@ fn the_shapes_menu_inserts_every_shape_kind() {
     }
 }
 
+#[test]
+fn page_number_menu_switches_footer_styles_in_place() {
+    let app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Body")), crate::Services::default());
+    let mut h = tab_harness(app, "Insert");
+    for (name, text) in [("Between dashes", "– 1 –"), ("In brackets", "[1]"), ("Page / Total", "1 / 1")] {
+        click_button(&mut h, "Page Number");
+        h.get(menu_row(name)).click();
+        crate::test_harness::frames(&mut h, 3);
+        let doc = &h.state().session.doc;
+        let footer = doc.last_section.footers.default.expect("footer");
+        assert_eq!(doc.plain_text(wordcraft_doc::StoryRef::Part(footer)), text);
+    }
+}
+
 /// #11180: Insert › Page Break on the ribbon leaves the caret at the start of the new page with
 /// the page still holding the keyboard, so typing goes on there at once.
 #[test]

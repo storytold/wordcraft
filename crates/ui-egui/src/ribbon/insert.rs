@@ -228,6 +228,9 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                     ("Top of Page", json!({"position": "top", "align": "right"})),
                     ("Bottom of Page", json!({"position": "bottom", "align": "center"})),
                     ("Page X of Y", json!({"position": "bottom", "format": "x of y"})),
+                    ("Between dashes", json!({"position": "bottom", "format": "dashes"})),
+                    ("In brackets", json!({"position": "bottom", "format": "brackets"})),
+                    ("Page / Total", json!({"position": "bottom", "format": "slash"})),
                     ("Current Position", json!({"position": "current"})),
                 ] {
                     MenuItem::command(CommandRef::with_params("insert.pageNumber", params)).label(crate::tl!(label)).show(ui);
