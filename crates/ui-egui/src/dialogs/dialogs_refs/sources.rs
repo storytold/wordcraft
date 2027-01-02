@@ -92,9 +92,10 @@ const SOURCE_TYPES: [(&str, &str, &[(&str, &str)]); 9] = [
 ];
 
 /// Every field "show all bibliography fields" adds, after the type's own.
-const ALL_FIELDS: [(&str, &str); 17] = [
+const ALL_FIELDS: [(&str, &str); 18] = [
     ("author", "Author"),
     ("editor", "Editor"),
+    ("translator", "Translator"),
     ("title", "Title"),
     ("journal", "Container Title"),
     ("year", "Year"),
@@ -116,6 +117,7 @@ pub(super) fn field_mut<'a>(s: &'a mut Source, key: &str) -> Option<&'a mut Stri
     Some(match key {
         "author" => &mut s.author,
         "editor" => &mut s.editor,
+        "translator" => &mut s.translator,
         "title" => &mut s.title,
         "journal" => &mut s.journal,
         "year" => &mut s.year,
@@ -219,7 +221,7 @@ impl WordForm for SourceForm {
             let (key, label) = if key == "author" && self.corporate { ("corporate", "Corporate Author") } else { (key, label) };
             let current = field_mut(&mut self.source, key).map(|v| v.clone()).unwrap_or_default();
             let hint = match key {
-                "author" => tl!("Last, First; Last, First"),
+                "author" | "translator" => tl!("Last, First; Last, First"),
                 "tag" => tl!("Made from the author and year when empty"),
                 _ => "",
             };

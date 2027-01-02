@@ -1,5 +1,5 @@
 use super::Source;
-use super::styles::{Cite, Name, Names, style};
+use super::styles::{Cite, Name, Names, TRANSLATOR_INITIALS, TRANSLATORS, style};
 
 /// A source's corporate author, when it has one: written as it is in place of the person names
 /// (Word's Corporate Author, #4848).
@@ -159,6 +159,10 @@ pub fn entry(src: &Source, style_name: &str, n: usize) -> String {
             "year" if src.year.is_empty() => "n.d.".into(),
             "year" => src.year.clone(),
             "title" => src.title.clone(),
+            "translators" | "translatorInitials" if src.kind.is_empty() || src.kind.eq_ignore_ascii_case("book") => {
+                let form = if key == "translatorInitials" { &TRANSLATOR_INITIALS } else { &TRANSLATORS };
+                name_list(&authors(&src.translator), form)
+            }
             "city" => src.city.clone(),
             "publisher" => src.publisher.clone(),
             "pub" => [src.city.as_str(), src.publisher.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(": "),

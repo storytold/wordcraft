@@ -24,6 +24,8 @@ pub struct Source {
     pub url: String,
     /// More bibliography fields (Create Source › Show All Bibliography Fields).
     pub editor: String,
+    /// Translators, in the same "Last, First; Last, First" form as authors.
+    pub translator: String,
     pub edition: String,
     pub issue: String,
     pub month: String,
