@@ -326,8 +326,15 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
     }
     let marks = run_marks(ctx, st);
     if marks.del_mark == Some(DeleteMark::Caret) {
-        // A caret where the text was, instead of the text.
-        deletion_caret(ctx, start, st, &marks, out);
+        // A caret where the text was, instead of the text. Only at the start of a style and bidi
+        // level stretch, so a `vert` run split at a tab or inline object draws one caret.
+        let level = |i: usize| i.checked_sub(ctx.line.c0).and_then(|j| ctx.line.vis.get(j)).map(|v| v.level);
+        let continues = start > ctx.line.c0
+            && ctx.pl.clusters.get(start - 1).zip(ctx.pl.clusters.get(start)).is_some_and(|(prev, cur)| prev.style == cur.style)
+            && level(start - 1) == level(start);
+        if !continues {
+            deletion_caret(ctx, start, st, &marks, out);
+        }
         return;
     }
     if marks.del_mark == Some(DeleteMark::Hash) {

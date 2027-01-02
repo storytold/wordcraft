@@ -828,3 +828,32 @@ fn tate_chu_yoko_breaks_at_tabs_and_inline_objects() {
         assert!((cx - mid).abs() < 0.05, "inline object between digits: {ch} cx={cx} mid={mid}");
     }
 }
+
+/// A deleted `vert` stretch spanning a tab still draws a single caret when deletions use
+/// `DeleteMark::Caret`, even though the run breaks at the tab.
+#[test]
+fn tate_chu_yoko_deleted_across_tab_draws_one_caret() {
+    let mut d = Document::from_text("1\t2");
+    d.last_section.text_direction = TextDirection::Down;
+    d.para_mut(StoryRef::Body, &Path::top(0))
+        .unwrap()
+        .format(0, 3, &|c: &mut CharProps| {
+            c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+            c.del = Some(1);
+        })
+        .unwrap();
+    let l = lay(&d);
+    let mut opts = display::DisplayOptions { markup: true, ..Default::default() };
+    opts.revisions.delete_mark = display::DeleteMark::Caret;
+    let draws = display::page_display(&d, &l.pages[0], &opts);
+    let strokes = draws
+        .iter()
+        .filter_map(|x| match x {
+            display::Draw::Turned { items, .. } => Some(items),
+            _ => None,
+        })
+        .flatten()
+        .filter(|it| matches!(it, display::Draw::Line { .. }))
+        .count();
+    assert_eq!(strokes, 2, "one caret (two strokes) for the whole deleted stretch");
+}
