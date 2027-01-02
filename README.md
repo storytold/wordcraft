@@ -279,6 +279,9 @@ covers every target starting with it (`wordcraft*=debug`). The logger is
 | L6 | `wordcraft-ui-egui` | the word processor front end (swappable) |
 | apps | `wordcraft`, `wordcraft-cli`, `wordcraft-web` | desktop, command line, browser |
 
+[Use the engine in a Rust front end](docs/embedding.md) walks through editing, hit testing,
+rendering and DOCX round trips without opening a desktop window.
+
 `cargo xtask ci` runs formatting, clippy, ~800 tests, the asset-attribution check, the layering
 check and the wasm build. Contributor and agent instructions: [AGENTS.md](AGENTS.md).
 
