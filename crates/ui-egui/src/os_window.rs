@@ -6,6 +6,9 @@
 /// Matches the `.desktop` file and hicolor icon name, so Wayland docks pick up the icon.
 pub const APP_ID: &str = "ai.storyteller.wordcraft";
 
+/// The first document window's entry in the placement store on a windowless root.
+pub const MAIN_WINDOW_KEY: &str = "wordcraft.main_window";
+
 /// Immutable startup identity. The desktop selects it before any UI/runtime service is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchIdentity {
