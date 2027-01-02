@@ -11,6 +11,7 @@ use wordcraft_doc::{Pos, StoryRef};
 
 use crate::{Session, cmd};
 
+mod accept_on_blocks;
 mod bidi;
 mod clear_formatting;
 mod documents;
