@@ -1212,29 +1212,107 @@ fn paste_off(p: &Paragraph, off: usize) -> usize {
     if starts == off { 0 } else { off }
 }
 
+/// Walk every bookmark marker in `p` in offset order with its byte offset and run revision flags
+/// `(deleted, inserted)`.
+fn each_bookmark_marker(p: &Paragraph, mut visit: impl FnMut(usize, &InlineObject, bool, bool)) {
+    if !p.objects.iter().any(|o| matches!(o, InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. })) {
+        return;
+    }
+    let mut runs = p.run_ranges().peekable();
+    for (off, o) in p.objects_with_offsets() {
+        if !matches!(o, InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. }) {
+            continue;
+        }
+        while runs.next_if(|(r, _)| r.end <= off).is_some() {}
+        let (del, ins) = runs.peek().map_or((false, false), |(_, props)| (props.del.is_some(), props.ins.is_some()));
+        visit(off, o, del, ins);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BookmarkMark {
+    loc: (usize, usize),
+    del: bool,
+    ins: bool,
+}
+
+/// Text-box parts in `parts` reachable from non-deleted anchors in `blocks` (and transitively from
+/// live text-box parts), mapped to whether every live anchor reaching the box is a tracked insertion.
+fn incoming_live_text_boxes(blocks: &[Block], parts: &BTreeMap<u32, Part>) -> BTreeMap<u32, bool> {
+    let mut live: BTreeMap<u32, bool> = BTreeMap::new();
+    let mut todo: Vec<u32> = Vec::new();
+    let scan = |bl: &[Block], inherited_ins: bool, live: &mut BTreeMap<u32, bool>, todo: &mut Vec<u32>| {
+        for b in bl {
+            each_para(b, 0, &mut |p| {
+                if p.objects.is_empty() {
+                    return;
+                }
+                let mut runs = p.run_ranges().peekable();
+                for (off, o) in p.objects_with_offsets() {
+                    while runs.next_if(|(r, _)| r.end <= off).is_some() {}
+                    let (del, ins) = runs.peek().map_or((false, false), |(_, props)| (props.del.is_some(), props.ins.is_some()));
+                    if del {
+                        continue;
+                    }
+                    let all_ins = inherited_ins || ins;
+                    for id in o.text_boxes() {
+                        if !parts.contains_key(&id) {
+                            continue;
+                        }
+                        match live.get_mut(&id) {
+                            Some(flag) => *flag &= all_ins,
+                            None => {
+                                live.insert(id, all_ins);
+                                todo.push(id);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    };
+    scan(blocks, false, &mut live, &mut todo);
+    while let Some(id) = todo.pop() {
+        let inherited_ins = live.get(&id).copied().unwrap_or(false);
+        if let Some(part) = parts.get(&id) {
+            let pblocks: Vec<Block> = part.blocks.iter().map(|b| (**b).clone()).collect();
+            scan(&pblocks, inherited_ins, &mut live, &mut todo);
+        }
+    }
+    live
+}
+
 /// Reconcile bookmark markers in `blocks` against non-deleted markers already in the destination
-/// (`existing_starts`, `existing_ends`), recording any kept markers in those sets:
-/// - a complete pair (`BookmarkStart` before `BookmarkEnd`) keeps only the first pair when the
-///   destination has no live `BookmarkStart` of that name;
-/// - a lone `BookmarkStart` stays only when the destination has no live start but has a live end;
-/// - a lone `BookmarkEnd` stays only when the destination has a live start but no live end;
-/// - all other bookmark markers are removed.
+/// (`existing_starts`, `existing_ends`), recording any kept live markers in those sets:
+/// - a live complete pair (`!del` on both ends) takes precedence over deleted pairs and keeps only
+///   the first pair when the destination has no live `BookmarkStart` of that name; if that live
+///   pair is itself a tracked insertion, one deleted pair is also kept so Reject All restores it;
+/// - if only a deleted pair exists and the destination has no live marker of that name (or a live
+///   tracked-inserted pair of that name was just kept in another story of this paste), it stays
+///   without marking the name live;
+/// - otherwise, a mixed pair (only one end tracked-deleted) stays when the destination has neither
+///   a live start nor a live end of that name, and marks both present;
+/// - lone non-deleted markers stay only when the destination holds their live partner.
 fn reconcile_bookmarks_in(
     existing_starts: &mut std::collections::HashSet<String>,
     existing_ends: &mut std::collections::HashSet<String>,
+    kept_live_ins: &mut std::collections::HashSet<String>,
+    story_del: bool,
+    story_ins: bool,
     blocks: &mut [Block],
 ) {
-    let mut by_name: BTreeMap<String, (Vec<(usize, usize)>, Vec<(usize, usize)>)> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, (Vec<BookmarkMark>, Vec<BookmarkMark>)> = BTreeMap::new();
     let mut pi = 0usize;
     for b in blocks.iter() {
         each_para(b, 0, &mut |p| {
-            for (off, o) in p.objects_with_offsets() {
+            each_bookmark_marker(p, |off, o, del, ins| {
+                let mark = BookmarkMark { loc: (pi, off), del: del || story_del, ins: ins || story_ins };
                 match o {
-                    InlineObject::BookmarkStart { name } => by_name.entry(name.clone()).or_default().0.push((pi, off)),
-                    InlineObject::BookmarkEnd { name } => by_name.entry(name.clone()).or_default().1.push((pi, off)),
+                    InlineObject::BookmarkStart { name } => by_name.entry(name.clone()).or_default().0.push(mark),
+                    InlineObject::BookmarkEnd { name } => by_name.entry(name.clone()).or_default().1.push(mark),
                     _ => {}
                 }
-            }
+            });
             pi += 1;
         });
     }
@@ -1243,28 +1321,50 @@ fn reconcile_bookmarks_in(
     }
     let mut drop = Vec::new();
     for (name, (starts, ends)) in by_name {
-        let mut kept = [None, None];
-        let pair = starts.iter().find_map(|&s| ends.iter().find(|&&e| e > s).map(|&e| (s, e)));
-        if let Some((s, e)) = pair {
+        let mut kept = [None; 4];
+        let live_pair = starts.iter().filter(|s| !s.del).find_map(|&s| ends.iter().find(|e| !e.del && e.loc > s.loc).map(|&e| (s, e)));
+        let del_pair = starts.iter().filter(|s| s.del).find_map(|&s| ends.iter().find(|e| e.del && e.loc > s.loc).map(|&e| (s, e)));
+        if let Some((s, e)) = live_pair {
             if !existing_starts.contains(&name) {
-                kept = [Some(s), Some(e)];
+                kept[0] = Some(s.loc);
+                kept[1] = Some(e.loc);
                 existing_starts.insert(name.clone());
-                existing_ends.insert(name);
+                existing_ends.insert(name.clone());
+                if s.ins && e.ins {
+                    kept_live_ins.insert(name);
+                    if let Some((ds, de)) = del_pair {
+                        kept[2] = Some(ds.loc);
+                        kept[3] = Some(de.loc);
+                    }
+                }
             }
-        } else if let Some(&s) = starts.first()
+        } else if let Some((ds, de)) = del_pair {
+            if (!existing_starts.contains(&name) && !existing_ends.contains(&name)) || kept_live_ins.contains(&name) {
+                kept[0] = Some(ds.loc);
+                kept[1] = Some(de.loc);
+            }
+        } else if let Some((s, e)) = starts.iter().find_map(|&s| ends.iter().find(|e| e.loc > s.loc).map(|&e| (s, e)))
+            && !existing_starts.contains(&name)
+            && !existing_ends.contains(&name)
+        {
+            kept[0] = Some(s.loc);
+            kept[1] = Some(e.loc);
+            existing_starts.insert(name.clone());
+            existing_ends.insert(name);
+        } else if let Some(s) = starts.iter().find(|s| !s.del)
             && !existing_starts.contains(&name)
             && existing_ends.contains(&name)
         {
-            kept[0] = Some(s);
+            kept[0] = Some(s.loc);
             existing_starts.insert(name);
-        } else if let Some(&e) = ends.first()
+        } else if let Some(e) = ends.iter().find(|e| !e.del)
             && existing_starts.contains(&name)
             && !existing_ends.contains(&name)
         {
-            kept[0] = Some(e);
+            kept[0] = Some(e.loc);
             existing_ends.insert(name);
         }
-        drop.extend(starts.into_iter().chain(ends).filter(|&loc| !kept.contains(&Some(loc))));
+        drop.extend(starts.into_iter().chain(ends).map(|m| m.loc).filter(|&loc| !kept.contains(&Some(loc))));
     }
     if drop.is_empty() {
         return;
@@ -1683,7 +1783,7 @@ impl Document {
         }
         let mut existing_starts = std::collections::HashSet::new();
         let mut existing_ends = std::collections::HashSet::new();
-        let mut stories = self.shown_stories();
+        let mut stories = self.live_shown_stories();
         if !stories.contains(&dest_story) {
             stories.push(dest_story);
         }
@@ -1691,11 +1791,9 @@ impl Document {
             let Some(story_blocks) = self.story(story) else { continue };
             for b in story_blocks {
                 each_para(b, 0, &mut |p| {
-                    let mut runs = p.run_ranges().peekable();
-                    for (off, o) in p.objects_with_offsets() {
-                        while runs.next_if(|(r, _)| r.end <= off).is_some() {}
-                        if runs.peek().is_some_and(|(_, props)| props.del.is_some()) {
-                            continue;
+                    each_bookmark_marker(p, |_, o, del, _| {
+                        if del {
+                            return;
                         }
                         match o {
                             InlineObject::BookmarkStart { name } => {
@@ -1706,15 +1804,30 @@ impl Document {
                             }
                             _ => {}
                         }
-                    }
+                    });
                 });
             }
         }
-        reconcile_bookmarks_in(&mut existing_starts, &mut existing_ends, blocks);
-        for part in parts.values_mut() {
-            if part.blocks.iter().any(|b| has_bookmark(b)) {
+        let mut kept_live_ins = std::collections::HashSet::new();
+        let live_boxes = incoming_live_text_boxes(blocks, parts);
+        reconcile_bookmarks_in(&mut existing_starts, &mut existing_ends, &mut kept_live_ins, false, false, blocks);
+        // Reconcile live text-box parts before boxes reached only through tracked-deleted anchors,
+        // so a deleted incoming box cannot displace a live incoming box of the same bookmark name.
+        for deleted_pass in [false, true] {
+            for (id, part) in parts.iter_mut() {
+                let live_ins = live_boxes.get(id).copied();
+                if live_ins.is_some() == deleted_pass || !part.blocks.iter().any(|b| has_bookmark(b)) {
+                    continue;
+                }
                 let mut pblocks: Vec<Block> = part.blocks.iter().map(|b| (**b).clone()).collect();
-                reconcile_bookmarks_in(&mut existing_starts, &mut existing_ends, &mut pblocks);
+                reconcile_bookmarks_in(
+                    &mut existing_starts,
+                    &mut existing_ends,
+                    &mut kept_live_ins,
+                    deleted_pass,
+                    live_ins.unwrap_or(false),
+                    &mut pblocks,
+                );
                 part.blocks = pblocks.into_iter().map(Arc::new).collect();
             }
         }

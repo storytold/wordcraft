@@ -1199,3 +1199,111 @@ fn tracked_cut_and_paste_preserves_single_bookmark_on_accept_and_reject() {
         assert_eq!(rej.selected_text(), target, "Reject All goto ({text:?})");
     }
 }
+
+#[test]
+fn tracked_cut_and_paste_of_text_box_with_bookmark_survives_accept_and_reject() {
+    let setup = || {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.insert", &json!({"text": "Lead "})).unwrap();
+        let res = s.run("insert.textBox", &json!({"text": "Boxed"})).unwrap();
+        let box_id = res["story"].as_u64().unwrap() as u32;
+        s.sel = Selection { anchor: Pos::new(StoryRef::Part(box_id), Path::top(0), 0), focus: Pos::new(StoryRef::Part(box_id), Path::top(0), 5) };
+        s.run("insert.bookmark", &json!({"name": "box_bm"})).unwrap();
+        s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": "Dest"})).unwrap();
+        s.run("file.setAuthor", &json!({"name": "Reviewer"})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+
+        let len0 = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+        s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, len0) };
+        s.run("edit.cut", &json!({})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        s
+    };
+
+    let check_single_box_bookmark = |s: &Session, label: &str| {
+        assert_eq!(bookmark_marker_counts(&s.doc, "box_bm"), (1, 1), "{label}: expected one box_bm");
+        let mut starts = Vec::new();
+        for st in s.doc.shown_stories() {
+            for path in s.doc.para_paths(st) {
+                if let Some(p) = s.doc.para(st, &path) {
+                    for (off, o) in p.objects_with_offsets() {
+                        if let InlineObject::BookmarkStart { name } = o {
+                            starts.push((name.clone(), Pos::new(st, path.clone(), off)));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(starts.len(), 1, "{label}: no duplicate bookmark names allowed: {starts:?}");
+        let (from, to) = super::bookmark_span(&s.doc, "box_bm", &starts[0].1);
+        let p = s.doc.para(from.story, &from.path).unwrap();
+        assert_eq!(&p.text[from.off..to.off], "Boxed", "{label}: bookmark span text");
+    };
+
+    let mut acc = setup();
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    check_single_box_bookmark(&acc, "Accept All");
+
+    let mut rej = setup();
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    check_single_box_bookmark(&rej, "Reject All");
+}
+
+#[test]
+fn insert_text_from_file_with_unresolved_tracked_move_preserves_bookmark_on_accept_and_reject() {
+    // Source document with an unresolved tracked move of a bookmarked sentence (deleted pair first, inserted pair second).
+    let mut src = Session::new(wordcraft_doc::Document::new());
+    src.run("text.insert", &json!({"text": "Alpha Beta Gamma."})).unwrap();
+    src.run("select.text", &json!({"text": "Beta"})).unwrap();
+    src.run("insert.bookmark", &json!({"name": "mv"})).unwrap();
+    src.run("caret.docEnd", &json!({})).unwrap();
+    src.run("text.newParagraph", &json!({})).unwrap();
+    src.run("text.insert", &json!({"text": "After."})).unwrap();
+    src.run("file.setAuthor", &json!({"name": "Reviewer"})).unwrap();
+    src.run("review.trackChanges", &json!({"value": true})).unwrap();
+    let len0 = src.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    src.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, len0) };
+    src.run("edit.cut", &json!({})).unwrap();
+    src.run("caret.docEnd", &json!({})).unwrap();
+    src.run("edit.paste", &json!({})).unwrap();
+    assert!(crate::cmd::moves::has_moves(&src.doc));
+
+    let dir = std::env::temp_dir().join(format!("wc-bm-move-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Save in native JSON so the bookmark markers' `del`/`ins` revision flags survive serialization
+    // (craft-docx's writer currently emits `w:bookmarkStart`/`w:bookmarkEnd` outside revision tags).
+    let file = dir.join("moved.json");
+    std::fs::write(&file, crate::io::save_bytes("moved.json", &src.doc).unwrap()).unwrap();
+    let path_str = file.to_string_lossy().into_owned();
+
+    // 1) Destination without `mv`: both Accept All and Reject All keep one `mv` bookmark targeting "Beta".
+    for accept in [true, false] {
+        let mut dst = Session::new(wordcraft_doc::Document::new());
+        dst.run("text.insert", &json!({"text": "Dest"})).unwrap();
+        dst.run("caret.docEnd", &json!({})).unwrap();
+        dst.run("insert.textFromFile", &json!({"path": path_str})).unwrap();
+        dst.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+        assert_eq!(bookmark_marker_counts(&dst.doc, "mv"), (1, 1), "empty dst accept={accept}");
+        dst.run("edit.goto", &json!({"bookmark": "mv"})).unwrap();
+        assert_eq!(dst.selected_text(), "Beta", "empty dst goto accept={accept}");
+    }
+
+    // 2) Counter-probe: destination already has `mv` on "KeepMe"; both Accept All and Reject All keep only "KeepMe".
+    for accept in [true, false] {
+        let mut dst = Session::new(wordcraft_doc::Document::new());
+        dst.run("text.insert", &json!({"text": "KeepMe"})).unwrap();
+        dst.run("select.all", &json!({})).unwrap();
+        dst.run("insert.bookmark", &json!({"name": "mv"})).unwrap();
+        dst.run("caret.docStart", &json!({})).unwrap();
+        dst.run("insert.textFromFile", &json!({"path": path_str})).unwrap();
+        dst.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+        assert_eq!(bookmark_marker_counts(&dst.doc, "mv"), (1, 1), "taken dst accept={accept}");
+        dst.run("edit.goto", &json!({"bookmark": "mv"})).unwrap();
+        assert_eq!(dst.selected_text(), "KeepMe", "taken dst goto accept={accept}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
