@@ -3618,3 +3618,112 @@ fn moving_an_object_respects_content_control_edit_locks() {
     s.run("arrange.bounds", &json!({"to": Pos::body(0, 5)})).unwrap();
     assert_eq!(selected(&s).unwrap().0, Pos::body(0, 5));
 }
+
+/// Moving a linked text box (head A or follower B) in text under Track Changes keeps the chain
+/// and visible overflow intact (untracked move, matching main) and Undo restores pre-move state.
+#[test]
+fn moving_a_linked_text_box_in_text_keeps_its_chain_under_track_changes() {
+    let setup = || {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("First paragraph.\nSecond paragraph.\nThird paragraph."));
+        s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+        s.run("insert.textBox", &json!({"text": "Alpha text flowing into follower box", "width": 60.0, "height": 20.0})).unwrap();
+        let a = text_box_target(&s).unwrap().1;
+        s.run("caret.set", &json!({"pos": Pos::body(1, 0)})).unwrap();
+        s.run("insert.textBox", &json!({"width": 60.0, "height": 20.0})).unwrap();
+        let b = text_box_target(&s).unwrap().1;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("shape.link", &json!({"target": 1})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]]);
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        (s, a, b)
+    };
+    let boxes_showing = |s: &mut Session, id: u32| -> usize {
+        s.layout()
+            .pages
+            .iter()
+            .flat_map(|p| &p.items)
+            .filter(|it| matches!(it, wordcraft_layout::Placed::Object { text_box: Some(t), .. } if *t == id))
+            .count()
+    };
+
+    for (label, index) in [("follower B", 1usize), ("head A", 0usize)] {
+        let (mut s, a, b) = setup();
+        assert_eq!(boxes_showing(&mut s, a), 2, "{label}: both boxes render story A before move");
+        let before = s.doc.clone();
+        s.run("select.objects", &json!({"index": index})).unwrap();
+        s.run("arrange.bounds", &json!({"to": Pos::body(2, 0)})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{label}: chain stays intact after move");
+        assert_eq!(s.doc.parts.len(), 2, "{label}: no duplicate part created");
+        assert_eq!(boxes_showing(&mut s, a), 2, "{label}: both boxes still show story A");
+        assert_eq!(s.doc.plain_text(StoryRef::Part(a)), "Alpha text flowing into follower box");
+
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc, before, "{label}: undo restores pre-move state");
+
+        // Re-move and run Accept All: chain and overflow still stay intact.
+        s.run("select.objects", &json!({"index": index})).unwrap();
+        s.run("arrange.bounds", &json!({"to": Pos::body(2, 0)})).unwrap();
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(s.doc.text_box_chains(), vec![vec![a, b]], "{label}: chain survives Accept All");
+        assert_eq!(boxes_showing(&mut s, a), 2, "{label}: both boxes still show story A after Accept All");
+        assert_eq!(s.doc.plain_text(StoryRef::Part(a)), "Alpha text flowing into follower box");
+    }
+}
+
+/// Moving an inline object under Track Changes from a shaded paragraph into an empty unshaded
+/// paragraph leaves the destination paragraph's properties unchanged.
+#[test]
+fn moving_an_inline_object_into_empty_paragraph_keeps_destination_props() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Shaded source.\n"));
+    s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    s.run("insert.picture", &json!({"data": data, "width": 60})).unwrap();
+    s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    s.run("para.shading", &json!({"color": "#C0FFEE"})).unwrap();
+    assert!(s.doc.body[0].as_para().unwrap().props.shading.is_some());
+    assert_eq!(s.doc.body[1].as_para().unwrap().props, wordcraft_doc::ParaProps::default());
+
+    select_object(&mut s, &Pos::body(0, 0));
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("arrange.bounds", &json!({"to": Pos::body(1, 0)})).unwrap();
+    assert_eq!(
+        s.doc.body[1].as_para().unwrap().props,
+        wordcraft_doc::ParaProps::default(),
+        "empty destination must not inherit source paragraph shading"
+    );
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.body[1].as_para().unwrap().props, wordcraft_doc::ParaProps::default(), "destination stays unshaded after Reject All");
+}
+
+/// Moving a text box whose story exceeds the paste copy budget under Track Changes refuses
+/// instead of producing an empty copy beside a tracked deletion.
+#[test]
+fn moving_an_oversized_text_box_under_track_changes_refuses_without_data_loss() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First.\nSecond."));
+    s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    s.run("insert.textBox", &json!({"text": "keep me"})).unwrap();
+    let outer = text_box_target(&s).unwrap().1;
+
+    // Put a nested text box and > 32 MiB of text into the same block of `outer`'s story so
+    // `adopt_text_box` charges the block against the paste byte budget and cannot clone it.
+    let inner = s.doc.add_part(
+        wordcraft_doc::PartKind::TextBox,
+        vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("inner", Default::default()))],
+    );
+    let mut nested = s.doc.body[0].as_para().unwrap().objects[0].clone();
+    *nested.text_box_slots()[0] = Some(inner);
+    let mut big = wordcraft_doc::Paragraph::with_text(&"x".repeat(33 << 20), Default::default());
+    big.insert_object(0, nested, &Default::default()).unwrap();
+    s.doc.parts.get_mut(&outer).unwrap().blocks[0] = std::sync::Arc::new(wordcraft_doc::Block::Para(big));
+
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    let before = s.doc.clone();
+    let sel_before = s.sel.clone();
+    let depth = s.undo_depth();
+
+    assert!(s.run("arrange.bounds", &json!({"to": Pos::body(1, 0)})).is_err(), "oversized tracked move must refuse");
+    assert_eq!(s.doc, before, "document rolls back unchanged");
+    assert_eq!(s.sel, sel_before, "selection rolls back unchanged");
+    assert_eq!(s.undo_depth(), depth, "undo stack unchanged");
+}

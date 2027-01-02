@@ -99,21 +99,33 @@ fn move_in_text(s: &mut Session, pos: Pos, to: &Pos) -> Result<Pos, CmdError> {
         let own_insert = props.ins.and_then(|i| s.doc.revisions.get(i as usize)).is_some_and(|rv| rv.author == s.author);
         if !own_insert {
             // Copy before marking deleted so a moved text box gets its own part (no shared
-            // PartId) and keeps any link chain cleanly across Accept All / Reject All (#10051).
+            // PartId) across Accept All / Reject All. A box belonging to a linked chain falls
+            // back to the untracked move below so Accept All never breaks the chain.
             let mut frag = s.doc.copy_range(&pos, &end);
-            let del_rid = crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Delete);
-            crate::cmd::track_delete_as(s, &pos, &end, del_rid)?;
-            let ins_rid = crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Insert);
-            if let Some(wordcraft_doc::Block::Para(p)) = frag.blocks.first_mut() {
-                for run in &mut p.runs {
-                    run.props.ins = Some(ins_rid);
-                    run.props.del = None;
-                    run.props.fmt_change = None;
+            if !frag.parts.keys().any(|&id| s.doc.text_box_chain(id).is_some()) {
+                let del_rid = crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Delete);
+                crate::cmd::track_delete_as(s, &pos, &end, del_rid)?;
+                let ins_rid = crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Insert);
+                if let Some(wordcraft_doc::Block::Para(p)) = frag.blocks.first_mut() {
+                    // Don't carry source paragraph properties (such as shading) onto an empty destination.
+                    p.props = Default::default();
+                    for run in &mut p.runs {
+                        run.props.ins = Some(ins_rid);
+                        run.props.del = None;
+                        run.props.fmt_change = None;
+                    }
                 }
+                let at = s.doc.clamp(&to);
+                let after = s.doc.insert_fragment_linked(&at, &frag)?;
+                let moved = Pos { off: after.off.saturating_sub(len), ..after };
+                if !frag.parts.is_empty() {
+                    let inserted = s.doc.para_at(&moved).and_then(|p| p.object_at(moved.off));
+                    if !inserted.is_some_and(|dst| stories_adopted_in_full(&obj, &frag.parts, dst, &s.doc.parts)) {
+                        return Err(CmdError::Failed("text box is too large to move with Track Changes".into()));
+                    }
+                }
+                return Ok(moved);
             }
-            let at = s.doc.clamp(&to);
-            let after = s.doc.insert_fragment_linked(&at, &frag)?;
-            return Ok(Pos { off: after.off.saturating_sub(len), ..after });
         }
     }
     s.doc.delete_range(&pos, &end)?;
@@ -124,6 +136,112 @@ fn move_in_text(s: &mut Session, pos: Pos, to: &Pos) -> Result<Pos, CmdError> {
     let at = s.doc.clamp(&at);
     s.doc.insert_object(&at, obj, &props)?;
     Ok(at)
+}
+
+fn object_stories(obj: &InlineObject) -> Vec<Option<u32>> {
+    match obj {
+        InlineObject::Shape { story, .. } => vec![*story],
+        InlineObject::Group { children, .. } => {
+            let mut out = Vec::new();
+            let mut todo: Vec<&InlineObject> = children.iter().rev().map(|c| &c.obj).collect();
+            while let Some(o) = todo.pop() {
+                match o {
+                    InlineObject::Shape { story, .. } => out.push(*story),
+                    InlineObject::Group { children, .. } => todo.extend(children.iter().rev().map(|c| &c.obj)),
+                    _ => {}
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// True when every text box story copied into `src_parts` for `src_obj` (including group members
+/// and nested text boxes) received a cloned story in `dst_parts` under `dst_obj`.
+fn stories_adopted_in_full(
+    src_obj: &InlineObject,
+    src_parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+    dst_obj: &InlineObject,
+    dst_parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+) -> bool {
+    fn check_obj(
+        src_obj: &InlineObject,
+        src_parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+        dst_obj: &InlineObject,
+        dst_parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+        active: &mut Vec<u32>,
+    ) -> bool {
+        let (src_slots, dst_slots) = (object_stories(src_obj), object_stories(dst_obj));
+        if src_slots.len() != dst_slots.len() {
+            return false;
+        }
+        for (s_id, d_id) in src_slots.into_iter().zip(dst_slots) {
+            let Some(old) = s_id else { continue };
+            if active.contains(&old) {
+                continue;
+            }
+            let Some(sp) = src_parts.get(&old) else { continue };
+            let Some(dp) = d_id.and_then(|new| dst_parts.get(&new)) else {
+                return false;
+            };
+            active.push(old);
+            let ok = check_blocks(&sp.blocks, &dp.blocks, src_parts, dst_parts, active);
+            active.pop();
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn check_blocks(
+        src_blocks: &[std::sync::Arc<wordcraft_doc::Block>],
+        dst_blocks: &[std::sync::Arc<wordcraft_doc::Block>],
+        src_parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+        dst_parts: &std::collections::BTreeMap<u32, wordcraft_doc::Part>,
+        active: &mut Vec<u32>,
+    ) -> bool {
+        if src_blocks.len() != dst_blocks.len() {
+            return false;
+        }
+        for (sb, db) in src_blocks.iter().zip(dst_blocks) {
+            if std::sync::Arc::ptr_eq(sb, db) {
+                continue;
+            }
+            match (&**sb, &**db) {
+                (wordcraft_doc::Block::Para(sp), wordcraft_doc::Block::Para(dp)) => {
+                    if sp.objects.len() != dp.objects.len() {
+                        return false;
+                    }
+                    for (so, do_) in sp.objects.iter().zip(&dp.objects) {
+                        if !check_obj(so, src_parts, do_, dst_parts, active) {
+                            return false;
+                        }
+                    }
+                }
+                (wordcraft_doc::Block::Table(st), wordcraft_doc::Block::Table(dt)) => {
+                    if st.rows.len() != dt.rows.len() {
+                        return false;
+                    }
+                    for (sr, dr) in st.rows.iter().zip(&dt.rows) {
+                        if sr.cells.len() != dr.cells.len() {
+                            return false;
+                        }
+                        for (sc, dc) in sr.cells.iter().zip(&dr.cells) {
+                            if !check_blocks(&sc.blocks, &dc.blocks, src_parts, dst_parts, active) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    check_obj(src_obj, src_parts, dst_obj, dst_parts, &mut Vec::new())
 }
 
 /// Ctrl+drag: copy the selected object (a text box gets its own story) and move the copy to
