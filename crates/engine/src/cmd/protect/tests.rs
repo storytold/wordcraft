@@ -47,6 +47,7 @@ fn replace_all_in_a_protected_document_skips_protected_matches() {
     s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
     let r = s.run("edit.replaceAll", &json!({"text": "[NAME]", "with": "Jane"})).unwrap();
     assert_eq!(r["replaced"], 1, "{r}");
+    assert_eq!(r["outsideMain"], 0, "matches in the locked header and note stayed unchanged");
     let body = s.doc.plain_text(StoryRef::Body).replace(OBJ, "");
     assert!(body.contains("Locked [NAME]."), "{body}");
     assert!(body.contains("Fill Jane in."), "{body}");

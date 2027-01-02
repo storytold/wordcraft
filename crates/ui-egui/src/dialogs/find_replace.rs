@@ -120,7 +120,27 @@ fn run_request(app: &mut WordApp, request: FindRequest) -> String {
             Err(e) => e,
         },
         FindRequest::ReplaceAll { query, with, options, .. } => match app.run("edit.replaceAll", params(&query, &with, &options)) {
-            Ok(r) => format!("All done. We made {} replacements.", r["replaced"]),
+            Ok(r) => {
+                let count = &r["replaced"];
+                let outside = &r["outsideMain"];
+                let message = if outside == 0 {
+                    if count == 1 {
+                        tl!("Made one replacement.").to_string()
+                    } else {
+                        crate::i18n::fmt(tl!("All done. We made {count} replacements."), &[("count", &count.to_string())])
+                    }
+                } else if count == 1 {
+                    tl!("Made one replacement outside the main text.").to_string()
+                } else {
+                    crate::i18n::fmt(
+                        tl!("Made {count} replacements, {outside} outside the main text."),
+                        &[("count", &count.to_string()), ("outside", &outside.to_string())],
+                    )
+                };
+                app.status(message.clone());
+                crate::announce::say(app, message.clone());
+                message
+            }
             Err(e) => e,
         },
         FindRequest::Highlight { query, options, on, .. } => {

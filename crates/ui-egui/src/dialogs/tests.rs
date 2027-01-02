@@ -1244,6 +1244,30 @@ fn changing_font_to_missing_announces_note_in_live_region() {
 
 // ---------------------------------------------------------------- Find and Replace
 
+#[test]
+fn replace_all_announces_replacements_outside_the_main_text() {
+    use egui::accesskit::Live;
+    use egui_kittest::kittest::By;
+
+    let mut app = app_with("Needle");
+    app.run("insert.header", json!({"text": "Needle"})).unwrap();
+    app.run("caret.docStart", json!({})).unwrap();
+    app.run("references.footnote", json!({"text": "Needle"})).unwrap();
+    app.run("caret.docStart", json!({})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    open_named(&mut h, "replace", json!({}));
+    set_field(&mut h, "find", "find", json!("Needle"));
+    set_field(&mut h, "find", "replace", json!("Thread"));
+    h.get_by_label("Replace All").click();
+    h.run_steps(4);
+    let message = "Made 3 replacements, 2 outside the main text.";
+    assert_eq!(fields_of(h.state(), "find")["message"], message);
+    assert!(
+        h.query_all(By::new().predicate(|n| n.data().live() == Some(Live::Polite))).any(|n| n.accesskit_node().value().as_deref() == Some(message))
+    );
+}
+
 /// #4177: Replace All in the Find and Replace dialog, with Regular expressions on, expands
 /// capture groups (`$2 $1`, `\2 \1`, `${name}`) instead of inserting them literally.
 #[test]
