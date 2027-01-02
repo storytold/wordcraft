@@ -122,8 +122,8 @@ fn listed_tools() -> Value {
         tool(
             "new_document",
             "New document",
-            "Start a document: blank, sample, letter, resume or report. It opens beside the documents already open and becomes the active one; the reply's `id` addresses it (`doc`).",
-            obj(json!({"template": s("blank|sample|letter|resume|report")}), &[]),
+            "Start with a blank document or a template (sample, letter, resume, report, lesson-plan or itinerary). Existing documents stay open. The new document becomes active. Use its returned `id` as `doc`.",
+            obj(json!({"template": s("blank|sample|letter|resume|report|lesson-plan|itinerary")}), &[]),
             false
         ),
         tool(

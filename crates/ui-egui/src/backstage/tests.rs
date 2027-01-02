@@ -514,6 +514,19 @@ fn search_for(h: &mut egui_kittest::Harness<'static, WordApp>, text: &str) {
     h.run_steps(3);
 }
 
+#[test]
+fn new_finds_and_opens_planning_templates() {
+    for (query, label, content) in [("lesson", "Lesson plan", "Learning goal"), ("travel", "Travel itinerary", "Before departure")] {
+        let mut h = new_page_harness(None);
+        search_for(&mut h, query);
+        h.get_by_label(label).click();
+        h.run_steps(4);
+        let app = h.state();
+        assert!(!app.ui.backstage && app.session.path.is_none());
+        assert!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).contains(content));
+    }
+}
+
 /// File › New lists the user templates folder's templates under Personal (#2852), by
 /// category; the search covers them; a click makes an untitled document attached to the
 /// template.
