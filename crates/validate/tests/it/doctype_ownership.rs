@@ -1,14 +1,37 @@
 //! Regression tests for #8244 Cases 1–2: DOCTYPE measured-adverse grading is gated on
 //! part establishment/ownership (consumption-scoped per #9197).
 
+use std::io::{Cursor, Write};
+
 use crate::common::{
     CT_CHART, CT_COMMENTS, CT_COMMENTS_EXT, CT_COMMENTS_IDS, CT_ENDNOTES, CT_FONT_TABLE, CT_FOOTER, CT_FOOTNOTES, CT_GLOSSARY, CT_HEADER,
-    CT_NUMBERING, CT_PEOPLE, CT_SETTINGS, CT_STYLES, Doc, NS, rels_xml,
+    CT_NUMBERING, CT_PEOPLE, CT_SETTINGS, CT_STYLES, Doc, NS, content_types_xml, document_xml, package_rels_xml, rels_xml, replace_all,
 };
 use wordcraft_validate::{Evidence, Severity, Verdict, validate_bytes};
+use zip::CompressionMethod;
+use zip::write::SimpleFileOptions;
 
 const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const STRICT_OFFICE_DOC: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument";
+const ENTRY_LIMIT: usize = 20_000;
+
+fn stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for (name, data) in entries {
+        w.start_file(name.as_str(), opts).expect("start file");
+        w.write_all(data).expect("write file");
+    }
+    w.finish().expect("finish zip").into_inner()
+}
+
+fn push_bin_fillers(entries: &mut Vec<(String, Vec<u8>)>, count: usize) {
+    entries.reserve(count);
+    for i in 0..count {
+        entries.push((format!("pad/f{i:05}.bin"), Vec::new()));
+    }
+}
 
 #[test]
 fn case1_orphan_role_typed_parts_do_not_receive_measured_doctype_grade() {
@@ -441,6 +464,50 @@ fn encoded_leading_slash_target_keeps_the_measured_grade_of_the_part_and_its_rel
 }
 
 #[test]
+fn encoded_leading_slash_custom_xml_target_agrees_with_relative_spelling() {
+    // Leading-slash normalization in `established_custom_xml_targets` aligns `/%2FcustomXml/item1.xml`
+    // (percent-decoded to `/customXml/item1.xml`) with `../customXml/item1.xml`, matching
+    // `part_reached` for both the custom-XML item and its sidecar relationships part.
+    let item_doctype = r#"<?xml version="1.0"?><!DOCTYPE item [<!ENTITY g "hi">]><item/>"#;
+    let rels_doctype = r#"<?xml version="1.0"?><!DOCTYPE Relationships [<!ENTITY g "hi">]><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+
+    let mut outcomes = Vec::new();
+    for target in ["../customXml/item1.xml", "/%2FcustomXml/item1.xml"] {
+        let mut doc = Doc::minimal();
+        doc.add_with_override("customXml/item1.xml", "application/xml", item_doctype);
+        doc.set("customXml/_rels/item1.xml.rels", rels_doctype);
+        doc.set_doc_rels(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="{target}"/>"#));
+        let report = validate_bytes(&doc.build());
+        assert_eq!(report.verdict, Verdict::Fail, "{target}: {report:?}");
+        let item_f = doctype_finding(&report, "customXml/item1.xml");
+        let rels_f = doctype_finding(&report, "customXml/_rels/item1.xml.rels");
+        for (part, f) in [("customXml/item1.xml", &item_f), ("customXml/_rels/item1.xml.rels", &rels_f)] {
+            assert_eq!((f.severity, f.evidence), (Severity::Error, Evidence::ByConstruction), "{target} {part}: {report:?}");
+            assert!(f.message.contains("see corpus/EVIDENCE.md"), "{target} {part}: {f:?}");
+        }
+        outcomes.push((report.verdict, (item_f.severity, item_f.evidence), (rels_f.severity, rels_f.evidence)));
+    }
+    assert_eq!(outcomes[0], outcomes[1], "ordinary relative and encoded-leading-slash spellings must agree");
+
+    // Control: the same encoded-leading-slash target from an unreached orphan sidecar still
+    // stays Warning / ByConstruction / Pass (owner-establishment policy unchanged).
+    let mut orphan = Doc::minimal();
+    orphan.add_with_override("customXml/item1.xml", "application/xml", item_doctype);
+    orphan.set("customXml/_rels/item1.xml.rels", rels_doctype);
+    orphan.set(
+        "word/_rels/unreached.xml.rels",
+        rels_xml(&format!(r#"<Relationship Id="rC1" Type="{R_NS}/customXml" Target="/%2FcustomXml/item1.xml"/>"#)),
+    );
+    let orphan_report = validate_bytes(&orphan.build());
+    assert_eq!(orphan_report.verdict, Verdict::Pass, "orphan encoded customXml target must not Fail: {orphan_report:?}");
+    for part in ["customXml/item1.xml", "customXml/_rels/item1.xml.rels"] {
+        let f = doctype_finding(&orphan_report, part);
+        assert_eq!((f.severity, f.evidence), (Severity::Warning, Evidence::ByConstruction), "orphan {part}: {orphan_report:?}");
+        assert!(!f.message.contains("see corpus/EVIDENCE.md"), "orphan {part}: {f:?}");
+    }
+}
+
+#[test]
 fn incomplete_relationship_discovery_keeps_the_measured_grade() {
     // A mismatched end tag leaves the document relationships only partly read, so the header
     // relationship after it is unseen: the header is not proven unreached.
@@ -518,4 +585,126 @@ fn orphan_rels_cannot_confer_the_alt_chunk_role() {
     orphan.set("word/_rels/unreached.xml.rels", rels_xml(&chunk));
     let orphan_report = validate_bytes(&orphan.build());
     assert_eq!(doctype_finding(&orphan_report, "word/chunk.xhtml").severity, Severity::Error, "{orphan_report:?}");
+}
+
+#[test]
+fn orphan_rels_cannot_opt_a_part_into_media_magic_under_reachability_frontier_loss() {
+    // Reachability frontier loss from a hidden (raw record 20,001) or reader-collapsed
+    // `word/_rels/document.xml.rels` twin applies only to measured-adverse DOCTYPE retention
+    // and must not qualify an orphan sidecar (`word/_rels/unreached.xml.rels` without
+    // `word/unreached.xml`) for `MEDIA-MAGIC` image selection.
+    let ct = content_types_xml(&[("png", "image/png"), ("bin", "application/octet-stream")], &[]);
+    let empty_rels = rels_xml("");
+    let orphan_rels = rels_xml(&format!(r#"<Relationship Id="rI" Type="{R_NS}/image" Target="other/pic.png"/>"#));
+
+    for (mode, pad_count, expect_dup_entry) in [("record-20001 hidden twin", ENTRY_LIMIT - 6, false), ("prefix reader-collapsed twin", 0usize, true)]
+    {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), package_rels_xml()),
+            ("word/document.xml".to_string(), document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), empty_rels.clone()),
+            ("word/_rels/unreached.xml.rels".to_string(), orphan_rels.clone()),
+            ("word/other/pic.png".to_string(), b"bad".to_vec()),
+        ];
+        push_bin_fillers(&mut entries, pad_count);
+        entries.push(("word/_rels/document.xml.xels".to_string(), empty_rels.clone()));
+        let zip = replace_all(&stored_zip(&entries), b"word/_rels/document.xml.xels", b"word/_rels/document.xml.rels");
+        let report = validate_bytes(&zip);
+        assert!(
+            !report.findings.iter().any(|f| f.rule == "MEDIA-MAGIC"),
+            "{mode}: orphan image sidecar must not manufacture MEDIA-MAGIC: {:?}",
+            report.findings
+        );
+        if expect_dup_entry {
+            assert_eq!(report.verdict, Verdict::Fail, "{mode}: in-budget duplicate should still report PKG-DUP-ENTRY: {report:?}");
+            assert!(
+                report.findings.len() == 1 && report.findings[0].rule == "PKG-DUP-ENTRY",
+                "{mode}: expected only PKG-DUP-ENTRY (no MEDIA-MAGIC): {:?}",
+                report.findings
+            );
+        } else {
+            assert_eq!(report.verdict, Verdict::Incomplete, "{mode}: orphan image sidecar must not Fail: {report:?}");
+            assert!(report.findings.is_empty(), "{mode}: expected no findings (no manufactured MEDIA-MAGIC): {:?}", report.findings);
+        }
+    }
+
+    // Padding-duplicate control: duplicating `pad/f00000.bin` at record 20,001 preserves Incomplete / no findings.
+    let mut pad_entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), package_rels_xml()),
+        ("word/document.xml".to_string(), document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), empty_rels),
+        ("word/_rels/unreached.xml.rels".to_string(), orphan_rels),
+        ("word/other/pic.png".to_string(), b"bad".to_vec()),
+    ];
+    push_bin_fillers(&mut pad_entries, ENTRY_LIMIT - 6);
+    pad_entries.push(("pad/f00000.xin".to_string(), b"dup-padding".to_vec()));
+    let pad_zip = replace_all(&stored_zip(&pad_entries), b"pad/f00000.xin", b"pad/f00000.bin");
+    let pad_report = validate_bytes(&pad_zip);
+    assert_eq!(pad_report.verdict, Verdict::Incomplete, "padding control: {pad_report:?}");
+    assert!(pad_report.findings.is_empty(), "padding control: {:?}", pad_report.findings);
+}
+
+#[test]
+fn orphan_rels_cannot_confer_the_alt_chunk_role_under_reachability_frontier_loss() {
+    // Reachability frontier loss from a hidden (raw record 20,001) or reader-collapsed
+    // `word/_rels/document.xml.rels` twin must not qualify an orphan `aFChunk` sidecar
+    // (`word/_rels/unreached.xml.rels` without `word/unreached.xml`) to displace an established
+    // adverse `customXml` DOCTYPE role on an XHTML part.
+    let ct = content_types_xml(&[("bin", "application/octet-stream")], &[("/word/chunk.xhtml", "application/xhtml+xml")]);
+    let strict_root = rels_xml(&format!(r#"<Relationship Id="rId1" Type="{STRICT_OFFICE_DOC}" Target="word/document.xml"/>"#));
+    let xhtml = br#"<?xml version="1.0"?><!DOCTYPE html SYSTEM "x.dtd"><html/>"#.to_vec();
+    let custom_rels = rels_xml(&format!(r#"<Relationship Id="rC" Type="{R_NS}/customXml" Target="chunk.xhtml"/>"#));
+    let orphan_chunk_rels = rels_xml(&format!(r#"<Relationship Id="rA" Type="{R_NS}/aFChunk" Target="chunk.xhtml"/>"#));
+
+    for (mode, root_rels, pad_count, expected_rules) in [
+        ("record-20001 hidden twin (Strict)", &strict_root, ENTRY_LIMIT - 6, Some(&["XML-DOCTYPE"][..])),
+        ("prefix reader-collapsed twin (Strict)", &strict_root, 0usize, Some(&["PKG-DUP-ENTRY", "XML-DOCTYPE"][..])),
+        ("record-20001 hidden twin (Transitional)", &package_rels_xml(), ENTRY_LIMIT - 6, None),
+    ] {
+        let mut entries = vec![
+            ("[Content_Types].xml".to_string(), ct.clone()),
+            ("_rels/.rels".to_string(), root_rels.clone()),
+            ("word/document.xml".to_string(), document_xml("<w:p/>")),
+            ("word/_rels/document.xml.rels".to_string(), custom_rels.clone()),
+            ("word/_rels/unreached.xml.rels".to_string(), orphan_chunk_rels.clone()),
+            ("word/chunk.xhtml".to_string(), xhtml.clone()),
+        ];
+        push_bin_fillers(&mut entries, pad_count);
+        entries.push(("word/_rels/document.xml.xels".to_string(), custom_rels.clone()));
+        let zip = replace_all(&stored_zip(&entries), b"word/_rels/document.xml.xels", b"word/_rels/document.xml.rels");
+        let report = validate_bytes(&zip);
+        assert_eq!(report.verdict, Verdict::Fail, "{mode}: orphan aFChunk must not displace adverse customXml role: {report:?}");
+        if let Some(rules) = expected_rules {
+            let actual: Vec<&str> = report.findings.iter().map(|f| f.rule).collect();
+            assert_eq!(actual, rules, "{mode}: unexpected findings: {:?}", report.findings);
+        }
+        let f = doctype_finding(&report, "word/chunk.xhtml");
+        assert_eq!(
+            (f.severity, f.evidence),
+            (Severity::Error, Evidence::ByConstruction),
+            "{mode}: expected Error/ByConstruction on word/chunk.xhtml: {f:?}"
+        );
+        assert!(f.message.contains("see corpus/EVIDENCE.md"), "{mode}: {f:?}");
+    }
+
+    // Padding-duplicate control: duplicating `pad/f00000.bin` at record 20,001 preserves Fail + Error/ByConstruction.
+    let mut pad_entries = vec![
+        ("[Content_Types].xml".to_string(), ct),
+        ("_rels/.rels".to_string(), strict_root),
+        ("word/document.xml".to_string(), document_xml("<w:p/>")),
+        ("word/_rels/document.xml.rels".to_string(), custom_rels),
+        ("word/_rels/unreached.xml.rels".to_string(), orphan_chunk_rels),
+        ("word/chunk.xhtml".to_string(), xhtml),
+    ];
+    push_bin_fillers(&mut pad_entries, ENTRY_LIMIT - 6);
+    pad_entries.push(("pad/f00000.xin".to_string(), b"dup-padding".to_vec()));
+    let pad_zip = replace_all(&stored_zip(&pad_entries), b"pad/f00000.xin", b"pad/f00000.bin");
+    let pad_report = validate_bytes(&pad_zip);
+    assert_eq!(pad_report.verdict, Verdict::Fail, "padding control: {pad_report:?}");
+    assert_eq!(pad_report.findings.len(), 1, "padding control: {:?}", pad_report.findings);
+    let f_pad = doctype_finding(&pad_report, "word/chunk.xhtml");
+    assert_eq!((f_pad.severity, f_pad.evidence), (Severity::Error, Evidence::ByConstruction), "padding control: {f_pad:?}");
+    assert!(f_pad.message.contains("see corpus/EVIDENCE.md"), "padding control: {f_pad:?}");
 }
