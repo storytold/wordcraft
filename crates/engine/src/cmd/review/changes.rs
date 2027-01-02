@@ -67,6 +67,18 @@ fn resolve_para(
         return Ok(None);
     }
     if para.mark.fmt_change.is_some() || para.section.as_ref().is_some_and(|x| x.fmt_change.is_some()) {
+        // Formatting an empty paragraph sets both the mark and the next character. On rejection,
+        // let typing take its formatting from the restored mark instead of the rejected copy.
+        if !accept
+            && para.mark.fmt_change.is_some()
+            && para.is_empty()
+            && s.sel.is_collapsed()
+            && s.sel.focus.story == story
+            && &s.sel.focus.path == path
+        {
+            s.pending = None;
+            s.pending_at = None;
+        }
         fmt_revisions::resolve_char(&mut para.mark, accept);
         if let Some(sec) = para.section.as_deref_mut() {
             fmt_revisions::resolve_section(sec, accept);
