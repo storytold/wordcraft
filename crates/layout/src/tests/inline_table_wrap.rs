@@ -684,7 +684,7 @@ fn inline_table_fits_the_painted_outer_borders_on_either_side_of_a_drawing() {
             match (wrap, drawing_on_right) {
                 (Wrap::Square, true) => assert!((right - picture.x).abs() < EPS && left >= page.body.x - EPS),
                 (Wrap::Square, false) => assert!((left - picture.right()).abs() < EPS && right <= page.body.right() + EPS),
-                (_, true) => assert!((cell.right() - page.body.right()).abs() < EPS, "ordinary end alignment"),
+                (_, true) => assert!((right - page.body.right()).abs() < EPS, "ordinary end alignment: the painted end border ends at the margin"),
                 (_, false) => assert!((left - page.body.x).abs() < EPS, "ordinary start alignment"),
             }
         }
