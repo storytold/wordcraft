@@ -1031,6 +1031,46 @@ fn recipients_from_an_xls_workbook() {
     assert!(super::RECIPIENT_EXTENSIONS.contains(&"xls"));
 }
 
+/// #12595: a binary .xls workbook with a missing shared string is refused instead of loading
+/// a partial recipient list, and leaves any loaded recipients intact.
+#[test]
+fn xls_workbook_with_missing_shared_string_is_refused_without_replacing_recipients() {
+    let row = |r: &[&str]| r.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    let intact = wordcraft_formats::sheet::xls_fixture(&[("Guests", vec![row(&["Name"]), row(&["Ada"]), row(&["Alan"])])]).unwrap();
+
+    let mut s = Session::new(Document::new());
+    let ok = s.run("mailings.recipients", &json!({"path": "guests.xls", "data": b64(&intact)})).unwrap();
+    assert_eq!(ok, json!({"fields": ["Name"], "records": 2, "sheet": "Guests"}));
+    assert_eq!(s.merge.headers, ["Name"]);
+    assert_eq!(s.merge.rows, [["Ada"], ["Alan"]]);
+    assert_eq!(s.merge.source, [["Ada"], ["Alan"]]);
+
+    // Point the third row's BIFF8 LabelSst record (0x00FD, length 10, row 2, col 0, xf 0,
+    // shared-string index 2 = "Alan") to an index outside the shared-string table.
+    let mut damaged = intact.clone();
+    let third_row_label_sst: [u8; 14] = [0xFD, 0x00, 0x0A, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
+    let matches: Vec<usize> =
+        damaged.windows(third_row_label_sst.len()).enumerate().filter_map(|(i, w)| (w == third_row_label_sst).then_some(i)).collect();
+    assert_eq!(matches.len(), 1, "expected a unique LabelSst record for the third row");
+    let isst_at = matches[0] + 10;
+    damaged[isst_at..isst_at + 4].copy_from_slice(&99u32.to_le_bytes());
+
+    // Keep an unrelated prior list loaded so the refused workbook must leave it untouched.
+    s.run("mailings.recipients", &json!({"csv": "Existing\nGrace\nKatherine"})).unwrap();
+    let previous_headers = s.merge.headers.clone();
+    let previous_rows = s.merge.rows.clone();
+    let previous_source = s.merge.source.clone();
+
+    let err = s.run("mailings.recipients", &json!({"path": "guests.xls", "data": b64(&damaged)}));
+    assert!(
+        matches!(&err, Err(CmdError::Failed(msg)) if msg.contains("shared string") && msg.contains("workbook")),
+        "expected an error explaining missing shared strings in the workbook, got: {err:?}"
+    );
+    assert_eq!(s.merge.headers, previous_headers);
+    assert_eq!(s.merge.rows, previous_rows);
+    assert_eq!(s.merge.source, previous_source);
+}
+
 fn people() -> Session {
     let mut s = Session::new(Document::new());
     s.run(
