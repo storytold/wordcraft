@@ -271,9 +271,6 @@ impl Lp {
                     } else {
                         s.push_str(&c);
                     }
-                    if c == " " {
-                        s.push(' ');
-                    }
                 }
                 Tok::Sup => s.push('^'),
                 Tok::Sub => s.push('_'),
@@ -564,6 +561,10 @@ impl Lp {
 
     /// A function name applied to the next atom (with its scripts).
     fn apply(&mut self, name: Arg) -> Arg {
+        while self.row_tags.is_some() && matches!(self.peek(), Some(Tok::Cmd(c)) if c == "tag") {
+            self.i += 1;
+            let _ = self.defer_tag();
+        }
         let mut e = self.atom();
         while let Some(t @ (Tok::Sup | Tok::Sub)) = self.peek().cloned() {
             self.i += 1;
@@ -582,8 +583,9 @@ impl Lp {
     }
 
     /// Parse `\tag{…}` / `\tag*{…}` after `\tag`, deferring it to the current row's end when
-    /// `row_tags` is active. A second tag on the same row is kept as literal text so nothing is
-    /// silently dropped.
+    /// `row_tags` is active. Any `&` in the tag text becomes a literal run (`lit = true`) so it is
+    /// distinct from alignment tabs; a second tag on the same row is kept as literal text so
+    /// nothing is silently dropped.
     fn defer_tag(&mut self) -> Arg {
         let starred = self.peek() == Some(&Tok::Ch('*'));
         if starred {
@@ -591,16 +593,31 @@ impl Lp {
         }
         let t = self.raw_arg();
         let num_str = if starred { format!("#{t}") } else { format!("# ({t})") };
-        let mut r = MRun::new(num_str);
-        r.lit = false;
-        if let Some(tags) = self.row_tags.as_mut() {
-            if !tags.is_empty() {
-                r.lit = true;
+        let force_lit = self.row_tags.as_ref().is_some_and(|tags| !tags.is_empty());
+        let mut nodes = Vec::new();
+        if force_lit {
+            let mut r = MRun::new(num_str);
+            r.lit = true;
+            nodes.push(MNode::Run(r));
+        } else {
+            for (index, part) in num_str.split('&').enumerate() {
+                if index > 0 {
+                    let mut amp = MRun::new("&");
+                    amp.lit = true;
+                    nodes.push(MNode::Run(amp));
+                }
+                if !part.is_empty() {
+                    let mut r = MRun::new(part);
+                    r.lit = false;
+                    nodes.push(MNode::Run(r));
+                }
             }
-            tags.push(MNode::Run(r));
+        }
+        if let Some(tags) = self.row_tags.as_mut() {
+            tags.extend(nodes);
             Vec::new()
         } else {
-            vec![MNode::Run(r)]
+            nodes
         }
     }
 
@@ -1126,14 +1143,13 @@ fn accent_node(character: char, expression: &[MNode], output: &mut String, depth
 
 fn plain_tag_run(run: &MRun) -> bool {
     !run.nor
-        && !run.lit
         && run.sty.is_none()
         && run.scr == MScr::Roman
         && run.size.is_none()
         && run.color.is_none()
         && run.font.is_none()
         && run.brk.is_none()
-        && !run.text.contains(['\n', '\t', '\r', '&'])
+        && ((!run.lit && !run.text.contains(['\n', '\t', '\r', '&'])) || (run.lit && !run.text.is_empty() && run.text.chars().all(|c| c == '&')))
 }
 
 /// Split a row at its top-level equation-number `#` when the trailing number is plain text that
@@ -1584,6 +1600,67 @@ mod tests {
             let out = to_latex(&nodes);
             assert_eq!(out, expected_tex, "{input}");
             assert_eq!(parse_latex(&out), nodes, "{input} round-trip via {out}");
+        }
+    }
+
+    #[test]
+    fn function_operand_after_deferred_tag() {
+        for (mid_tag, end_tag, round_trips) in [
+            (r"\sin\tag{1} x", r"\sin x\tag{1}", true),
+            // Re-parsing `{\sin }^{2}` needs #12916; nodes, to_latex and to_linear match end-tag form.
+            (r"\sin^2\tag*{A} x", r"\sin^2 x\tag*{A}", false),
+            (r"\operatorname{log}\tag{1} x", r"\operatorname{log} x\tag{1}", true),
+            (r"\operatorname{sgn}\tag{1} x", r"\operatorname{sgn} x\tag{1}", false),
+        ] {
+            let nodes = parse_latex(mid_tag);
+            let end_nodes = parse_latex(end_tag);
+            assert_eq!(nodes, end_nodes, "{mid_tag}");
+            let tex = to_latex(&nodes);
+            assert_eq!(tex, to_latex(&end_nodes), "{mid_tag} latex");
+            if round_trips {
+                assert_eq!(parse_latex(&tex), nodes, "{mid_tag} round-trip via {tex}");
+            }
+            assert_eq!(crate::math::to_linear(&nodes), crate::math::to_linear(&end_nodes), "{mid_tag} linear");
+        }
+        // Without a following operand, both the function name and the tag are preserved.
+        let bare_fn = parse_latex(r"\sin\tag{1}");
+        let [MNode::EqArr { rows }] = &bare_fn[..] else { panic!("{bare_fn:#?}") };
+        assert!(crate::math::has_number_mark(&rows[0]), "{bare_fn:#?}");
+        assert!(matches!(&rows[0][0], MNode::Run(r) if r.text == "sin"), "{bare_fn:#?}");
+        let bare_tex = to_latex(&bare_fn);
+        assert_eq!(bare_tex, r"\sin \tag{1}");
+        assert_eq!(parse_latex(&bare_tex), bare_fn, "bare fn round-trip via {bare_tex}");
+    }
+
+    #[test]
+    fn escaped_amp_inside_equation_tag_round_trips() {
+        for (input, expected_tex, expected_rows) in [
+            (r"x=1\tag{A\&B}", r"x=1\tag{A\&B}", 1),
+            (r"x=1\tag*{A\&B}", r"x=1\tag*{A\&B}", 1),
+            (r"\begin{align}a&=b\tag{A\&B}\\c&=d\end{align}", r"\begin{align*}a&=b\tag{A\&B}\\c&=d\end{align*}", 2),
+            (r"\begin{align}a&=b\tag*{A\&B}\\c&=d\end{align}", r"\begin{align*}a&=b\tag*{A\&B}\\c&=d\end{align*}", 2),
+        ] {
+            let nodes = parse_latex(input);
+            let [MNode::EqArr { rows }] = &nodes[..] else { panic!("{input} -> {nodes:#?}") };
+            assert_eq!(rows.len(), expected_rows, "{input}");
+            assert!(crate::math::has_number_mark(&rows[0]), "{input} -> {nodes:#?}");
+            let tex = to_latex(&nodes);
+            assert_eq!(tex, expected_tex, "{input}");
+            assert!(tex.contains(r"\tag{A\&B}") || tex.contains(r"\tag*{A\&B}"), "{input} -> {tex}");
+            assert_eq!(parse_latex(&tex), nodes, "{input} round-trip via {tex}");
+        }
+        // Counter-check: unescaped alignment `&` after `#` in a model row still falls back.
+        let docx_single = vec![MNode::EqArr { rows: vec![vec![MNode::Run(MRun::new("a# (1)&=b"))]] }];
+        assert_eq!(to_latex(&docx_single), r"a\# (1)\&=b");
+    }
+
+    #[test]
+    fn escaped_space_in_raw_arg_is_single_space() {
+        for (input, expected_tex) in [(r"x=1\tag{A\ B}", r"x=1\tag{A B}"), (r"x=1\tag*{A\ B}", r"x=1\tag*{A B}"), (r"\text{A\ B}", r"\text{A B}")] {
+            let nodes = parse_latex(input);
+            let tex = to_latex(&nodes);
+            assert_eq!(tex, expected_tex, "{input}");
+            assert_eq!(parse_latex(&tex), nodes, "{input} round-trip via {tex}");
         }
     }
 
