@@ -613,6 +613,20 @@ fn a_note_with_other_text_stays_when_its_citation_leaves() {
 }
 
 #[test]
+fn a_note_with_a_table_stays_when_its_citation_leaves() {
+    let mut z = Z::new("Text.", 5);
+    z.begin();
+    let a = z.cite(1, "Doe, Title.");
+    let pid = *z.s.doc.parts.keys().next().unwrap();
+    z.s.sel = Selection::caret(Pos { story: StoryRef::Part(pid), path: Path::top(0), off: 0 });
+    z.s.run("insert.table", &json!({"rows": 1, "cols": 1})).unwrap();
+
+    z.ok("Field_convert", json!([1, a, "ReferenceMark", 0]));
+    assert_eq!(z.s.doc.parts.len(), 1, "note with a table must not be removed");
+    assert!(z.s.doc.story(StoryRef::Part(pid)).unwrap().iter().any(|b| b.as_table().is_some()));
+}
+
+#[test]
 fn a_note_with_a_picture_stays_when_its_citation_leaves() {
     let mut z = Z::new("Text.", 5);
     z.begin();
