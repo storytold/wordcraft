@@ -3,7 +3,9 @@
 //! changes are a single undo step ("Zotero").
 //!
 //! Field ids handed to Zotero stay valid for the transaction: they are kept in a list parallel
-//! to the document-order list of Zotero fields, updated as fields are inserted and removed.
+//! to the document-order list of Zotero fields, updated as fields are inserted and removed. A
+//! change made outside the bridge (Undo, Redo, another document) that reorders or replaces the
+//! fields makes the bridge number them afresh, so an old id is refused, not moved to another field.
 
 use std::collections::HashMap;
 
@@ -70,6 +72,9 @@ pub struct Bridge {
     doc_id: i64,
     ids: Vec<u64>,
     next_id: u64,
+    /// The document as this bridge last left it: a change made behind its back (Undo, Redo,
+    /// another document in the session) is noticed by comparing against it.
+    synced: Option<Synced>,
     /// The undo checkpoint for this transaction has been taken.
     checkpointed: bool,
     /// Field (by id) the caret should end up after: the one just inserted.
@@ -81,6 +86,17 @@ pub struct Bridge {
     selected: bool,
     /// `Document_complete` arrived.
     pub completed: bool,
+}
+
+/// What the bridge saw of the document when its last call ended.
+#[derive(Debug)]
+struct Synced {
+    /// `Session::document_id` of the document.
+    doc: u64,
+    /// `Session::rev` when the call ended.
+    rev: u64,
+    /// A hash of the fields' codes and note numbers, in document order.
+    shape: u64,
 }
 
 type R = Result<Value, String>;
@@ -141,6 +157,42 @@ impl Bridge {
         list
     }
 
+    /// A hash of the fields' codes and note numbers in document order: what changes when fields
+    /// are reordered, added or removed, and not when text is typed around them.
+    fn shape(s: &Session) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        for f in fields::list(&s.doc) {
+            (f.code, f.note_index).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Ids follow the fields by position, so a change made outside the bridge since its last
+    /// call (Undo or Redo putting fields back in their old order, another document) would leave
+    /// them pointing at the wrong fields even with the same number of fields. When the fields'
+    /// codes or order differ from what the bridge left, forget the ids: they are numbered afresh
+    /// (new numbers, never reused), and a handle Zotero still holds is refused.
+    fn drop_stale_ids(&mut self, s: &Session) {
+        let Some(last) = &self.synced else { return };
+        let doc = s.document_id();
+        if last.doc == doc && last.rev == s.rev() {
+            return;
+        }
+        if last.doc != doc || last.shape != Self::shape(s) {
+            self.ids.clear();
+        }
+    }
+
+    /// Remember the document as this call leaves it (only hashing the fields when it changed).
+    fn note_synced(&mut self, s: &Session) {
+        let (doc, rev) = (s.document_id(), s.rev());
+        if self.synced.as_ref().is_some_and(|l| l.doc == doc && l.rev == rev) {
+            return;
+        }
+        self.synced = Some(Synced { doc, rev, shape: Self::shape(s) });
+    }
+
     fn field(&mut self, s: &Session, id: u64) -> Result<(usize, ZField), String> {
         let list = self.fields(s);
         let k = self.ids.iter().position(|x| *x == id).ok_or_else(|| format!("no field with id {id}"))?;
@@ -185,7 +237,9 @@ impl Bridge {
 
     /// Answer one call. Errors become `ERR:` replies; Zotero shows them and cancels.
     pub fn handle(&mut self, s: &mut Session, host: &mut dyn Host, c: &Call) -> R {
+        self.drop_stale_ids(s);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(s, host, c)));
+        self.note_synced(s);
         match r {
             Ok(r) => r,
             Err(_) => {
@@ -346,7 +400,8 @@ impl Bridge {
                 Ok(Value::Null)
             }
             "Field_setCode" => {
-                let (_, f) = self.field(s, arg_id(c, 1)?)?;
+                let id = arg_id(c, 1)?;
+                let (_, f) = self.field(s, id)?;
                 let code = arg_str(c, 2)?;
                 self.begin_edit(s);
                 let p = s.doc.para_mut(f.start.story, &f.start.path).map_err(|e| e.to_string())?;
@@ -356,6 +411,11 @@ impl Bridge {
                 }
                 p.touch();
                 Self::end_edit(s);
+                // A bibliography field belongs in the text, never in a note (#8453): Zotero may
+                // have inserted it at a caret sitting in a footnote, or asked for a note outright.
+                if code.trim().get(..4).is_some_and(|k| k.eq_ignore_ascii_case("BIBL")) {
+                    self.convert_field(s, id, 0)?;
+                }
                 Ok(Value::Null)
             }
             "Document_importDocument" | "Document_exportDocument" => {
@@ -423,10 +483,11 @@ impl Bridge {
         Ok(())
     }
 
-    /// Move a citation to the text (`note` 0), a footnote (1) or an endnote (2). The field keeps
-    /// its place in document order, so its id stays valid.
+    /// Move a citation to the text (`note` 0), a footnote (1) or an endnote (2). Moving between
+    /// stories can change the field's place in document order, so its id is kept attached by
+    /// rotating `ids` to the field's new index (below).
     fn convert_field(&mut self, s: &mut Session, id: u64, note: i64) -> Result<(), String> {
-        let (_, f) = self.field(s, id)?;
+        let (k, f) = self.field(s, id)?;
         let target = match note {
             1 => Some(PartKind::Footnote),
             2 => Some(PartKind::Endnote),
@@ -443,11 +504,14 @@ impl Bridge {
             return Ok(());
         }
         self.begin_edit(s);
+        // The fields inside this one (they follow it in document order and start before its end).
+        let end = f.after();
+        let nested = self.fields(s).iter().skip(k).take_while(|g| g.start.story == f.start.story && g.start < end).count().max(1);
         let saved = s.sel.clone();
         let frag = s.doc.copy_range(&f.start, &f.after());
         s.doc.delete_range(&f.start, &f.after()).map_err(|e| e.to_string())?;
         // Where the citation goes in the text: where it was, or where its note's mark was.
-        let at = match f.start.story {
+        let mut at = match f.start.story {
             StoryRef::Body => f.start.clone(),
             StoryRef::Part(pid) => match remove_empty_note(s, &f) {
                 Some(p) => p,
@@ -473,10 +537,35 @@ impl Bridge {
                     return Err(e.to_string());
                 }
                 let c = s.sel.focus.clone();
+                at = c.clone();
                 s.doc.insert_fragment(&c, &frag).map_err(|e| e.to_string())?;
             }
         }
-        s.sel = saved;
+        // Keep the moved field's id attached to it: ids are positional, and moving between
+        // stories can change the field's index when it was not last in its note (the fields
+        // behind it keep their relative order, so this is a rotation, not a swap).
+        // The field's nested fields travel with it (the copied range holds them), so the whole
+        // run of ids from `k` is moved, not the field's id alone.
+        let list = self.fields(s);
+        let k2 = list.iter().position(|g| g.start == at);
+        if let Some(k2) = k2
+            && k2 != k
+            && k < self.ids.len()
+        {
+            let upto = (k + nested).min(self.ids.len());
+            let moved: Vec<u64> = self.ids.drain(k..upto).collect();
+            let to = k2.min(self.ids.len());
+            self.ids.splice(to..to, moved);
+        }
+        // A selection in the note the move removed would be clamped to an unrelated place:
+        // put the caret after the moved field instead.
+        let gone = |p: &Pos| matches!(p.story, StoryRef::Part(pid) if !s.doc.parts.contains_key(&pid));
+        if gone(&saved.anchor) || gone(&saved.focus) {
+            let after = k2.and_then(|k2| list.get(k2)).map_or_else(|| at.clone(), ZField::after);
+            s.sel = Selection::caret(after);
+        } else {
+            s.sel = saved;
+        }
         Self::end_edit(s);
         Ok(())
     }
@@ -623,12 +712,16 @@ fn remove_empty_note(s: &mut Session, f: &ZField) -> Option<Pos> {
     let blocks = s.doc.story(StoryRef::Part(id))?;
     let mut rest = String::new();
     for b in blocks {
-        if let Some(p) = b.as_para() {
-            rest.push_str(&p.text);
-            // A picture, shape, equation... is content too, even though it has no text.
-            if !p.objects.iter().all(|o| o.is_marker() || matches!(o, InlineObject::NoteRef { .. })) {
-                return None;
-            }
+        // A table is content too: the note stays when anything but paragraphs is left in it.
+        let p = b.as_para()?;
+        rest.push_str(&p.text);
+        // A picture, shape, equation... is content too, even though it has no text, and so is
+        // a field that is still there (a citation whose result is empty keeps its code).
+        let empty = |o: &InlineObject| {
+            (o.is_marker() && !matches!(o, InlineObject::FieldStart { .. } | InlineObject::FieldEnd)) || matches!(o, InlineObject::NoteRef { .. })
+        };
+        if !p.objects.iter().all(empty) {
+            return None;
         }
     }
     if rest.chars().any(|c| c != OBJ && !c.is_whitespace()) {
