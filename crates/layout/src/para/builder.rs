@@ -144,6 +144,41 @@ fn cluster_face_in(
     db.fallback_for_run(&chars, primary.id(), bold, italic).map(|f| FaceRef::of(&f))
 }
 
+/// Try the face's own small capitals on a lowercase segment. A font can offer
+/// `smcp` for only some letters. Require an actual substitution at each lowercase
+/// cluster so a partly covered word never mixes lowercase and small capitals.
+/// Compare shaped glyphs, since even ordinary text can have ligatures and marks.
+fn native_small_caps(
+    face: FaceRef,
+    text: &str,
+    features: &[wordcraft_fonts::Feature],
+    around: ShapeContext<'_>,
+) -> Option<Vec<wordcraft_fonts::ShapedGlyph>> {
+    // Keep decomposed letters and their marks in the same scaled shaping run
+    // until the font's coverage of the entire cluster can be established.
+    if text.chars().any(is_mark) || !text.chars().any(char::is_lowercase) {
+        return None;
+    }
+    let mut enabled = features.to_vec();
+    enabled.push(wordcraft_fonts::feature_value(b"smcp", 1));
+    let shape = |settings: &[wordcraft_fonts::Feature]| wordcraft_fonts::shape_run_in(&face, text, settings, |c| c, false, around);
+    let caps = shape(&enabled);
+    let plain = shape(features);
+    let mut original = plain.iter().peekable();
+    let mut drawn = caps.iter().peekable();
+    for (offset, ch) in text.char_indices().filter(|(_, c)| c.is_lowercase()) {
+        while original.next_if(|g| g.cluster < offset).is_some() {}
+        while drawn.next_if(|g| g.cluster < offset).is_some() {}
+        let gid = drawn.next_if(|g| g.cluster == offset)?.gid;
+        // A ligature in the ordinary run may have swallowed this letter.
+        let lower = original.next_if(|g| g.cluster == offset).map_or_else(|| face.glyph_for(ch), |g| g.gid);
+        if gid == 0 || gid == lower {
+            return None;
+        }
+    }
+    Some(caps)
+}
+
 impl<'a> Builder<'a> {
     /// Displayed form of `c` at run-relative byte `at` (Word › Numeral): one char in, one
     /// char out. `rtl` is the shaping direction; in Context mode `context` (from
@@ -256,7 +291,10 @@ impl<'a> Builder<'a> {
                 Some(k) if mark => k.small,
                 _ => rc.small_caps && !rc.caps && (c.is_lowercase() || c == ' ' || c == '\u{3000}'),
             };
-            let key = SegKey { face, small, complex, rtl, twin_height };
+            // The font's native capitals are drawn at full size, but a small-caps
+            // space still needs the scaled advance. Shape those spaces separately.
+            let small_space = small && if mark { cur.is_some_and(|k| k.small_space) } else { matches!(c, ' ' | '\u{3000}') };
+            let key = SegKey { face, small, small_space, complex, rtl, twin_height };
             match cur {
                 Some(previous) if previous.same(&key) => {}
                 Some(previous) => {
@@ -562,8 +600,6 @@ impl<'a> Builder<'a> {
             // looked up as a script font ([`lookup_script_family`]): `style` would look its font
             // up as a run font, in Calibri or a core font, which have no Arabic or Hebrew.
             let face = key.face.or(primary_cs.filter(|_| key.complex));
-            let si = self.style(rc, face, small, key.twin_height);
-            let Some(st) = self.styles.get(si as usize).cloned() else { continue };
             let upper = rc.caps || small;
             // All Caps and Small Caps draw a letter's full capital, which can be several
             // characters (ß → SS, ﬀ → FF, ŉ → ʼN), as Word does (#1581). A symbol-font run
@@ -626,11 +662,19 @@ impl<'a> Builder<'a> {
                 before: if a == 0 { around.before } else { text.get(..a).unwrap_or("") },
                 after: if b == text.len() { around.after } else { text.get(b..).unwrap_or("") },
             };
-            let shaped = if use_levels {
-                wordcraft_fonts::shape_run_in(&st.face, shape_text, features, map, key.rtl, around)
-            } else {
-                wordcraft_fonts::shape_in(&st.face, shape_text, features, map, around)
-            };
+            // Only use the requested face's designs. Substitutes and fallback
+            // faces keep the same scaled capitals on machines with different fonts.
+            let try_native = small && !requested_missing && face.is_none() && sym.is_none() && !key.complex && !key.rtl && !substituted;
+            let native = try_native.then(|| native_small_caps(primary, sub, features, around)).flatten();
+            let si = self.style(rc, face, small && native.is_none(), key.twin_height);
+            let Some(st) = self.styles.get(si as usize).cloned() else { continue };
+            let shaped = native.unwrap_or_else(|| {
+                if use_levels {
+                    wordcraft_fonts::shape_run_in(&st.face, shape_text, features, map, key.rtl, around)
+                } else {
+                    wordcraft_fonts::shape_in(&st.face, shape_text, features, map, around)
+                }
+            });
             let k = st.size / st.face.upem.max(1.0) as f32;
             let hscale = rc.scale / 100.0;
             // Group glyphs by cluster byte offset; graphemes may span several shaper clusters.

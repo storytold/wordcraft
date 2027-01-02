@@ -26677,3 +26677,40 @@ fn bare_code_wingdings_bullet_draws_its_square() {
     // own glyph at the private-use code, keeping Word's line height) or not.
     assert_eq!(label.text, "\u{25AA}");
 }
+
+#[test]
+fn small_caps_use_the_fonts_drawings_at_full_size_or_fall_back_to_scaled_capitals() {
+    crate::test_fonts();
+    let lay_caps = |family: &str, text: &str, all| {
+        para_with(text, &|c| {
+            c.font = Some(family.into());
+            c.small_caps = Some(true);
+            c.caps = Some(all);
+        })
+    };
+    let glyphs = |p: &ParaLayout| p.glyphs.iter().map(|g| g.gid).collect::<Vec<_>>();
+    let size = |p: &ParaLayout, i: usize| p.styles[p.clusters[i].style as usize].size;
+    let family = "Source Serif 4";
+    let p = lay_caps(family, "Abfi", false);
+    let face = wordcraft_fonts::word::resolve(family, false, false).face;
+    let native: Vec<_> = wordcraft_fonts::shape(&face, "Abfi", &[wordcraft_fonts::feature_value(b"smcp", 1)], |c| c).iter().map(|g| g.gid).collect();
+    let all = lay_caps(family, "Abfi", true);
+    assert_ne!(native, glyphs(&all));
+    assert_eq!(glyphs(&p), native);
+    assert_eq!(size(&p, 1), size(&p, 0));
+    assert_eq!(p.line_offsets(0), all.line_offsets(0));
+
+    let spaced = lay_caps(family, "a a", false);
+    assert_eq!(size(&spaced, 0), size(&p, 0));
+    assert_eq!(size(&spaced, 2), size(&p, 0));
+    assert_eq!(size(&spaced, 1), size(&lay_caps(family, " ", false), 0));
+    assert!(size(&spaced, 1) < size(&spaced, 0));
+
+    // Inter has no smcp. Source Sans 3 substitutes b but leaves the micro sign
+    // alone. In both cases the whole lowercase segment needs scaled capitals.
+    for (font, text) in [("Inter", "Abfi"), ("Source Sans 3", "Abµ")] {
+        let fallback = lay_caps(font, text, false);
+        assert_eq!(glyphs(&fallback), glyphs(&lay_caps(font, text, true)), "{font}");
+        assert!(size(&fallback, 1) < size(&fallback, 0), "{font}");
+    }
+}
