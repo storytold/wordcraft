@@ -605,6 +605,56 @@ fn ime_word_boundary_respects_preferences_and_literal_insertions() {
     }
 }
 
+/// An IME commit can deliver the word together with several finishing closing brackets
+/// (#4098 follow-up). The first closing key finishes the word for the emphasis trigger, as its
+/// own key does, so the span converts exactly like the typed keys — curly quotes included.
+#[test]
+fn ime_finishing_emphasis_closers_match_typed_word_boundaries() {
+    for (commit, text, bold_at) in [("((*word*))", "((word))", 2), ("*word*””", "word””", 0)] {
+        let mut keyboard = self::s();
+        let mut ime = self::s();
+        for session in [&mut keyboard, &mut ime] {
+            run(session, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+        }
+        typ(&mut keyboard, commit);
+        ime.run_ime("text.insert", &json!({"text": commit})).unwrap();
+        assert_eq!(keyboard.doc.plain_text(StoryRef::Body), text, "{commit:?}");
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), text, "{commit:?}");
+        assert_eq!(ime.sel, keyboard.sel, "{commit:?}");
+        assert!(ime.ime_edit_outcome().transformed, "{commit:?}");
+        // The marks are gone and the text between them is bold; the characters outside the span
+        // keep the formatting they have when typed.
+        let p = ime.doc.para_at(&Pos::body(0, 0)).unwrap();
+        let kp = keyboard.doc.para_at(&Pos::body(0, 0)).unwrap();
+        assert_eq!(p.props_of_char(bold_at).bold, Some(true), "{commit:?}");
+        for off in 0..p.text.len() {
+            assert_eq!(p.props_of_char(off).bold, kp.props_of_char(off).bold, "{commit:?} at {off}");
+        }
+        // One Undo step brings the marks back, as after a space.
+        run(&mut ime, "edit.undo", json!({}));
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), commit, "{commit:?}");
+    }
+}
+
+/// A closing-bracket suffix without a convertible span stays as typed through the IME path: the
+/// suffix recognition runs no conversion and reports no transform, as the typed keys do.
+#[test]
+fn ime_finishing_closers_without_a_span_stay_as_typed() {
+    for commit in ["word))", "word)””", "2*3*))"] {
+        let mut keyboard = self::s();
+        let mut ime = self::s();
+        for session in [&mut keyboard, &mut ime] {
+            run(session, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+        }
+        typ(&mut keyboard, commit);
+        ime.run_ime("text.insert", &json!({"text": commit})).unwrap();
+        assert_eq!(keyboard.doc.plain_text(StoryRef::Body), commit, "{commit:?}");
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), commit, "{commit:?}");
+        assert_eq!(ime.sel, keyboard.sel, "{commit:?}");
+        assert!(!ime.ime_edit_outcome().transformed, "{commit:?}");
+    }
+}
+
 #[test]
 fn smart_quotes_nested_and_opening_delimiters() {
     let s = typed("\"'nested'\" '\"inner\"' (\"'parens'\")");
@@ -886,6 +936,61 @@ fn bold_and_italic_marks_become_formatting() {
     assert_eq!(s.doc.plain_text(StoryRef::Body), "A b\n");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.plain_text(StoryRef::Body), "A *b*\n");
+}
+
+#[test]
+fn bold_and_italic_marks_convert_after_a_closing_bracket_or_quote() {
+    // The closing trigger accepts the brackets and quotes the opening side allows, so the span
+    // converts as the `)` of `(*see note*)` is typed, not only after a space or `,.;:!?`.
+    let mut s = self::s();
+    run(&mut s, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+    typ(&mut s, "(*see note*)");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "(see note)");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let at = |t: &str| p.props_of_char(p.text.find(t).unwrap());
+    assert_eq!((at("see").bold, at("note").bold), (Some(true), Some(true)));
+    assert_eq!((at("(").bold, at(")").bold), (None, None));
+    // The caret stays behind the closer: what is typed next lands after it, unformatted.
+    typ(&mut s, "x");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.text, "(see note)x");
+    assert_eq!(p.props_of_char(p.text.find("x").unwrap()).bold, None);
+    // Each closer the opening side mirrors converts, straight with smart quotes off.
+    for (keys, text, bold) in [
+        ("*bold*)", "bold)", true),
+        ("*bold*]", "bold]", true),
+        ("*bold*}", "bold}", true),
+        ("_italic_\"", "italic\"", false),
+        ("_italic_'", "italic'", false),
+    ] {
+        let mut s = self::s();
+        run(&mut s, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+        typ(&mut s, keys);
+        assert_eq!(s.doc.plain_text(StoryRef::Body), text, "{keys:?}");
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        let c = p.props_of_char(0);
+        assert_eq!((c.bold, c.italic), if bold { (Some(true), None) } else { (None, Some(true)) }, "{keys:?}");
+    }
+    // With smart quotes on the typed quote goes in curly and still converts.
+    let mut s = self::s();
+    run(&mut s, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false}));
+    typ(&mut s, "_word_'");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "word\u{2019}");
+    let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+    assert_eq!(p.props_of_char(0).italic, Some(true));
+    // Without a trigger the marks stay, and a character that is no trigger keeps them: the
+    // conversion fires as the closer is typed, not later.
+    let mut s = self::s();
+    run(&mut s, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+    typ(&mut s, "*bold*");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "*bold*");
+    typ(&mut s, "x ");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "*bold*x ");
+    // A span whose opening mark does not start a word stays with its closer, as without one.
+    let mut s = self::s();
+    run(&mut s, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+    typ(&mut s, "2*3*)");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "2*3*)");
 }
 
 #[test]

@@ -1,0 +1,1 @@
+- 2027-01-02 · An IME commit of several closing brackets converts *bold* and _italic_ like the typed keys: the IME helper steps AutoCorrect back over the whole run of word-ending keys and runs it at the first closing closer, so ((*word*)) becomes ((word)) committed through an input method, curly quotes included (#4098 follow-up).
