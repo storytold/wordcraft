@@ -145,8 +145,42 @@ fn upright_at(root: &Arg, path: &[(usize, usize)]) -> bool {
     upright
 }
 
+#[derive(Clone, Copy)]
+enum BoldState {
+    On,
+    Off,
+}
+
+impl BoldState {
+    const fn is_on(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SlantContext {
+    /// Default math context: Latin letters are slanted unless styled upright.
+    Default,
+    /// Upright context (such as a function name): default-style letters stay upright.
+    Upright,
+}
+
+impl SlantContext {
+    const fn from_upright(upright: bool) -> Self {
+        if upright { Self::Upright } else { Self::Default }
+    }
+
+    const fn is_upright(self) -> bool {
+        matches!(self, Self::Upright)
+    }
+}
+
 /// Set every run in `root`, at any depth, bold or not (see [`bolded`]).
 pub fn set_bold_all(root: &mut Arg, on: bool) {
+    set_bold_in_arg(root, if on { BoldState::On } else { BoldState::Off }, SlantContext::Default);
+}
+
+fn set_bold_in_arg(root: &mut Arg, bold: BoldState, slant: SlantContext) {
     fn go(a: &mut Arg, on: bool, upright: bool, depth: usize) {
         if depth > MAX_DEPTH {
             return;
@@ -167,7 +201,7 @@ pub fn set_bold_all(root: &mut Arg, on: bool) {
         }
         *a = out;
     }
-    go(root, on, false, 0);
+    go(root, bold.is_on(), slant.is_upright(), 0);
     *root = merge_runs(std::mem::take(root));
 }
 
@@ -999,24 +1033,35 @@ fn builds(s: &str) -> bool {
     }) || crate::math_linear::FUNCTION_NAMES.iter().any(|f| s.contains(f))
 }
 
+/// Whether a run is plain math text that build-up may rewrite.
+fn plain_run(r: &MRun) -> bool {
+    !r.nor && !r.lit && r.scr == MScr::Roman && r.color.is_none() && r.size.is_none() && r.font.is_none()
+}
+
 /// A run is plain math text that build-up may rewrite.
 fn plain(n: &MNode) -> bool {
     match n {
-        MNode::Run(r) => !r.nor && !r.lit && r.scr == MScr::Roman && r.color.is_none() && r.size.is_none() && r.font.is_none(),
+        MNode::Run(r) => plain_run(r),
         // Arrays and matrices are finished pieces; typing after them builds up on its own.
         MNode::EqArr { .. } | MNode::Matrix { .. } => false,
         _ => true,
     }
 }
 
+#[derive(Clone, Copy)]
+struct StyledChar {
+    ch: char,
+    bold: bool,
+}
+
 /// Each character of the runs in `a`, in reading order, with whether it is bold.
-fn bold_chars(a: &[MNode], out: &mut Vec<(char, bool)>, depth: usize) {
+fn bold_chars(a: &[MNode], out: &mut Vec<StyledChar>, depth: usize) {
     if depth > MAX_DEPTH {
         return;
     }
     for n in a {
         if let MNode::Run(r) = n {
-            out.extend(r.text.chars().map(|c| (c, is_bold(r))));
+            out.extend(r.text.chars().map(|ch| StyledChar { ch, bold: is_bold(r) }));
         }
         for c in nav_children(n) {
             if let Some(ch) = child(n, c) {
@@ -1029,8 +1074,8 @@ fn bold_chars(a: &[MNode], out: &mut Vec<(char, bool)>, depth: usize) {
 /// Set the runs of `a`, built up from the characters `src` (from `*i` on), bold as the
 /// characters they came from were, splitting a run built from bold and plain text. Each
 /// character of `src` is taken once (`used`), in order from `*i` on, else from before it. False
-/// when a character is not found in `src`. `upright`: whether `a` sets default-style letters upright.
-fn restyle_bold(a: &mut Arg, src: &[(char, bool)], used: &mut [bool], i: &mut usize, upright: bool, depth: usize) -> bool {
+/// when a character is not found in `src`. `slant`: whether `a` sets default-style letters upright.
+fn restyle_bold(a: &mut Arg, src: &[StyledChar], used: &mut [bool], i: &mut usize, slant: SlantContext, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return false;
     }
@@ -1038,8 +1083,8 @@ fn restyle_bold(a: &mut Arg, src: &[(char, bool)], used: &mut [bool], i: &mut us
     for mut n in std::mem::take(a) {
         let MNode::Run(r) = &n else {
             for c in nav_children(&n) {
-                let up = child_upright(&n, c, upright);
-                if !child_mut(&mut n, c).is_some_and(|ch| restyle_bold(ch, src, used, i, up, depth + 1)) {
+                let child_slant = SlantContext::from_upright(child_upright(&n, c, slant.is_upright()));
+                if !child_mut(&mut n, c).is_some_and(|ch| restyle_bold(ch, src, used, i, child_slant, depth + 1)) {
                     return false;
                 }
             }
@@ -1050,15 +1095,16 @@ fn restyle_bold(a: &mut Arg, src: &[(char, bool)], used: &mut [bool], i: &mut us
             out.push(n);
             continue;
         }
-        let push_part =
-            |out: &mut Arg, p: MRun, b: bool| out.extend(if b { bolded_in(p, true, upright) } else { vec![p] }.into_iter().map(MNode::Run));
+        let push_part = |out: &mut Arg, p: MRun, b: bool| {
+            out.extend(if b { bolded_in(p, true, slant.is_upright()) } else { vec![p] }.into_iter().map(MNode::Run))
+        };
         let mut part: Option<(MRun, bool)> = None;
         for c in r.text.chars() {
             // The next unused character from the cursor on; else an unused one before it, as
             // `x^2_i` is read base, subscript, superscript but was typed x, 2, i.
-            let found = (*i..src.len()).chain(0..*i).find(|&k| src.get(k).is_some_and(|&(sc, _)| sc == c) && !used.get(k).copied().unwrap_or(true));
+            let found = (*i..src.len()).chain(0..*i).find(|&k| src.get(k).is_some_and(|s| s.ch == c) && !used.get(k).copied().unwrap_or(true));
             let Some(k) = found else { return false };
-            let b = src.get(k).is_some_and(|&(_, b)| b);
+            let b = src.get(k).is_some_and(|s| s.bold);
             if let Some(u) = used.get_mut(k) {
                 *u = true;
             }
@@ -1095,9 +1141,174 @@ fn unbalanced(nodes: &[MNode], depth: usize) -> bool {
     })
 }
 
+/// Characters that make typed LaTeX text build up into structures, symbols, or normalized spacing.
+fn latex_builds(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\\' | '^' | '_' | '{' | '}' | '~' | ' ' | '\t' | '\n' | '\r') || crate::math::is_nary_char(c))
+}
+
+/// A plain math run that LaTeX build-up may rewrite. Already-built structures stay as nodes:
+/// serialising them to linear UnicodeMath and parsing that as LaTeX corrupts multi-character
+/// scripts, fractions, radicals and other structures (#2819).
+fn latex_plain(n: &MNode) -> bool {
+    matches!(n, MNode::Run(r) if plain_run(r))
+}
+
+struct LatexPrefix {
+    start: usize,
+    region: Arg,
+}
+
+enum BuiltLatexRegion {
+    /// Replaces only the typed plain-text region (`start..at`).
+    RegionOnly(Arg),
+    /// Consumed the preceding node (`start - 1`) via leading postfix operators (`start - 1..at`).
+    AttachedToPrev(Arg),
+}
+
+/// Apply the bold formatting recorded in `src` (from the typed region) to newly built
+/// arguments. Returns `None` if mixed bold/plain text could not be matched.
+fn apply_region_bold(args: &mut [&mut Arg], src: &[StyledChar], slant: SlantContext) -> Option<()> {
+    if src.is_empty() || !src.iter().any(|s| s.bold) {
+        return Some(());
+    }
+    if src.iter().all(|s| s.bold) {
+        for arg in args {
+            set_bold_in_arg(arg, BoldState::On, slant);
+        }
+        return Some(());
+    }
+    let mut used = vec![false; src.len()];
+    let mut cursor = 0;
+    for arg in args {
+        if !restyle_bold(arg, src, &mut used, &mut cursor, slant, 0) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// `#` numbering wraps the whole equation, not a piece of it.
+fn unwrap_single_numbered(built: Arg) -> Arg {
+    if let [MNode::EqArr { rows }] = built.as_slice()
+        && rows.len() == 1
+        && rows.first().is_some_and(|r| has_number_mark(r))
+    {
+        return rows.first().cloned().unwrap_or_default();
+    }
+    built
+}
+
 /// Build up the linear text before the caret in its argument (`latex`: read it as LaTeX).
 /// Returns the new caret when the structure changed.
 pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
+    if latex { build_up_latex(root, pos) } else { build_up_linear(root, pos) }
+}
+
+/// Tidy only the addressed argument so compatible adjacent runs earlier in an ancestor don't
+/// merge and shift path indices.
+fn tidy_arg(a: &mut Arg) {
+    a.retain(|n| !matches!(n, MNode::Run(r) if r.text.is_empty()));
+    let taken = std::mem::take(a);
+    *a = merge_shallow(taken);
+}
+
+fn latex_prefix_region(a: &[MNode], off: usize) -> Option<LatexPrefix> {
+    match locate(a, off) {
+        Loc::Before(at) => {
+            let start = a.get(..at)?.iter().rposition(|n| !latex_plain(n)).map(|k| k + 1).unwrap_or(0);
+            let region: Arg = a.get(start..at)?.to_vec();
+            (!region.is_empty()).then_some(LatexPrefix { start, region })
+        }
+        Loc::Inside(i, k) => {
+            let node = a.get(i)?;
+            if !latex_plain(node) {
+                return None;
+            }
+            let MNode::Run(r) = node else { return None };
+            let start = a.get(..i)?.iter().rposition(|n| !latex_plain(n)).map(|j| j + 1).unwrap_or(0);
+            let mut region: Arg = a.get(start..i)?.to_vec();
+            let mut prefix = r.clone();
+            prefix.text.truncate(byte_at(&r.text, k));
+            if !prefix.text.is_empty() {
+                region.push(MNode::Run(prefix));
+            }
+            (!region.is_empty()).then_some(LatexPrefix { start, region })
+        }
+    }
+}
+
+fn build_latex_region(prev: Option<&MNode>, text: &str, src: &[StyledChar], slant: SlantContext) -> Option<BuiltLatexRegion> {
+    if let Some(prev) = prev {
+        let (mut ops, mut rest) = crate::math_latex::parse_latex_after(text);
+        if ops.is_empty() {
+            apply_region_bold(&mut [&mut rest], src, slant)?;
+            return Some(BuiltLatexRegion::RegionOnly(rest));
+        }
+        let mut targets: Vec<&mut Arg> = ops
+            .iter_mut()
+            .filter_map(|op| match op {
+                crate::math_latex::Postfix::Sup(arg) | crate::math_latex::Postfix::Sub(arg) => Some(arg),
+                crate::math_latex::Postfix::Limits(_) => None,
+            })
+            .collect();
+        targets.push(&mut rest);
+        apply_region_bold(&mut targets, src, slant)?;
+        return Some(BuiltLatexRegion::AttachedToPrev(crate::math_latex::apply_postfix(prev.clone(), ops, rest)));
+    }
+    let mut built = unwrap_single_numbered(crate::math_latex::parse_latex(text));
+    apply_region_bold(&mut [&mut built], src, slant)?;
+    Some(BuiltLatexRegion::RegionOnly(built))
+}
+
+fn build_up_latex(root: &mut Arg, pos: &MathPos) -> Option<MathPos> {
+    let pos = clamp(root, pos);
+    let slant = SlantContext::from_upright(upright_at(root, &pos.path));
+    let a = arg_at(root, &pos.path)?;
+    // Rewrite only the plain math runs after the last built structure or formatted run.
+    let LatexPrefix { start, region } = latex_prefix_region(a, pos.off)?;
+    if region.iter().any(|n| matches!(n, MNode::Run(r) if r.brk.is_some())) {
+        return None;
+    }
+    let mut text = String::new();
+    for n in &region {
+        if let MNode::Run(r) = n {
+            text.push_str(&r.text);
+        }
+    }
+    if text.chars().nth(crate::math_latex::MAX_LATEX_CHARS).is_some() {
+        return None;
+    }
+    if !latex_builds(&text) || !crate::math_latex::has_balanced_braces(&text) {
+        return None;
+    }
+    let mut src = Vec::new();
+    bold_chars(&region, &mut src, 0);
+    let prev = start.checked_sub(1).and_then(|k| a.get(k)).filter(|n| !matches!(n, MNode::Run(r) if r.brk.is_some()));
+    let (replace_from, mut built, original) = match build_latex_region(prev, &text, &src, slant)? {
+        BuiltLatexRegion::RegionOnly(nodes) => (start, nodes, region),
+        BuiltLatexRegion::AttachedToPrev(nodes) => {
+            let mut orig = Vec::with_capacity(region.len() + 1);
+            if let Some(p) = prev {
+                orig.push(p.clone());
+            }
+            orig.extend(region);
+            (start.saturating_sub(1), nodes, orig)
+        }
+    };
+    tidy(&mut built);
+    if merge_runs(original) == built {
+        return None;
+    }
+    let a = arg_at_mut(root, &pos.path)?;
+    let at = split_at(a, pos.off);
+    let new_units = units(&built);
+    let before = node_start(a, replace_from);
+    a.splice(replace_from..at, built);
+    tidy_arg(a);
+    Some(clamp(root, &MathPos { path: pos.path, off: before + new_units }))
+}
+
+fn build_up_linear(root: &mut Arg, pos: &MathPos) -> Option<MathPos> {
     let pos = clamp(root, pos);
     let upright = upright_at(root, &pos.path);
     let a = arg_at_mut(root, &pos.path)?;
@@ -1114,31 +1325,26 @@ pub fn build_up(root: &mut Arg, pos: &MathPos, latex: bool) -> Option<MathPos> {
         return None;
     }
     let text = to_linear(&region);
-    if !latex && !builds(&text) {
+    if !builds(&text) {
         tidy(root);
         return None;
     }
-    let mut built = if latex { crate::math_latex::parse_latex(&text) } else { crate::math_linear::parse(&text) };
-    // `#` numbering wraps the whole equation, not a piece of it.
-    if let [MNode::EqArr { rows }] = built.as_slice()
-        && rows.len() == 1
-        && rows.first().is_some_and(|r| has_number_mark(r))
-    {
-        built = rows.first().cloned().unwrap_or_default();
-    }
+    let mut built = unwrap_single_numbered(crate::math_linear::parse(&text));
     // Bold is kept: what is built takes the bold of the characters it was typed as. Bold and
     // plain text that can't be matched up that way is left as typed rather than lose its bold.
     let mut src = Vec::new();
     bold_chars(&region, &mut src, 0);
-    if !src.is_empty() && src.iter().all(|&(_, b)| b) {
+    if !src.is_empty() && src.iter().all(|s| s.bold) {
         set_bold_all(&mut built, true);
-    } else if src.iter().any(|&(_, b)| b) && !restyle_bold(&mut built, &src, &mut vec![false; src.len()], &mut 0, upright, 0) {
+    } else if src.iter().any(|s| s.bold)
+        && !restyle_bold(&mut built, &src, &mut vec![false; src.len()], &mut 0, SlantContext::from_upright(upright), 0)
+    {
         tidy(root);
         return None;
     }
     let built = merge_runs(built);
     let unchanged = merge_runs(region.clone()) == built;
-    if unchanged || (!latex && unbalanced(&built, 0)) || (latex && text.matches('{').count() != text.matches('}').count()) {
+    if unchanged || unbalanced(&built, 0) {
         tidy(root);
         return None;
     }
@@ -1514,11 +1720,7 @@ pub fn delete_span(root: &mut Arg, span: &MathSpan) -> MathPos {
                 }
             }
         }
-        // Tidy only the addressed argument so compatible adjacent runs earlier in an ancestor
-        // don't merge and shift `pos.path` indices.
-        a.retain(|n| !matches!(n, MNode::Run(r) if r.text.is_empty()));
-        let taken = std::mem::take(a);
-        *a = merge_shallow(taken);
+        tidy_arg(a);
     }
     clamp(root, &pos)
 }
@@ -1680,6 +1882,56 @@ mod tests {
         let original = eq.clone();
         assert_eq!(build_up(&mut eq, &MathPos::new(vec![], 3), false), None);
         assert_eq!(eq, original);
+
+        let mut eq = vec![MNode::Run(MRun { brk: Some(2), ..MRun::new("x^{10}+c") })];
+        let original = eq.clone();
+        assert_eq!(build_up(&mut eq, &MathPos::new(vec![], 6), true), None);
+        assert_eq!(eq, original);
+    }
+
+    #[test]
+    fn build_up_latex_guards_max_chars_without_truncating() {
+        use crate::math_latex::MAX_LATEX_CHARS;
+
+        for suffix in ["{tail", "x^{10}"] {
+            let text = format!("{}{suffix}", "a".repeat(MAX_LATEX_CHARS));
+            let mut eq = vec![MNode::Run(MRun::new(text))];
+            let original = eq.clone();
+            let end = MathPos::new(vec![], units(&eq));
+            assert_eq!(build_up(&mut eq, &end, true), None, "suffix={suffix}");
+            assert_eq!(eq, original, "suffix={suffix}");
+        }
+
+        let prefix_len = MAX_LATEX_CHARS - 6;
+        let text = format!("{}x^{{10}}", "a".repeat(prefix_len));
+        assert_eq!(text.chars().count(), MAX_LATEX_CHARS);
+        let mut eq = vec![MNode::Run(MRun::new(text))];
+        let end = MathPos::new(vec![], units(&eq));
+        assert!(build_up(&mut eq, &end, true).is_some());
+        assert_eq!(eq.len(), 2);
+        assert!(matches!(eq.first(), Some(MNode::Run(r)) if r.text.len() == prefix_len && r.text.bytes().all(|b| b == b'a')));
+        assert!(
+            matches!(eq.get(1), Some(MNode::Script { kind: ScriptKind::Sup, base, sup, .. }) if to_linear(base) == "x" && to_linear(sup) == "10")
+        );
+    }
+
+    #[test]
+    fn build_up_latex_normalizes_whitespace_and_keeps_control_space() {
+        let mut eq = vec![MNode::Run(MRun::new("x y"))];
+        let end = MathPos::new(vec![], units(&eq));
+        assert!(build_up(&mut eq, &end, true).is_some());
+        assert_eq!(eq, vec![MNode::Run(MRun::new("xy"))]);
+
+        let mut eq = vec![MNode::Run(MRun::new(r"a\ b"))];
+        let end = MathPos::new(vec![], units(&eq));
+        let p = build_up(&mut eq, &end, true).expect("control space should build up");
+        assert_eq!(
+            eq,
+            vec![MNode::Run(MRun::new("a")), MNode::Run(MRun { text: " ".into(), lit: true, ..Default::default() }), MNode::Run(MRun::new("b"))]
+        );
+        let built = eq.clone();
+        assert_eq!(build_up(&mut eq, &p, true), None);
+        assert_eq!(eq, built);
     }
 
     #[test]
