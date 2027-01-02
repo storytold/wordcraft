@@ -15,6 +15,7 @@ mod column_widths;
 mod combining_marks;
 mod comment_shading;
 mod complex;
+mod display_barcode;
 mod float_space_before;
 mod float_top;
 mod footer_legacy_float;

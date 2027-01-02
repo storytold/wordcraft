@@ -29,6 +29,7 @@ pub mod kinsoku;
 pub mod math;
 pub mod outline;
 pub mod para;
+mod qr;
 pub mod styleref;
 mod table;
 mod textbox;

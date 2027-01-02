@@ -21,6 +21,7 @@ unicode-segmentation = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true }
+qrcode = { workspace = true }
 log = { workspace = true }
 
 [dev-dependencies]
