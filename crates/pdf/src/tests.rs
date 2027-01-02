@@ -5132,10 +5132,6 @@ fn a_merge_across_a_split_table_spans_only_its_own_part() {
         || [vec![merged(VMerge::Restart, "Merged"), Cell::with_text("Page one")], vec![merged(VMerge::Continue, ""), Cell::with_text("Page two")]];
     assert!(row_spans(one_merge(), false) > 0, "the whole table keeps its row span");
     assert_eq!(row_spans(one_merge(), true), 0, "a split table's first part doesn't span into the second");
-    // A row of only merged cells has no content of its own to tag.
-    let all_merged =
-        [vec![merged(VMerge::Restart, "A"), merged(VMerge::Restart, "B")], vec![merged(VMerge::Continue, ""), merged(VMerge::Continue, "")]];
-    assert!(row_spans(all_merged, false) > 0, "a merge over a row of only merged cells keeps its span");
 
     // A header row repeated at the top of page 2: the table's rows are `head`, two body rows and
     // a tall last row on page 2.
@@ -5188,6 +5184,38 @@ fn a_merge_across_a_split_table_spans_only_its_own_part() {
     let raw = String::from_utf8_lossy(&bytes);
     assert_eq!(raw.matches("/RowSpan").count(), 1, "the first part keeps its span over the row that breaks");
     assert!(raw.contains("/RowSpan 2"), "a span doesn't reach past its part's rows");
+}
+
+/// A row of only merged-down cells has no `TR`, so a merge over it spans one row fewer. Counted,
+/// the span reached into the columns of the next row (#12974).
+#[test]
+fn a_row_span_leaves_out_a_row_of_only_merged_cells() {
+    use wordcraft_doc::props::VMerge::{Continue, None as Plain, Restart};
+    use wordcraft_doc::{Cell, Row};
+
+    let row = |cells: [(_, &str); 2]| {
+        let cells = cells.map(|(vmerge, text)| {
+            let mut c = Cell::with_text(text);
+            c.props.vmerge = vmerge;
+            c
+        });
+        Row { cells: cells.to_vec(), ..Default::default() }
+    };
+    let mut d = Document::new();
+    d.body = vec![Arc::new(Block::Table(Table {
+        grid: vec![200.0, 200.0],
+        rows: vec![
+            row([(Restart, "Three rows"), (Restart, "Two rows")]),
+            row([(Continue, ""), (Continue, "")]),
+            row([(Continue, ""), (Plain, "Beside")]),
+            row([(Plain, "Last"), (Plain, "Row")]),
+        ],
+        ..Default::default()
+    }))];
+    assert_eq!(structure(&d), "Table[TR[TD[P] TD[P]] TR[TD[P]] TR[TD[P] TD[P]]]");
+    let raw = String::from_utf8_lossy(&export(&d, &PdfOptions { compress: false, tagged: true, ..Default::default() }).unwrap()).into_owned();
+    assert_eq!(raw.matches("/RowSpan").count(), 1, "the merge over the missing row alone spans one row");
+    assert!(raw.contains("/RowSpan 2"), "the longer merge spans its two rows that are there");
 }
 
 /// When a row breaks across pages and header or footer links split the table into parts, the

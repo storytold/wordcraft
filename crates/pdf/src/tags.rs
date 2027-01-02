@@ -294,6 +294,7 @@ fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Part
             let later = !parts.seen.insert(key.clone());
             let next = if copy { None } else { parts.starts.get_mut(&key).and_then(VecDeque::pop_front) };
             let until = next.map(|first| t.rows.last().map_or(first, |r| first.max(r.index.saturating_add(1))));
+            let held: Vec<usize> = t.rows.iter().map(|r| r.index).collect();
             let mut covered = HashMap::new();
             let row_nodes = t
                 .rows
@@ -301,7 +302,7 @@ fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Part
                 .map(|r| {
                     let is_header = r.index < header_rows;
                     let room = until.map_or(u32::MAX, |u| u32::try_from(u.saturating_sub(r.index).max(1)).unwrap_or(u32::MAX));
-                    let cx = RowContext { doc, table: doc_table, index: r.index, is_header, room, copy: copy || (later && is_header) };
+                    let cx = RowContext { doc, table: doc_table, index: r.index, is_header, room, held: &held, copy: copy || (later && is_header) };
                     let cell_nodes = build_row_cells(&cx, r, parts, &mut covered);
                     Node::Group(TagGroup::with_children(Tag::TR, cell_nodes))
                 })
@@ -317,6 +318,8 @@ struct RowContext<'a> {
     index: usize,
     is_header: bool,
     room: u32,
+    /// The rows this table part has a `TR` for, in order.
+    held: &'a [usize],
     copy: bool,
 }
 
@@ -360,13 +363,19 @@ fn build_cell_node(
 ) -> Node {
     let span = doc_cell.map_or(1, wordcraft_doc::Cell::span);
     let col_span = doc_cell.and_then(|_| NonZeroU32::new(span as u32)).filter(|n| n.get() > 1);
-    let row_span = cx.table.and_then(|dt| cell_row_span(dt, cx.index, ci)).map(|n| n.min(cx.room)).and_then(NonZeroU32::new).filter(|n| n.get() > 1);
-    if let (Some(g0), Some(rs)) = (grid_col, row_span) {
-        let end = cx.index.saturating_add(rs.get() as usize);
+    let end = cx.table.and_then(|dt| cell_row_span(dt, cx.index, ci)).map(|n| cx.index.saturating_add(n.min(cx.room) as usize));
+    if let (Some(g0), Some(end)) = (grid_col, end) {
         for g in g0..g0.saturating_add(span) {
             covered.entry(g).and_modify(|e| *e = (*e).max(end)).or_insert(end);
         }
     }
+    // A row of only merged-down cells has nothing to tag and no `TR`, so the span leaves it out:
+    // counted, it would reach into the next row's columns (#12974).
+    let held_before = |row: usize| cx.held.partition_point(|&r| r < row);
+    let row_span = end
+        .and_then(|end| u32::try_from(held_before(end).saturating_sub(held_before(cx.index))).ok())
+        .and_then(NonZeroU32::new)
+        .filter(|n| n.get() > 1);
     let tag: TagKind = if cx.is_header {
         Tag::TH(TableHeaderScope::Column).with_col_span(col_span).with_row_span(row_span).into()
     } else {
