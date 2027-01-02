@@ -530,8 +530,8 @@ fn underline_place(face: &FontFace, font: &str, size: f32, underline: Underline)
 /// several (`Inter;Arial`), as the others stand in for it.
 fn is_font(face: &FontFace, font: &str) -> bool {
     let first = font.split(';').map(str::trim).find(|f| !f.is_empty()).unwrap_or_default();
-    let name = wordcraft_fonts::word::charset_base_family(first);
-    face.named(name) || face.local_names.iter().any(|l| l.name.eq_ignore_ascii_case(name))
+    let is = |name: &str| face.named(name) || face.local_names.iter().any(|l| l.name.eq_ignore_ascii_case(name));
+    is(first) || is(wordcraft_fonts::word::charset_base_family(first))
 }
 
 /// The middle (below the baseline) and thickness of a font's own line, given by its top.
