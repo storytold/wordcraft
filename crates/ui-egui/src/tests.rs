@@ -1960,6 +1960,231 @@ fn a_template_the_platform_hands_the_app_starts_a_new_document() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn password_retry_restores_the_native_backing_path() {
+    fn answer(app: &mut WordApp, password: &str) {
+        let ctx = egui::Context::default();
+        let id = craft::ui::dialog::dialog_id("password");
+        ctx.data_mut(|data| data.insert_temp(id, password.to_owned()));
+        assert!(app.dialog_host.confirm_by_id(&ctx, id));
+        crate::dialogs::host::settle(app, &ctx);
+    }
+    fn advance(app: &mut WordApp) {
+        let ctx = egui::Context::default();
+        let pending = app.native_open.as_ref().expect("background file check");
+        while !pending.check.is_finished() {
+            std::thread::yield_now();
+        }
+        crate::dialogs::prompts::poll_native_open(app, &ctx);
+    }
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("native-password-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let fixture = Fixture(path);
+    let dir = &fixture.0;
+    let original = dir.join("locked.docx");
+    let bytes = template_file(&original, "Locked document", Some("sesame"));
+    #[cfg(target_os = "linux")]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        dir.join(std::ffi::OsString::from_vec(b"locked\xff.docx".to_vec()))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let path = dir.join("native.docx");
+    std::fs::rename(original, &path).unwrap();
+    let alias = dir.join("alias.docx");
+    std::fs::hard_link(&path, &alias).unwrap();
+    let mut a = app();
+    a.open_native_bytes(&path, &wordcraft_engine::cmd::insert::base64_encode(&bytes)).unwrap();
+    assert_eq!(prompt(&a), Some("password"));
+    assert_eq!(a.session.path, None);
+    answer(&mut a, "incorrect");
+    advance(&mut a);
+    assert_eq!(prompt(&a), Some("password"));
+    assert_eq!(a.session.path, None);
+    answer(&mut a, "sesame");
+    advance(&mut a);
+    assert!(a.session.path.is_none() && a.session.dirty);
+    let error = a.execute("file.saveAs", json!({"path": alias, "copy": true})).unwrap_err();
+    assert!(error.contains("working document"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    advance(&mut a);
+    assert_eq!(a.session.path.as_deref(), Some(path.as_path()));
+    let error = a.execute("file.saveAs", json!({"path": alias, "copy": true})).unwrap_err();
+    assert!(error.contains("working document"), "{error}");
+
+    let data = wordcraft_engine::cmd::insert::base64_encode(&bytes);
+    fn check_superseded_prompt(path: &std::path::Path, data: &str) {
+        let mut superseded = app();
+        superseded.open_native_bytes(path, data).unwrap();
+        answer(&mut superseded, "sesame");
+        assert!(superseded.native_open.is_some());
+        superseded.open_native_bytes(path, data).unwrap();
+        let ctx = egui::Context::default();
+        assert!(superseded.dialog_host.cancel_by_id(&ctx, craft::ui::dialog::dialog_id("password")));
+        crate::dialogs::host::settle(&mut superseded, &ctx);
+        assert!(superseded.native_open.is_none());
+        assert!(!body_text(&superseded).contains("Locked document"));
+    }
+    check_superseded_prompt(&path, &data);
+
+    fn check_encrypt_cancel(path: &std::path::Path, data: &str) {
+        let mut opened = app();
+        opened.open_native_bytes(path, data).unwrap();
+        answer(&mut opened, "sesame");
+        advance(&mut opened);
+        let ctx = egui::Context::default();
+        let id = crate::dialogs::open(&mut opened, "encryptPassword", &json!({})).unwrap();
+        advance(&mut opened);
+        assert!(opened.session.path.is_none());
+        assert!(matches!(opened.native_open.as_ref().unwrap().check, crate::dialogs::prompts::NativeCheck::Deferred(_)));
+        drop(std::fs::OpenOptions::new().write(true).open(path).unwrap());
+        assert!(opened.dialog_host.cancel_by_id(&ctx, id));
+        crate::dialogs::host::settle(&mut opened, &ctx);
+        advance(&mut opened);
+        assert!(opened.session.path.is_none());
+        advance(&mut opened);
+        assert_eq!(opened.session.path.as_deref(), Some(path));
+    }
+    check_encrypt_cancel(&path, &data);
+
+    fn check_switched_document(path: &std::path::Path, data: &str) {
+        let mut switched = app();
+        switched.open_native_bytes(path, data).unwrap();
+        answer(&mut switched, "sesame");
+        let original = switched.session.document_id();
+        // Change the session in this window. The UI command creates a separate window with its own pending open.
+        switched.session.run("file.new", &json!({})).unwrap();
+        assert_ne!(original, switched.session.document_id());
+        advance(&mut switched);
+        assert!(status_text(&switched).is_some_and(|text| text.contains("Open the file again")));
+        assert!(!body_text(&switched).contains("Locked document"));
+    }
+    check_switched_document(&path, &data);
+
+    fn check_widget_edit(path: &std::path::Path, data: &str) {
+        let mut editing = app();
+        editing.session.path = Some(path.with_file_name("draft.md"));
+        editing.session.run("view.markdownSource", &json!({"value":true})).unwrap();
+        editing.open_native_bytes(path, data).unwrap();
+        answer(&mut editing, "sesame");
+        let revision = editing.session.rev();
+        editing.session.md_source.as_mut().unwrap().text.push_str("widget edit");
+        editing.session.dirty = true;
+        assert_eq!(editing.session.rev(), revision);
+        advance(&mut editing);
+        assert!(status_text(&editing).is_some_and(|text| text.contains("Open the file again")));
+        assert!(editing.session.md_source.as_ref().unwrap().text.ends_with("widget edit"));
+        assert!(editing.session.dirty && editing.native_open.is_none());
+    }
+    check_widget_edit(&path, &data);
+
+    for decoded in [false, true] {
+        let mut edited = app();
+        edited.open_native_bytes(&path, &data).unwrap();
+        answer(&mut edited, "sesame");
+        if decoded {
+            advance(&mut edited);
+        }
+        edited.run("text.insert", json!({"text": "my edit"})).unwrap();
+        edited.status = None;
+        advance(&mut edited);
+        assert!(edited.session.path.is_none() && edited.session.dirty);
+        assert!(body_text(&edited).contains("my edit"));
+        assert!(status_text(&edited).is_some_and(|text| text.contains(if decoded { "Save As" } else { "Open the file again" })));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write;
+        let mut changed = app();
+        changed.open_native_bytes(&path, &data).unwrap();
+        answer(&mut changed, "sesame");
+        advance(&mut changed);
+        // The second comparison succeeded but its result has not been applied yet.
+        let pending = changed.native_open.as_ref().unwrap();
+        while !pending.check.is_finished() {
+            std::thread::yield_now();
+        }
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.write_all(&[bytes[0] ^ 1]).unwrap();
+        file.set_modified(modified).unwrap();
+        advance(&mut changed);
+        assert!(changed.session.path.is_none() && changed.session.dirty);
+        assert_eq!(std::fs::read(&path).unwrap()[0], bytes[0] ^ 1);
+        std::fs::write(&path, &bytes).unwrap();
+    }
+
+    let mut other = app();
+    other.open_native_bytes(&path, &data).unwrap();
+    let mut late = app();
+    late.open_native_bytes(&path, &data).unwrap();
+    answer(&mut late, "sesame");
+    advance(&mut late);
+    assert!(body_text(&late).contains("Locked document"));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"successor").unwrap();
+    assert!(a.execute("file.save", json!({})).unwrap_err().contains("changed or removed"));
+    assert_eq!(std::fs::read(&path).unwrap(), b"successor");
+    answer(&mut other, "sesame");
+    advance(&mut other);
+    assert_eq!(other.session.path, None);
+    assert!(!body_text(&other).contains("Locked document"));
+
+    // A replacement after decoding must also prevent adoption.
+    advance(&mut late);
+    assert!(late.session.path.is_none() && late.session.dirty);
+    assert!(late.session.disk_stamp.is_none());
+    assert_eq!(late.execute("file.save", json!({})).unwrap()["saved"], false);
+    assert_eq!(std::fs::read(&path).unwrap(), b"successor");
+
+    check_plain_open(dir);
+    fn check_plain_open(dir: &std::path::Path) {
+        let plain = dir.join("plain.txt");
+        std::fs::write(&plain, b"successor").unwrap();
+        let mut changed = app();
+        changed.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"original")).unwrap();
+        assert!(changed.session.path.is_none() && changed.session.dirty);
+        assert_eq!(changed.execute("file.save", json!({})).unwrap()["saved"], false);
+        crate::dialogs::prompts::native_check_failed(&mut changed, true);
+        assert!(status_text(&changed).is_some_and(|text| text.contains("Save As")));
+        let alias = dir.join("plain-alias.txt");
+        std::fs::hard_link(&plain, &alias).unwrap();
+        for dest in [&plain, &alias] {
+            assert!(changed.execute("file.saveAs", json!({"path": dest, "copy": true})).unwrap_err().contains("working document"));
+        }
+        assert_eq!(std::fs::read(&plain).unwrap(), b"successor");
+        assert_eq!(changed.execute("file.saveAs", json!({"path":dir.join("mine.docx")})).unwrap()["saved"], true);
+        assert!(changed.session.pending_native_source.is_none());
+        #[cfg(unix)]
+        {
+            let mut inaccessible = app();
+            let source = dir.join("loop.txt");
+            std::os::unix::fs::symlink(&source, &source).unwrap();
+            inaccessible.open_native_bytes(&source, &wordcraft_engine::cmd::insert::base64_encode(b"original")).unwrap();
+            assert!(inaccessible.session.pending_native_source.is_some());
+            let output = dir.join("rescued.docx");
+            assert!(inaccessible.execute("file.saveAs", json!({"path":dir.join("mine.docx")})).is_err());
+            assert!(inaccessible.execute("file.saveAs", json!({"path":output,"copy":true})).is_err());
+            assert_eq!(inaccessible.execute("file.saveAs", json!({"path":output})).unwrap()["saved"], true);
+            assert_eq!(inaccessible.session.path.as_ref(), Some(&output));
+            assert!(inaccessible.session.pending_native_source.is_none());
+        }
+        let mut unchanged = app();
+        unchanged.open_native_bytes(&plain, &wordcraft_engine::cmd::insert::base64_encode(b"successor")).unwrap();
+        assert_eq!(unchanged.session.path.as_deref(), Some(plain.as_path()));
+        assert_eq!(unchanged.execute("file.save", json!({})).unwrap()["saved"], true);
+    }
+}
+
 /// #3433: a protected template from the platform asks for its password, and the password box
 /// retries the command that asked, so the template still starts a new document instead of
 /// opening itself.
@@ -2846,6 +3071,17 @@ fn a_save_that_drops_content_does_not_continue() {
         a.run("file.close", json!({})).unwrap();
         a.status = None;
         let r = a.run("ui.saveChanges", json!({"answer": "save"})).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(r["pending"], "saveFormatLoss");
+            assert!(!std::path::Path::new(&picked).exists(), "{ext}: wait for consent");
+            let id = a.dialog_host.open_dialogs().into_iter().find(|d| d.key.as_deref() == Some("saveFormatLoss")).unwrap().id;
+            let ctx = egui::Context::default();
+            assert!(a.dialog_host.confirm_by_id(&ctx, id));
+            crate::dialogs::prompts::settle_save_format_loss(&mut a, &ctx, id);
+            assert!(a.closing.is_none(), "{ext}: the Close was cancelled");
+        }
+        #[cfg(not(target_os = "linux"))]
         assert_eq!(r["done"], false, "{ext}: the Close was cancelled");
         assert!(dir.join(format!("novel.{ext}")).exists(), "{ext}: the copy was written");
         assert_eq!(prompt(&a), None);

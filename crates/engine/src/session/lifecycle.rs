@@ -48,6 +48,9 @@ impl Session {
             pending_at,
             path,
             disk_stamp,
+            source_file,
+            pending_native_source,
+            display_path_only,
             file_name,
             dirty,
             pending_move,
@@ -96,6 +99,8 @@ impl Session {
             go_back_step,
         } = DocState::new(doc, 1, ViewState::default());
         Session {
+            #[cfg(target_os = "linux")]
+            confirmed_output: None,
             doc,
             sel,
             view,
@@ -104,6 +109,9 @@ impl Session {
             last_highlight: wordcraft_doc::props::Highlight::Yellow,
             path,
             disk_stamp,
+            source_file,
+            pending_native_source,
+            display_path_only,
             file_name,
             user_dict_path: None,
             normal_store: None,

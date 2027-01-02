@@ -46,6 +46,9 @@ pub struct DocState {
     pub(super) pending_at: Option<Pos>,
     pub(super) path: Option<PathBuf>,
     pub(super) disk_stamp: Option<crate::io::FileStamp>,
+    pub(super) source_file: Option<crate::io::SourceFile>,
+    pub(super) pending_native_source: Option<std::path::PathBuf>,
+    pub(super) display_path_only: bool,
     pub(super) file_name: Option<String>,
     pub(super) dirty: bool,
     pub(super) pending_move: Option<crate::cmd::moves::PendingMove>,
@@ -107,6 +110,9 @@ impl DocState {
             pending_at: None,
             path: None,
             disk_stamp: None,
+            source_file: None,
+            pending_native_source: None,
+            display_path_only: false,
             file_name: None,
             dirty: false,
             pending_move: None,
@@ -215,6 +221,9 @@ impl Session {
             pending_at: _,
             path: _,
             disk_stamp: _,
+            source_file: _,
+            pending_native_source: _,
+            display_path_only: _,
             file_name: _,
             dirty: _,
             pending_move: _,
@@ -252,6 +261,8 @@ impl Session {
             merge: _,
             math: _,
             password: _,
+            #[cfg(target_os = "linux")]
+                confirmed_output: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery_slot: _,
             also_selected: _,
@@ -329,6 +340,9 @@ impl Session {
             pending_at,
             path,
             disk_stamp,
+            source_file,
+            pending_native_source,
+            display_path_only,
             file_name,
             dirty,
             pending_move,
@@ -383,6 +397,9 @@ impl Session {
         swap(&mut self.pending_at, pending_at);
         swap(&mut self.path, path);
         swap(&mut self.disk_stamp, disk_stamp);
+        swap(&mut self.source_file, source_file);
+        swap(&mut self.pending_native_source, pending_native_source);
+        swap(&mut self.display_path_only, display_path_only);
         swap(&mut self.file_name, file_name);
         swap(&mut self.dirty, dirty);
         swap(&mut self.pending_move, pending_move);

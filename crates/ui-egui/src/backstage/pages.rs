@@ -45,6 +45,13 @@ pub(super) fn recovery(ui: &mut Ui, app: &mut WordApp) {
         });
     }
     let retained = app.session.recovery_retained_backup_count();
+    #[cfg(target_os = "linux")]
+    if retained > 0 {
+        let _ = Text::new(tl!(
+            "Save changes separately and close other editors first. Cleanup can miss late edits if locking is unavailable or ignored. Discard deletes the backup without checking for edits."
+        ))
+        .show(ui);
+    }
     let _ = Row::new().gap(Gap::Tight).show(ui, |ui, _| {
         if clicked(&Button::new(label("Continue without restoring")).id_salt("recover-continue").show(ui)) {
             let _ = app.run("ui.backstage", json!({"value": false}));

@@ -575,6 +575,8 @@ pub struct WordApp {
     /// The document's explicit AutoSave switch choice. None follows the shared preference
     /// once the document has been saved here.
     autosave_choice: Option<bool>,
+    /// An explicit switch-off supersedes earlier requests to enable AutoSave after Save As.
+    autosave_off_revision: u64,
     /// The file on disk the document was read from or saved to. A document opened from bytes
     /// (`file.open` with `data`) only names a file, so the AutoSave switch can't cover it.
     read_from: Option<std::path::PathBuf>,
@@ -611,6 +613,8 @@ pub struct WordApp {
     /// Each window's name for the system's app chooser to open over, by viewport (`x11:<id>`),
     /// from the desktop host ([`WordApp::set_chooser_parents`]); empty where it gives none.
     chooser_parents: Vec<(egui::ViewportId, String)>,
+    /// Background verification for this window's native password open.
+    native_open: Option<dialogs::prompts::NativeOpen>,
     /// The Open With… choosers this window started that are still open, each shown off the UI
     /// thread (#8823): each reports how it went to this window. Per window.
     open_with: Vec<std::sync::mpsc::Receiver<Result<(), String>>>,

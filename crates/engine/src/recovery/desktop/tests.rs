@@ -1013,6 +1013,67 @@ fn scan_in_place_ignores_would_block_and_reports_non_contention_lock_errors() {
     assert!(store_reg_err.scan().is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_retirement_warns_about_changed_bytes_but_defers_a_busy_file() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let dir = files.0.join(".wordcraft-save-backup-dir-100-1.tmp");
+    private_dir(&dir).unwrap();
+    let retired = dir.join(".retiring-0123456789abcdef");
+    fs::write(&retired, b"before").unwrap();
+    let id = new_id().unwrap();
+    let record = in_place_dir(&profile.0).join(&id);
+    private_dir(&record).unwrap();
+    let manifest = InPlaceBackupManifest {
+        version: 1,
+        id,
+        destination: files.0.join("notes.docx"),
+        name: "notes.docx".into(),
+        saved_at: crate::cmd::now_iso(),
+        external_backup: Some(dir.join("backup.orig")),
+        expires_at_unix_secs: Some(unix_secs_now().saturating_add(3600)),
+        routine_retention: true,
+        backup_fingerprint: Some(crate::io::backup_file_fingerprint(&retired).unwrap()),
+    };
+    let registration = record.join("manifest.json");
+    fs::write(&registration, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    fs::write(&retired, b"late edit").unwrap();
+    let guard = File::open(&retired).unwrap();
+    guard.try_lock().unwrap();
+    let mut store = Store::new(profile.0.clone()).unwrap();
+    store.scan().unwrap();
+    assert!(registration.exists());
+    drop(guard);
+    for _ in 0..2 {
+        let warning = store.scan().unwrap_err();
+        assert!(warning.contains(&retired.display().to_string()), "{warning}");
+        assert!(registration.exists());
+        assert_eq!(fs::read(&retired).unwrap(), b"late edit");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupted_retirement_restores_only_after_the_pruner_releases_its_lock() {
+    let files = Temp::new();
+    let orig = files.0.join("backup.orig");
+    let retired = files.0.join(".retiring-1234567890abcdef");
+    fs::write(&retired, b"retained").unwrap();
+    let fingerprint = crate::io::backup_file_fingerprint(&retired).unwrap();
+    let guard = File::open(&retired).unwrap();
+    guard.try_lock().unwrap();
+    assert!(restore_interrupted_retirement(&orig, Some(&fingerprint)).is_err());
+    drop(guard);
+    assert!(restore_interrupted_retirement(&orig, Some("different")).is_err());
+    fs::write(&orig, b"successor").unwrap();
+    assert!(restore_interrupted_retirement(&orig, Some(&fingerprint)).is_err());
+    assert_eq!(fs::read(&orig).unwrap(), b"successor");
+    fs::remove_file(&orig).unwrap();
+    restore_interrupted_retirement(&orig, Some(&fingerprint)).unwrap();
+    assert_eq!(fs::read(&orig).unwrap(), b"retained");
+}
+
 #[test]
 fn retained_move_aside_backup_expires_on_scan_and_is_reclaimable_via_file_recover() {
     let profile = Temp::new();

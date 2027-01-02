@@ -145,8 +145,8 @@ pub(crate) enum AfterPick {
 /// What to do once Save As has written the document.
 pub(crate) enum AfterSave {
     Nothing,
-    /// The AutoSave switch asked for the save: turn AutoSave on.
-    AutoSave,
+    /// Only enable AutoSave if no explicit Off choice superseded this request, including during the picker.
+    AutoSave(u64),
     /// "Save changes?" answered Save: the command it held back (New, Open, Close…) lives in
     /// `closing` and runs once the document is safely written and is still the one asked about.
     Closing,
@@ -162,6 +162,12 @@ pub(crate) struct FilePanelQueue {
 enum FilePick {
     Queued(PickRequest),
     Submitted(PickId),
+    #[cfg(target_os = "linux")]
+    Checking {
+        worker: std::thread::JoinHandle<Result<wordcraft_engine::io::confirmed_output::CapturedOutput, String>>,
+        draft: Box<crate::dialogs::prompts::SaveDraft>,
+        loses_password: bool,
+    },
 }
 
 /// A dialog queued for, or submitted to, the file service.
@@ -267,6 +273,28 @@ impl WordApp {
     /// Pick up the answer of an open file dialog, if it has arrived (every frame, from `logic`),
     /// and finish what it was for. `None` while there is nothing to finish.
     pub(crate) fn poll_file_dialog(&mut self) -> Option<Result<Value, String>> {
+        #[cfg(target_os = "linux")]
+        if let FilePick::Checking { worker, .. } = &self.file_dialog.as_ref()?.pick {
+            if !worker.is_finished() {
+                if let Some(ctx) = &self.ctx {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(25));
+                }
+                return None;
+            }
+            let PendingDialog { pick: FilePick::Checking { worker, draft, loses_password }, after: AfterPick::SaveAs { after, .. }, roots } =
+                self.file_dialog.take()?
+            else {
+                return Some(Err("The save request no longer matches the selected file.".into()));
+            };
+            return Some(wordcraft_engine::file_access::confine(roots.as_ref(), || {
+                if !draft.matches(self) {
+                    return self
+                        .finish_save_as(after, Some(Err("The document changed while checking the destination. Choose Save As again.".into())));
+                }
+                let output = worker.join().unwrap_or_else(|_| Err("Could not verify the save destination".into()));
+                self.confirm_format(after, output, loses_password)
+            }));
+        }
         let FilePick::Submitted(id) = self.file_dialog.as_ref()?.pick else { return None };
         let picked = self.host.files().take_answer(id)?;
         let d = self.file_dialog.take()?;
@@ -331,6 +359,8 @@ impl WordApp {
     fn forget_file_pick(&mut self, pick: FilePick) {
         match pick {
             FilePick::Submitted(id) => self.host.files().forget(id),
+            #[cfg(target_os = "linux")]
+            FilePick::Checking { .. } => {} // Dropping the read-only result cancels the save.
             FilePick::Queued(_) => {
                 if let Some(queue) = &mut self.file_panel_queue {
                     queue.waiting.retain(|&owner| owner != self.windows.shown());
@@ -591,41 +621,130 @@ impl WordApp {
                     }
                     self.show_document(document)?;
                 }
-                // The save's error, kept for the Save Changes prompt to explain (#1445). A plain
-                // Save As (Backstage's Browse…, AutoSave) has no prompt to carry it to, so a
-                // failed write would otherwise leave the Save As page with nothing to say why,
-                // since its own render loop skips the status bar while Backstage is open.
-                // `fail_save_as` reaches both.
-                let result = picked.map(|path| self.run("file.save", json!({"path": path})));
-                let saved = matches!(&result, Some(Ok(v)) if v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some());
-                if saved {
-                    self.ui.backstage = false;
-                    if let Some(ctx) = self.ctx.clone() {
-                        self.canvas.focus_page(&ctx);
+                #[cfg(target_os = "linux")]
+                if let Some(path) = picked.as_deref()
+                    && !self.browser_saves()
+                {
+                    let loses_password = self.session.password.is_some() && !wordcraft_engine::io::can_encrypt(path);
+                    let format = std::path::Path::new(path).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+                    if loses_password
+                        || matches!(
+                            format.as_str(),
+                            "odt"
+                                | "ott"
+                                | "fodt"
+                                | "rtf"
+                                | "html"
+                                | "htm"
+                                | "xhtml"
+                                | "md"
+                                | "markdown"
+                                | "tex"
+                                | "latex"
+                                | "ltx"
+                                | "txt"
+                                | "text"
+                                | "pdf"
+                                | "png"
+                        )
+                    {
+                        use wordcraft_engine::io::confirmed_output::{OutputCheck, begin_capture};
+                        return match begin_capture(std::path::Path::new(path)) {
+                            Ok(OutputCheck::Reading(worker)) => {
+                                let draft = Box::new(crate::dialogs::prompts::SaveDraft::current(self));
+                                self.file_dialog = Some(PendingDialog {
+                                    pick: FilePick::Checking { worker, draft, loses_password },
+                                    after: AfterPick::SaveAs { after, document },
+                                    roots: wordcraft_engine::file_access::current(),
+                                });
+                                if let Some(ctx) = &self.ctx {
+                                    ctx.request_repaint();
+                                }
+                                Ok(json!({"pending": "checkingDestination"}))
+                            }
+                            Ok(OutputCheck::Ready(output)) => self.confirm_format(after, Ok(*output), loses_password),
+                            Err(error) => self.finish_save_as(after, Some(Err(error))),
+                        };
                     }
-                    self.clear_save_as_error();
                 }
-                match after {
-                    AfterSave::Nothing => {
-                        if let Some(Err(error)) = &result {
-                            self.fail_save_as(error);
-                        }
-                        Ok(json!({"saved": saved}))
-                    }
-                    AfterSave::AutoSave => {
-                        if saved {
-                            self.autosave_choice = None;
-                            self.autosave = true;
-                            self.session.autosave = true;
-                        } else if let Some(Err(error)) = &result {
-                            self.fail_save_as(error);
-                        }
-                        Ok(json!({"saved": saved}))
-                    }
-                    // PLAN(shell-w8): sh.A7 continue_after_save
-                    AfterSave::Closing => self.continue_after_save(result, saved),
+                let result = picked.map(|path| self.run("file.save", json!({"path": path})));
+                self.finish_save_as(after, result)
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn confirm_format(
+        &mut self,
+        after: AfterSave,
+        output: Result<wordcraft_engine::io::confirmed_output::CapturedOutput, String>,
+        loses_password: bool,
+    ) -> Result<Value, String> {
+        match output {
+            Ok(output) => {
+                crate::dialogs::prompts::open_save_format_loss(self, after, output, loses_password);
+                Ok(json!({"pending": "saveFormatLoss"}))
+            }
+            Err(error) => self.finish_save_as(after, Some(Err(error))),
+        }
+    }
+
+    pub(crate) fn finish_save_as(&mut self, after: AfterSave, result: Option<Result<Value, String>>) -> Result<Value, String> {
+        // The save's error, kept for the Save Changes prompt to explain (#1445). A plain
+        // Save As (Backstage's Browse…, AutoSave) has no prompt to carry it to, so a
+        // failed write would otherwise leave the Save As page with nothing to say why,
+        // since its own render loop skips the status bar while Backstage is open.
+        // `fail_save_as` reaches both.
+        let saved = matches!(&result, Some(Ok(v)) if v.get("saved").and_then(Value::as_bool) == Some(true) || v.get("downloaded").is_some());
+        if saved {
+            self.ui.backstage = false;
+            if let Some(ctx) = self.ctx.clone() {
+                self.canvas.focus_page(&ctx);
+            }
+            self.clear_save_as_error();
+            if let Some(Ok(value)) = &result
+                && let Some(path) = value.get("unregisteredBackup").and_then(Value::as_str)
+            {
+                // A close could discard the only visible location of the previous version,
+                // or replace it with the format-loss status. Leave the document open.
+                let closing = matches!(after, AfterSave::Closing);
+                if closing {
+                    self.continue_after_save(None, false)?;
+                }
+                let message = if self.session.dirty {
+                    tl!("Saved a copy. The document still has unsaved changes. Recovery could not list the previous version. It is at {path}.")
+                } else if closing {
+                    tl!("Saved and kept the document open. Recovery could not list the previous version. It is at {path}.")
+                } else {
+                    tl!("Saved. Recovery could not list the previous version. It is at {path}.")
+                };
+                let notice = crate::i18n::fmt(message, &[("path", &craft::i18n::path(path, crate::chrome::interface_direction()))]);
+                self.status_long(notice.clone());
+                crate::dialogs::prompts::show_unlisted_backup(self, notice);
+                if closing {
+                    return Ok(json!({"done": false, "saved": true, "unregisteredBackup": path}));
                 }
             }
+        }
+        match after {
+            AfterSave::Nothing => {
+                if let Some(Err(error)) = &result {
+                    self.fail_save_as(error);
+                }
+                Ok(json!({"saved": saved}))
+            }
+            AfterSave::AutoSave(revision) => {
+                if saved && revision == self.autosave_off_revision {
+                    self.autosave_choice = None;
+                    self.autosave = true;
+                    self.session.autosave = true;
+                } else if let Some(Err(error)) = &result {
+                    self.fail_save_as(error);
+                }
+                Ok(json!({"saved": saved}))
+            }
+            // PLAN(shell-w8): sh.A7 continue_after_save
+            AfterSave::Closing => self.continue_after_save(result, saved),
         }
     }
 

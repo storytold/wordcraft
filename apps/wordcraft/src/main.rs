@@ -530,15 +530,10 @@ fn without_launch_args(args: Vec<String>) -> Vec<String> {
 /// template starts a new document instead ([`WordApp::open_from_platform`]), which has no path.
 fn open_non_unicode(app: &mut WordApp, path: &std::path::Path) {
     let name = path.to_string_lossy();
-    let opened = wordcraft_engine::io::read_document(path)
-        .and_then(|bytes| app.open_from_platform(&name, Some(&wordcraft_engine::cmd::insert::base64_encode(&bytes))));
-    match opened {
-        // Not when it waits for a password: that open names the document itself.
-        Ok(r) if r.get("pending").is_none() && !wordcraft_ui_egui::documents::is_word_template(&name) => app.session.path = Some(path.into()),
-        Ok(_) => {}
-        Err(e) => {
-            app.report_open_failure(&name, &e);
-        }
+    if let Err(e) =
+        wordcraft_engine::io::read_document(path).and_then(|bytes| app.open_native_bytes(path, &wordcraft_engine::cmd::insert::base64_encode(&bytes)))
+    {
+        app.report_open_failure(&name, &e);
     }
 }
 
@@ -1158,6 +1153,12 @@ mod tests {
         open_non_unicode(&mut app, &path);
         assert_eq!(app.session.doc.plain_text(wordcraft_doc::StoryRef::Body).trim(), "Bonjour");
         assert_eq!(app.session.path.as_deref(), Some(path.as_path()));
+        let alias = dir.join("alias.txt");
+        std::fs::hard_link(&path, &alias).unwrap();
+        let error = app.session.run("file.saveAs", &serde_json::json!({"path": alias, "copy": true})).unwrap_err();
+        assert!(error.to_string().contains("working document"));
+        assert_eq!(std::fs::read_to_string(&alias).unwrap(), "Bonjour");
+        std::fs::remove_file(alias).unwrap();
 
         app.run("caret.docEnd", serde_json::json!({})).unwrap();
         app.run("text.insert", serde_json::json!({"text": " encore"})).unwrap();

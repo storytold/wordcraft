@@ -79,6 +79,22 @@ expires after 24 hours (`RETAINED_BACKUP_MAX_AGE`): the recovery scan deletes ex
 save keeps at most two per folder. "Reclaim temporary save backups" in the Recover page deletes all
 retained backups at once. It asks for confirmation first, because the previous versions kept beside
 the documents are deleted permanently; the saved documents themselves are not touched.
+
+On Linux, if another program replaces a new file during a confirmed Save As, the error
+can point to a provisional copy beside the document. Open that copy and save it under
+a separate name. On volumes without hard links, this is a snapshot of the displaced
+file. It cannot include later writes through an editor that still has the file open.
+Unlike a recovery generation, this emergency copy is outside the recovery store.
+WordCraft synchronizes the copy but not its parent directories, so a power loss can
+remove its directory entry.
+
+On Linux, confirming a format change can also retain the previous version. Another editor
+may still have that version open. Save its changes under a separate name and close it before
+continuing. Automatic cleanup and Reclaim check for changes before deletion. If locking
+is unavailable or another editor ignores the lock, edits written between that check and
+deletion can be lost. Discard deletes the selected recovery copy and its retained backup
+without checking for edits or taking the lock. Close the other editor before discarding.
+
 Over-limit writes report an error and retain the previous valid copy. A failure caused by the
 snapshot itself (the size limit, the folder or disk budget, a value the format cannot keep) is
 not retried until the document changes; other failures, such as a lock or I/O error, are tried
