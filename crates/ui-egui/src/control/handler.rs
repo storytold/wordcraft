@@ -52,6 +52,7 @@ pub fn inspect(app: &mut WordApp, ctx: &egui::Context) -> Value {
     // needs the full path (#8421).
     let mut ui = app.prefs();
     ui.recent.clone_from(&app.ui.recent);
+    let (page_indices, pages): (Vec<_>, Vec<_>) = app.canvas.page_rects().map(|(page, r)| (page, rect(r))).unzip();
     json!({
         "ui": ui,
         "view": app.session.view,
@@ -60,7 +61,8 @@ pub fn inspect(app: &mut WordApp, ctx: &egui::Context) -> Value {
         "dialogs": open_dialogs(app),
         "window": [r.width(), r.height()],
         "canvasRect": app.canvas.canvas_rect().map(rect),
-        "pages": app.canvas.page_rects().map(|(_, r)| rect(r)).collect::<Vec<_>>(),
+        "pages": pages,
+        "pageIndices": page_indices,
         "scale": app.canvas.zoom(),
         "caret": caret,
         "balloon": app.canvas.selected_balloon(),

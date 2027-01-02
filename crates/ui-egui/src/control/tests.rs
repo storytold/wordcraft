@@ -442,6 +442,27 @@ fn every_method_the_protocol_doc_lists_is_answered() {
     assert!(matches!(control::handle(&mut app(), &ctx, &req), Reply::AfterInput));
 }
 
+#[test]
+fn inspect_maps_the_visible_pages_after_scrolling_to_the_end() {
+    let mut a = app();
+    a.run("document.setText", json!({"text": "line\n".repeat(250)})).unwrap();
+    let mut h = harness(a);
+    h.state_mut().run("caret.docEnd", json!({})).unwrap();
+    frames(&mut h, 8);
+    let before = send(&mut h, "ui.inspect", json!({}));
+    let shown = &before["result"];
+    let indices = shown["pageIndices"].as_array().unwrap();
+    assert_eq!(indices.len(), shown["pages"].as_array().unwrap().len());
+    assert!(indices[0].as_u64().unwrap() > 0);
+    let query = send(&mut h, "engine.execute", json!({"command": "document.blockRects", "params": {"from": 0}}));
+    assert_eq!(query["result"]["rects"][0]["page"], 0, "{query}");
+    frames(&mut h, 2);
+    let after = send(&mut h, "ui.inspect", json!({}));
+    for key in ["pages", "pageIndices", "caret"] {
+        assert_eq!(after["result"][key], shown[key], "{key}");
+    }
+}
+
 /// #8421: `ui.inspect` lists recent documents as full paths that `file.open` can open, not the
 /// `~/...` form the preferences file keeps.
 #[test]

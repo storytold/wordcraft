@@ -200,6 +200,21 @@ language… or Refresh buttons. An install or a refresh runs in the background
 (`"started": true`); `proof.packs` reports its progress, then the result.
 `ui.dialog {"name": "languageData"}` opens About › Language data.
 
+### Locating body blocks
+
+Use `engine.execute` with `{"command":"document.blockRects","params":{"from":2,"to":4}}` to
+locate blocks 2 through 4 without moving the caret or scrolling. The indices are the zero-based
+body indices from `document.inspect`. Omit `to` for one block. Both ends must exist and
+`to` must be at least `from`.
+
+Each entry in `rects` has a `block`, a zero-based layout `page` (as in `document.layout`'s
+caret), and a `rect` with `x`, `y`, `w`, and `h` in points from the page's top left. The box
+covers the paragraph's lines or the table's cells on that page. A block spanning pages has
+one entry per page. Blocks with no visible layout have no entry.
+
+In `ui.inspect`, `pageIndices[i]` identifies the layout page shown at `pages[i]` (screen
+left, top, width, height). A page outside the view may be absent from these arrays.
+
 ### Open documents
 
 Several documents can be open at once. Each has an id, a whole number that stays the same while
