@@ -5617,3 +5617,14 @@ fn autosave_leaves_a_file_another_program_changed() {
     assert!(a.session.dirty);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ui_setting_commands_reject_non_string_value() {
+    let mut a = app();
+    for cmd in ["ui.theme", "ui.animations", "ui.statusCount", "ui.scrollSpeed", "ui.touchpadScrollSpeed", "ui.language"] {
+        assert!(a.run(cmd, json!({})).is_ok(), "{cmd}: reading without value succeeds");
+        for bad in [json!(true), json!(1), json!(null), json!([]), json!({})] {
+            assert!(a.run(cmd, json!({"value": bad})).is_err(), "{cmd} should reject {bad}");
+        }
+    }
+}
