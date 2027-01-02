@@ -94,6 +94,14 @@ pub(super) fn styles(app: &mut WordApp, ui: &mut Ui) {
     if Button::new(tl!("Manage Styles…").to_owned()).show(ui).clicked() {
         let _ = app.run("styles.manage", json!({}));
     }
+    if Button::new(tl!("Select Similar Formatting (First Match)").to_owned()).show(ui).clicked() {
+        match app.run("select.similar", json!({})) {
+            Ok(_) => {
+                app.canvas.focus_page(&ctx);
+            }
+            Err(error) => app.status(error),
+        }
+    }
     if clicked(&ToggleButton::new(tl!("Style Inspector").to_owned(), Bind::given(app.session.view.style_inspector)).show(ui).response) {
         let _ = app.run("styles.inspector", json!({}));
     }

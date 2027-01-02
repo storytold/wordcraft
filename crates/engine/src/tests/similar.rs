@@ -150,3 +150,29 @@ fn select_similar_ranges_can_be_deleted_in_reverse_without_touching_nonmatches()
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(text(&s), "alpha  gamma ");
 }
+
+#[test]
+fn select_similar_matches_paragraph_style_as_well_as_run_formatting() {
+    let mut doc = Document::from_text("Body\nOne\nTwo\nThree\nMore");
+    for i in [1, 2, 3] {
+        doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(i)).unwrap().props.style = Some("Heading1".into());
+    }
+    doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(4)).unwrap().props.style = Some("Normal".into());
+    let mut s = Session::new(doc);
+    run(&mut s, "select.range", json!({"anchor": Pos::body(2, 0), "focus": Pos::body(2, 3)}));
+    run(&mut s, "format.italic", json!({"value": true}));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(3, 1)}));
+    let matches = run(&mut s, "select.similar", json!({}));
+    assert_eq!(
+        matches["ranges"],
+        json!([
+            {"anchor": Pos::body(1, 0), "focus": Pos::body(1, 3)},
+            {"anchor": Pos::body(3, 0), "focus": Pos::body(3, 5)}
+        ])
+    );
+    assert_eq!(s.sel.anchor, Pos::body(1, 0));
+    run(&mut s, "caret.set", json!({"pos": Pos::body(4, 1)}));
+    let matches = run(&mut s, "select.similar", json!({}));
+    assert_eq!(matches["runs"], 2, "implicit and explicit Normal are the same style");
+    assert_eq!(s.sel.anchor, Pos::body(0, 0));
+}
