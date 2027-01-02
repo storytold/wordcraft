@@ -22,7 +22,7 @@ pub fn commands(app: &crate::WordApp) -> Vec<Value> {
             "params":"printer?: discovered name; copies?: integer 1..999; duplex?: printerDefault|off|longEdge|shortEdge|null; grayscale?: bool; refresh?: bool. Empty params inspect printer/copies/duplex/grayscale, printers, busy/discovering/ready and status/detail. Updates are atomic; refresh discovers only on native hosts. Never submits or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printPage", "label":"Print page settings", "location":"File › Print", "shortcut":null,
-            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name|form ID from printerPapers; preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect, including the selected printer’s available forms. Updates are atomic. Never prints or opens a dialog.",
+            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name|form ID from printerPapers; previewPageNumbers?: boolean (preview only); preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect, including the selected printer’s available forms. Updates are atomic. Never prints or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printSubmit", "label":"Submit print job", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
         json!({"id":"ui.print", "label":"Print (alias of ui.printSubmit)", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
@@ -110,9 +110,11 @@ fn one_of<'a>(object: &'a serde_json::Map<String, Value>, key: &str, ids: impl I
 /// Never prints or opens a dialog. Paper discovery runs on a separate worker.
 pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Value, String> {
     let object = params.as_object().ok_or("print page settings must be an object")?;
-    const KEYS: [&str; 8] = ["range", "pages", "parity", "orientation", "pagesPerSheet", "paper", "preview", "zoom"];
+    const KEYS: [&str; 9] = ["previewPageNumbers", "range", "pages", "parity", "orientation", "pagesPerSheet", "paper", "preview", "zoom"];
     if object.keys().any(|key| !KEYS.contains(&key.as_str())) {
-        return Err("unknown print page setting; use range, pages, parity, orientation, pagesPerSheet, paper, preview or zoom".into());
+        return Err(
+            "unknown print page setting; use range, pages, parity, orientation, pagesPerSheet, paper, previewPageNumbers, preview or zoom".into()
+        );
     }
     update_papers(app, false, None);
     let mut next = app.print.settings.clone();
@@ -161,12 +163,15 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
             _ => return Err("zoom must be a number from 0.1 to 5, or null to fit".into()),
         };
     }
+    if let Some(value) = object.get("previewPageNumbers") {
+        app.print.preview_page_numbers = value.as_bool().ok_or("previewPageNumbers must be a boolean")?;
+    }
     app.print.settings = next;
     app.print.view = view;
     let settings = &app.print.settings;
     Ok(json!({
         "range": settings.range, "pages": settings.pages, "parity": settings.parity, "orientation": settings.orientation,
-        "pagesPerSheet": settings.pages_per_sheet, "paper": settings.paper, "preview": settings.preview,
+        "pagesPerSheet": settings.pages_per_sheet, "paper": settings.paper, "preview": settings.preview, "previewPageNumbers": app.print.preview_page_numbers,
         "printerPapers": app.print.papers.forms.iter().map(|(id, form)| json!({"id": id, "name": form.name, "size": form.size})).collect::<Vec<_>>(),
         "zoom": if app.print.view.fit { Value::Null } else { json!(app.print.view.transform.scale) },
     }))

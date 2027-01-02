@@ -11,7 +11,7 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{PreviewPane, PreviewState, PreviewZoom};
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::primitives::textures::{Priority, Revision, TextureState, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
-use craft::ui::style::SurfaceKind;
+use craft::ui::style::{Corners, SurfaceKind};
 use egui::{Color32, ColorImage, Mesh, Rect, Shape, Stroke, StrokeKind, Ui, Vec2, pos2};
 use wordcraft_layout::DocLayout;
 
@@ -163,6 +163,22 @@ fn band_with_pixel(min: f32, max: f32, clip_min: f32, clip_max: f32, scale: f32,
     ((pixel / scale).max(clip_min), ((pixel + 1.0) / scale).min(clip_max))
 }
 
+/// Label only occupied slots. Keep the type readable at fit zoom and skip badges that would cross a slot edge.
+fn paint_numbers(draw: &ContentPainterCx, picture: Rect, sheet: &wordcraft_engine::print::Sheet, font: &egui::FontId) {
+    let scale = picture.size() / egui::vec2(sheet.width, sheet.height);
+    let ink = draw.ink_on(SurfaceKind::Well);
+    for slot in &sheet.slots {
+        let cell = Rect::from_min_size(picture.min + egui::vec2(slot.x, slot.y) * scale, egui::vec2(slot.width, slot.height) * scale);
+        let text = draw.painter.layout_no_wrap((slot.page + 1).to_string(), font.clone(), ink);
+        let pad = text.size().y * 0.2;
+        let badge = Rect::from_min_size(cell.min + Vec2::splat(pad), text.size() + Vec2::splat(2.0 * pad));
+        if cell.contains_rect(badge) {
+            draw.surface(badge, SurfaceKind::Well, Corners::None);
+            draw.painter.galley(badge.min + Vec2::splat(pad), text, ink);
+        }
+    }
+}
+
 /// The preview (#1156): the sheet fills the pane, a bar below pages through the sheets and zooms; zoomed in,
 /// the sheet pans.
 pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
@@ -192,6 +208,15 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     let request = ThumbRequest::for_cell(room.max_elem(), ctx.pixels_per_point());
     let state = thumbnails(&ctx).state(&ctx, &SheetSource::new(app, lay, &sheets), &page, &request, Priority::VISIBLE);
     let label = crate::i18n::fmt(tl!("Sheet {page} of {pages}"), &[("page", &(page + 1).to_string()), ("pages", &total.to_string())]);
+    let numbered = matches!(&state, TextureState::Ready(_)) && app.print.preview_page_numbers && app.print.settings.pages_per_sheet != "1";
+    let sheet = &sheets[page];
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let pane_label = if numbered && !sheet.slots.is_empty() {
+        let numbers = sheet.slots.iter().map(|slot| (slot.page + 1).to_string()).collect::<Vec<_>>().join(", ");
+        crate::i18n::fmt(tl!("{sheet}. Pages: {numbers}"), &[("sheet", &label), ("numbers", &numbers)]).to_string()
+    } else {
+        label.to_string()
+    };
     let mut view = app.print.view.clone();
     let mut step = None;
     // The pane takes the room the settings column leaves, the bar under it (production: the sheet at the page's
@@ -218,9 +243,14 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
             },
         };
         let ready = matches!(shown, PreviewState::Ready(_));
-        let pane = PreviewPane::state(label.clone(), shown, &pane_view)
+        let pane = PreviewPane::state(pane_label.clone(), shown, &pane_view)
             .sizing(Sizing::Fill)
-            .overlay(|draw, _, picture| paint_sheet_edge(draw, picture))
+            .overlay(|draw, _, picture| {
+                paint_sheet_edge(draw, picture);
+                if numbered {
+                    paint_numbers(draw, picture, sheet, &font);
+                }
+            })
             .show(ui);
         // Stack gives the well its final height after accounting for the bar below it.
         let measured = pane.response.rect.size();
@@ -344,6 +374,44 @@ mod tests {
         }
         for clipped in shapes {
             collect(&clipped.shape, clipped.clip_rect, found);
+        }
+    }
+
+    /// Check the drawn overlay independently of the preview's accessible name.
+    #[test]
+    fn preview_numbers_follow_occupied_slots_and_fit_inside_them() {
+        let doc = Document::from_text("1\u{c}2\u{c}3\u{c}4\u{c}5");
+        let app = WordApp::new(Session::new(doc), crate::Services::default());
+        let mut h = crate::test_harness::builder_with(|| crate::test_harness::install_spec().app_id(crate::os_window::app_id()))
+            .with_size(egui::vec2(1000.0, 600.0))
+            .build_eframe(|_| app);
+        h.state_mut().run("file.print", json!({})).unwrap();
+        h.state_mut().run("ui.printPage", json!({"range":"custom","pages":"2,4-5","pagesPerSheet":2,"previewPageNumbers":true})).unwrap();
+        for (settings, expected) in [
+            (json!({"preview":0}), vec![("2", true), ("4", false)]),
+            (json!({"preview":1}), vec![("5", true)]),
+            (json!({"pagesPerSheet":16,"preview":0,"zoom":0.1}), vec![]),
+        ] {
+            h.state_mut().run("ui.printPage", settings).unwrap();
+            h.run_steps(6);
+            let mut shapes = Vec::new();
+            sheet_shapes(&h.output().shapes, &mut shapes);
+            let picture = shapes
+                .iter()
+                .filter_map(|(shape, _)| match shape {
+                    Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => Some(mesh.calc_bounds()),
+                    _ => None,
+                })
+                .max_by(|a, b| a.area().total_cmp(&b.area()))
+                .expect("preview texture");
+            let numbers: Vec<_> = shapes
+                .iter()
+                .filter_map(|(shape, _)| match shape {
+                    Shape::Text(text) if picture.contains(text.pos) => Some((text.galley.text(), text.pos.x < picture.center().x)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(numbers, expected, "sheet bounds {picture:?}");
         }
     }
 
