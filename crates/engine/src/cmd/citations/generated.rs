@@ -46,12 +46,28 @@ pub(crate) fn generated_list(s: &mut Session, instr: &str, title: &str) -> Resul
 /// [`generated_list`] whose entries take `leader`. The leader lives in the entries' tab stops (as
 /// in a table of contents) and an update keeps the first entry's, so a placeholder entry carries
 /// it through the rebuild, however the lists above it change.
+/// Keep the heading or entry style in control when it specifies direction. Otherwise
+/// carry the surrounding direction only when it differs from the style's default.
+fn bibliography_direction(doc: &Document, props: &wordcraft_doc::ParaProps, rtl: bool) -> Option<bool> {
+    let styles = &doc.styles;
+    let id = props.style.as_deref().unwrap_or("Normal");
+    if styles.chain(id).iter().rev().take_while(|st| st.id != "Normal").any(|st| st.para.bidi.is_some()) {
+        return None;
+    }
+    (styles.resolve_para(props).bidi != rtl).then_some(rtl)
+}
+
 fn generated_list_with(s: &mut Session, instr: &str, title: &str, leader: Option<TabLeader>) -> Result<(), CmdError> {
     let at = delete_selection(s)?;
     if at.story != StoryRef::Body || at.path.depth() > 0 {
         return Err(CmdError::Failed("lists go in the main text".into()));
     }
     let mut head = if title.is_empty() { Paragraph::new() } else { Paragraph::with_text(title, CharProps::default()).styled("Heading1") };
+    if instr.starts_with("BIBLIOGRAPHY")
+        && let Some(anchor) = s.doc.para_at(&at)
+    {
+        head.props.bidi = bibliography_direction(&s.doc, &head.props, s.doc.styles.resolve_para(&anchor.props).bidi);
+    }
     let end = head.len();
     head.insert_object(
         end,
@@ -320,10 +336,22 @@ pub fn update_generated(s: &mut Session) -> Result<(), CmdError> {
         // The pages are read from the layout: one kept from before the entries went (a contents
         // table updated just before leaves one) has every caption that many blocks further on.
         s.touch();
+        // A refresh can run with the caret anywhere. Use this bibliography's own
+        // heading, including the direction saved in a reopened document.
+        let entry_bidi = if kind.starts_with("BIBLIOGRAPHY") {
+            s.doc.body.get(i).and_then(|b| b.as_para()).and_then(|head| {
+                let rtl = s.doc.styles.resolve_para(&head.props).bidi;
+                let props = wordcraft_doc::ParaProps { style: Some(ENTRY_STYLE.into()), ..Default::default() };
+                bibliography_direction(&s.doc, &props, rtl)
+            })
+        } else {
+            None
+        };
         let lines = entries_for(s, &kind);
         let width = crate::cmd::page::sect(s).text_width();
         for (k, (text, hanging)) in lines.into_iter().enumerate() {
             let mut para = Paragraph::with_text(&text, CharProps::default()).styled(ENTRY_STYLE);
+            para.props.bidi = entry_bidi;
             if hanging {
                 para.props.indent_left = Some(36.0);
                 para.props.indent_first = Some(-36.0);

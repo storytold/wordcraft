@@ -1,0 +1,1 @@
+- 2026-12-31 · Bibliographies follow the insertion paragraph’s direction and rebuild their entries using the bibliography heading, including after a citation-style change (#66).
