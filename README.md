@@ -61,6 +61,8 @@
   <a href="#why-wordcraft">Why WordCraft</a> ·
   <a href="#what-works-today">What works today</a> ·
   <a href="#quick-start">Quick start</a> ·
+  <a href="docs/usage/README.md">User guide</a> ·
+  <a href="docs/usage/usage.md">English</a> ·
   <a href="#for-agents-cli-and-mcp">For agents</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#roadmap">Roadmap</a> ·
