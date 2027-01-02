@@ -1275,11 +1275,11 @@ impl Scan {
             }
             // In current layout the first text cluster must fit the indented span beside a
             // float. Give it the next span or a full-width line when it fits there. An inline
-            // object can't be broken, so it moves on whole in every layout, as a word does; only
-            // a horizontal rule stays on its line.
+            // object can't be broken, so it moves on whole in every layout, as a word does; a
+            // horizontal rule and a floating object's anchor, which takes no room, stay put.
             let moves_on = match c.kind {
                 ClKind::Text => bk.layout_2013,
-                ClKind::Object(k) => !bk.rules.contains(&k),
+                ClKind::Object(k) => takes_room(c) && !bk.rules.contains(&k),
                 _ => false,
             };
             if moves_on && self.narrowed && bk.skipped < 50 && advance <= bk.base_right - self.row_lo + 0.01 {
