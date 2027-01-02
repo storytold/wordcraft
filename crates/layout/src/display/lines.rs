@@ -87,8 +87,10 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
     }
 }
 
-/// The run of clusters starting at `start` that share the style `style` (index `style_index`), with
-/// its glyphs, the text they draw and each glyph's byte range, as [`GlyphRun`].
+/// The run of clusters starting at `start` that share the style `style` (index `style_index`) and bidi
+/// level, with its glyphs, the text they draw and each glyph's byte range, as [`GlyphRun`]. In
+/// top-to-bottom `vert` text it also ends at a tab or a non-zero-width inline object; one that
+/// starts the run is a run of its own, with no glyphs.
 fn collect_glyph_run(ctx: &LineContext<'_, '_, '_>, start: usize, style_index: u32, style: &crate::para::StyleRun) -> GlyphRun {
     let (pl, para, line, x, base) = (ctx.pl, ctx.para, ctx.line, ctx.x, ctx.base);
     let si = style_index;
@@ -108,9 +110,18 @@ fn collect_glyph_run(ctx: &LineContext<'_, '_, '_>, start: usize, style_index: u
     let symbol_font = wordcraft_doc::symbol_fonts::is_symbol_font(&st.rc.font);
     // On a bidirectional line a run also ends where the direction does, so each piece reads one way.
     let level = |k: usize| k.checked_sub(line.c0).and_then(|i| line.vis.get(i)).map(|v| v.level);
+    let vert_down = ctx.down && st.rc.vert;
     while k < line.c1 {
         let Some(c) = pl.clusters.get(k) else { break };
         if c.style != si || level(k) != level(start) {
+            break;
+        }
+        // Horizontal-in-vertical runs must not span across tabs or inline objects, or
+        // `placement()` and `tate_chu_yoko()` include the gap width in the glyph layout.
+        if vert_down && (c.kind == ClKind::Tab || matches!(c.kind, ClKind::Object(_) if c.adv > 0.0)) {
+            if k == start {
+                k += 1;
+            }
             break;
         }
         let cx = x + line.cl_left(k).unwrap_or(0.0);
@@ -187,8 +198,9 @@ fn collect_glyph_run(ctx: &LineContext<'_, '_, '_>, start: usize, style_index: u
     GlyphRun { start, end: k, glyphs, text, ranges }
 }
 
-/// A run of clusters that share one style, with the glyphs it draws: their places on the line,
-/// the text they stand for, and that text's byte range per glyph.
+/// A run of clusters that share one style and bidi level (and, in top-to-bottom `vert` text, do
+/// not cross a tab or non-zero-width inline object), with the glyphs it draws: their places on the
+/// line, the text they stand for, and that text's byte range per glyph.
 struct GlyphRun {
     /// Cluster index of the run's first cluster.
     start: usize,
@@ -317,8 +329,15 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
     }
     let marks = run_marks(ctx, st);
     if marks.del_mark == Some(DeleteMark::Caret) {
-        // A caret where the text was, instead of the text.
-        deletion_caret(ctx, start, st, &marks, out);
+        // A caret where the text was, instead of the text. Only at the start of a style and bidi
+        // level stretch, so a `vert` run split at a tab or inline object draws one caret.
+        let level = |i: usize| i.checked_sub(ctx.line.c0).and_then(|j| ctx.line.vis.get(j)).map(|v| v.level);
+        let continues = start > ctx.line.c0
+            && ctx.pl.clusters.get(start - 1).zip(ctx.pl.clusters.get(start)).is_some_and(|(prev, cur)| prev.style == cur.style)
+            && level(start - 1) == level(start);
+        if !continues {
+            deletion_caret(ctx, start, st, &marks, out);
+        }
         return;
     }
     if marks.del_mark == Some(DeleteMark::Hash) {
