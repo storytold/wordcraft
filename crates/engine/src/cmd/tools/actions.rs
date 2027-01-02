@@ -422,8 +422,17 @@ pub(super) fn search_commands(s: &mut Session, v: &Value) -> CmdResult {
 /// what they ask (no dialog).
 pub(super) fn customize_ribbon(s: &mut Session, v: &Value) -> CmdResult {
     let reg = s.registry.clone();
+    // Taken before the ribbon is borrowed: a toolbar file never replaces an open document's file.
+    let open = s.open_paths();
     let l = &mut s.ribbon;
     let e = CmdError::Params;
+    // An imported toolbar replaces the whole toolbar, so an edit of the old one in the same call
+    // would be reported as done and then be gone: refused before anything changes.
+    if v.get("qatImport").is_some()
+        && let Some(edit) = ["qatAdd", "qatRemove", "qatMove"].into_iter().find(|key| v.get(key).is_some())
+    {
+        return Err(e(format!("`qatImport` replaces the toolbar, so it can't be used with `{edit}`; edit the toolbar in a later call")));
+    }
     let str_of = |x: &Value, k: &str| x.get(k).and_then(Value::as_str).map(str::to_string);
     let req = |x: &Value, k: &str| p::req_str(x, k).map(str::to_string);
     let by = |x: &Value| x.get("by").and_then(Value::as_i64).ok_or_else(|| e("`by` (integer, e.g. -1 or 1) is required".into()));
@@ -488,6 +497,38 @@ pub(super) fn customize_ribbon(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(x) = v.get("qatMove") {
         asked = true;
         l.qat_move(&req(x, "command")?, by(x)?).map_err(e)?;
+    }
+    // The toolbar is read from a file before it is written to one, so both in one call copy
+    // the imported toolbar. Paths stay inside the automation roots ([`crate::io`]).
+    let before_import = l.qat.clone();
+    if let Some(x) = v.get("qatImport") {
+        asked = true;
+        let path = x.as_str().ok_or_else(|| e("`qatImport` is the path of a Quick Access Toolbar file".into()))?;
+        let bytes = crate::io::read_file_capped(path, crate::ribbon::MAX_QAT_FILE, "Quick Access Toolbar file").map_err(CmdError::Failed)?;
+        let text = String::from_utf8(bytes).map_err(|_| CmdError::Failed(format!("{path}: this is not a Quick Access Toolbar file")))?;
+        let read = l.qat_from_file(&reg, &text).map_err(|why| CmdError::Failed(format!("{path}: {why}")))?;
+        out.insert("imported".into(), json!(read.commands));
+        out.insert("skipped".into(), json!(read.skipped));
+    }
+    if let Some(x) = v.get("qatExport") {
+        asked = true;
+        let path = x.as_str().ok_or_else(|| e("`qatExport` is the path to save the Quick Access Toolbar to".into()));
+        // The file is a toolbar file by its name too, as an exported PDF is a .pdf: a document's
+        // name is never the one written. An open document's file is refused whatever its name.
+        let written = path.and_then(|path| {
+            let suffix = format!(".{}", crate::ribbon::QAT_FILE_EXT);
+            let path = if path.to_ascii_lowercase().ends_with(&suffix) { path.to_string() } else { format!("{path}{suffix}") };
+            crate::io::write_file_beside_open(&path, l.qat_file().as_bytes(), &open).map_err(CmdError::Failed)?;
+            Ok(path)
+        });
+        match written {
+            Ok(path) => out.insert("exported".into(), json!(path)),
+            Err(why) => {
+                // The call failed as a whole: the toolbar it read in is not kept.
+                l.qat = before_import;
+                return Err(why);
+            }
+        };
     }
     out.insert("tabs".into(), serde_json::to_value(l.tabs().as_ref()).unwrap_or(Value::Null));
     out.insert("qat".into(), json!(l.qat()));

@@ -140,6 +140,10 @@ pub(crate) enum AfterPick {
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
     Sources,
+    /// Read the Quick Access Toolbar from the picked file (`import`) or save it there, through
+    /// `tools.customizeRibbon` (#5890).
+    #[cfg(not(target_arch = "wasm32"))]
+    Toolbar { import: bool },
 }
 
 /// What to do once Save As has written the document.
@@ -277,13 +281,26 @@ impl WordApp {
         wordcraft_engine::file_access::confine(roots.as_ref(), || self.finish_dialog(d, picked))
     }
 
+    /// A file dialog for the Quick Access Toolbar that gave no answer for a reason other than a
+    /// cancel: Customize Quick Access Toolbar says `why`, as the status bar does (#5890).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn toolbar_pick_failed(&mut self, after: &AfterPick, why: &str) {
+        if matches!(after, AfterPick::Toolbar { .. }) {
+            crate::dialogs::dialogs_ribbon::toolbar_file_dialog_failed(self, why);
+        }
+    }
+
     /// Finishes what the dialog `d` was for with its answer `picked`.
     fn finish_dialog(&mut self, d: PendingDialog, picked: Picked) -> Option<Result<Value, String>> {
         match picked {
             Picked::Cancelled => Some(self.finish_pick(d.after, None)),
             Picked::Unavailable(cause) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                self.status(craft::dialogs::ui::UnavailableWords::default().sentence(&cause));
+                {
+                    let why = craft::dialogs::ui::UnavailableWords::default().sentence(&cause);
+                    self.toolbar_pick_failed(&d.after, &why);
+                    self.status(why);
+                }
                 #[cfg(target_arch = "wasm32")]
                 self.status(format!("No file dialog can open: {cause}"));
                 Some(self.finish_pick(d.after, None))
@@ -294,6 +311,8 @@ impl WordApp {
                 if matches!(d.after, AfterPick::SaveAs { after: AfterSave::Nothing, .. }) {
                     self.fail_save_as(&reason);
                 } else {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.toolbar_pick_failed(&d.after, &reason);
                     self.status(reason);
                 }
                 Some(self.finish_pick(d.after, None))
@@ -498,6 +517,11 @@ impl WordApp {
                     self.status(msg);
                 }
                 r
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::Toolbar { import } => {
+                let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
+                crate::dialogs::dialogs_ribbon::finish_toolbar_file(self, import, &path)
             }
             AfterPick::Recipients => {
                 let Some(path) = picked else { return Ok(json!({"cancelled": true})) };
