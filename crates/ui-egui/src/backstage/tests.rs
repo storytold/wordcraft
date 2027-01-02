@@ -530,9 +530,10 @@ fn a_long_personal_template_name_wraps_inside_its_card() {
     let mut h = new_page_harness(Some(dir.path().to_owned()));
     search_for(&mut h, "Quarterly");
     let card = h.get_by_label(name).rect();
-    let text = h.output().shapes.iter().find_map(|s| caption(&s.shape, name)).expect("the template name is drawn");
+    let (clip, text) = h.output().shapes.iter().find_map(|s| caption(&s.shape, name).map(|t| (s.clip_rect, t))).expect("the template name is drawn");
     assert!(text.galley.rows.len() > 1 && !text.galley.elided, "the whole name fits across lines");
     assert!(card.contains_rect(text.visual_bounding_rect()), "the name stays on its card");
+    assert!(clip.contains_rect(text.visual_bounding_rect()), "clipping hides none of the name");
 }
 
 /// File › New lists the user templates folder's templates under Personal (#2852), by
