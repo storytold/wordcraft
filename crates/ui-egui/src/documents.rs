@@ -148,6 +148,7 @@ impl WordApp {
         {
             self.show_document(id)?;
         }
+        let path = crate::portal_path::resolve_open_path(path);
         self.run("file.open", json!({"path": path}))
     }
 
