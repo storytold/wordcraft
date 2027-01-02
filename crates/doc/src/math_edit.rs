@@ -147,6 +147,37 @@ fn upright_at(root: &Arg, path: &[(usize, usize)]) -> bool {
 
 /// Set every run in `root`, at any depth, bold or not (see [`bolded`]).
 pub fn set_bold_all(root: &mut Arg, on: bool) {
+    bold_argument(root, on, false, 0);
+}
+
+/// Set bold between two valid math positions. Crossing arguments selects the enclosing
+/// structure. Return the end in the common argument, whose path survives run splits.
+pub fn set_bold_range(root: &mut Arg, anchor: &MathPos, focus: &MathPos, on: bool) -> Option<MathPos> {
+    if clamp(root, anchor) != *anchor || clamp(root, focus) != *focus {
+        return None;
+    }
+    let range = span(root, anchor, focus);
+    if range.is_empty() {
+        return None;
+    }
+    let upright = upright_at(root, &range.path);
+    let arg = arg_at_mut(root, &range.path)?;
+    let mut next = arg.clone();
+    let i = split_at(&mut next, range.start);
+    let j = split_at(&mut next, range.end);
+    let mut selected: Arg = next.drain(i..j).collect();
+    let mut has_text = false;
+    each_run_mut(&mut selected, &mut |r| has_text |= !r.text.is_empty());
+    if !has_text {
+        return None;
+    }
+    bold_argument(&mut selected, on, upright, range.path.len());
+    next.splice(i..i, selected);
+    *arg = merge_shallow(next);
+    Some(MathPos::new(range.path, range.end))
+}
+
+fn bold_argument(root: &mut Arg, on: bool, upright: bool, depth: usize) {
     fn go(a: &mut Arg, on: bool, upright: bool, depth: usize) {
         if depth > MAX_DEPTH {
             return;
@@ -167,7 +198,7 @@ pub fn set_bold_all(root: &mut Arg, on: bool) {
         }
         *a = out;
     }
-    go(root, on, false, 0);
+    go(root, on, upright, depth);
     *root = merge_runs(std::mem::take(root));
 }
 

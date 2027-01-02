@@ -34,6 +34,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"pos"?: {"path": [[node, child]…], "off": n}}"#),
         CommandSpec::new("equation.exit", "Leave Equation", "Equation", exit).pure().when(editing).params(r#"{"before"?: bool}"#),
         CommandSpec::new("equation.type", "Type in Equation", "Equation", type_text).when(editing).params(r#"{"text": string}"#),
+        CommandSpec::new("equation.boldRange", "Bold Equation Range", "Equation", bold_range)
+            .when(editing)
+            .params(r#"{"anchor": {"path"?: [[node, child]…], "off": n}, "focus": same, "value": bool} (zero-based character or structure units. Crossing arguments includes the enclosing structure. Moves to the range end.)"#),
         CommandSpec::new("equation.insertStructure", "Insert Structure", "Equation › Structures", insert_structure)
             .params(r#"{"id"?: string (see equation.gallery), "linear"?: string, "latex"?: string}"#),
         CommandSpec::new("equation.insertSymbol", "Insert Symbol", "Equation › Symbols", insert_symbol).params(r#"{"char": string}"#),
@@ -490,6 +493,31 @@ fn insert_symbol(s: &mut Session, v: &Value) -> CmdResult {
     })?;
     if let Some(m) = s.math.as_mut() {
         m.pos = pos;
+    }
+    apply_effect(s, effect, false);
+    result(s)
+}
+
+fn bold_range(s: &mut Session, v: &Value) -> CmdResult {
+    let m = current(s)?;
+    if s.doc.settings.track_changes {
+        return Err(CmdError::Disabled("cannot track formatting inside an equation".into()));
+    }
+    let position = |key: &str| {
+        v.get(key)
+            .filter(|p| p.get("off").is_some())
+            .and_then(|p| serde_json::from_value::<MathPos>(p.clone()).ok())
+            .ok_or_else(|| CmdError::Params(format!("invalid equation position: {key}")))
+    };
+    let (a, b) = (position("anchor")?, position("focus")?);
+    let on = v.get("value").and_then(Value::as_bool).ok_or_else(|| CmdError::Params("expected a boolean value".into()))?;
+    let end = Pos { off: m.at.off + OBJ.len_utf8(), ..m.at.clone() };
+    super::controls::check_edit(s, &m.at, &end)?;
+    let (pos, effect) = edit_eq(s, &m.at, true, |math, _| me::set_bold_range(&mut math.nodes, &a, &b, on))?;
+    let pos = pos.ok_or_else(|| CmdError::Params("expected an equation range containing text".into()))?;
+    if let Some(m) = s.math.as_mut() {
+        m.pos = pos;
+        m.bold = None;
     }
     apply_effect(s, effect, false);
     result(s)

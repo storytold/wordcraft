@@ -416,6 +416,7 @@ fn check_formatting(s: &Session, id: &str, params: &Value) -> Result<(), CmdErro
         || matches!(
             id,
             "edit.pasteFormat"
+                | "equation.boldRange"
                 | "layout.fitOnePage"
                 | "table.shading"
                 | "table.borders"
