@@ -228,6 +228,12 @@ Web: `cd apps/wordcraft-web && trunk serve`, then open <http://127.0.0.1:8771/?s
 
 WordCraft was designed to be driven by people *and* by AI agents.
 
+For a guided workflow, copy the [wordcraft-documents](skills/wordcraft-documents) folder
+into the skills directory your client scans for this project or for your user account. Some clients
+import a folder through settings instead. Keep `SKILL.md` at the root of `wordcraft-documents`.
+Refresh the client's skill list and check that `wordcraft-documents` appears. The skill includes
+a runnable CLI example and an MCP workflow. Install the CLI separately.
+
 Build the CLI (`cargo build --release -p wordcraft-cli`) and register it with your agent tool as a
 stdio MCP server, by the absolute path of the binary (the build doesn't put it on `PATH`):
 
