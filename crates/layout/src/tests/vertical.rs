@@ -369,6 +369,7 @@ fn tate_chu_yoko_in_bidi_line_uses_its_own_visual_bounds() {
         ("א12ב", "12", false, false, "1", "2"),
         ("12 שלום", "12", true, false, "1", "2"),
         ("hi אב", "אב", false, true, "א", "ב"),
+        ("hi אי", "אי", false, true, "א", "י"),
     ];
     for (text, target, rtl_para, rtl_run, first_ch, second_ch) in cases {
         let start = text.find(target).expect("target in text");
@@ -416,6 +417,25 @@ fn tate_chu_yoko_in_bidi_line_uses_its_own_visual_bounds() {
         });
         let expected_mid = (lo + hi) / 2.0;
         assert!(cx.is_some_and(|cx| (cx - expected_mid).abs() < 0.05), "{text:?}: cx {cx:?} matches run midpoint {expected_mid}");
+        if rtl_run {
+            let first_k = run[0];
+            let st = &pl.styles[pl.clusters[first_k].style as usize];
+            let g = &pl.glyphs[pl.clusters[first_k].g0 as usize];
+            let own = st.face.advance(g.gid) as f32 * st.size / st.face.upem.max(1.0) as f32;
+            let pen_x = turned
+                .into_iter()
+                .flatten()
+                .find_map(|it| match it {
+                    display::Draw::Rotated { items, .. } => items.iter().find_map(|d| match d {
+                        display::Draw::Glyphs { text, glyphs, .. } if text == first_ch => glyphs.first().map(|g| g.1),
+                        _ => None,
+                    }),
+                    _ => None,
+                })
+                .expect("first glyph pen x");
+            let cx = cx.expect("first glyph cx");
+            assert!((2.0 * (cx - pen_x) - own).abs() < 0.05, "{text:?}: RTL glyph centred by own advance: {} against {own}", 2.0 * (cx - pen_x));
+        }
     }
 }
 

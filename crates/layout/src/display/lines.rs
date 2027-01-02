@@ -1183,10 +1183,11 @@ fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
     let mut out = Vec::with_capacity(n);
     for (k, slot) in slots.iter().enumerate() {
         let Some(&first) = glyphs.get(slot.start) else { continue };
-        // The cluster's advance along the line, which centres its ink in its em square: up to the
-        // next cluster's first glyph, else the cluster's own width from the face (a lone half-width
-        // digit is narrower than a whole em), so the glyph does not shift along the line.
-        let advance = match glyphs.get(slot.end) {
+        // The cluster's advance along the line, which centres its ink in its em square: for LTR
+        // up to the next cluster's first glyph, else (and for RTL, where the next logical cluster
+        // sits to the left) the cluster's own width from the face, so the glyph does not shift
+        // along the line.
+        let advance = match glyphs.get(slot.end).filter(|_| !rtl) {
             Some(next) => (first.1 - next.1).abs(),
             None => slot
                 .clone()
