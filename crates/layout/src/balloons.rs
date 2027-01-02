@@ -180,6 +180,9 @@ pub(crate) fn add(ctx: &mut Ctx, lay: &mut DocLayout) {
     }
     for (pi, mut list) in by_page {
         let (Some(page), Some(&pw)) = (lay.pages.get_mut(pi), widths.get(pi)) else { continue };
+        // Reserve the same width on every sheet, but tint the margin only on pages
+        // with comments. Lay it down before the leaders and opaque white cards.
+        page.items.push(Placed::Fill { rect: Rect::new(pw, 0.0, page.markup, page.h), color: Rgb(242, 242, 242) });
         list.sort_by(|a, b| a.ay.total_cmp(&b.ay).then(a.ax.total_cmp(&b.ax)));
         let (top_min, bottom) = (EDGE, (page.h - EDGE).max(EDGE + MIN_CARD));
         // Each card as near its anchor as the ones above allow; then pushed up from the page
