@@ -347,14 +347,36 @@ impl Document {
 
     /// The next / previous paragraph path in document order.
     pub fn next_para(&self, s: StoryRef, path: &Path) -> Option<Path> {
-        let all = self.para_paths(s);
-        let i = all.binary_search(path).ok()?;
-        all.get(i + 1).cloned()
+        self.neighbor_para(s, path, false, |_| true)
     }
     pub fn prev_para(&self, s: StoryRef, path: &Path) -> Option<Path> {
+        self.neighbor_para(s, path, true, |_| true)
+    }
+
+    /// The closest paragraph in story order accepted by `include`, looking backward or forward.
+    pub fn neighbor_para(&self, s: StoryRef, path: &Path, backward: bool, include: impl Fn(&Path) -> bool) -> Option<Path> {
+        if path.0.is_empty() || path.depth() > crate::PARA_WALK_DEPTH {
+            return None;
+        }
+        let blocks = self.container(s, path)?;
+        blocks.get(path.last())?.as_para()?;
+        // Inside one block list a neighbouring paragraph is already in story order.
+        let index = if backward { path.last().checked_sub(1) } else { path.last().checked_add(1) };
+        if let Some(i) = index
+            && blocks.get(i).and_then(|b| b.as_para()).is_some()
+        {
+            let neighbor = path.with_last(i);
+            if include(&neighbor) {
+                return Some(neighbor);
+            }
+        } else if path.depth() == 0 && index.and_then(|i| blocks.get(i)).is_none() {
+            return None;
+        }
+        // Across tables, cell boundaries or skipped paragraphs, walk the full order once.
         let all = self.para_paths(s);
         let i = all.binary_search(path).ok()?;
-        i.checked_sub(1).and_then(|j| all.get(j).cloned())
+        let found = if backward { all.get(..i)?.iter().rev().find(|p| include(p)) } else { all.get(i + 1..)?.iter().find(|p| include(p)) };
+        found.cloned()
     }
 
     /// Clamp a position into the document (valid path, char boundary).

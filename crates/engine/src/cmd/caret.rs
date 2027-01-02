@@ -419,13 +419,12 @@ fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) 
     let story = from.story;
     // A vertical merge's continuation has paragraphs in document order but no
     // caret stops. Skip them before using the neighbour's direction to choose a cell.
-    let paths = s.doc.para_paths(story);
-    let Ok(i) = paths.binary_search(&from.path) else { return from.clone() };
-    let visible = |path: &&Path| !(super::references::in_merged_cell(&s.doc, story, path) || skip_deleted && wholly_deleted(s, story, path));
-    let neighbor = if is_left { paths[..i].iter().rev().find(visible) } else { paths[i + 1..].iter().find(visible) };
+    let neighbor = s.doc.neighbor_para(story, &from.path, is_left, |path| {
+        !(super::references::in_merged_cell(&s.doc, story, path) || skip_deleted && wholly_deleted(s, story, path))
+    });
     let Some(path) = neighbor else { return from.clone() };
-    let off = if is_left { s.doc.para(story, path).map_or(0, Paragraph::len) } else { 0 };
-    Pos { story, path: path.clone(), off }
+    let off = if is_left { s.doc.para(story, &path).map_or(0, Paragraph::len) } else { 0 };
+    Pos { story, path, off }
 }
 
 fn visible_word_start(para: &Paragraph, off: usize, hides: impl Fn(Option<u32>) -> bool) -> Option<usize> {
