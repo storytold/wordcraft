@@ -73,12 +73,15 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
     {
         let names: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
         let i = resolve(&names, pick)?;
+        check_complete(bytes, &mut pkg, &wb.sheets[i])?;
         let strings = pkg.shared_strings().map_err(|e| e.to_string())?;
         let mut grid: BTreeMap<(u32, u32), String> = BTreeMap::new();
+        let mut text_missing = false;
         pkg.sheet(&wb.sheets[i], |row| {
             if (row.index as usize) < MAX_ROWS {
                 for cell in &row.cells {
                     if (cell.at.col as usize) < MAX_COLS {
+                        text_missing |= matches!(cell.value, craft_xlsx::CellValue::Shared(n) if n as usize >= strings.len());
                         let s = format_value(&cell.value.resolve(&strings, wb.date_1904));
                         if !s.is_empty() {
                             grid.insert((cell.at.row, cell.at.col), s);
@@ -89,6 +92,9 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
             Ok(())
         })
         .map_err(|e| e.to_string())?;
+        if text_missing {
+            return Err(incomplete(&wb.sheets[i].name, "the text of some cells is missing from the file"));
+        }
         return Ok((names, grid_to_rows(&grid)));
     }
     if let Ok(book) = craft_ods::read(bytes, &craft_ods::Options::default()) {
@@ -99,6 +105,46 @@ pub fn read_rows(bytes: &[u8], pick: Pick<'_>) -> Result<(Vec<String>, Vec<Vec<S
         return Ok((names, rows));
     }
     Err("not an Excel or OpenDocument spreadsheet".into())
+}
+
+/// Refuses the workbook `bytes`, open as `pkg`, when the XML of `sheet` or of the shared strings is
+/// malformed or cut short. [`craft_xlsx::Package`] reads such a part as far as it can, and the
+/// recipients after the damage would be left out of the merge without a word (#3768).
+fn check_complete(bytes: &[u8], pkg: &mut craft_xlsx::Package<'_>, sheet: &craft_xlsx::SheetEntry) -> Result<(), String> {
+    if pkg.is_binary() {
+        return Ok(());
+    }
+    let rels = pkg.workbook_rels().map_err(|e| e.to_string())?;
+    let strings = rels.first("sharedStrings").filter(|r| !r.external).map_or("xl/sharedStrings.xml", |r| r.target.as_str());
+    let mut options = pkg.xml_options();
+    options.strict_end_tags = true;
+    // Opened again: a part read twice from one package counts twice toward its size limit.
+    let mut parts = craft_xlsx::Package::open(bytes, &craft_xlsx::Limits::default()).map_err(|e| e.to_string())?;
+    let mut bad_index = false;
+    for part in sheet.part.as_deref().into_iter().chain([strings]) {
+        // Missing shared strings lose a recipient only when a cell refers to them, which `read_rows` refuses.
+        let Some(xml) = parts.opc().read(part).map_err(|e| e.to_string())? else { continue };
+        options
+            .parse_streaming(&xml, &["row", "si"], |el| {
+                bad_index |= el.children("c").any(|c| {
+                    c.attr("t") == Some("s") && c.child("v").is_some_and(|v| !v.text().trim().is_empty() && v.text().trim().parse::<u32>().is_err())
+                });
+                Ok::<(), craft_xlsx::Error>(())
+            })
+            .map_err(|e| incomplete(&sheet.name, &e.to_string()))?;
+    }
+    // `craft_xlsx` reads such an index as a value that is no text, and the cell as empty.
+    if bad_index {
+        return Err(incomplete(&sheet.name, "a cell refers to a shared string by a number that is not an index"));
+    }
+    Ok(())
+}
+
+/// The error for a sheet some of whose recipients can't be read, and `why`.
+fn incomplete(sheet: &str, why: &str) -> String {
+    format!(
+        "the sheet \"{sheet}\" can't be read in full ({why}), so recipients would be missing; open the workbook in a spreadsheet program, save it and select it again"
+    )
 }
 
 #[cfg(feature = "test-support")]
@@ -412,6 +458,87 @@ mod tests {
         assert_eq!(rows[1], ["Ada  L\nx", "", "3.5", "2024-03-05", "FALSE", "13:45"]);
         assert_eq!(rows[1], rows[2]);
         assert_eq!(rows[3], ["2024-03-05 13:45:30", "someday", "25%", "9"]);
+    }
+
+    /// An `.xlsx` workbook with one sheet, "Guests", of the parts `sheet` and `strings` (left
+    /// out of the package when empty).
+    fn workbook(sheet: &str, strings: &str) -> Vec<u8> {
+        const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        const PACKAGE: &str = "http://schemas.openxmlformats.org/package/2006";
+        const OFFICE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        const TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml";
+        let parts = [
+            (
+                "[Content_Types].xml",
+                format!(
+                    r#"<Types xmlns="{PACKAGE}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="{TYPE}.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="{TYPE}.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="{TYPE}.sharedStrings+xml"/></Types>"#
+                ),
+            ),
+            (
+                "_rels/.rels",
+                format!(
+                    r#"<Relationships xmlns="{PACKAGE}/relationships"><Relationship Id="rId1" Type="{OFFICE}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#
+                ),
+            ),
+            (
+                "xl/workbook.xml",
+                format!(r#"<workbook xmlns="{MAIN}" xmlns:r="{OFFICE}"><sheets><sheet name="Guests" sheetId="1" r:id="rId1"/></sheets></workbook>"#),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                format!(
+                    r#"<Relationships xmlns="{PACKAGE}/relationships"><Relationship Id="rId1" Type="{OFFICE}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="{OFFICE}/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#
+                ),
+            ),
+            ("xl/worksheets/sheet1.xml", format!(r#"<worksheet xmlns="{MAIN}">{sheet}"#)),
+            ("xl/sharedStrings.xml", format!(r#"<sst xmlns="{MAIN}">{strings}"#)),
+        ];
+        let mut z = craft_zip::Writer::new();
+        for (name, xml) in parts.iter().filter(|(name, _)| *name != "xl/sharedStrings.xml" || !strings.is_empty()) {
+            z.add(name, xml.as_bytes(), craft_zip::Compression::Deflated).unwrap();
+        }
+        z.finish().unwrap()
+    }
+
+    /// #3768: a list that can only be read in part is refused, not loaded without the rest.
+    #[test]
+    fn a_damaged_spreadsheet_is_refused_not_read_in_part() {
+        let rows = r#"<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" t="s"><v>1</v></c></row><row r="3"><c r="A3" t="s"><v>2</v></c></row>"#;
+        let strings = "<si><t>Name</t></si><si><t>Ada</t></si><si><t>Alan</t></si>";
+        let (sheet_end, strings_end) = ("</sheetData></worksheet>", "</sst>");
+        let read = |sheet: &str, strings: &str| read_rows(&workbook(sheet, strings), Pick::Index(0)).map(|(_, rows)| rows);
+
+        let whole = read(&format!("{rows}{sheet_end}"), &format!("{strings}{strings_end}"));
+        assert_eq!(whole.unwrap(), [["Name"], ["Ada"], ["Alan"]]);
+        let refused = |sheet: &str, strings: &str| {
+            let e = read(sheet, strings).unwrap_err();
+            assert!(e.contains("Guests") && e.contains("can't be read in full"), "{e}");
+        };
+        // The sheet stops inside its last row, or has a broken tag there.
+        refused(rows.strip_suffix("</v></c></row>").unwrap(), &format!("{strings}{strings_end}"));
+        refused(&format!("{}{sheet_end}", rows.replace("<v>2</v>", "<v>2</c>")), &format!("{strings}{strings_end}"));
+        // The shared strings stop inside the last name.
+        refused(&format!("{rows}{sheet_end}"), strings.strip_suffix("an</t></si>").unwrap());
+        // A cell refers to a shared string by a number that is not an index.
+        for index in ["-1", "4294967296", "x"] {
+            refused(&format!("{}{sheet_end}", rows.replace("<v>2</v>", &format!("<v>{index}</v>"))), &format!("{strings}{strings_end}"));
+        }
+        // The shared strings are not in the file.
+        refused(&format!("{rows}{sheet_end}"), "");
+        // The shared strings are whole but hold fewer names than the sheet refers to.
+        refused(&format!("{rows}{sheet_end}"), &format!("<si><t>Name</t></si>{strings_end}"));
+
+        let ods =
+            spreadsheet(r#"<table:table table:name="Guests"><table:table-row><table:table-cell office:value-type="string"><text:p>Ada</text:p>"#);
+        assert!(read_rows(&ods.unwrap(), Pick::Index(0)).is_err());
+    }
+
+    /// Nothing is lost from a sheet of numbers when the shared strings its workbook names are missing.
+    #[test]
+    fn a_sheet_of_numbers_loads_without_its_shared_strings() {
+        let sheet = r#"<sheetData><row r="1"><c r="A1"><v>7</v></c></row><row r="2"><c r="A2"><v>8</v></c></row></sheetData></worksheet>"#;
+        let (_, rows) = read_rows(&workbook(sheet, ""), Pick::Index(0)).unwrap();
+        assert_eq!(rows, [["7"], ["8"]]);
     }
 
     #[test]
