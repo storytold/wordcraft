@@ -246,6 +246,10 @@ impl Fragment {
             }
             piece.blocks.push(Block::Para(mark));
         }
+        let media_remap = adopt_media_map(&mut self.media, &piece.media);
+        if !media_remap.is_empty() {
+            remap_media_in(&mut piece.blocks, &mut piece.parts, &media_remap);
+        }
         let next = self.parts.keys().next_back().map_or(1, |k| k.saturating_add(1));
         let ids: BTreeMap<u32, u32> = piece.parts.keys().zip(next..=u32::MAX).map(|(old, new)| (*old, new)).collect();
         let renumber = |b: &mut Block| {
@@ -267,6 +271,9 @@ impl Fragment {
         piece.blocks.iter_mut().for_each(renumber);
         for (old, mut part) in std::mem::take(&mut piece.parts) {
             part.blocks.iter_mut().map(Arc::make_mut).for_each(renumber);
+            if let Some(next_id) = part.body.next {
+                part.body.next = ids.get(&next_id).copied();
+            }
             if let Some(new) = ids.get(&old) {
                 self.parts.insert(*new, part);
             }
@@ -1111,6 +1118,28 @@ fn remap_media_block(b: &mut Block, map: &BTreeMap<String, String>) {
             }
         }
     }
+}
+
+fn adopt_media_map(dst: &mut BTreeMap<String, Arc<Vec<u8>>>, src: &BTreeMap<String, Arc<Vec<u8>>>) -> BTreeMap<String, String> {
+    let mut media_remap = BTreeMap::new();
+    for (k, v) in src {
+        if let Some(existing) = dst.get(k) {
+            if existing.as_slice() != v.as_slice() {
+                let ext = k.rsplit_once('.').map_or("png", |(_, ext)| ext);
+                let mut i = dst.len().saturating_add(1);
+                let mut new_key = format!("image{i}.{ext}");
+                while dst.contains_key(&new_key) {
+                    i = i.saturating_add(1);
+                    new_key = format!("image{i}.{ext}");
+                }
+                dst.insert(new_key.clone(), v.clone());
+                media_remap.insert(k.clone(), new_key);
+            }
+        } else {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    media_remap
 }
 
 /// Remaps media references across `blocks` and any text box stories in `parts`.

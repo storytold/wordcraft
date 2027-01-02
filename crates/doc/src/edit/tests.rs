@@ -1353,6 +1353,65 @@ fn appended_pieces_keep_their_own_text_boxes() {
 }
 
 #[test]
+fn appended_pieces_keep_media_and_remap_linked_text_box_chains() {
+    use crate::{Part, PartKind};
+
+    let img = |key: &str| InlineObject::Image {
+        media: key.into(),
+        w: 10.0,
+        h: 10.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    };
+
+    let mut spike = Fragment::default();
+    let mut p1 = Fragment {
+        blocks: vec![Block::Para(Paragraph {
+            text: OBJ.to_string(),
+            objects: vec![img("image1.png")],
+            runs: vec![Run { len: OBJ.len_utf8(), props: CharProps::default() }],
+            ..Paragraph::new()
+        })],
+        ..Default::default()
+    };
+    p1.media.insert("image1.png".into(), Arc::new(vec![1, 2, 3]));
+    p1.parts.insert(1, Part { kind: PartKind::TextBox, blocks: vec![Arc::new(para("existing"))], ..Default::default() });
+    spike.append_piece(p1);
+
+    let mut p2 = Fragment {
+        blocks: vec![Block::Para(Paragraph {
+            text: OBJ.to_string(),
+            objects: vec![img("image1.png")],
+            runs: vec![Run { len: OBJ.len_utf8(), props: CharProps::default() }],
+            ..Paragraph::new()
+        })],
+        ..Default::default()
+    };
+    p2.media.insert("image1.png".into(), Arc::new(vec![4, 5, 6]));
+    let mut head = Part { kind: PartKind::TextBox, blocks: vec![Arc::new(para("head"))], ..Default::default() };
+    head.body.next = Some(2);
+    let tail = Part { kind: PartKind::TextBox, blocks: vec![Arc::new(para("tail"))], ..Default::default() };
+    p2.parts.insert(1, head);
+    p2.parts.insert(2, tail);
+    spike.append_piece(p2);
+
+    assert_eq!(spike.media.len(), 2, "both media items must be retained");
+    let pic2_key = match &spike.blocks[1] {
+        Block::Para(p) => match &p.objects[0] {
+            InlineObject::Image { media, .. } => media.clone(),
+            other => panic!("expected image, got {other:?}"),
+        },
+        other => panic!("expected para, got {other:?}"),
+    };
+    assert_ne!(pic2_key, "image1.png", "colliding media key must be remapped");
+    assert_eq!(spike.media.get(&pic2_key).map(|b| b.as_slice()), Some(&[4, 5, 6][..]));
+    assert_eq!(spike.parts.get(&2).and_then(|p| p.body.next), Some(3), "part.body.next must be remapped to the new tail part id");
+}
+
+#[test]
 fn bad_positions_error() {
     let mut d = doc(&["é"]);
     assert!(d.insert_text(&Pos::body(0, 1), "x", &CharProps::default()).is_err());
