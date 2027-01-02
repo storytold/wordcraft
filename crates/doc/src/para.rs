@@ -555,19 +555,25 @@ impl Paragraph {
             }
         }
         self.runs = keep;
-        // The new paragraph's mark takes the formatting at the split, but never a hyperlink.
-        let carry = self.props_at(off).unlinked();
+        // The new paragraph's mark takes the formatting at the split, but never a hyperlink, nor
+        // the character style of a footnote or endnote number it follows: text typed after the
+        // number is body text, and a mark raised like the number would raise and shrink the
+        // paragraph's list number and its ¶ for good (#12838).
+        let mut carry = self.props_at(off).unlinked();
+        if matches!(carry.style.as_deref(), Some("FootnoteReference" | "EndnoteReference")) {
+            carry.style = None;
+        }
         let mut tail = Paragraph {
             text: tail_text,
             runs: tail_runs,
             props: self.props.clone(),
-            mark: if self.text.is_empty() && off == 0 { self.mark.clone() } else { carry },
+            mark: if self.text.is_empty() && off == 0 { self.mark.clone() } else { carry.clone() },
             objects: tail_objs,
             section: self.section.take(),
             rev: next_rev(),
         };
         if tail.text.is_empty() {
-            tail.mark = self.props_at(off).unlinked();
+            tail.mark = carry;
         }
         self.normalize();
         tail.normalize();
