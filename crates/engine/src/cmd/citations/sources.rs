@@ -33,19 +33,104 @@ fn auto_tag_base(src: &Source) -> String {
     format!("{name}{year}")
 }
 
+/// The custom document properties that keep the sources' nicknames: a JSON object from tag to
+/// nickname, split across `WordCraft Citation Nicknames 1…n`. Word's bibliography part has no
+/// place for one, and desktop Word cuts a custom text property at 255 UTF-16 units, so each
+/// property holds at most that (as Zotero's preferences do).
+const NICKNAMES: &str = "WordCraft Citation Nicknames ";
+/// The longest nickname property, in UTF-16 units.
+const NICKNAME_CHUNK: usize = 255;
+/// The most nickname properties read back.
+const MAX_NICKNAME_CHUNKS: usize = 10_000;
+
+/// Whether a custom property is one of the nickname properties.
+pub(crate) fn is_nickname_prop(name: &str) -> bool {
+    name.get(..NICKNAMES.len()).is_some_and(|head| head.eq_ignore_ascii_case(NICKNAMES))
+        && name.get(NICKNAMES.len()..).is_some_and(|n| n.parse::<usize>().is_ok())
+}
+
+/// The sources' nicknames, by tag: what their in-text citations show in place of the style's.
+pub(crate) fn nicknames(doc: &Document) -> std::collections::BTreeMap<String, String> {
+    let mut json = String::new();
+    for i in 1..=MAX_NICKNAME_CHUNKS {
+        match doc.custom_prop(&format!("{NICKNAMES}{i}")) {
+            Some(part) => json.push_str(part),
+            None => break,
+        }
+    }
+    serde_json::from_str(&json).unwrap_or_default()
+}
+
+/// The nickname of the source tagged `tag`, if it has one.
+pub fn citation_nickname(doc: &Document, tag: &str) -> Option<String> {
+    nicknames(doc).remove(tag)
+}
+
+/// Gives the source tagged `tag` the nickname `nick`; an empty one takes it away.
+fn set_nickname(doc: &mut Document, tag: &str, nick: &str) {
+    let mut all = nicknames(doc);
+    let nick = nick.trim();
+    let changed = if nick.is_empty() { all.remove(tag).is_some() } else { all.insert(tag.to_string(), nick.to_string()).as_deref() != Some(nick) };
+    if !changed {
+        return;
+    }
+    doc.custom_props.retain(|p| !is_nickname_prop(&p.name));
+    if all.is_empty() {
+        return;
+    }
+    let json = serde_json::to_string(&all).unwrap_or_default();
+    // Chunks of at most NICKNAME_CHUNK UTF-16 units, never splitting a character.
+    let mut chunks = vec![String::new()];
+    let mut units = 0;
+    for c in json.chars() {
+        if units + c.len_utf16() > NICKNAME_CHUNK {
+            chunks.push(String::new());
+            units = 0;
+        }
+        units += c.len_utf16();
+        if let Some(last) = chunks.last_mut() {
+            last.push(c);
+        }
+    }
+    for (i, chunk) in chunks.iter().take(MAX_NICKNAME_CHUNKS).enumerate() {
+        doc.set_custom_prop(&format!("{NICKNAMES}{}", i.saturating_add(1)), chunk);
+    }
+}
+
+/// The in-text citation of `src`: its nickname when it has one (with the cited pages after a comma),
+/// else the style's citation.
+fn cite_text(nick: Option<&str>, src: &Source, style_name: &str, n: usize, pages: &str) -> String {
+    match nick {
+        Some(nick) if pages.is_empty() => nick.to_string(),
+        Some(nick) => format!("{nick}, {pages}"),
+        None => cite(src, style_name, n, pages),
+    }
+}
+
 /// Manage Sources: applies `add`, `remove` and `import` (in that order) and returns the
-/// document's sources. `import` reads a Word bibliography file (`b:Sources`, #2640).
+/// document's sources, each with its `nickname` when it has one. `import` reads a Word
+/// bibliography file (`b:Sources`, #2640).
 pub(super) fn sources(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(a) = v.get("add") {
         add_source(s, a)?;
     }
     if let Some(t) = p::str(v, "remove") {
         s.doc.sources.retain(|x| x.tag != t);
+        set_nickname(&mut s.doc, t, "");
     }
     if let Some(path) = p::str(v, "import") {
         import_sources(s, path)?;
     }
-    Ok(serde_json::to_value(&s.doc.sources).unwrap_or(Value::Null))
+    let nicks = nicknames(&s.doc);
+    let mut list = serde_json::to_value(&s.doc.sources).unwrap_or(Value::Null);
+    if let Value::Array(rows) = &mut list {
+        for (row, src) in rows.iter_mut().zip(&s.doc.sources) {
+            if let (Value::Object(row), Some(nick)) = (row, nicks.get(&src.tag)) {
+                row.insert("nickname".into(), json!(nick));
+            }
+        }
+    }
+    Ok(list)
 }
 
 /// Adds a source, or edits the one with its tag, and returns that tag (#7443).
@@ -56,6 +141,10 @@ fn add_source(s: &mut Session, a: &Value) -> Result<String, CmdError> {
         src.tag = auto_tag(&s.doc, &src);
     }
     let tag = src.tag.clone();
+    // A `nickname` given with the source replaces the one it has; an empty one takes it away.
+    if let Some(nick) = a.get("nickname").and_then(Value::as_str) {
+        set_nickname(&mut s.doc, &tag, nick);
+    }
     // Edit Source keeps the source's place in the list and refreshes its citations.
     match s.doc.sources.iter().position(|x| x.tag == src.tag) {
         Some(i) => {
@@ -153,7 +242,14 @@ pub(super) fn citation(s: &mut Session, v: &Value) -> CmdResult {
     let instr = if pages.is_empty() { format!("CITATION {tag}") } else { format!("CITATION {tag} \\p {pages}") };
     let end = s.doc.insert_object(
         &at,
-        InlineObject::Field { instr, result: cite(&src, st.name, n, &pages), locked: false, dirty: false, code: false, form: String::new() },
+        InlineObject::Field {
+            instr,
+            result: cite_text(citation_nickname(&s.doc, &tag).as_deref(), &src, st.name, n, &pages),
+            locked: false,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        },
         &props,
     )?;
     s.sel = Selection::caret(end);
@@ -260,8 +356,14 @@ fn refresh_citations(s: &mut Session) -> Result<(), CmdError> {
             *number = n.saturating_add(1);
         }
     }
-    for path in s.doc.para_paths(StoryRef::Body) {
-        let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
+    let nicks = nicknames(&s.doc);
+    // The body and the footnotes and endnotes, where a citation can be too.
+    let notes = s.doc.parts.iter().filter(|(_, part)| matches!(part.kind, wordcraft_doc::PartKind::Footnote | wordcraft_doc::PartKind::Endnote));
+    let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(notes.map(|(id, _)| StoryRef::Part(*id))).collect();
+    let paras: Vec<(StoryRef, wordcraft_doc::Path)> =
+        stories.into_iter().flat_map(|story| s.doc.para_paths(story).into_iter().map(move |path| (story, path))).collect();
+    for (story, path) in paras {
+        let Some(p) = s.doc.para(story, &path) else { continue };
         let updates: Vec<(usize, String)> = p
             .objects
             .iter()
@@ -271,7 +373,7 @@ fn refresh_citations(s: &mut Session) -> Result<(), CmdError> {
                     let (tag, pages) = citation_field(instr)?;
                     let &(i, number) = by_tag.get(tag)?;
                     let src = s.doc.sources.get(i)?;
-                    Some((k, cite(src, st.name, number, pages)))
+                    Some((k, cite_text(nicks.get(tag).map(String::as_str), src, st.name, number, pages)))
                 }
                 _ => None,
             })
@@ -279,7 +381,7 @@ fn refresh_citations(s: &mut Session) -> Result<(), CmdError> {
         if updates.is_empty() {
             continue;
         }
-        let para = s.doc.para_mut(StoryRef::Body, &path)?;
+        let para = s.doc.para_mut(story, &path)?;
         for (k, r) in updates {
             if let Some(InlineObject::Field { result, .. }) = para.objects.get_mut(k) {
                 *result = r;

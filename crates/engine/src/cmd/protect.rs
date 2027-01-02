@@ -466,7 +466,7 @@ pub(crate) fn outside_unchanged(before: &Document, after: &Document, author: &st
         && b.styles.iter().all(|st| a.get(&st.id) == Some(st))
         && before.settings == after.settings
         && before.core == after.core
-        && before.custom_props == after.custom_props
+        && custom_props_unchanged(before, after)
         && before.glossary == after.glossary
         && comments_unchanged(before, after)
         && lists_unchanged(before, after)
@@ -486,6 +486,19 @@ fn comments_unchanged(before: &Document, after: &Document) -> bool {
 fn lists_unchanged(before: &Document, after: &Document) -> bool {
     before.numbering.abstracts.iter().all(|x| after.numbering.abstracts.contains(x))
         && before.numbering.nums.iter().all(|x| after.numbering.nums.contains(x))
+}
+
+/// The custom properties: unchanged, except that a source added in this command may bring its
+/// citation nickname (kept in the nickname properties); every nickname already there stays as it was.
+fn custom_props_unchanged(before: &Document, after: &Document) -> bool {
+    use crate::cmd::citations::{is_nickname_prop, nicknames};
+    let others = |d: &Document| d.custom_props.iter().filter(|p| !is_nickname_prop(&p.name)).cloned().collect::<Vec<_>>();
+    if others(before) != others(after) {
+        return false;
+    }
+    let (old, new) = (nicknames(before), nicknames(after));
+    old.iter().all(|(tag, nick)| new.get(tag) == Some(nick))
+        && new.keys().filter(|tag| !old.contains_key(*tag)).all(|tag| !before.sources.iter().any(|x| &x.tag == tag))
 }
 
 /// The bibliography sources: the ones the document had must be unchanged; a new one may be added

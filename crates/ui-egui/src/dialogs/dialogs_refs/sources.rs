@@ -148,6 +148,9 @@ pub struct SourceForm {
     pub cite: bool,
     /// Corporate Author is checked: the Author box holds one organisation's name (#4848).
     pub corporate: bool,
+    /// What the source's citations show in place of the style's citation ("Smith (2020)"); empty
+    /// for the style's own.
+    pub nickname: String,
 }
 
 impl SourceForm {
@@ -158,7 +161,7 @@ impl SourceForm {
     /// The form for `source`; Corporate Author starts checked when the source has one.
     pub fn of(source: Source, edit: bool, cite: bool) -> SourceForm {
         let corporate = !source.corporate.trim().is_empty();
-        SourceForm { source, show_all: false, edit, cite, corporate }
+        SourceForm { source, show_all: false, edit, cite, corporate, nickname: String::new() }
     }
 
     /// The source as OK adds it: the person authors or the corporate author, whichever box is
@@ -196,7 +199,10 @@ impl WordForm for SourceForm {
 
     /// A refusal from the command is shown by the held OK.
     fn commands(&self) -> Vec<(String, Value)> {
-        let src = serde_json::to_value(self.finished()).unwrap_or(Value::Null);
+        let mut src = serde_json::to_value(self.finished()).unwrap_or(Value::Null);
+        if let Value::Object(fields) = &mut src {
+            fields.insert("nickname".into(), json!(self.nickname));
+        }
         if self.cite {
             vec![("references.citation".to_string(), json!({"source": src}))]
         } else {
@@ -243,6 +249,21 @@ impl WordForm for SourceForm {
             if matches!(key, "author" | "corporate") {
                 Checkbox::new(Bind::bound(&mut self.corporate)).label(Label::from(tl!("Corporate Author").to_string())).show(ui);
             }
+        }
+        // A nickname the citations show instead of the style's, as some journals ask for.
+        let title = Label::from(format!("{}:", tl!("Citation nickname")));
+        let typed = Field::new(title.clone())
+            .show(ui, |ui, _| {
+                TextField::new(title.clone(), Bind::given(self.nickname.clone()))
+                    .placeholder(Label::from(tl!("Shown in the text instead of the style's citation").to_string()))
+                    .show(ui)
+                    .value()
+                    .cloned()
+            })
+            .inner
+            .flatten();
+        if let Some(text) = typed {
+            self.nickname = text;
         }
         Checkbox::new(Bind::bound(&mut self.show_all)).label(Label::from(tl!("Show every bibliography field").to_string())).show(ui);
         true
@@ -390,7 +411,9 @@ pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
         "editSource" => {
             let tag = params.get("tag").and_then(Value::as_str)?;
             let source = app.session.doc.sources.iter().find(|s| s.tag == tag)?.clone();
-            Some(open_form(app, parent, SourceForm::of(source, true, false)))
+            let mut form = SourceForm::of(source, true, false);
+            form.nickname = wordcraft_engine::cmd::citations::citation_nickname(&app.session.doc, tag).unwrap_or_default();
+            Some(open_form(app, parent, form))
         }
         _ => None,
     }
