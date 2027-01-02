@@ -1,0 +1,1 @@
+- 2026-12-31 · Home › Find can repeat and clear recent regular expression searches for the current document. Search history stays in memory and leaves out replacement text (#6930).

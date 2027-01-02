@@ -96,6 +96,9 @@ pub(crate) struct Widened {
 #[serde(default, rename_all = "camelCase")]
 pub struct FindState {
     pub query: String,
+    /// Search-only command arguments, newest first. Never written to disk.
+    #[serde(skip)]
+    pub(crate) recent_regex: std::sync::Arc<Vec<serde_json::Value>>,
     pub replace: String,
     pub match_case: bool,
     pub whole_word: bool,
@@ -144,6 +147,31 @@ struct SearchKey {
 }
 
 impl FindState {
+    /// Each entry can be passed directly to `edit.find` for this document.
+    pub fn recent_regex(&self) -> &[serde_json::Value] {
+        &self.recent_regex
+    }
+
+    /// Keep a small menu of successful patterns. Never retain replacement text,
+    /// selections or results, even if the command that ran was Replace All.
+    pub(crate) fn remember_regex(&mut self) {
+        if !self.regex || self.query.is_empty() || self.query.len() > 4096 {
+            return;
+        }
+        let params = serde_json::json!({
+            "text": self.query, "regex": true, "matchCase": self.match_case, "wholeWord": self.whole_word,
+            "matchPrefix": self.match_prefix, "matchSuffix": self.match_suffix, "ignorePunct": self.ignore_punct,
+            "ignoreSpace": self.ignore_space, "wildcards": self.wildcards, "special": !self.literal,
+        });
+        if self.recent_regex.first() == Some(&params) {
+            return;
+        }
+        let recent = std::sync::Arc::make_mut(&mut self.recent_regex);
+        recent.retain(|entry| entry["text"] != self.query);
+        recent.insert(0, params);
+        recent.truncate(5);
+    }
+
     /// Replaces `results` with those of a search of `story` with the current query and options
     /// (`in_selection`: only the matches inside a selection). `results_gen` is bumped only when
     /// that is a different search from the one before, so the same search run again (Find Next

@@ -234,3 +234,27 @@ fn single_replace_across_paragraphs_lets_new_rtl_text_set_the_direction() {
         assert_eq!((first.style.as_deref(), last.align), (heading, center), "the other properties stay with their paragraphs");
     }
 }
+
+#[test]
+fn recent_regex_replays_search_options_without_replacing_or_crossing_documents() {
+    let mut s = s();
+    run(&mut s, "document.setText", json!({"text":"cat Cat dog"}));
+    let first = s.document_id();
+    run(&mut s, "edit.replaceAll", json!({"text":"C.t", "regex":true, "matchCase":true, "with":"Cat"}));
+    run(&mut s, "edit.findNext", json!({"text":"d.g", "regex":true}));
+    run(&mut s, "edit.find", json!({"text":"cat", "regex":false, "matchCase":false}));
+    assert!(s.run("edit.find", &json!({"text":"(", "regex":true})).is_err());
+    let recent = run(&mut s, "edit.recentRegex", json!({}));
+    assert_eq!(recent.as_array().unwrap().len(), 2);
+    assert_eq!(recent[0]["text"], "d.g");
+    assert!(recent[1].get("with").is_none());
+    assert_eq!(run(&mut s, "edit.find", recent[1].clone())["count"], 1);
+    assert_eq!(s.selected_text(), "Cat");
+    assert_eq!(text(&s), "cat Cat dog");
+    s.add_document(Document::new());
+    assert_eq!(run(&mut s, "edit.recentRegex", json!({})), json!([]));
+    s.switch_document(first).unwrap();
+    assert_eq!(run(&mut s, "edit.recentRegex", json!({})), json!([recent[1], recent[0]]));
+    run(&mut s, "edit.clearRecentRegex", json!({}));
+    assert_eq!(run(&mut s, "edit.recentRegex", json!({})), json!([]));
+}

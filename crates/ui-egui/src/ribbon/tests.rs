@@ -3477,3 +3477,18 @@ fn showing_a_ribbon_tab_leaves_values_outside_a_fields_range_alone() {
     assert_eq!(widths(h.state()), before, "the column keeps its width");
     assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
 }
+
+#[test]
+fn home_find_reuses_and_clears_a_recent_regex() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Room 123")), crate::Services::default());
+    app.run("edit.advancedFind", json!({"text": r"\d+", "regex":true})).unwrap();
+    app.run("edit.find", json!({"text":"Room", "regex":false})).unwrap();
+    let mut h = app_harness(app, vec2(1800.0, 900.0));
+    click_button(&mut h, "Find");
+    click_row(&mut h, r"\d+");
+    assert_eq!(h.state().session.selected_text(), "123");
+    click_button(&mut h, "Find");
+    click_row(&mut h, "Clear Recent Patterns");
+    click_button(&mut h, "Find");
+    assert!(h.query(menu_row(r"\d+")).is_none());
+}
