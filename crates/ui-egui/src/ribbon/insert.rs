@@ -50,6 +50,16 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 Some("insert.coverPage"),
                 |ui, _| {
                     MenuItem::command(CommandRef::with_params("insert.coverPage", json!({}))).label(crate::tl!("Studio cover")).show(ui);
+                    let titled = !app.session.doc.core.title.trim().is_empty();
+                    MenuItem::command(CommandRef::with_params("insert.coverPage", json!({"preset": "properties"})))
+                        .label(crate::tl!("From document properties"))
+                        .detail(if titled {
+                            crate::tl!("Centered title, subject and author")
+                        } else {
+                            crate::tl!("Set a title in File › Info first.")
+                        })
+                        .enabled(titled)
+                        .show(ui);
                 },
             );
             Button::command(CommandRef::with_params("insert.blankPage", json!({})))

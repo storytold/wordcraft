@@ -999,3 +999,38 @@ fn a_heading_keeps_its_style_when_paragraphs_are_pasted_in_front_of_it() {
     s.run("edit.paste", &json!({})).unwrap();
     assert_eq!(bullets(&s), [true, true, true, false]);
 }
+
+#[test]
+fn cover_properties_refresh_after_reopening_and_leave_the_body_intact() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First paragraph"));
+    let cover = json!({"preset": "properties"});
+    assert!(s.run("insert.coverPage", &cover).is_err(), "avoid an empty cover when no title is set");
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "First paragraph");
+    s.run("file.properties", &json!({"title":"Study", "subject":"Birds", "author":"Research group"})).unwrap();
+    s.run("insert.coverPage", &cover).unwrap();
+    let text = s.doc.plain_text(StoryRef::Body);
+    let (page, rest) = text.split_once('\u{c}').expect("cover ends with a page break");
+    assert!(page.contains("Study") && page.contains("Birds") && page.contains("Research group"), "{text:?}");
+    assert_eq!(rest.trim(), "First paragraph");
+
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    let mut reopened = Session::new(wordcraft_docx::read(&bytes).unwrap());
+    reopened.run("file.properties", &json!({"title":"Atlas", "subject":"Wetlands", "author":"Field team"})).unwrap();
+    reopened.run("references.updateFields", &json!({"all":true})).unwrap();
+    let text = reopened.doc.plain_text(StoryRef::Body);
+    assert!(text.contains("Atlas") && text.contains("Wetlands") && text.contains("Field team"), "{text:?}");
+    assert!(!text.contains("Study") && text.ends_with("First paragraph"), "{text:?}");
+
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "First paragraph");
+}
+
+#[test]
+fn rejecting_a_tracked_cover_restores_the_original_first_paragraph() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Original"));
+    s.run("file.properties", &json!({"title":"Report"})).unwrap();
+    s.run("review.trackChanges", &json!({"value":true})).unwrap();
+    s.run("insert.coverPage", &json!({"preset":"properties"})).unwrap();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Original");
+}

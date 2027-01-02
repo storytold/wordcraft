@@ -447,7 +447,49 @@ pub(super) fn field(s: &mut Session, v: &Value) -> CmdResult {
     sel_result(s)
 }
 
+/// A centered cover. Keep the fields in their own top-level paragraphs even
+/// when the first body block is a table.
+fn properties_cover(s: &mut Session) -> CmdResult {
+    if s.doc.core.title.trim().is_empty() {
+        return Err(CmdError::Disabled("Set a title in File › Info first.".into()));
+    }
+    let mut props = CharProps::default();
+    crate::cmd::mark_inline_insertion(s, &mut props);
+    let core = &s.doc.core;
+    let mut paragraphs = Vec::new();
+    for (instr, value, style) in [("TITLE", &core.title, "Title"), ("SUBJECT", &core.subject, "Subtitle"), ("AUTHOR", &core.creator, "Normal")] {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let mut para = Paragraph::new().styled(style);
+        para.props.align = Some(Align::Center);
+        para.mark.ins = props.ins;
+        let field = InlineObject::Field { instr: instr.into(), result: value.clone(), locked: false, dirty: false, code: false, form: String::new() };
+        para.insert_object(0, field, &props)?;
+        paragraphs.push(para);
+    }
+    if let Some(last) = paragraphs.last_mut() {
+        last.insert_text(last.len(), "\u{c}", &props)?;
+    }
+    for (index, para) in paragraphs.into_iter().enumerate() {
+        s.doc.insert_block(StoryRef::Body, &wordcraft_doc::Path::top(index), Block::Para(para))?;
+    }
+    s.sel = Selection::caret(s.doc.start_of(StoryRef::Body));
+    sel_result(s)
+}
+
 pub(super) fn cover_page(s: &mut Session, v: &Value) -> CmdResult {
+    match v.get("preset") {
+        None => {}
+        Some(preset) if preset == "studio" => {}
+        Some(preset) if preset == "properties" => {
+            if ["title", "subtitle", "author"].iter().any(|key| v.get(key).is_some()) {
+                return Err(CmdError::Params("the properties cover reads its text from file.properties".into()));
+            }
+            return properties_cover(s);
+        }
+        Some(_) => return Err(CmdError::Params("expected a studio or properties cover".into())),
+    }
     let title = p::str(v, "title").unwrap_or("Document Title").to_string();
     let subtitle = p::str(v, "subtitle").unwrap_or("Document subtitle").to_string();
     let author = p::str(v, "author").unwrap_or(&s.author).to_string();
