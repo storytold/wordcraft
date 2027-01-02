@@ -243,6 +243,7 @@ struct Placement {
     start: f32,
     end: f32,
     base: f32,
+    rtl: bool,
 }
 
 /// What revisions a run shows: the colour and highlight it draws in, the insertion and deletion it
@@ -385,17 +386,19 @@ fn placement(ctx: &LineContext<'_, '_, '_>, run_start: usize, run_end: usize) ->
         // boxes, so a neighbouring cluster's left edge can sit across opposite-direction text or
         // to the left of the run, and `last.trailing()` is the left edge for an RTL run.
         let (a, b) = (run_start.saturating_sub(line.c0), run_end.saturating_sub(line.c0));
+        let slice = line.vis.get(a..b).unwrap_or(&[]);
         let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-        for v in line.vis.get(a..b).unwrap_or(&[]) {
+        for v in slice {
             lo = lo.min(v.x);
             hi = hi.max(v.x + v.w);
         }
+        let rtl = slice.first().is_some_and(|v| v.is_rtl());
         let (start, end) = if lo.is_finite() && hi.is_finite() { (x + lo, x + hi) } else { (x, x) };
-        return Placement { start, end, base };
+        return Placement { start, end, base, rtl };
     }
     let start = x + line.cl_left(run_start).unwrap_or(0.0);
     let end = x + line.cl_left(run_end).or_else(|| line.xs.last().copied()).unwrap_or(0.0);
-    Placement { start, end, base }
+    Placement { start, end, base, rtl: false }
 }
 
 /// The cluster one past the run's last that its decorations span: the trailing spaces, markers and
@@ -1158,7 +1161,7 @@ fn enclosures(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
     let GlyphRun { glyphs, text, ranges, .. } = run;
     let (face, size, x_scale) = (paint.face, paint.size, paint.x_scale);
-    let Placement { start, end, base } = at;
+    let Placement { start, end, base, rtl } = at;
     // One slot per cluster: a cluster shaped to several glyphs (a base letter and its combining
     // mark, a field result's letters) stands in one slot, its glyphs keeping their places in it,
     // and its text is drawn once.
@@ -1193,9 +1196,11 @@ fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
                 .fold(0.0, f32::max)
                 .abs(),
         };
-        // Reading order runs left to right on the turned page, so the first cluster is the
-        // leftmost: x of a cluster is `turn origin - cy`, and frame y grows toward the line's start.
-        let cy = across + (n as f32 - 1.0) * 0.5 * step - k as f32 * step;
+        // Reading order runs left to right on the turned page (right to left for RTL runs), so
+        // the first cluster is leftmost for LTR and rightmost for RTL: x of a cluster is
+        // `turn origin - cy`, and frame y grows toward the line's start.
+        let pos = if rtl { n - 1 - k } else { k };
+        let cy = across + (n as f32 - 1.0) * 0.5 * step - pos as f32 * step;
         let (t, range) = match ranges.get(slot.start).and_then(|r| text.get(r.clone())) {
             Some(t) => (t.to_string(), 0..t.len()),
             None => (String::new(), 0..0),
