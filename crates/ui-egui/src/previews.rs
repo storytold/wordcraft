@@ -32,8 +32,14 @@ pub struct Previews {
     english_names: HashMap<String, String>,
     /// The Chinese, Japanese and Korean fonts of the font list (the Asian text font box).
     east_asian: Option<Vec<String>>,
-    styles_hash: (u64, u64),
+    styles_hash: Option<StylesHash>,
     style_gallery: Option<(u64, &'static str, Arc<Vec<(String, String)>>)>,
+}
+
+struct StylesHash {
+    sheet: std::sync::Weak<wordcraft_doc::StyleSheet>,
+    colors: Vec<wordcraft_doc::Rgb>,
+    hash: u64,
 }
 
 impl Previews {
@@ -109,27 +115,33 @@ impl Previews {
         self.font_gen = wordcraft_fonts::FontDb::global().generation();
     }
 
-    /// Another document is shown: its revisions count apart from the last one's.
+    /// Drop preview inputs when another document is shown.
     pub(crate) fn document_changed(&mut self) {
-        self.styles_hash = (u64::MAX, 0);
+        self.styles_hash = None;
         self.style_gallery = None;
     }
 
-    /// Hash of the style sheet (recomputed only when the document revision changes).
-    // lean: the document has no styles generation, so the sheet is serialised and hashed on each
-    // revision; a generation counter on the style sheet would replace this.
-    pub(crate) fn styles_key(&mut self, app_doc: &Document, rev: u64) -> u64 {
-        if self.styles_hash.0 != rev {
-            let s = serde_json::to_string(&(&app_doc.styles, &app_doc.settings.theme_colors)).unwrap_or_default();
-            self.styles_hash = (rev, picture_key(&s));
+    /// Typing changes the document revision but shares the same style sheet. A weak
+    /// reference detects replacement and copy-on-write edits without keeping a sheet alive.
+    /// The palette is separate from the sheet, so compare it too.
+    fn styles_key(&mut self, doc: &Document) -> u64 {
+        let colors = &doc.settings.theme_colors;
+        if let Some(cached) = &self.styles_hash
+            && cached.sheet.upgrade().is_some_and(|sheet| Arc::ptr_eq(&sheet, &doc.styles))
+            && cached.colors == *colors
+        {
+            return cached.hash;
         }
-        self.styles_hash.1
+        let serialized = serde_json::to_string(&(&doc.styles, colors)).unwrap_or_default();
+        let hash = picture_key(&serialized);
+        self.styles_hash = Some(StylesHash { sheet: Arc::downgrade(&doc.styles), colors: colors.clone(), hash });
+        hash
     }
 
     /// Localized `(id, name)` entries for the Home › Styles gallery, cached by style-sheet key
     /// and interface language.
-    pub(crate) fn style_gallery(&mut self, doc: &Document, rev: u64) -> Arc<Vec<(String, String)>> {
-        let key = self.styles_key(doc, rev);
+    pub(crate) fn style_gallery(&mut self, doc: &Document) -> Arc<Vec<(String, String)>> {
+        let key = self.styles_key(doc);
         let lang = crate::i18n::current().code();
         if let Some((cached_key, cached_lang, entries)) = &self.style_gallery
             && *cached_key == key
@@ -161,8 +173,7 @@ pub(crate) fn preview_revision(styles: u64, fonts: u64, lang: &str, dark_page: b
 pub(crate) fn style_revision(app: &mut WordApp, mode: Mode) -> Revision {
     // The styles hash already covers everything a preview reads of the document: keying on the
     // document revision too would draw every tile again on each keystroke.
-    let rev = app.session.rev();
-    let styles = app.previews.styles_key(&app.session.doc, rev);
+    let styles = app.previews.styles_key(&app.session.doc);
     preview_revision(
         styles,
         wordcraft_fonts::FontDb::global().generation(),
