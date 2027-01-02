@@ -122,6 +122,13 @@ pub(super) fn show(ui: &mut Ui, app: &mut WordApp) {
                 app.canvas.focus_page_after_pass();
             }
         }
+        if query.trim().is_empty()
+            && clicked(&Button::new(label("Blank document with only the Normal style")).show(ui))
+            && app.run("file.newMinimal", json!({})).is_ok()
+        {
+            app.ui.backstage = false;
+            app.canvas.focus_page_after_pass();
+        }
         // Personal: the user templates folder's templates; a folder per category, as in Word.
         let Some(folder) = folder else { return };
         if !query.trim().is_empty() && personal_found.is_empty() {

@@ -1638,6 +1638,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
     matches!(
         id,
         "file.new"
+            | "file.newMinimal"
             | "file.newFromTemplate"
             | "file.listTemplates"
             | "file.open"

@@ -192,16 +192,23 @@ fn apply_guarded(s: &mut Session, d: &mut Document, apply: impl FnOnce(&mut Docu
 impl Session {
     /// A new blank document: the built-in one on the region's paper (#838), with the Normal
     /// template's saved formatting on it, written in the saved proofing language (else the
-    /// editing language). Every blank document comes from here: start-up (desktop and web), File
+    /// editing language). Used for start-up (desktop and web), File
     /// › New › Blank, closing the last document, opening an empty file.
     pub fn normal_document(&mut self) -> Document {
         let mut d = self.blank_document();
         if let Some(t) = load_template(self) {
             apply_guarded(self, &mut d, |d| nt::apply_to_blank(d, &t));
         }
-        if let Some(lang) = self.prefs.default_language.as_ref().or(self.editing_lang.as_ref()) {
-            Arc::make_mut(&mut d.styles).default_chr.lang = Some(lang.clone());
-        }
+        self.apply_default_language(&mut d);
+        d
+    }
+
+    /// Build a style hierarchy from scratch. Start with regional paper and the
+    /// proofing language, without loading styles or lists from the user's template.
+    pub(crate) fn minimal_document(&self) -> Document {
+        let mut d = self.blank_document();
+        Arc::make_mut(&mut d.styles).styles.retain(|style| style.id == "Normal");
+        self.apply_default_language(&mut d);
         d
     }
 
@@ -211,6 +218,10 @@ impl Session {
         if let Some(t) = load_template(self) {
             apply_guarded(self, d, |d| nt::apply_to_import(d, &t));
         }
+        self.apply_default_language(d);
+    }
+
+    fn apply_default_language(&self, d: &mut Document) {
         if let Some(lang) = self.prefs.default_language.as_ref().or(self.editing_lang.as_ref()) {
             Arc::make_mut(&mut d.styles).default_chr.lang = Some(lang.clone());
         }

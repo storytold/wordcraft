@@ -320,6 +320,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[test]
+    fn minimal_document_keeps_its_own_style_hierarchy_as_a_template() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.prefs.default_language = Some("fr-FR".into());
+        s.run("file.newMinimal", &json!({})).unwrap();
+        assert_eq!(s.doc.styles.default_chr.lang.as_deref(), Some("fr-FR"));
+        assert_eq!(s.doc.styles.styles.len(), 1);
+        assert!(s.doc.styles.get("Normal").is_some());
+        s.run("styles.create", &json!({"name": "Summary", "basedOn": "Normal", "fromSelection": false})).unwrap();
+        let data = crate::io::save_bytes("minimal.dotx", &s.doc).unwrap();
+        s.run("file.newFromTemplate", &json!({"path": "minimal.dotx", "data": crate::cmd::insert::base64_encode(&data)})).unwrap();
+        assert_eq!(s.doc.styles.find("Summary").unwrap().based_on.as_deref(), Some("Normal"));
+        assert!(s.doc.styles.get("Heading1").is_none());
+        s.run("file.new", &json!({})).unwrap();
+        assert!(s.doc.styles.get("Heading1").is_some());
+        assert!(s.doc.styles.find("Summary").is_none());
+    }
+
     /// A document made from a personal template is untitled, unsaved and attached to the
     /// template, as in Word.
     #[test]

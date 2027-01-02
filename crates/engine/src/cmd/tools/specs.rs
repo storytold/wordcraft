@@ -126,6 +126,12 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("file.recover", "Recover Unsaved Documents", "File › Info", |s, v| s.recover(v))
         .params(r#"{"restore"?: recoveryId, "discard"?: recoveryId, "reclaimBackups"?: true, "refresh"?: true}; desktop only; returns {enabled,busy,documents,retainedBackupCount,error}; restore loads asynchronously without a file path"#)
         .pure(),
+        CommandSpec::new("file.newMinimal", "Blank document with only the Normal style", "File › New", |s, _| {
+            s.add_document(s.minimal_document());
+            sel_result(s)
+        })
+        .params(r#"{} (use regional paper and the proofing language, without the personal default template)"#)
+        .pure(),
         CommandSpec::new("file.newFromTemplate", "New from Template", "File › New", crate::cmd::file::new_from_template)
             .params(
                 r#"{"path": string, "data"?: base64 (the template's bytes; `path` then only names it), "password"?: string (for a password-protected template), "replaceBlank"?: bool (an untouched blank document gives way to it, as to a file file.open opens)} → a new, untitled document from the template, attached to it"#,

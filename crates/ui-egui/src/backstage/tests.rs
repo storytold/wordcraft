@@ -500,6 +500,20 @@ fn new_page_harness(templates: Option<std::path::PathBuf>) -> egui_kittest::Harn
     harness(a, egui::vec2(1440.0, 1100.0))
 }
 
+#[test]
+fn new_can_start_with_only_the_normal_style_by_keyboard() {
+    let mut h = new_page_harness(None);
+    h.get_by_label("Blank document with only the Normal style").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    let app = h.state();
+    assert!(!app.ui.backstage);
+    assert_eq!(app.session.documents().len(), 2);
+    assert_eq!(app.session.doc.styles.styles.len(), 1);
+    assert!(app.session.doc.styles.get("Normal").is_some());
+}
+
 /// Types `text` into New's search field in place of what is there, as a person would: focus the
 /// field, select its text and type over it.
 fn search_for(h: &mut egui_kittest::Harness<'static, WordApp>, text: &str) {
