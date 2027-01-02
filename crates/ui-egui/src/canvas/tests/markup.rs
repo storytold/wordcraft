@@ -2358,3 +2358,38 @@ fn balloons_and_their_column_keep_clear_of_the_scroll_bars() {
     drag_between(&mut h, from, from + vec2(0.0, 60.0));
     assert!(top(&h) < before, "a drag of the scroll bar that starts beside a balloon scrolls the page");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn web_search_confirms_the_selected_phrase_before_opening_a_browser() {
+    let mut h = text_window("One café & tea? Two");
+    h.state_mut().run("select.text", json!({"text":"café & tea?"})).unwrap();
+    steps(&mut h, 2);
+    let at = caret_point(&mut h, &Pos::body(0, 6));
+    right_click(&mut h, at);
+    pick(&mut h, &["Search the Web…"]);
+    assert!(h.query_all_by_label_contains("duckduckgo.com").next().is_some());
+    assert!(h.query_all_by_label_contains("café & tea?").next().is_some());
+    let observe = |h: &mut H| {
+        let mut urls = Vec::new();
+        for _ in 0..5 {
+            h.app_frame();
+            for cmd in &h.output().platform_output.commands {
+                if let egui::OutputCommand::OpenUrl(target) = cmd {
+                    urls.push(target.url.clone());
+                }
+            }
+        }
+        urls
+    };
+    h.key_press(egui::Key::Enter);
+    assert!(observe(&mut h).is_empty());
+    assert!(h.state().dialog_host.open_dialogs().is_empty());
+
+    h.state_mut().run("ui.dialog", json!({"name":"searchSelection"})).unwrap();
+    steps(&mut h, 3);
+    h.state_mut().run("select.text", json!({"text":"Two"})).unwrap();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Search the Web").click();
+    assert_eq!(observe(&mut h), ["https://duckduckgo.com/?q=caf%C3%A9%20%26%20tea%3F"]);
+    assert_eq!(h.state().session.selected_text(), "Two");
+}

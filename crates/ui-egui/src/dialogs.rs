@@ -18,6 +18,7 @@ mod font;
 mod forms;
 pub(crate) mod host;
 mod link;
+pub(crate) use link::search_query;
 mod macros;
 mod mailings;
 pub(crate) mod merge_dialogs;
@@ -73,6 +74,7 @@ fn route(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>
         | "dropCap" => dialogs_insert::open(app, name, params, parent),
         "pageSetup" => page_setup::open(app, name, params, parent),
         "link" => link::open(app, name, params, parent),
+        "searchSelection" => link::search_selection(app, parent),
         "bookmark" | "icons" => bookmarks::open(app, name, params, parent),
         "pasteSpecial" => paste_special::open(app, name, params, parent),
         "renameDocument" | "insertTable" | "watermark" | "fieldCode" | "editFieldCode" | "tableCellMargins" | "chartTitle" => {

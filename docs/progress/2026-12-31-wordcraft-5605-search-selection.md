@@ -1,0 +1,1 @@
+- 2026-12-31 · Search the Web asks before sending a selected phrase to duckduckgo.com in the browser. Enter cancels the request (#5605).
