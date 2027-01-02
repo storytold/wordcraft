@@ -81,7 +81,7 @@ pub struct LangInfo {
 
 /// The languages WordCraft offers, when their catalogs are embedded. English first: it is the
 /// fallback and the source language.
-pub static LANGUAGES: [LangInfo; 36] = [
+pub static LANGUAGES: [LangInfo; 37] = [
     LangInfo { code: "en", prefer_hans: false, editing_lang: None },
     // Simplified Chinese; `zh`, `zh-CN`, `zh-SG` and `zh-Hans-*` resolve here (the crate's matching).
     LangInfo { code: "zh-hans", prefer_hans: true, editing_lang: None },
@@ -160,6 +160,9 @@ pub static LANGUAGES: [LangInfo; 36] = [
     LangInfo { code: "ml", prefer_hans: false, editing_lang: None },
     // Odia; `or`, `or-IN` and `or_IN.UTF-8` resolve here.
     LangInfo { code: "or", prefer_hans: false, editing_lang: None },
+    // Tamil; `ta`, `ta-IN` (India), `ta-LK` (Sri Lanka), `ta-MY` (Malaysia), `ta-SG` (Singapore)
+    // and `ta_IN.UTF-8` resolve here.
+    LangInfo { code: "ta", prefer_hans: false, editing_lang: None },
 ];
 
 /// Interface languages written right to left. Their catalogs are written in typing order and
@@ -361,6 +364,7 @@ fn script_is_embedded(code: &str, faces: &[craft::ui::fonts::EmbeddedFace]) -> b
         "ml" => "Mlym",
         "or" => "Orya",
         "gu" => "Gujr",
+        "ta" => "Taml",
         _ => return true,
     };
     faces.iter().any(|f| f.has_script(script))

@@ -156,6 +156,7 @@ const LOCALES: &[(&str, &[&str], Option<&str>)] = &[
     ("te", &["te", "te-IN", "te_IN.UTF-8", "te-Telu-IN"], Some("తెలుగు")),
     ("ml", &["ml", "ml-IN", "ml_IN.UTF-8", "ml-Mlym-IN"], Some("മലയാളം")),
     ("or", &["or", "or-IN", "or_IN.UTF-8", "or-Orya-IN"], Some("ଓଡ଼ିଆ")),
+    ("ta", &["ta", "ta-IN", "ta-LK", "ta_IN.UTF-8", "ta-Taml-IN"], Some("தமிழ்")),
     ("ar", &["ar", "ar-MA", "ar_EG.UTF-8", "AR-sa", "ar-Arab-AE"], None),
 ];
 
@@ -256,7 +257,7 @@ fn the_editing_languages_are_the_ones_wordcraft_can_proof() {
 /// the next preferred language is used, or English when there is none.
 #[test]
 fn a_language_whose_script_has_no_face_does_not_start_by_itself() {
-    for code in ["ar", "ko", "hi", "gu", "bn", "mr", "te", "ml", "or"] {
+    for code in ["ar", "ko", "hi", "gu", "bn", "mr", "te", "ml", "or", "ta"] {
         assert!(!script_is_embedded(code, &[]), "{code}");
     }
     for code in ["en", "ja", "fr"] {
@@ -265,7 +266,7 @@ fn a_language_whose_script_has_no_face_does_not_start_by_itself() {
     needs_catalogs!();
     let web = |code: &str| script_is_embedded(code, &[]);
     assert_eq!(first_starting(["ar-SA", "ko-KR", "en-US", "fr-FR"], web), Some(Lang::EN), "English keeps its place in the order");
-    for tag in ["gu-IN", "bn-BD", "mr-IN", "te-IN", "ml-IN", "or-IN"] {
+    for tag in ["gu-IN", "bn-BD", "mr-IN", "te-IN", "ml-IN", "or-IN", "ta-IN"] {
         assert_eq!(first_starting([tag, "hi-IN", "fr-FR", "ja-JP"], web), Some(lang("fr")), "{tag}: the next preferred language is used");
         assert_eq!(first_starting([tag], web), None, "{tag}");
     }
