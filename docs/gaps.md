@@ -8,6 +8,8 @@
 
 > **Syllable justification update** · 2026-12-15 · Gap 4 narrowed for justified Balinese, Javanese and Kawi text (#7869). The layout tests cover cluster positions. Visual comparison with native fonts remains open.
 
+> **Navigation pane** · 2026-12-30 · The [tab switch check](ui-parity.md#navigation-pane-repaints-9573) found no extra page renders in the inline harness. The earlier seven-step delay did not recur on Linux (#9573).
+
 > **Subpixel page text update** · 2026-12-19 · Newly requested page rasters await an exact settled pixel size before using LCD text (#9441).
 
 > **Selection toolbar update** · 2026-12-12 · A hover that would add or remove a page waits for a click before reflowing the document (#10591).
@@ -286,6 +288,7 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 ## Revision history
 
 > 2026-12-25 · Document the separate AutoFit and wrap gap thresholds (#9142).
+> 2026-12-30 · Recorded Navigation pane repaint measurements (#9573).
 > 2026-12-25 · The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
 > 2026-12-25 · CREATEDATE and SAVEDATE without a picture now show the date and time with seconds in US English (#11983).
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).

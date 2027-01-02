@@ -2,6 +2,8 @@
 
 > **Subpixel page text update** · 2026-12-19 · New LCD rasters wait for the exact settled device-pixel size (#9441).
 
+> **Navigation pane** · 2026-12-30 · Measured the click separately from opening the pane (#9573).
+
 > **Find update** · 2026-12-24 · The selection toolbar no longer covers a match that Find selects, or text the accessibility checker goes to (#5017).
 
 > **Selection toolbar update** · 2026-12-12 · Hover previews keep the current page count. Clicking applies formatting that adds or removes a page (#10591).
@@ -146,6 +148,19 @@ With **Regular expressions** on (Search Options), Replace with expands capture g
 
 Regular-expression Find can match a paragraph break with `\n`. Matches can span adjacent paragraphs in the same section and text container. They stop at table-cell, story, section and tracked-deletion boundaries. Bare `^` and `$` are line anchors, as with `(?m)`, and see both paragraph and manual line breaks. Use `(?-m)` to anchor at the start and end of the searched run instead. In Replace, captures keep paragraph breaks and manual line breaks distinct.
 
+## Navigation pane repaints (#9573)
+
+In the 800 × 500 Linux test window with inline jobs, opening the pane changed the page
+placement. The canvas requested a pass for the exact pixel size and the window stopped
+requesting immediate repaints on step four. With the pane open, switching among Headings,
+Pages and Results selected the tab on the click and stopped requesting immediate repaints
+on step two. A harness step drains all queued input, so the click step itself runs three
+frames (move, press and release).
+
+The tab strip requests a pass to read the new selection. The document needed no new
+page picture, with or without search matches. The two tab tests count page render
+requests through four further steps so unrelated texture loads can finish independently.
+
 ## Find navigation (#2096)
 
 Find selects the Results tab, including when it prefills selected text. Editing the search query also reveals matching or empty results. Manual Headings and Pages navigation remains available until the next search action. Result ranges refresh after document edits, Undo and Redo, without moving the caret or changing the document or edit history (#4891). The search keeps its original story and options; selection-limited Advanced Find keeps its original absolute range bounds. Clearing Navigation results keeps them empty after later edits. Unchanged frames reuse the current ranges. A replacement rejected by protected-region checks refreshes matches against the restored text. Successful replacement and moving past an unmatched selection also retain selection-limited bounds or cleared Navigation results.
@@ -183,6 +198,7 @@ View › Macros and the tools.macros command report the failing step by its posi
 
 ## Revision history
 
+> 2026-12-30 · Recorded Navigation pane repaint measurements (#9573).
 > 2026-12-25 · The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
 
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).
