@@ -66,6 +66,7 @@ pub(super) fn draw(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
                 // With ink lasso-selected the colour goes to the selection, else to the pen.
                 let target = if lasso_on { "draw.lassoColor" } else { pen_command(tool) };
+                #[expect(clippy::disallowed_methods, reason = "the pen's colour, which the person picked")]
                 let ink = egui::Color32::from_rgb(set.color.0, set.color.1, set.color.2);
                 // The main part picks up the pen; the menu sets the colour the bar shows.
                 let _ = SplitButton::<String>::command(
@@ -163,6 +164,7 @@ fn gallery_pen(ui: &mut egui::Ui, i: usize, pen: wordcraft_engine::cmd::draw::Cu
         InkTool::Pencil => ("pencil", crate::tl!("Pencil")),
         InkTool::Highlighter => ("highlight", crate::tl!("Highlighter")),
     };
+    #[expect(clippy::disallowed_methods, reason = "the pen's colour, which the person picked")]
     let color = egui::Color32::from_rgb(pen.color.0, pen.color.1, pen.color.2);
     let bar = (pen.width * 0.6).clamp(1.5, 8.0);
     let size = crate::i18n::fmt(crate::tl!("{n} pt"), &[("n", &pen.width.to_string())]);

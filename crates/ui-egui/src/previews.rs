@@ -173,6 +173,7 @@ pub(crate) fn style_revision(app: &mut WordApp, mode: Mode) -> Revision {
 }
 
 /// Dims an opaque white page picture in the dark theme so it is not the brightest thing on screen (#663).
+#[expect(clippy::disallowed_methods, reason = "the pixels of a rendered picture, not an interface colour")]
 pub(crate) fn dim(img: &mut ColorImage) {
     const LEVEL: u32 = 0xC8;
     let scale = |c: u8| u8::try_from(u32::from(c) * LEVEL / 255).unwrap_or(u8::MAX);
@@ -246,6 +247,7 @@ impl ThumbSource<u64> for MathSource {
         ))
     }
 
+    #[expect(clippy::disallowed_methods, reason = "the pixels of a rendered picture, not an interface colour")]
     fn render(&self, _key: &u64, request: &ThumbRequest) -> ThumbRender {
         let (source, size, ink, ppp) = (self.clone(), self.size_for(request), self.ink, request.pixels_per_point);
         ThumbRender::Later(Box::new(move |_| {
@@ -386,6 +388,7 @@ fn math_image(nodes: &wordcraft_doc::math::Arg, display: bool, pt: f32, w: f32, 
 
 /// Turn a snippet rendered black on white paper into an ink mask: white whose alpha is the ink's
 /// coverage, on a transparent background.
+#[expect(clippy::disallowed_methods, reason = "the pixels of a rendered picture, not an interface colour")]
 pub fn ink_mask(img: &mut ColorImage) {
     for p in &mut img.pixels {
         let [r, g, b, a] = p.to_srgba_unmultiplied();

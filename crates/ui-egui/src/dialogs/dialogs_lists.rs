@@ -291,6 +291,7 @@ impl ListForm {
 
 /// All nine levels, each number at its aligned-at position followed by a grey line of text at its text indent; the level
 /// being edited at full strength and the others faded.
+#[expect(clippy::disallowed_methods, reason = "a picture of a page: its edge is the same grey in every theme")]
 fn preview(rows: Vec<PreviewRow>, edited: usize) -> impl Fn(&ContentPainterCx, Rect) {
     move |cx: &ContentPainterCx, rect: Rect| {
         cx.data_shapes([
@@ -822,6 +823,7 @@ mod tests {
     /// with a crisp stroke outline across both Light and Dark themes, and renders level samples
     /// and text bars in fixed dark ink.
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "the test compares painted pixels with the colour they must have")]
     fn define_new_multilevel_list_preview_opaque_paper_in_both_themes() {
         use egui::epaint::ClippedShape;
 
@@ -892,6 +894,7 @@ mod tests {
     /// The By author colour choice's swatch shows the first three author colours side by side, as it did before the
     /// port, not the first author's colour alone.
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "the test compares painted pixels with the colour they must have")]
     fn track_changes_options_by_author_swatch_shows_three_author_colours() {
         use egui_kittest::kittest::Queryable as _;
         fn fills_in(shape: &egui::Shape, area: egui::Rect, out: &mut Vec<egui::Color32>) {

@@ -2,6 +2,7 @@ use super::*;
 
 /// #817: equation pictures were black on white; they are now an ink mask (white, transparent paper).
 #[test]
+#[expect(clippy::disallowed_methods, reason = "the test compares painted pixels with the colour they must have")]
 fn math_pictures_are_ink_masks() {
     use wordcraft_doc::math::parse_linear;
     let img = math_image(&parse_linear("x/y"), false, 12.0, 40.0, 34.0, 1.0).expect("renders");
@@ -11,6 +12,7 @@ fn math_pictures_are_ink_masks() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "the test compares painted pixels with the colour they must have")]
 fn ink_mask_keeps_the_ink_and_drops_the_paper() {
     let mut img = egui::ColorImage::new([3, 1], vec![egui::Color32::WHITE, egui::Color32::BLACK, egui::Color32::from_gray(128)]);
     ink_mask(&mut img);

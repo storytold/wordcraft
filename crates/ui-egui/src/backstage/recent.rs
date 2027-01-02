@@ -232,6 +232,7 @@ fn extension(file: &RecentFile) -> Option<String> {
 }
 
 /// Decorative only: the list row already speaks the full file name including its suffix.
+#[expect(clippy::disallowed_methods, reason = "a picture of a document: its folded corner and file type are the same greys in every theme")]
 pub(super) fn file_icon(file: &RecentFile) -> impl Fn(&ContentPainterCx, Rect) + 'static {
     let extension = extension(file);
     move |cx, rect| {

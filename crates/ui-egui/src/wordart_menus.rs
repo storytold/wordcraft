@@ -21,11 +21,13 @@ use wordcraft_doc::wordart::{DRAWN_WARPS, GradStop, TextFill, TextWarp, art_styl
 use crate::WordApp;
 use crate::colors::Target;
 
+#[expect(clippy::disallowed_methods, reason = "a document colour turned into the painter's colour type, not an interface colour")]
 fn c32(c: Rgb) -> Color32 {
     Color32::from_rgb(c.0, c.1, c.2)
 }
 
 /// A letter "A" drawn in WordArt style `id` (its fill, outline, shadow and glow, roughly), in the content painter's ink.
+#[expect(clippy::disallowed_methods, reason = "a sample of a text effect: the shadow is the effect's own, the same in every theme")]
 pub(crate) fn paint_style(cx: &ContentPainterCx<'_>, r: Rect, id: &str, theme: &[Rgb]) {
     let p = &cx.painter;
     let Some(fx) = art_style(id, theme) else { return };

@@ -79,6 +79,7 @@ impl ThumbSource<usize> for SheetSource<'_> {
 }
 
 /// Composite straight RGBA page pixels over the paper, clipped to the physical sheet.
+#[expect(clippy::disallowed_methods, reason = "the pixels of a rendered picture, not an interface colour")]
 fn composite_page(image: &mut ColorImage, straight: &[u8], page_w: usize, x0: i64, y0: i64) {
     let [sheet_w, sheet_h] = image.size;
     let row_len = page_w * 4;
@@ -303,6 +304,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "the test compares painted pixels with the colour they must have")]
     fn print_preview_sheet_texture_keeps_all_four_content_edges() {
         let request = ThumbRequest::for_cell(192.0, 1.0);
         for (paper, expected) in [(Some(PAPER), Color32::from_rgb(200, 10, 20)), (None, Color32::WHITE)] {
@@ -314,6 +316,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "the test compares painted pixels with the colour they must have")]
     fn print_preview_sheet_texture_keeps_white_gutters_for_two_up_landscape() {
         let mut doc = preview_document(Some(PAPER));
         let mut second = Paragraph::new();
