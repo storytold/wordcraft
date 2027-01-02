@@ -19,7 +19,7 @@ pub const LEVELS: usize = 9;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("list.define", "Define New Multilevel List", "Home › Paragraph › Multilevel List", define).params(
-            r#"{"levels": [{"format"?: "decimal|lowerLetter|upperLetter|lowerRoman|upperRoman|decimalZero|ordinal|bullet|none", "text"?: "%1.%2." (%n = level n's number; the bullet character for bullet), "start"?: n, "restartAfter"?: 0-8 (0 = never; omit = the level above), "style"?: paragraph style linked to the level | null, "align"?: "left|center|right", "alignedAt"?: pt, "indentAt"?: pt, "follow"?: "tab|space|nothing", "tabAt"?: pt | null, "font"?: string | null, "bold"?: bool, "italic"?: bool, "color"?: "RRGGBB" | null, "legal"?: bool}, …] (index = level, up to 9; fields left out keep the base list's), "num"?: non-negative 32-bit JSON integer list id to change in place (default: a new list), "apply"?: bool (default true: number the selected paragraphs), "name"?: string}"#,
+            r#"{"levels": [{"format"?: "decimal|lowerLetter|upperLetter|lowerRoman|upperRoman|decimalZero|ordinal|bullet|none", "text"?: "%1.%2." (%n = level n's number; the bullet character for bullet), "start"?: n, "restartAfter"?: 0-8 (0 = never; omit = the level above), "style"?: paragraph style linked to the level | null, "newStyle"?: name of a new paragraph style based on Heading n (new lists only, instead of style), "align"?: "left|center|right", "alignedAt"?: pt, "indentAt"?: pt, "follow"?: "tab|space|nothing", "tabAt"?: pt | null, "font"?: string | null, "bold"?: bool, "italic"?: bool, "color"?: "RRGGBB" | null, "legal"?: bool}, …] (index = level, up to 9; fields left out keep the base list's), "num"?: non-negative 32-bit JSON integer list id to change in place (default: a new list), "apply"?: bool (default true: number the selected paragraphs), "name"?: string}"#,
         ),
         CommandSpec::new("list.get", "List Definition", "Home › Paragraph › Multilevel List", get)
             .params(r#"{"num"?: non-negative 32-bit JSON integer list id (default: the caret's list)} → {"num", "levels": [as list.define]}"#)
@@ -270,6 +270,51 @@ fn get(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"num": num, "levels": levels.iter().map(level_json).collect::<Vec<_>>()}))
 }
 
+/// Create the styles inside the list command so a later failure or one Undo removes them too.
+/// Store their IDs on the levels before installing the definition and linking styles back to it.
+fn new_headings(s: &mut Session, given: &[Value], mut levels: Vec<Level>, editing: bool) -> Result<Vec<Level>, CmdError> {
+    use wordcraft_doc::{Style, StyleKind};
+
+    // Reserve all the parents first, even if an imported file lacked a later heading.
+    let mut pending = Vec::new();
+    for (i, lv) in given.iter().enumerate().filter(|(_, lv)| lv.get("newStyle").is_some()) {
+        if editing || i >= levels.len() || lv.get("style").is_some() {
+            return Err(CmdError::Params("use newStyle instead of style on one of the nine levels of a new list".into()));
+        }
+        let name = p::req_str(lv, "newStyle")?.trim();
+        if name.is_empty() || name.chars().count() > 253 {
+            return Err(CmdError::Params("newStyle needs a name of 1 to 253 characters".into()));
+        }
+        pending.push((i, name, super::para::ensure_heading_style(s, (i + 1) as u8)));
+    }
+    for (i, name, parent) in pending {
+        let styles = Arc::make_mut(&mut s.doc.styles);
+        let heading = styles
+            .get(&parent)
+            .filter(|st| st.kind == StyleKind::Paragraph)
+            .ok_or_else(|| CmdError::Params(format!("{parent} is not a paragraph style")))?;
+        let id = styles.new_id(name);
+        if styles.find(name).is_some() || styles.find(&id).is_some() || id.chars().count() > 253 {
+            return Err(CmdError::Params(format!("choose a unique style name for level {}", i + 1)));
+        }
+        // A second link would overwrite the new style's level during the linking pass.
+        if levels.iter().filter_map(|l| l.style.as_deref()).any(|link| link == id || link.eq_ignore_ascii_case(name)) {
+            return Err(CmdError::Params(format!("another level already links to {name}")));
+        }
+        styles.upsert(Style {
+            id: id.clone(),
+            name: name.into(),
+            kind: StyleKind::Paragraph,
+            based_on: Some(parent),
+            next: heading.next.clone(),
+            quick: true,
+            ..Default::default()
+        });
+        levels[i].style = Some(id);
+    }
+    Ok(levels)
+}
+
 fn define(s: &mut Session, v: &Value) -> CmdResult {
     let given = v.get("levels").and_then(Value::as_array).ok_or_else(|| CmdError::Params("`levels` (array) is required".into()))?;
     let target = list_id(v)?;
@@ -285,6 +330,7 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
             _ => l,
         })
         .collect();
+    let levels = new_headings(s, given, levels, target.is_some())?;
     let name = p::str(v, "name").map(|n| n.chars().take(64).collect::<String>()).filter(|n| !n.trim().is_empty());
     let num = match target {
         Some(n) => {
@@ -510,6 +556,57 @@ mod tests {
     use wordcraft_layout::Placed;
 
     use crate::Session;
+
+    #[test]
+    fn new_list_styles_inherit_their_headings_and_undo_with_the_list() {
+        let mut s = Session::new(Document::from_text("Unnumbered"));
+        let before = serde_json::to_value(&s.doc).unwrap();
+        let levels = json!([{"newStyle":"Book part"}, {"newStyle":"Book chapter", "format":"decimal", "text":"%1.%2"}]);
+        let num = s.run("list.define", &json!({"levels": levels, "apply": false})).unwrap()["num"].clone();
+        assert!(labels(&mut s).is_empty());
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        for doc in [&s.doc, &reopened] {
+            for (i, name) in ["Book part", "Book chapter"].iter().enumerate() {
+                let st = doc.styles.find(name).expect("a new heading style");
+                let heading = format!("Heading{}", i + 1);
+                assert_eq!(st.based_on.as_ref(), Some(&heading));
+                let link = st.para.numbering.unwrap();
+                assert_eq!(json!(link.num), num);
+                assert_eq!(usize::from(link.level), i);
+                let level = doc.numbering.level(link.num, link.level).unwrap();
+                assert_eq!(level.style.as_ref(), Some(&st.id));
+                assert!(doc.styles.get(&heading).unwrap().para.numbering.is_none());
+            }
+        }
+        let mut book = Session::new(reopened);
+        book.run("para.style", &json!({"style": "Book chapter"})).unwrap();
+        assert_eq!(labels(&mut book), ["1.1"]);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+    }
+
+    #[test]
+    fn rejected_heading_style_creation_leaves_no_partial_list() {
+        let mut s = Session::new(Document::new());
+        for second in [
+            json!({"newStyle":"book part"}),
+            json!({"newStyle":"Normal"}),
+            json!({"newStyle":" "}),
+            json!({"newStyle":false}),
+            json!({"newStyle":"Chapter","style":"Heading2"}),
+            json!({"style":"Book part"}),
+        ] {
+            let before = serde_json::to_value(&s.doc).unwrap();
+            let input = json!({"levels":[{"newStyle":"Book part"}, second]});
+            assert!(s.run("list.define", &input).is_err(), "{input}");
+            assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+            assert_eq!(s.undo_depth(), 0);
+        }
+        s.run("review.restrict", &json!({"mode": "none", "formatting": true})).unwrap();
+        let input = json!({"levels":[{"newStyle":"Chapter"}]});
+        assert!(s.run("list.define", &input).is_err());
+        assert!(s.doc.styles.find("Chapter").is_none());
+    }
 
     /// Explicit list IDs are identifiers, not numeric settings: malformed values must neither
     /// select the caret's list nor create and apply a replacement list.

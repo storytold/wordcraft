@@ -408,6 +408,7 @@ fn check_formatting(s: &Session, id: &str, params: &Value) -> Result<(), CmdErro
     }
     let direct = (id.starts_with("format.") && !matches!(id, "format.changeCase" | "format.state" | "format.fontDialog"))
         || (id.starts_with("para.") && !matches!(id, "para.sort" | "para.dialog"))
+        || (id == "list.define" && params["levels"].as_array().is_some_and(|levels| levels.iter().any(|lv| lv.get("newStyle").is_some())))
         || id.starts_with("styles.create")
         || id.starts_with("styles.modify")
         || id.starts_with("styles.update")
