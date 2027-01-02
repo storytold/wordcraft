@@ -1239,20 +1239,6 @@ mod tests {
     }
 
     #[test]
-    fn delim_preserves_custom_separator() {
-        let delim = MNode::Delim {
-            beg: Some('{'),
-            end: Some('}'),
-            sep: Some('‖'),
-            grow: true,
-            shp_match: false,
-            elems: vec![vec![MNode::Run(MRun::new("x"))], vec![MNode::Run(MRun::new("y"))]],
-        };
-        let tex = to_latex(&[delim]);
-        assert!(tex.contains(r"\middle\|"), "Expected \\middle\\|, got: {tex}");
-    }
-
-    #[test]
     fn function_name_at_group_end_preserves_delimiter() {
         // Function names at the end of `{...}` must not swallow `}`.
         for (input, expected_tex) in [
@@ -1328,5 +1314,19 @@ mod tests {
             "{sin_sq:#?}"
         );
         assert_eq!(to_latex(&sin_sq), r"{\sin }^{2}{x}");
+    }
+
+    #[test]
+    fn delim_preserves_custom_separator() {
+        let delim = MNode::Delim {
+            beg: Some('{'),
+            end: Some('}'),
+            sep: Some('‖'),
+            grow: true,
+            shp_match: false,
+            elems: vec![vec![MNode::Run(MRun::new("x"))], vec![MNode::Run(MRun::new("y"))]],
+        };
+        let tex = to_latex(&[delim]);
+        assert!(tex.contains(r"\middle\|"), "Expected \\middle\\|, got: {tex}");
     }
 }
