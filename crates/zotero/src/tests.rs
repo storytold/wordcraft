@@ -607,7 +607,11 @@ fn a_note_with_other_text_stays_when_its_citation_leaves() {
     assert_eq!(z.s.doc.parts.len(), 1);
     assert!(z.s.doc.plain_text(StoryRef::Part(pid)).ends_with("See also chapter 2."));
     assert_eq!(z.ok("Document_getFields", json!([1, "ReferenceMark"]))[2], json!([0]));
+    // The citation sits just before the note's mark, so the note's other citations come after it.
     assert!(z.text().ends_with("Doe, Title."));
+    let body = z.s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+    let cited = body.text.find("Doe, Title.").expect("the citation is in the text");
+    assert!(body.text[cited + "Doe, Title.".len()..].starts_with(OBJ), "the note's mark follows the citation: {:?}", body.text);
     assert!(z.call("Document_convert", json!([1, "x", [], [], 0])).is_err());
     assert!(z.call("Document_convert", json!([1, [999], [], [1], 1])).is_err());
 }
@@ -632,6 +636,36 @@ fn document_convert_moves_multiple_citations_out_of_the_same_note_preserving_ids
     assert_eq!(z.ok("Field_getText", json!([1, b])), "(Roe 2019)");
     let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
     assert_eq!(f[2], json!([0, 0]));
+    // The citations keep the order they had in the note.
+    assert_eq!(f[0], json!([a, b]));
+    let text = z.text();
+    assert!(text.find("(Doe 2020)").unwrap() < text.find("(Roe 2019)").unwrap(), "body order: {text:?}");
+}
+
+#[test]
+fn three_citations_leave_a_shared_note_in_order() {
+    let mut z = Z::new("Text.", 5);
+    z.begin();
+    let a = z.cite(1, "(Doe 2020)");
+    let pid = *z.s.doc.parts.keys().next().unwrap();
+    let mut ids = vec![a];
+    for label in ["(Roe 2019)", "(Poe 2018)"] {
+        let end = z.s.doc.para(StoryRef::Part(pid), &Path::top(0)).unwrap().len();
+        z.s.sel = Selection::caret(Pos { story: StoryRef::Part(pid), path: Path::top(0), off: end });
+        ids.push(z.cite(1, label));
+    }
+    z.ok("Document_complete", json!([1]));
+
+    z.begin();
+    z.ok("Document_convert", json!([1, ids, ["ReferenceMark", "ReferenceMark", "ReferenceMark"], [0, 0, 0], 2]));
+    z.ok("Document_complete", json!([1]));
+
+    assert!(z.s.doc.parts.is_empty());
+    let f = z.ok("Document_getFields", json!([1, "ReferenceMark"]));
+    assert_eq!(f[0], json!(ids));
+    let text = z.text();
+    let at = |s: &str| text.find(s).unwrap();
+    assert!(at("(Doe 2020)") < at("(Roe 2019)") && at("(Roe 2019)") < at("(Poe 2018)"), "body order: {text:?}");
 }
 
 #[test]

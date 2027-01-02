@@ -452,8 +452,10 @@ impl Bridge {
             StoryRef::Part(pid) => match remove_empty_note(s, &f) {
                 Some(p) => p,
                 None => {
-                    let r = note_ref_pos(s, pid).ok_or("the note's reference mark was not found")?;
-                    Pos { off: r.off + OBJ.len_utf8(), ..r }
+                    // The note stays: the citation goes just before its mark, so the
+                    // citations still left in the note come after it, and when they leave
+                    // too, each takes the mark's place after the ones that left first.
+                    note_ref_pos(s, pid).ok_or("the note's reference mark was not found")?
                 }
             },
         };
