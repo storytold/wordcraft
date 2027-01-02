@@ -1,5 +1,5 @@
-use super::doc_state::{MAX_UNDO, Selection, doc_bib_style};
-use super::snapshot_types::{EditSnapshot, SNAPSHOT_HEAD};
+use super::doc_state::{Selection, doc_bib_style};
+use super::snapshot_types::EditSnapshot;
 use super::{Document, Session, StoryRef, next_document_id};
 
 impl Session {
@@ -78,9 +78,8 @@ impl Session {
     /// covered: a caller that lets the command change them (the view, the find state, the
     /// clipboard, macros, the file path…) saves and puts them back itself.
     ///
-    /// `restore` is exact when the commands in between only add undo steps (every mutating
-    /// command adds at most one; up to [`SNAPSHOT_HEAD`] may push old steps out of a full
-    /// stack). Taking steps off the stack (`edit.undo`), clearing it (`file.open` into
+    /// `restore` is exact when the commands in between only add undo steps, however many
+    /// are evicted. Taking steps off the stack (`edit.undo`), clearing it (`file.open` into
     /// a blank document) or switching documents in between is not covered.
     ///
     /// The destructuring lists every field, so a new field does not build until someone decides
@@ -213,17 +212,13 @@ impl Session {
             go_back_step: _,
             edit_after: _,
         } = self;
-        let head = if history.len() + SNAPSHOT_HEAD > MAX_UNDO { history.iter().take(SNAPSHOT_HEAD).cloned().collect() } else { Vec::new() };
-        let tail = history.last().cloned();
         EditSnapshot {
             doc: doc.clone(),
             sel: sel.clone(),
             pending: pending.clone(),
             pending_at: pending_at.clone(),
-            history_len: history.len(),
+            history: history.clone(),
             evicted: *undo_evicted,
-            head,
-            tail,
             redo: redo.clone(),
             typing_open: *typing_open,
             join_next: *join_next,
@@ -245,10 +240,8 @@ impl Session {
             sel,
             pending,
             pending_at,
-            history_len,
+            history,
             evicted,
-            head,
-            tail,
             redo,
             typing_open,
             join_next,
@@ -259,11 +252,7 @@ impl Session {
             ime_body_epoch,
             find,
         } = snap;
-        let gone = usize::try_from(self.undo_evicted.saturating_sub(evicted)).unwrap_or(usize::MAX);
-        if gone > 0 {
-            let back = gone.min(head.len());
-            self.history.splice(0..0, head.into_iter().take(back));
-        }
+        self.history = history;
         self.undo_evicted = evicted;
         self.autocap = None;
         self.doc = doc;
@@ -272,12 +261,6 @@ impl Session {
         self.pending_at = pending_at;
         self.also_selected.clear();
         self.member = None;
-        self.history.truncate(history_len);
-        if self.history.len() == history_len
-            && let (Some(last), Some(tail)) = (self.history.last_mut(), tail)
-        {
-            *last = tail;
-        }
         self.redo = redo;
         self.typing_open = typing_open;
         self.join_next = join_next;
