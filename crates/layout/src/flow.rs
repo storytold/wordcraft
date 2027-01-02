@@ -545,7 +545,7 @@ impl<'a> Flow<'a> {
             page_relays: 0,
             wrap_relays: 0,
             l0: 0,
-            late: LateFloats::new(&late),
+            late: LateFloats::new(&late, block == 0),
             rechecked: false,
             forced: Vec::new(),
             space_here: 0.0,
@@ -576,7 +576,7 @@ impl<'a> Flow<'a> {
             )
         });
         (self.float_rects, self.pl, self.rel) = (rects, pl, rel);
-        self.late = LateFloats::new(&late);
+        self.late = LateFloats::new(&late, self.block == 0);
         self.space_applied = before;
         (self.laid_page, self.laid_width) = (pb.number, pb.col_w());
     }
@@ -1183,7 +1183,7 @@ impl<'a> Flow<'a> {
         }
         if l1 < self.n() && !self.rechecked && pb.col + 1 >= pb.cols.len() {
             self.rechecked = true;
-            self.forced = late_floats(self.p, &self.pl, l1).into_iter().filter(|oi| !self.late.placed.contains_key(oi)).collect();
+            self.forced = late_floats(self.p, &self.pl, l1, self.block == 0).into_iter().filter(|oi| !self.late.placed.contains_key(oi)).collect();
             if !self.forced.is_empty() {
                 let mut force = self.forced.clone();
                 force.extend(self.late.placed.keys());
