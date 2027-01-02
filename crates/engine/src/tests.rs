@@ -11646,6 +11646,196 @@ fn update_heading_to_match_selection_takes_the_selections_formatting() {
 }
 
 #[test]
+fn update_to_match_overrides_inherited_properties_of_derived_styles() {
+    use wordcraft_doc::props::{Ligatures, ParagraphTextDirection, TextAlignment, TextFrame};
+    use wordcraft_doc::styles::{Style, StyleKind};
+    use wordcraft_doc::{Align, CharProps, ParaProps, TextColor};
+
+    // 1. Built-in derived style: TOC Heading (based on Heading 1) updated to match plain Normal.
+    let mut s1 = s();
+    run(&mut s1, "text.insert", json!({"text": "Contents"}));
+    let normal_c = s1.doc.styles.resolve_char(Some("Normal"), &CharProps::default());
+    let normal_p = s1.doc.styles.resolve_para(&ParaProps::default());
+    run(&mut s1, "styles.updateToMatch", json!({"style": "TOCHeading"}));
+    let toc_c = s1.doc.styles.resolve_char(Some("TOCHeading"), &CharProps::default());
+    let toc_p = s1.doc.styles.resolve_para(&ParaProps { style: Some("TOCHeading".into()), ..Default::default() });
+    assert_eq!(toc_c.color, TextColor::Auto, "inherited Heading 1 colour must be overridden to Auto");
+    assert_eq!(toc_c.font, normal_c.font);
+    assert_eq!(toc_c.size, normal_c.size);
+    assert!(!toc_p.keep_next, "inherited Heading 1 keepNext must be turned off");
+    assert!(!toc_p.keep_lines, "inherited Heading 1 keepLines must be turned off");
+    assert_eq!(toc_p.space_before, normal_p.space_before);
+    assert_eq!(toc_p.space_after, normal_p.space_after);
+    assert_eq!(toc_p.outline_level, None, "TOC Heading stays body text (does not inherit Heading 1 outline level)");
+    assert_eq!(s1.doc.styles.get("TOCHeading").unwrap().para.outline_level, Some(9), "TOC Heading keeps its outline level");
+
+    // 2. Custom derived paragraph style inheriting rich formatting from Heading 1.
+    let mut s = s();
+    run(
+        &mut s,
+        "styles.modify",
+        json!({
+            "style": "Heading1",
+            "chr": {"bold": true, "italic": true},
+            "para": {
+                "align": "center",
+                "indentLeft": 36.0,
+                "borders": {"bottom": {"style": "single", "width": 1.0}},
+                "tabs": [{"pos": 180.0, "align": "right", "leader": "dot"}]
+            }
+        }),
+    );
+    if let Some(h1) = Arc::make_mut(&mut s.doc.styles).get_mut("Heading1") {
+        h1.chr.ligatures = Some(Ligatures { standard: true, contextual: true, historical: true, discretional: true });
+        h1.para.frame =
+            Some(TextFrame { w: Some(144.0), wrap: "around".into(), h_anchor: "margin".into(), v_anchor: "text".into(), ..Default::default() });
+        h1.para.text_direction = Some(ParagraphTextDirection::TbRl);
+        h1.para.text_alignment = Some(TextAlignment::Top);
+    }
+    run(&mut s, "styles.create", json!({"name": "Lead", "basedOn": "Heading1", "fromSelection": false}));
+    run(&mut s, "document.setText", json!({"text": "Plain bold word"}));
+    run(&mut s, "para.normal", json!({}));
+    run(&mut s, "select.text", json!({"text": "bold"}));
+    run(&mut s, "format.bold", json!({}));
+    run(&mut s, "caret.docStart", json!({}));
+    let undo_before = s.undo_depth();
+
+    run(&mut s, "styles.updateToMatch", json!({"style": "Lead"}));
+
+    let lead_para_props = ParaProps { style: Some("Lead".into()), ..Default::default() };
+    let check_lead = |doc: &wordcraft_doc::Document, label: &str| {
+        let c = doc.styles.resolve_char(Some("Lead"), &CharProps::default());
+        let p = doc.styles.resolve_para(&lead_para_props);
+        assert!(!c.bold && !c.bold_cs, "{label}: inherited bold must be turned off: {c:?}");
+        assert!(!c.italic && !c.italic_cs, "{label}: inherited italic must be turned off: {c:?}");
+        assert_eq!(c.color, TextColor::Auto, "{label}: inherited colour must be Auto");
+        assert_eq!(p.align, Align::Left, "{label}: inherited center alignment must be Left");
+        assert_eq!(p.indent_left, 0.0, "{label}: inherited left indent must be 0");
+        assert_eq!(p.space_before, 0.0, "{label}: inherited spaceBefore must be 0");
+        assert!(!p.keep_next && !p.keep_lines, "{label}: inherited keep flags must be false");
+        assert_eq!(p.borders, None, "{label}: inherited bottom border must be cleared");
+        assert!(p.tabs.is_empty(), "{label}: inherited tab stop must be cleared: {:?}", p.tabs);
+        assert_eq!(
+            c.ligatures,
+            Some(Ligatures { standard: true, contextual: true, historical: false, discretional: false }),
+            "{label}: inherited ligatures must reset to standard+contextual"
+        );
+        assert_eq!(p.frame, None, "{label}: inherited frame must be cancelled");
+        let (lead_pp, _) = doc.styles.para_style_props("Lead");
+        assert_eq!(lead_pp.text_direction, Some(ParagraphTextDirection::LrTb), "{label}: inherited textDirection must reset to LrTb");
+        assert_eq!(lead_pp.text_alignment, Some(TextAlignment::Auto), "{label}: inherited textAlignment must reset to Auto");
+    };
+    check_lead(&s.doc, "in-memory");
+    assert_eq!(para_style(&s, 0).as_deref(), Some("Lead"));
+    // Direct formatting on a later word that differs from the selection start stays intact.
+    assert!(!bold_at(&s, 0, 0), "Plain stays unbold");
+    assert!(bold_at(&s, 0, 6), "directly bold word stays bold");
+    assert_eq!(s.undo_depth(), undo_before + 1, "one undo step");
+
+    // DOCX round-trip keeps every inherited override.
+    let bytes = wordcraft_docx::write(&s.doc).unwrap();
+    let reopened = wordcraft_docx::read(&bytes).unwrap();
+    check_lead(&reopened, "docx-roundtrip");
+
+    // Undo restores the derived style back to inheriting from Heading 1, and Redo reapplies it.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(para_style(&s, 0).as_deref(), Some("Normal"));
+    assert!(s.doc.styles.resolve_char(Some("Lead"), &CharProps::default()).bold);
+    assert_eq!(s.doc.styles.resolve_para(&lead_para_props).align, Align::Center);
+    assert_eq!(s.doc.styles.resolve_para(&lead_para_props).tabs.len(), 1);
+    run(&mut s, "edit.redo", json!({}));
+    check_lead(&s.doc, "after-redo");
+
+    // 3. Derived character style based on Strong (bold: true) updated to match non-bold italic text.
+    Arc::make_mut(&mut s.doc.styles).upsert(Style {
+        id: "SubStrong".into(),
+        name: "Sub Strong".into(),
+        kind: StyleKind::Character,
+        based_on: Some("Strong".into()),
+        ..Default::default()
+    });
+    run(&mut s, "document.setText", json!({"text": "Italic only"}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "format.italic", json!({}));
+    run(&mut s, "styles.updateToMatch", json!({"style": "SubStrong"}));
+    let sub_c = s.doc.styles.resolve_char(Some("Normal"), &CharProps { style: Some("SubStrong".into()), ..Default::default() });
+    assert!(!sub_c.bold && !sub_c.bold_cs, "derived character style turns off inherited Strong bold");
+    assert!(sub_c.italic, "derived character style takes italic from selection");
+}
+
+#[test]
+fn update_to_match_inherited_override_tracks_accepts_rejects_and_keeps_counterprobes() {
+    use wordcraft_doc::{CharProps, ParaProps, TextColor};
+
+    // Track Changes: Accept All keeps the overridden derived style; Reject All restores inheritance.
+    let setup = || {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "Contents"}));
+        run(&mut s, "review.trackChanges", json!({"value": true}));
+        run(&mut s, "styles.updateToMatch", json!({"style": "TOCHeading"}));
+        s
+    };
+    let mut s_acc = setup();
+    assert!(!run(&mut s_acc, "review.changes", json!({})).as_array().unwrap().is_empty(), "tracked revision recorded");
+    run(&mut s_acc, "review.acceptAll", json!({}));
+    assert_eq!(s_acc.doc.styles.resolve_char(Some("TOCHeading"), &CharProps::default()).color, TextColor::Auto);
+    assert!(!s_acc.doc.styles.resolve_para(&ParaProps { style: Some("TOCHeading".into()), ..Default::default() }).keep_next);
+
+    let mut s_rej = setup();
+    run(&mut s_rej, "review.rejectAll", json!({}));
+    let h1_color = s_rej.doc.styles.resolve_char(Some("Heading1"), &CharProps::default()).color;
+    assert_eq!(s_rej.doc.styles.resolve_char(Some("TOCHeading"), &CharProps::default()).color, h1_color);
+    assert!(s_rej.doc.styles.resolve_para(&ParaProps { style: Some("TOCHeading".into()), ..Default::default() }).keep_next);
+    assert_eq!(para_style(&s_rej, 0), None);
+
+    // Counter-probe 1: when the base style (Normal) does NOT set keepNext, updating Heading 2
+    // to match Normal drops Heading 2's own keepNext cleanly instead of writing Some(false).
+    let mut s_plain = s();
+    run(&mut s_plain, "text.insert", json!({"text": "Plain"}));
+    run(&mut s_plain, "styles.updateToMatch", json!({"style": "Heading2"}));
+    let h2 = s_plain.doc.styles.get("Heading2").unwrap();
+    assert_eq!(h2.para.keep_next, None, "base leaves keepNext unset, so own keepNext is dropped");
+    assert_eq!(h2.chr.color, None, "base leaves color unset, so own color is dropped");
+
+    // Counter-probe 2: formatting restrictions still refuse styles.updateToMatch.
+    let mut s_prot = s();
+    run(&mut s_prot, "text.insert", json!({"text": "Locked"}));
+    run(&mut s_prot, "review.restrict", json!({"mode": "none", "formatting": true}));
+    let before = s_prot.doc.styles.clone();
+    let err = s_prot.run("styles.updateToMatch", &json!({"style": "TOCHeading"})).unwrap_err();
+    assert!(matches!(err, crate::CmdError::Disabled(_)), "{err:?}");
+    assert_eq!(s_prot.doc.styles, before);
+}
+
+#[test]
+fn update_character_style_from_coloured_paragraph_keeps_colour_in_normal() {
+    use wordcraft_doc::{CharProps, Rgb, TextColor};
+
+    // Counter-probe: updating a character style from a selection inside a coloured paragraph
+    // style (Heading 1) stores the paragraph style's colour on the character style rather than
+    // dropping it, so the colour still applies inside a plain Normal paragraph.
+    let mut s = s();
+    let h1_color = s.doc.styles.resolve_char(Some("Heading1"), &CharProps::default()).color;
+    Arc::make_mut(&mut s.doc.styles).upsert(wordcraft_doc::styles::Style {
+        id: "RedChar".into(),
+        name: "Red Char".into(),
+        kind: wordcraft_doc::styles::StyleKind::Character,
+        chr: CharProps { color: Some(TextColor::Rgb(Rgb(200, 0, 0))), ..Default::default() },
+        ..Default::default()
+    });
+    run(&mut s, "text.insert", json!({"text": "Blue heading"}));
+    run(&mut s, "styles.apply", json!({"style": "Heading 1"}));
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "styles.updateToMatch", json!({"style": "RedChar"}));
+    assert_eq!(s.doc.styles.get("RedChar").unwrap().chr.color, Some(h1_color), "character style must explicitly store Heading 1's colour");
+    assert_eq!(
+        s.doc.styles.resolve_char(Some("Normal"), &CharProps { style: Some("RedChar".into()), ..Default::default() }).color,
+        h1_color,
+        "updated character style must keep Heading 1's colour in a Normal paragraph"
+    );
+}
+
+#[test]
 fn styles_apply_rejected_on_protected_document() {
     let mut s = s();
     run(&mut s, "text.insert", json!({"text": "Hello"}));

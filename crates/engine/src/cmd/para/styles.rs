@@ -574,8 +574,31 @@ pub(super) fn update_to_match(s: &mut Session, v: &Value) -> CmdResult {
         }
         _ => sheet.para_style_props(&id),
     };
-    let chr = retarget(&target.chr, &have_c, &want_c, CHAR_KEEP)?;
-    let pp = if target.kind == StyleKind::Paragraph { retarget(&target.para, &have_p, &want_p, PARA_KEEP)? } else { target.para.clone() };
+    // What its based_on chain supplies without the style's own fields.
+    let parent = target.based_on.as_deref().filter(|b| sheet.get(b).is_some() && !sheet.chain(b).iter().any(|st| st.id == id));
+    let (base_p, base_c) = match target.kind {
+        StyleKind::Character => {
+            let (pp, mut cc) = sheet.para_style_props(&para_style);
+            char_chain(&mut cc, parent);
+            (pp, cc)
+        }
+        _ => match parent {
+            Some(base) => sheet.para_style_props(base),
+            None => (ParaProps { style: None, ..sheet.default_para.clone() }, CharProps { fmt_change: None, ..sheet.default_chr.clone() }),
+        },
+    };
+    let chr = retarget(&target.chr, &base_c, &have_c, &want_c, CHAR_KEEP, |k, _| neutral_char(k, &want_c))?;
+    let pp = if target.kind == StyleKind::Paragraph {
+        let mut pp = retarget(&target.para, &base_p, &have_p, &want_p, PARA_RETARGET_KEEP, neutral_para)?;
+        let have_stops = sheet.resolve_para(&ParaProps { style: Some(id.clone()), ..Default::default() }).tabs;
+        let want_stops = sheet.resolve_para(&para.props).tabs;
+        if have_stops != want_stops {
+            pp.tabs = retarget_tabs(base_p.tabs.as_deref().unwrap_or(&[]), &want_stops);
+        }
+        pp
+    } else {
+        target.para.clone()
+    };
     if let Some(st) = Arc::make_mut(&mut s.doc.styles).get_mut(&id) {
         st.chr = chr;
         st.para = pp;
@@ -604,6 +627,9 @@ const CHAR_KEEP: &[&str] = &["style", "link", "ins", "del", "fmtChange"];
 /// stays a heading), list numbering and revisions.
 const PARA_KEEP: &[&str] = &["style", "outlineLevel", "numbering", "numChange", "fmtChange"];
 
+/// Paragraph properties [`retarget`] skips because they are preserved or handled separately (`tabs`).
+const PARA_RETARGET_KEEP: &[&str] = &["style", "outlineLevel", "numbering", "numChange", "fmtChange", "tabs"];
+
 fn props_map<T: serde::Serialize>(t: &T) -> serde_json::Map<String, Value> {
     match serde_json::to_value(t) {
         Ok(Value::Object(m)) => m,
@@ -611,20 +637,138 @@ fn props_map<T: serde::Serialize>(t: &T) -> serde_json::Map<String, Value> {
     }
 }
 
-/// A style's own properties `own`, changed so that its chain gives `want` where it gave `have`:
-/// a property that differs is set to the wanted value, or dropped (inherited again) when the
-/// selection doesn't set it at all.
-fn retarget<T: serde::Serialize + serde::de::DeserializeOwned>(own: &T, have: &T, want: &T, keep: &[&str]) -> Result<T, CmdError> {
-    let (mut out, have, want) = (props_map(own), props_map(have), props_map(want));
+/// The explicit value on a derived style that cancels an inherited character property when the
+/// selection leaves it unset (matching `ResolvedChar::from`).
+fn neutral_char(key: &str, want: &CharProps) -> Option<Value> {
+    use wordcraft_doc::props::{Border, DEFAULT_FONT_SIZE, EmphasisMark, Highlight, Ligatures, TextColor, Underline, VertAlign};
+    match key {
+        "bold" | "italic" | "strike" | "doubleStrike" | "caps" | "smallCaps" | "hidden" | "webHidden" | "outline" | "shadow" | "emboss"
+        | "engrave" | "noProof" | "rtl" | "cs" => Some(json!(false)),
+        "boldCs" => Some(json!(want.bold.filter(|_| want.cs != Some(true)).unwrap_or(false))),
+        "italicCs" => Some(json!(want.italic.filter(|_| want.cs != Some(true)).unwrap_or(false))),
+        "snapToGrid" => Some(json!(true)),
+        "color" => serde_json::to_value(TextColor::Auto).ok(),
+        "underline" => serde_json::to_value(Underline::None).ok(),
+        "highlight" => serde_json::to_value(Highlight::None).ok(),
+        "vertAlign" => serde_json::to_value(VertAlign::Baseline).ok(),
+        "emphasis" => serde_json::to_value(EmphasisMark::None).ok(),
+        "ligatures" => serde_json::to_value(Ligatures { standard: true, contextual: true, historical: false, discretional: false }).ok(),
+        "border" => serde_json::to_value(Border::default()).ok(),
+        "spacing" | "position" | "kern" => Some(json!(0.0)),
+        "scale" => Some(json!(100.0)),
+        "size" => Some(json!(DEFAULT_FONT_SIZE)),
+        "sizeCs" => Some(json!(want.size.unwrap_or(DEFAULT_FONT_SIZE))),
+        "fontCs" => want.font.as_ref().map(|f| json!(f)),
+        _ => None,
+    }
+}
+
+/// The explicit value on a derived style that cancels an inherited paragraph property when the
+/// selection leaves it unset (matching `ResolvedPara::from`).
+fn neutral_para(key: &str, base_val: &Value) -> Option<Value> {
+    use wordcraft_doc::props::{Align, Border, Borders, LineSpacing, ParagraphTextDirection, TextAlignment, TextFrame};
+    match key {
+        "keepNext"
+        | "keepLines"
+        | "pageBreakBefore"
+        | "contextualSpacing"
+        | "mirrorIndents"
+        | "spaceBeforeAuto"
+        | "spaceAfterAuto"
+        | "suppressHyphens"
+        | "suppressLineNumbers"
+        | "bidi"
+        | "dropCapMargin"
+        | "topLinePunct" => Some(json!(false)),
+        "widowControl" | "adjustRightIndent" | "kinsoku" | "wordWrap" | "overflowPunct" | "autoSpaceDE" | "autoSpaceDN" | "snapToGrid" => {
+            Some(json!(true))
+        }
+        "align" => serde_json::to_value(Align::Left).ok(),
+        "textDirection" => serde_json::to_value(ParagraphTextDirection::LrTb).ok(),
+        "textAlignment" => serde_json::to_value(TextAlignment::Auto).ok(),
+        "indentLeft" | "indentRight" | "indentFirst" | "indentLeftChars" | "indentRightChars" | "indentFirstChars" | "spaceBefore" | "spaceAfter"
+        | "spaceBeforeLines" | "spaceAfterLines" | "dropCapDistance" => Some(json!(0.0)),
+        "dropCap" => Some(json!(0)),
+        "lineSpacing" => serde_json::to_value(LineSpacing::default()).ok(),
+        "frame" => {
+            let f: TextFrame = serde_json::from_value(base_val.clone()).ok()?;
+            if f.w == Some(0.0) && f.h == Some(0.0) {
+                return None;
+            }
+            serde_json::to_value(TextFrame {
+                w: Some(0.0),
+                h: Some(0.0),
+                wrap: "auto".into(),
+                h_anchor: "text".into(),
+                v_anchor: "text".into(),
+                ..Default::default()
+            })
+            .ok()
+        }
+        "borders" => {
+            let mut b: Borders = serde_json::from_value(base_val.clone()).ok()?;
+            for side in [&mut b.top, &mut b.left, &mut b.bottom, &mut b.right, &mut b.between, &mut b.inside_v] {
+                if side.is_some_and(|s| s.is_visible()) {
+                    *side = Some(Border::default());
+                }
+            }
+            serde_json::to_value(b).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Own tab stops for a paragraph style so its merged stops equal `want` over `base`: inherited
+/// stops absent from `want` get `TabAlign::Clear`, and stops already matching `base` stay inherited.
+fn retarget_tabs(base: &[wordcraft_doc::props::TabStop], want: &[wordcraft_doc::props::TabStop]) -> Option<Vec<wordcraft_doc::props::TabStop>> {
+    use wordcraft_doc::props::{TAB_POS_EPS, TabAlign, TabLeader, TabStop};
+    let near = |a: f32, b: f32| (a - b).abs() < TAB_POS_EPS;
+    let base_active: Vec<TabStop> = base.iter().copied().filter(|t| t.align != TabAlign::Clear && t.pos.is_finite()).collect();
+    let mut list = Vec::new();
+    for b in &base_active {
+        if !want.iter().any(|w| near(w.pos, b.pos)) {
+            list.push(TabStop { pos: b.pos, align: TabAlign::Clear, leader: TabLeader::None });
+        }
+    }
+    for w in want {
+        if !base_active.iter().any(|b| near(b.pos, w.pos) && b.align == w.align && b.leader == w.leader) {
+            list.push(*w);
+        }
+    }
+    list.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+    (!list.is_empty()).then_some(list)
+}
+
+/// A style's own properties `own`, changed so that its chain gives `want` where it gave `have`
+/// over `base`: a property that differs is set to the wanted value; when the selection leaves it
+/// unset, an inherited value from `base` is overridden with `neutral` rather than left active.
+fn retarget<T: serde::Serialize + serde::de::DeserializeOwned>(
+    own: &T,
+    base: &T,
+    have: &T,
+    want: &T,
+    keep: &[&str],
+    neutral: impl Fn(&str, &Value) -> Option<Value>,
+) -> Result<T, CmdError> {
+    let (mut out, base, have, want) = (props_map(own), props_map(base), props_map(have), props_map(want));
     let keys: std::collections::BTreeSet<&String> = have.keys().chain(want.keys()).collect();
     for k in keys {
         if keep.contains(&k.as_str()) || have.get(k) == want.get(k) {
             continue;
         }
         match want.get(k) {
-            Some(v) => out.insert(k.clone(), v.clone()),
-            None => out.remove(k),
-        };
+            Some(v) => {
+                out.insert(k.clone(), v.clone());
+            }
+            None => match base.get(k).and_then(|bv| neutral(k, bv).map(|c| (bv, c))) {
+                Some((bv, cancel)) if *bv != cancel => {
+                    out.insert(k.clone(), cancel);
+                }
+                _ => {
+                    out.remove(k);
+                }
+            },
+        }
     }
     serde_json::from_value(Value::Object(out)).map_err(|e| CmdError::Failed(e.to_string()))
 }
