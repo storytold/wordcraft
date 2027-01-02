@@ -595,7 +595,17 @@ impl WordForm for FontForm {
             && changed.get("font") != self.start.get("font")
             && self.start.get("fontCs") == self.start.get("font");
         changed.retain(|k, v| self.start.get(k) != Some(v) || (split && k == "fontCs"));
-        if changed.is_empty() { Vec::new() } else { vec![("format.set".into(), json!({"props": changed}))] }
+        // A new Latin family with the complex-script box left as it opened (or empty, for a mixed
+        // selection) must not move a complex-script family that follows it: the engine keeps each
+        // run's own.
+        let keep = self.font_cs.is_some() && changed.contains_key("font") && !changed.contains_key("fontCs");
+        if changed.is_empty() {
+            Vec::new()
+        } else if keep {
+            vec![("format.set".into(), json!({"props": changed, "keepComplexFont": true}))]
+        } else {
+            vec![("format.set".into(), json!({"props": changed}))]
+        }
     }
 
     /// Set As Default asks this document only or all new ones, then sets every field (#4237); the Font dialog stays

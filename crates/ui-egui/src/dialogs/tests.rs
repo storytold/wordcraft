@@ -971,6 +971,28 @@ fn font_dialog_preserves_mixed_families_until_a_complex_script_family_is_chosen(
 }
 
 #[test]
+fn font_dialog_keeps_each_runs_complex_script_family_when_only_latin_changes_in_a_mixed_selection() {
+    let mut app = app_with("Hello مرحبا");
+    app.run("select.all", json!({})).unwrap();
+    // The Latin run names no complex-script family, so it follows its Latin font; the Arabic run names one.
+    app.run("format.set", json!({"props":{"font":"Georgia"}})).unwrap();
+    app.run("select.text", json!({"text":"مرحبا"})).unwrap();
+    app.run("format.set", json!({"props":{"fontCs":"Tahoma"}})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    apply_font(&mut h, |f| {
+        assert_eq!(f.font_cs.as_deref(), Some(""));
+        f.font = "Verdana".into();
+    });
+    let para = h.state().session.doc.para_at(&Pos::body(0, 0)).unwrap();
+    let complex_at = |off: usize| h.state().session.doc.styles.resolve_char(None, para.props_of_char(off)).font_cs;
+    assert_eq!(complex_at(0), "Georgia", "the Latin run keeps the family it showed");
+    assert_eq!(complex_at("Hello ".len()), "Tahoma");
+    assert_eq!(h.state().session.doc.styles.resolve_char(None, para.props_of_char(0)).font, "Verdana");
+}
+
+#[test]
 fn font_dialog_passes_the_complex_script_family_to_set_as_default() {
     let mut app = app_with("Hello مرحبا");
     app.run("select.all", json!({})).unwrap();

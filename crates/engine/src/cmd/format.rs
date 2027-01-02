@@ -199,7 +199,7 @@ pub fn specs() -> Vec<CommandSpec> {
         })
         .params(r#"{"mark"?: "none" | "dot" | "comma" | "circle" | "underDot"}"#),
         CommandSpec::new("format.charStyle", "Apply Character Style", "Home › Styles", char_style).params(r#"{"style": string}"#),
-        CommandSpec::new("format.set", "Set Character Formatting", "Home › Font › Font", set).params(r#"{"props": CharProps}"#),
+        CommandSpec::new("format.set", "Set Character Formatting", "Home › Font › Font", set).params(r#"{"props": CharProps, "keepComplexFont"?: boolean}"#),
         CommandSpec::new("format.fontDialog", "Font Dialog", "Home › Font", |s, _| {
             s.push_ui_request(json!({"open": "font"}));
             sel_result(s)
@@ -981,7 +981,51 @@ fn set(s: &mut Session, v: &Value) -> CmdResult {
     props.size_cs = props.size_cs.or(props.size);
     props.bold_cs = props.bold_cs.or(props.bold);
     props.italic_cs = props.italic_cs.or(props.italic);
+    // `keepComplexFont` (the Font dialog's Latin-only edit): a run whose complex-script family
+    // follows its Latin font keeps the family it shows now, as a run that names one does.
+    if p::bool(v, "keepComplexFont") == Some(true)
+        && props.font_cs.is_none()
+        && let Some(font) = &props.font
+    {
+        pin_complex_family(s, font)?;
+    }
     apply(s, &|c| c.overlay(&props))
+}
+
+/// Names the complex-script family of each run that would follow a new Latin `font`, so the run keeps
+/// the family it resolves to now: the runs `format.set` formats (a column selection's rows, a text box,
+/// the selection or the word at a caret), at any style depth. A run that names its own family, or whose
+/// family does not follow `font`, is left as it is.
+fn pin_complex_family(s: &mut Session, font: &str) -> Result<(), CmdError> {
+    let ranges = match column_rows(s) {
+        Some(rows) => rows,
+        None => selected_text_box(s).or_else(|| target(s)).into_iter().collect(),
+    };
+    for (a, b) in ranges {
+        let (a, b) = if a <= b { (a, b) } else { (b, a) };
+        let mut pins = Vec::new();
+        for path in s.doc.paths_between(&a, &b) {
+            let Some(p) = s.doc.para(a.story, &path) else { continue };
+            let from = if path == a.path { a.off } else { 0 };
+            let to = if path == b.path { b.off } else { p.len() };
+            for (r, c) in p.run_ranges() {
+                if r.end <= from || r.start >= to || c.font_cs.is_some() {
+                    continue;
+                }
+                let style = p.props.style.as_deref();
+                let now = s.doc.styles.resolve_char(style, c).font_cs;
+                let then = s.doc.styles.resolve_char(style, &CharProps { font: Some(font.to_string()), ..c.clone() }).font_cs;
+                if now != then {
+                    pins.push((path.clone(), r.start.max(from), r.end.min(to), now));
+                }
+            }
+        }
+        for (path, x, y, family) in pins {
+            let (x, y) = (Pos::new(a.story, path.clone(), x), Pos::new(a.story, path, y));
+            s.doc.format_range(&x, &y, &|c| c.font_cs = Some(family.clone()))?;
+        }
+    }
+    Ok(())
 }
 
 /// What the ribbon shows: the formatting at the selection (mixed values are null), cached per

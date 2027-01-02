@@ -398,7 +398,9 @@ refuses it.) Lengths are points. A colour is a hex string `"RRGGBB"` or
 | `ins`, `del`, `fmtChange` | | Track Changes bookkeeping (revision indexes) |
 
 `format.set` also applies `size`, `bold` and `italic` to `sizeCs`, `boldCs` and `italicCs` when
-those are omitted or null; `styles.modify` sets only what it is given.
+those are omitted or null; `styles.modify` sets only what it is given. With `"keepComplexFont": true`
+next to `props`, and a `font` without a `fontCs`, each formatted run whose complex-script font follows
+its `font` keeps the complex-script font it has now (the Font dialog's Latin-only change).
 
 A **Border** is `{"style": …, "width": pt, "color": colour | null, "space": pt}` (`space` is
 the distance from the text). Missing fields are `none`, 0, no colour and 0, so a border needs a
