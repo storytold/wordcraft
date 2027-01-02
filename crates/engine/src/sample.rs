@@ -208,6 +208,49 @@ pub fn report() -> Document {
     d
 }
 
+/// Original essay planning prompts. The writer can move each argument with its evidence in the outline.
+pub fn essay_outline() -> Document {
+    let mut d = Document::new();
+    d.body = [
+        styled("Working title", "Title"),
+        styled("Question and thesis", "Heading1"),
+        para("What question does the essay answer? Give your answer in one sentence."),
+        styled("Argument", "Heading1"),
+        styled("First claim", "Heading2"),
+        para("State the first reason for your answer. Which example or source supports it?"),
+        styled("Second claim", "Heading2"),
+        para("Add a different reason. Explain how the evidence for it builds on the first claim."),
+        styled("Counterargument", "Heading2"),
+        para("What would a skeptical reader challenge? Respond with evidence or narrow your claim."),
+        styled("Conclusion", "Heading1"),
+        para("Return to the question. What can the reader now see that was unclear at the start?"),
+        styled("Sources", "Heading1"),
+        para("Record each source and the page or passage you plan to use."),
+    ]
+    .into_iter()
+    .map(para_block)
+    .collect();
+    d
+}
+
+/// Original drafting prompts that can be replaced paragraph by paragraph.
+pub fn personal_statement() -> Document {
+    let mut d = Document::new();
+    d.body = [
+        styled("Personal statement", "Title"),
+        styled("Your name · Program", "Subtitle"),
+        para("Begin with a moment that drew you to this field. What did you notice, and what did it make you want to understand?"),
+        para("Describe one project or experience that helped you explore that question. What did you do yourself?"),
+        para("Where did your first approach fall short? Show how you changed it and what you learned from the result."),
+        para("Name a specific opportunity in this program. How would you use it to take the next step?"),
+        para("Return to the moment you opened with. What do you hope to contribute to the people you will work with?"),
+    ]
+    .into_iter()
+    .map(para_block)
+    .collect();
+    d
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,7 +258,7 @@ mod tests {
     #[test]
     fn samples_are_valid() {
         assert_eq!(sample_document().word_count(), 361);
-        for d in [sample_document(), letter(), resume(), report()] {
+        for d in [sample_document(), letter(), resume(), report(), essay_outline(), personal_statement()] {
             assert!(d.word_count() > 5);
             let l = wordcraft_layout::layout(&d, &mut wordcraft_layout::LayoutCache::new(), &Default::default());
             assert!(!l.pages.is_empty());
