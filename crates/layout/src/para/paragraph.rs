@@ -947,6 +947,32 @@ fn word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// Keep ordinary spaces inside French guillemets and between paired em dashes (#8502).
+/// A » starting a word or a « ending one can be a reversed quotation mark (»Wort«).
+fn splits_spaced_punctuation(text: &str, i: usize) -> bool {
+    let Some((left, right)) = text.split_at_checked(i) else { return false };
+    if !left.ends_with(' ') || right.starts_with(' ') {
+        return false;
+    }
+    let left = left.trim_end_matches(' ');
+    left.strip_suffix('«').is_some_and(|s| s.is_empty() || s.ends_with(char::is_whitespace) || s.ends_with(['(', '[', '{', '“', '‘']))
+        || right.strip_prefix('»').is_some_and(|s| {
+            s.is_empty()
+                || s.starts_with(char::is_whitespace)
+                || s.starts_with([')', ']', '}', '”', '’', ',', '.', ';', ':', '!', '?'])
+                || s.strip_prefix('…').is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+        })
+        || left.ends_with('—') && right.starts_with('—')
+}
+
+#[test]
+fn spaced_guillemets_allow_breaks_outside_reversed_quotes() {
+    assert!(!splits_spaced_punctuation("Er sagte »…Hallo«", "Er sagte ".len()));
+    assert!(splits_spaced_punctuation("Introduction « Bonjour »…", "Introduction « Bonjour ".len()));
+    assert!(!splits_spaced_punctuation("»Wie geht’s?« fragte er", "»Wie geht’s?« ".len()));
+    assert!(splits_spaced_punctuation("« Bonjour »!", "« Bonjour ".len()));
+}
+
 /// The places a line of `text` may break after. `cs_slash(i)`: whether the slash at offset `i` is in
 /// a complex-script run (`w:cs`).
 fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_slash: &dyn Fn(usize) -> bool) -> Vec<usize> {
@@ -1003,7 +1029,7 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
         let prev = text.get(..i).and_then(|t| t.chars().next_back());
         cs_slash(i) && thai(next_char(i + 1)) && prev.is_some_and(|c| c.is_alphanumeric() && !thai(Some(c)))
     }));
-    // Word breaks after a space whatever follows it, where UAX #14 keeps a space with a closing
+    // Allow a break after a space where UAX #14 keeps a space with a closing
     // bracket or punctuation after it (LB13: "x :=", "false );", "JDK} ,") and an opening bracket
     // with the space after it (LB14: "( word"). Measured in Word for Mac and Windows: the next line
     // starts with ":=", ";", ",", ".", ")", "]", "}", "!", "?", "%", or with "word" after "( ". Not
@@ -1053,6 +1079,9 @@ fn break_positions(text: &str, rp: &wordcraft_doc::resolve::ResolvedPara, cs_sla
     // UAX #14 breaks between a full stop and an opening parenthesis; Word keeps
     // "2023.(Example" whole and wraps it at the space before.
     found.retain(|&i| !(text.get(..i).is_some_and(|t| t.ends_with('.')) && text.get(i..).is_some_and(|t| t.starts_with('('))));
+    // The Unicode iterator itself offers breaks inside « Bonjour », while the extra space
+    // breaks above can split an em dash pair. Filter both sets together.
+    found.retain(|&i| !splits_spaced_punctuation(text, i));
     // Asian typography: kinsoku and breaking Latin words anywhere.
     crate::kinsoku::apply(text, &mut found, rp.kinsoku, rp.word_wrap);
     found
