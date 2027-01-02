@@ -992,6 +992,19 @@ fn control_lookup_at_the_end_does_not_rescan_the_story() {
 }
 
 #[test]
+fn control_lookup_near_either_edge_skips_distant_paragraphs() {
+    let measure = |extra| {
+        let d = Document::from_text(&format!("first\nsecond\n{}penultimate\nlast", "middle\n".repeat(extra)));
+        crate::work::count(|| {
+            for i in [1, d.body.len() - 2] {
+                assert!(d.control_at(&Pos::body(i, 2)).is_none());
+            }
+        })
+    };
+    assert_eq!(measure(0), measure(1000));
+}
+
+#[test]
 fn a_control_can_span_a_plain_paragraph_and_close_in_the_last() {
     let mut d = Document::from_text("before\ninside\nafter");
     d.body[0] = para_block(para_of_objects(vec![InlineObject::ControlStart { control: Box::default() }]));
@@ -1001,6 +1014,10 @@ fn a_control_can_span_a_plain_paragraph_and_close_in_the_last() {
     assert_eq!(control.end, Pos::body(2, 0));
     assert!(d.control_at(&control.end).is_some());
     assert!(d.control_at(&Pos::body(2, para::OBJ.len_utf8())).is_none());
+
+    // Make the closing side shorter, so lookup checks for the end marker first.
+    d.body.insert(0, para_block(Paragraph::default()));
+    assert_eq!(d.control_at(&Pos::body(2, 3)).unwrap().start, Pos::body(1, 0));
 }
 
 #[test]
