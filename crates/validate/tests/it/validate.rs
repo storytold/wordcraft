@@ -156,6 +156,15 @@ fn rich_document_passes() {
     assert!(report.findings.is_empty(), "{:?}", report.findings);
 }
 
+/// A real password-protected .docx (LibreOffice, Standard encryption; see `tests/fixtures/README.md`)
+/// is an encrypted package: Incomplete, never `PKG-NOT-ZIP`.
+#[test]
+fn real_encrypted_docx_is_incomplete_not_zip() {
+    let report = validate_bytes(include_bytes!("../fixtures/encrypted-standard-libreoffice.docx"));
+    assert_eq!(report.verdict, Verdict::Incomplete);
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+}
+
 #[test]
 fn pkg_not_zip() {
     let report = validate_bytes(b"definitely not a zip archive");
