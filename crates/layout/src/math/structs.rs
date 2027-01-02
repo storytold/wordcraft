@@ -1,6 +1,6 @@
 use super::bx::{Bx, Cls, St, hcat};
 use super::state::wide_accent;
-use super::{Arg, C, ColJc, Ctx, FracKind, MItem, MNode, glyph_bounds};
+use super::{Arg, C, ColJc, Ctx, FontDb, FracKind, MItem, MNode, glyph_bounds};
 
 impl Ctx {
     /// Limits under and over `base` (centred), spaced as for big operators (`big`) or as
@@ -223,6 +223,38 @@ impl Ctx {
         out
     }
 
+    /// Keep the base's advance and caret slots even when a narrow letter needs a wider arrow.
+    fn arrow_accent(&self, b: Bx, chr: char, st: St) -> Bx {
+        let size = self.size(st);
+        let span = b.w.max(size * 0.45);
+        let left = (b.w - span) / 2.0;
+        let right = left + span;
+        let dx = (size * 0.18).min(span * 0.35);
+        let dy = (size * 0.11).min(dx * 0.75);
+        let width = self.k(C::OverbarRuleThickness, st).max(0.4);
+        // A harpoon has only the upper barb. Leave the overbar gap below the lowest stroke.
+        let harpoon = matches!(chr, '\u{20D0}' | '\u{20D1}');
+        let y = b.a + self.k(C::OverbarVerticalGap, st) + width / 2.0 + if harpoon { 0.0 } else { dy };
+        let mut out = Bx { w: b.w, first: b.first, last: b.last, ic: b.ic, ..Default::default() };
+        out.put(b, 0.0, 0.0);
+        let mut line = |x0, x1, y1| out.items.push(MItem::Line { x0, y0: y, x1, y1, width, color: self.color, dotted: false });
+        line(left, right, y);
+        let mut head = |tip, tail| {
+            line(tip, tail, y + dy);
+            if !harpoon {
+                line(tip, tail, y - dy);
+            }
+        };
+        if matches!(chr, '\u{20D6}' | '\u{20D0}' | '\u{20E1}') {
+            head(left, left + dx);
+        }
+        if matches!(chr, '\u{20D7}' | '\u{20D1}' | '\u{20E1}') {
+            head(right, right - dx);
+        }
+        out.a = y + dy + width / 2.0;
+        out
+    }
+
     pub(super) fn accent(&mut self, chr: char, e: &[MNode], st: St, d: usize) -> Bx {
         let b = self.sub(0, e, st.cramp(), d);
         let size = self.size(st);
@@ -241,6 +273,13 @@ impl Ctx {
             return out;
         }
         let gid = self.face.glyph_for(chr);
+        // The bundled fonts can lack even the combining arrows used by the gallery (#8269).
+        if gid == 0
+            && matches!(chr, '\u{20D6}' | '\u{20D7}' | '\u{20E1}' | '\u{20D0}' | '\u{20D1}')
+            && FontDb::global().fallback_for(chr, self.face.id()).is_none_or(|f| f.glyph_for(chr) == 0)
+        {
+            return self.arrow_accent(b, chr, st);
+        }
         // Combining marks have no advance: compare the base with the accent's ink.
         let ink = glyph_bounds(&self.face, gid).map(|(x0, _, x1, _)| (x1 - x0) * size / self.upem).unwrap_or(0.0);
         let narrow = gid != 0 && b.w <= ink * 1.2;
