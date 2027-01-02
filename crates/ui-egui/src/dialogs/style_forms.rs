@@ -27,6 +27,8 @@ use crate::WordApp;
 
 const NEW_KEY: &str = "newStyle";
 const MODIFY_KEY: &str = "modifyStyle";
+/// Paragraph properties and `styles.modify` use zero-based levels, including body text.
+const BODY_LEVEL: u8 = wordcraft_engine::layout::outline::BODY - 1;
 
 /// The values of Modify Style.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -41,6 +43,7 @@ pub(crate) struct ModifyStyleForm {
     color: String,
     before: f64,
     after: f64,
+    outline_level: u8,
     /// Visual alignment (`left`, `center`, `right`, `justify`, or `distribute`).
     align: String,
     /// Visual left indent in points.
@@ -91,6 +94,7 @@ impl ModifyStyleForm {
             },
             before: f64::from(rp.space_before),
             after: f64::from(rp.space_after),
+            outline_level: rp.outline_level.unwrap_or(BODY_LEVEL).min(BODY_LEVEL),
             align: format!("{:?}", rp.align.visual(rp.bidi)).to_lowercase(),
             left: f64::from(vl),
             right: f64::from(vr),
@@ -141,6 +145,9 @@ impl ModifyStyleForm {
                     self.align.as_str()
                 };
                 para.insert("align".into(), json!(logical_align));
+            }
+            if w.is_none_or(|w| w.outline_level != self.outline_level) {
+                para.insert("outlineLevel".into(), json!(self.outline_level));
             }
             let left_changed = w.is_none_or(|w| (self.left - w.left).abs() > 1e-3);
             let right_changed = w.is_none_or(|w| (self.right - w.right).abs() > 1e-3);
@@ -323,6 +330,12 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
                     form.align = a;
                 }
             });
+            Field::new(label(tl!("Outline Level"))).show(ui, |ui, _| {
+                let mut levels: Vec<_> =
+                    (0..BODY_LEVEL).map(|n| Entry::new(n, crate::i18n::fmt(tl!("Level {n}"), &[("n", &(n + 1).to_string())]))).collect();
+                levels.push(Entry::new(BODY_LEVEL, label(tl!("Body Text"))));
+                Select::new(label(tl!("Outline Level")), Bind::bound(&mut form.outline_level), &levels).show(ui);
+            });
             let lengths = crate::options::lengths(form.unit);
             let (mut left, mut right, mut first) = (Some(form.left), Some(form.right), Some(form.first));
             Section::fixed(label(tl!("Indentation"))).show(ui, |ui, _| {
@@ -408,6 +421,9 @@ impl StackDialog for ModifyStyleDialog {
             "size" => f.size = value.as_f64().ok_or_else(wrong)?,
             "before" => f.before = value.as_f64().ok_or_else(wrong)?,
             "after" => f.after = value.as_f64().ok_or_else(wrong)?,
+            "outlineLevel" if !f.is_char => {
+                f.outline_level = value.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|&n| n <= BODY_LEVEL).ok_or_else(wrong)?;
+            }
             "bold" => f.bold = value.as_bool().ok_or_else(wrong)?,
             "italic" => f.italic = value.as_bool().ok_or_else(wrong)?,
             "align" => f.align = value.as_str().ok_or_else(wrong)?.to_string(),
@@ -436,6 +452,7 @@ impl StackDialog for ModifyStyleDialog {
             "italic": f.italic,
             "before": f.before,
             "after": f.after,
+            "outlineLevel": (!f.is_char).then_some(f.outline_level),
             "align": f.align,
             "left": f.left,
             "right": f.right,

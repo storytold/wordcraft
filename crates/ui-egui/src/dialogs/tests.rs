@@ -3270,6 +3270,42 @@ fn modify_style_rejects_unsupported_tab() {
     assert!(try_tab(&mut h, id, json!(0)).is_ok());
 }
 
+#[test]
+fn modify_style_keeps_an_inherited_outline_level_until_body_text_is_chosen() {
+    use egui::accesskit::Role;
+
+    let mut app = app_with("Summary");
+    app.run("styles.create", json!({"name": "BaseSection", "basedOn": "Normal"})).unwrap();
+    app.run("styles.modify", json!({"style": "BaseSection", "para": {"outlineLevel": 1}})).unwrap();
+    app.run("styles.create", json!({"name": "SectionTitle", "basedOn": "BaseSection"})).unwrap();
+    let mut h = app_harness(app);
+    let params = json!({"style": "SectionTitle"});
+    open_named(&mut h, "modifyStyle", params.clone());
+    set_field(&mut h, "modifyStyle", "tab", json!(1));
+    let picker = h.get_by_role_and_label(Role::ComboBox, "Outline Level");
+    assert_eq!(picker.value().as_deref(), Some("Level 2"));
+    set_field(&mut h, "modifyStyle", "before", json!(24));
+    press(&mut h, "OK");
+    assert!(h.state().session.doc.styles.get("SectionTitle").unwrap().para.outline_level.is_none());
+
+    h.state_mut().run("styles.modify", json!({"style": "BaseSection", "para": {"outlineLevel": 2}})).unwrap();
+    let id = open_named(&mut h, "modifyStyle", params);
+    set_field(&mut h, "modifyStyle", "tab", json!(1));
+    let ctx = h.ctx.clone();
+    assert!(h.state_mut().dialog_host.set_json_field(&ctx, id, "outlineLevel", json!(10)).is_err());
+    let picker = h.get_by_role_and_label(Role::ComboBox, "Outline Level");
+    assert_eq!(picker.value().as_deref(), Some("Level 3"));
+    picker.click();
+    h.run_steps(3);
+    h.get_by_label("Body Text").click();
+    h.run_steps(3);
+    press(&mut h, "OK");
+    let styles = &h.state().session.doc.styles;
+    assert_eq!(styles.get("SectionTitle").unwrap().para.outline_level, Some(9), "store the explicit body level");
+    let resolved = styles.resolve_para(&wordcraft_doc::ParaProps { style: Some("SectionTitle".into()), ..Default::default() });
+    assert!(resolved.outline_level.is_none(), "the paragraph is no longer a heading");
+}
+
 /// #5833: a style aligned `distribute` shows the translated `Distributed` label rather than raw `"distribute"`.
 #[test]
 fn modify_style_displays_distributed_alignment_label() {
