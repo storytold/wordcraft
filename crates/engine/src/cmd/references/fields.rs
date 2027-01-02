@@ -784,68 +784,59 @@ pub(super) fn update_page_ranges(s: &mut Session) -> Result<bool, CmdError> {
     use wordcraft_layout::fields::{FieldCtx, field_name, field_text};
 
     let body = StoryRef::Body;
-    if s.doc.settings.protection.as_deref() == Some("trackedChanges") {
+    if crate::cmd::protect::editing_restricted(&s.doc) {
         return Ok(false);
     }
-    let mut updated = false;
-    // A changed result can move the following fields onto another page. Stop
-    // when the results settle, bounding the work if pagination oscillates.
-    for _ in 0..3 {
-        let mut fields = s.doc.field_ranges(body);
-        // Ranges are sorted by start. The nesting depth resets inside each
-        // cell, so also skip tables enclosed by an outer field.
-        let mut outer_end = None;
-        fields.retain(|f| {
-            if outer_end.as_ref().is_some_and(|end| f.start < *end) {
-                return false;
-            }
-            outer_end = Some(f.end.clone());
-            !f.locked
-                && f.start.path == f.end.path
-                && !f.instr.trim_start().starts_with('=')
-                && matches!(field_name(&f.instr).as_str(), "PAGE" | "NUMPAGES")
-        });
-        if fields.is_empty() {
-            break;
+    let mut fields = s.doc.field_ranges(body);
+    // Ranges are sorted by start. The nesting depth resets inside each
+    // cell, so also skip tables enclosed by an outer field.
+    let mut outer_end = None;
+    fields.retain(|f| {
+        if outer_end.as_ref().is_some_and(|end| f.start < *end) {
+            return false;
         }
-        protect_page_ranges(&s.doc.body, &mut fields, 0);
-        // Continuous sections can share a page but use different number formats.
-        let formats: Vec<_> = s.doc.sections().into_iter().map(|(end, sec)| (end, sec.page_num_format)).collect();
-        s.touch();
-        let layout = s.page_layout();
-        let pages = layout.pages.len() as u32;
-        let mut changed = false;
-        // Work backwards to keep the layout positions and byte offsets valid.
-        for field in fields.into_iter().rev().filter(|f| !f.locked) {
-            let pos = page_range_pos(&s.doc, &field);
-            let Some(page) = layout.caret(&pos).and_then(|c| layout.pages.get(c.page)) else { continue };
-            let Some(&block) = field.start.path.0.first() else { continue };
-            let section = formats.partition_point(|(end, _)| *end < block as usize);
-            let Some(&(_, page_format)) = formats.get(section) else { continue };
-            let ctx = FieldCtx { page: page.number, page_format, pages, ..Default::default() };
-            let (text, _) = field_text(&field.instr, "", &ctx);
-            let Some(props) = page_result_props(&s.doc, &field, &text) else { continue };
-            let start = field.start.off + wordcraft_doc::para::OBJ.len_utf8();
-            let end = field.end.off;
-            let p = s.doc.para_mut(body, &field.start.path)?;
-            changed = true;
-            p.delete(start, end)?;
-            let len = p.insert_text(start, &text, &props)?;
-            if let Some(InlineObject::FieldStart { dirty, .. }) = p.object_at_mut(field.start.off) {
-                *dirty = false;
-            }
-            for pos in [&mut s.sel.anchor, &mut s.sel.focus] {
-                if pos.story == body && pos.path == field.start.path && pos.off > start {
-                    pos.off = start + len + pos.off.saturating_sub(end);
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-        updated = true;
+        outer_end = Some(f.end.clone());
+        !f.locked
+            && f.start.path == f.end.path
+            && !f.instr.trim_start().starts_with('=')
+            && matches!(field_name(&f.instr).as_str(), "PAGE" | "NUMPAGES")
+    });
+    if fields.is_empty() {
+        return Ok(false);
     }
-    Ok(updated)
+    protect_page_ranges(&s.doc.body, &mut fields, 0);
+    // Continuous sections can share a page but use different number formats.
+    let formats: Vec<_> = s.doc.sections().into_iter().map(|(end, sec)| (end, sec.page_num_format)).collect();
+    s.touch();
+    let layout = s.page_layout();
+    let pages = layout.pages.len() as u32;
+    let mut changed = false;
+    // Work backwards to keep the layout positions and byte offsets valid.
+    for field in fields.into_iter().rev().filter(|f| !f.locked) {
+        let pos = page_range_pos(&s.doc, &field);
+        let Some(page) = layout.caret(&pos).and_then(|c| layout.pages.get(c.page)) else { continue };
+        let Some(&block) = field.start.path.0.first() else { continue };
+        let section = formats.partition_point(|(end, _)| *end < block as usize);
+        let Some(&(_, page_format)) = formats.get(section) else { continue };
+        let ctx = FieldCtx { page: page.number, page_format, pages, ..Default::default() };
+        let (text, _) = field_text(&field.instr, "", &ctx);
+        let Some(props) = page_result_props(&s.doc, &field, &text) else { continue };
+        let start = field.start.off + wordcraft_doc::para::OBJ.len_utf8();
+        let end = field.end.off;
+        let p = s.doc.para_mut(body, &field.start.path)?;
+        changed = true;
+        p.delete(start, end)?;
+        let len = p.insert_text(start, &text, &props)?;
+        if let Some(InlineObject::FieldStart { dirty, .. }) = p.object_at_mut(field.start.off) {
+            *dirty = false;
+        }
+        for pos in [&mut s.sel.anchor, &mut s.sel.focus] {
+            if pos.story == body && pos.path == field.start.path && pos.off > start {
+                pos.off = start + len + pos.off.saturating_sub(end);
+            }
+        }
+    }
+    Ok(changed)
 }
 
 /// Refresh every unlocked `DATE` and `TIME` field to now, as Word does whenever it shows,

@@ -2578,3 +2578,59 @@ fn update_fields_refreshes_pageref_and_toc_after_tracked_page_range_repaginates(
     s.run("references.updateFields", &json!({})).unwrap();
     assert_eq!(s.page_layout().pages.len(), pages_before, "trackedChanges protection leaves tracked NUMPAGES unshrunk");
 }
+
+/// #9878 review (5122108008): under restricted editing (`readOnly` with an editable exception, or
+/// `forms` with a fillable control), F9 must still succeed and refresh unlocked fields inside the
+/// editable area while leaving tracked PAGE/NUMPAGES ranges outside it untouched.
+#[test]
+fn update_fields_under_restricted_editing_leaves_protected_tracked_page_ranges_alone() {
+    use wordcraft_doc::{ContentControl, ControlKind};
+
+    let stale_title =
+        || InlineObject::Field { instr: "TITLE".into(), result: "Stale title".into(), locked: false, dirty: false, code: false, form: String::new() };
+    let title_result = |s: &Session| {
+        s.doc
+            .para(StoryRef::Body, &Path::top(0))
+            .unwrap()
+            .objects
+            .iter()
+            .find_map(|o| match o {
+                InlineObject::Field { instr, result, .. } if instr == "TITLE" => Some(result.clone()),
+                _ => None,
+            })
+            .expect("TITLE field in paragraph 0")
+    };
+
+    // Case 1: readOnly with a permStart/permEnd exception around paragraph 0.
+    let mut doc = synthetic_tracked_page_ranges_doc();
+    doc.core.title = "Fresh title".into();
+    let mut p0 = Paragraph::new();
+    p0.insert_object(0, stale_title(), &CharProps::default()).unwrap();
+    let p0_len = p0.len();
+    doc.body[0] = para_block(p0);
+    let mut s = Session::new(doc);
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, p0_len) };
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    let before_page_two = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().clone();
+
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(title_result(&s), "Fresh title", "readOnly: field inside editable region updates");
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap(), &before_page_two, "readOnly: tracked PAGE/NUMPAGES outside stay untouched");
+
+    // Case 2: forms mode with a fillable rich-text content control around the TITLE field.
+    let mut doc = synthetic_tracked_page_ranges_doc();
+    doc.core.title = "Fresh form title".into();
+    let mut p0 = Paragraph::new();
+    p0.insert_object(0, InlineObject::ControlStart { control: Box::new(ContentControl::new(ControlKind::RichText)) }, &CharProps::default()).unwrap();
+    p0.insert_object(p0.len(), stale_title(), &CharProps::default()).unwrap();
+    p0.insert_object(p0.len(), InlineObject::ControlEnd, &CharProps::default()).unwrap();
+    doc.body[0] = para_block(p0);
+    let mut s = Session::new(doc);
+    s.run("review.restrict", &json!({"mode": "forms"})).unwrap();
+    let before_page_two = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().clone();
+
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(title_result(&s), "Fresh form title", "forms: field inside fillable control updates");
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap(), &before_page_two, "forms: tracked PAGE/NUMPAGES outside stay untouched");
+}
