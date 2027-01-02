@@ -1,7 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::iter::Peekable;
+use std::vec::IntoIter;
 
-use super::{ArtifactType, DocPath, Document, Draw, GraphicKind, Node, NonZeroU32, StoryRef, TableHeaderScope, Tag, TagGroup, TagKind, TagTree};
-use wordcraft_doc::{MAX_TEXT_BOX_DEPTH, PartKind, para::InlineObject};
+use super::{
+    ArtifactType, DocPath, Document, Draw, GraphicKind, ListNumbering, Node, NonZeroU32, StoryRef, TableHeaderScope, Tag, TagGroup, TagKind, TagTree,
+};
+use wordcraft_doc::{MAX_TEXT_BOX_DEPTH, PartKind, para::InlineObject, section::NumFormat};
 
 /// A chart's or diagram's alt text: its own, else what it is ("chart", "diagram").
 pub(crate) fn graphic_alt(alt: &str, kind: GraphicKind) -> &str {
@@ -44,6 +48,40 @@ pub(crate) struct TagEntry {
     /// Where it is first read: the page (in the order pages are drawn) and the place there of
     /// the item it came from (`Page::reading`). The tree is in this order, not the drawing order.
     pub(crate) at: (usize, usize),
+    /// The list this paragraph is an item of.
+    pub(crate) list: Option<ListKind>,
+    /// A list item's number or bullet.
+    pub(crate) label: Vec<Node>,
+}
+
+impl TagEntry {
+    pub(crate) fn new(kind: TagKind, children: Vec<Node>, source: Option<(StoryRef, DocPath)>, at: (usize, usize)) -> Self {
+        Self { kind, children, source, at, list: None, label: Vec::new() }
+    }
+}
+
+/// The list an item is in. Items one after another with the same one are in one `L`.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct ListKind {
+    /// The numbering instance (`w:num`).
+    pub(crate) num: u32,
+    pub(crate) level: u8,
+    pub(crate) numbering: ListNumbering,
+}
+
+/// The PDF `ListNumbering` of a list level's number format.
+pub(crate) fn list_numbering(format: NumFormat) -> ListNumbering {
+    match format {
+        NumFormat::Bullet => ListNumbering::Disc,
+        NumFormat::Decimal | NumFormat::DecimalZero | NumFormat::DecimalFullWidth | NumFormat::DecimalHalfWidth | NumFormat::DecimalFullWidth2 => {
+            ListNumbering::Decimal
+        }
+        NumFormat::LowerRoman => ListNumbering::LowerRoman,
+        NumFormat::UpperRoman => ListNumbering::UpperRoman,
+        NumFormat::LowerLetter => ListNumbering::LowerAlpha,
+        NumFormat::UpperLetter => ListNumbering::UpperAlpha,
+        _ => ListNumbering::None,
+    }
 }
 
 /// What the content being drawn is, for tagging.
@@ -59,8 +97,17 @@ pub(crate) enum Role<'a> {
 
 enum StructNode {
     Leaf(TagGroup),
+    Item(ItemNode),
     Table(TableNode),
     TextBox { part: u32, page: usize, children: Vec<StructNode> },
+}
+
+/// A list item: its paragraph, with the pictures in it and its text on later pages.
+struct ItemNode {
+    source: (StoryRef, DocPath),
+    list: ListKind,
+    label: Vec<Node>,
+    body: Vec<Node>,
 }
 
 struct TableNode {
@@ -135,9 +182,9 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
     let linked: HashSet<u32> = doc.text_box_chains().into_iter().flatten().collect();
     let mut roots = Vec::new();
     for e in tags {
-        let group = (!e.children.is_empty()).then(|| TagGroup::with_children(e.kind, e.children));
+        let empty = e.children.is_empty() && e.label.is_empty();
         // Skip empty paragraphs before opening a section. A blank cell still needs its TD/TH.
-        if group.is_none() && e.source.as_ref().is_none_or(|(_, path)| path.0.len() < 4) {
+        if empty && e.source.as_ref().is_none_or(|(_, path)| path.0.len() < 4) {
             continue;
         }
         let page = e.at.0;
@@ -145,9 +192,13 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
             Some((StoryRef::Part(id), _)) if is_box(doc, id) => Some(id),
             _ => None,
         };
-        let add = |nodes: &mut Vec<StructNode>| match e.source {
-            Some((story, path)) => insert_into_nodes(nodes, story, &path, page, |cell| cell.extend(group.map(StructNode::Leaf))),
-            None => nodes.extend(group.map(StructNode::Leaf)),
+        let add = |nodes: &mut Vec<StructNode>| match e.source.clone() {
+            Some((story, path)) => insert_into_nodes(nodes, story, &path, page, |cell| {
+                if !empty {
+                    add_entry(cell, e)
+                }
+            }),
+            None => nodes.push(StructNode::Leaf(TagGroup::with_children(e.kind, e.children))),
         };
         let Some(id) = part else {
             add(&mut roots);
@@ -177,10 +228,26 @@ pub(crate) fn build_tag_tree(doc: &Document, tags: Vec<TagEntry>) -> TagTree {
     }
     parts.seen.clear();
     let mut tree = TagTree::new().with_lang(doc.styles.default_chr.lang.clone());
-    for node in roots {
-        tree.push(into_tag_group(doc, node, false, &mut parts));
+    for group in into_tag_groups(doc, roots, false, &mut parts) {
+        tree.push(group);
     }
     tree
+}
+
+/// Add a paragraph or figure to its siblings. A list item's pictures, and its text continued on
+/// a later page (which has no label), go in the item when nothing else was read in between.
+fn add_entry(nodes: &mut Vec<StructNode>, e: TagEntry) {
+    if let Some(StructNode::Item(item)) = nodes.last_mut()
+        && e.label.is_empty()
+        && e.source.as_ref() == Some(&item.source)
+    {
+        item.body.extend(e.children);
+        return;
+    }
+    nodes.push(match (e.list, e.source) {
+        (Some(list), Some(source)) => StructNode::Item(ItemNode { source, list, label: e.label, body: e.children }),
+        _ => StructNode::Leaf(TagGroup::with_children(e.kind, e.children)),
+    });
 }
 
 /// The parts of tables split across pages, met in reading order.
@@ -196,7 +263,7 @@ struct Parts {
 fn part_starts(doc: &Document, nodes: &[StructNode], copy: bool, parts: &mut Parts) {
     for node in nodes {
         let t = match node {
-            StructNode::Leaf(_) => continue,
+            StructNode::Leaf(_) | StructNode::Item(_) => continue,
             StructNode::TextBox { children, .. } => {
                 part_starts(doc, children, copy, parts);
                 continue;
@@ -273,12 +340,47 @@ fn insert_into_nodes(mut nodes: &mut Vec<StructNode>, story: StoryRef, path: &Do
     add(nodes);
 }
 
+/// The list of `first` and the items after it, taken from `rest`: `L` > `LI` > `Lbl` + `LBody`. An
+/// item of a deeper level starts a list in the body of the item before it.
+fn list_group(first: ItemNode, rest: &mut Peekable<IntoIter<StructNode>>) -> TagGroup {
+    fn close(item: ItemNode) -> Node {
+        let parts = [TagGroup::with_children(Tag::Lbl, item.label), TagGroup::with_children(Tag::LBody, item.body)];
+        // An item without text has no body, and one continued after other content has no label.
+        let parts = parts.into_iter().filter(|g| !g.children.is_empty()).map(Node::Group).collect();
+        Node::Group(TagGroup::with_children(Tag::LI, parts))
+    }
+    let (story, list) = (first.source.0, first.list);
+    let goes_on = |n: &StructNode| matches!(n, StructNode::Item(i) if i.source.0 == story && (i.list.level > list.level || i.list == list));
+    let mut items = Vec::new();
+    let mut open = first;
+    while let Some(StructNode::Item(next)) = rest.next_if(goes_on) {
+        if next.list.level > list.level {
+            open.body.push(Node::Group(list_group(next, rest)));
+        } else {
+            items.push(close(std::mem::replace(&mut open, next)));
+        }
+    }
+    items.push(close(open));
+    TagGroup::with_children(Tag::L(list.numbering), items)
+}
+
+fn into_tag_groups(doc: &Document, nodes: Vec<StructNode>, copy: bool, parts: &mut Parts) -> Vec<TagGroup> {
+    let mut groups = Vec::with_capacity(nodes.len());
+    let mut nodes = nodes.into_iter().peekable();
+    while let Some(node) = nodes.next() {
+        groups.push(into_tag_group(doc, node, &mut nodes, copy, parts));
+    }
+    groups
+}
+
+/// The element of `node`; a list also takes its other items from the siblings after it, `rest`.
 /// `copy` as for [`part_starts`], which met the tables in this same order.
-fn into_tag_group(doc: &Document, node: StructNode, copy: bool, parts: &mut Parts) -> TagGroup {
+fn into_tag_group(doc: &Document, node: StructNode, rest: &mut Peekable<IntoIter<StructNode>>, copy: bool, parts: &mut Parts) -> TagGroup {
     match node {
         StructNode::Leaf(g) => g,
+        StructNode::Item(item) => list_group(item, rest),
         StructNode::TextBox { children, .. } => {
-            let children = children.into_iter().map(|n| Node::Group(into_tag_group(doc, n, copy, parts))).collect();
+            let children = into_tag_groups(doc, children, copy, parts).into_iter().map(Node::Group).collect();
             TagGroup::with_children(Tag::Section, children)
         }
         StructNode::Table(t) => {
@@ -372,7 +474,7 @@ fn build_cell_node(
     } else {
         Tag::TD.with_col_span(col_span).with_row_span(row_span).into()
     };
-    let children = children.into_iter().map(|ch| Node::Group(into_tag_group(cx.doc, ch, cx.copy, parts))).collect();
+    let children = into_tag_groups(cx.doc, children, cx.copy, parts).into_iter().map(Node::Group).collect();
     Node::Group(TagGroup::with_children(tag, children))
 }
 

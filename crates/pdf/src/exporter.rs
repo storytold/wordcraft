@@ -3,12 +3,12 @@ use super::glyphs::{baseline, cluster_ends, glyph_id, glyph_outlines, left_to_ri
 use super::options::{PdfError, PdfOptions};
 use super::paint::{append_path, fill, grown, norm, ok, paint_fill, pdf_line_cap, rect_path, shape_effects, shape_path};
 use super::picture::{Vector, build_vector, load_image, paint_of, vector_picture};
-use super::tags::{Role, TagEntry, build_tag_tree, figure_alt, graphic_alt, holds_picture, holds_text};
+use super::tags::{ListKind, Role, TagEntry, build_tag_tree, figure_alt, graphic_alt, holds_picture, holds_text, list_numbering};
 use super::{
     Annotation, Arc, Artifact, ArtifactType, ClKind, ContentTag, DocLayout, DocPath, Document, Draw, FaceRef, Fill, FillRule, Font, HashMap, HashSet,
-    Identifier, Image, InlineObject, ItemDisplay, KrillaGlyph, LineCap, LineEnd, LineJoin, LineStyle, LinkAnnotation, Node, NonZeroU16, Outline,
-    OutlineNode, Page, PathBuilder, Placed, Point, Rect, Rgb, ShapeKind, Size, SpanTag, StoryRef, Stroke, StrokeDash, Surface, Tag, TagGroup,
-    TagKind, TagTree, Target, Transform, WriteError, XyzDestination, krilla, rgb, write,
+    Identifier, Image, InlineObject, ItemDisplay, KrillaGlyph, LineCap, LineEnd, LineJoin, LineStyle, LinkAnnotation, ListNumbering, Node,
+    NonZeroU16, Outline, OutlineNode, Page, PathBuilder, Placed, Point, Rect, Rgb, ShapeKind, Size, SpanTag, StoryRef, Stroke, StrokeDash, Surface,
+    Tag, TagGroup, TagKind, TagTree, Target, Transform, WriteError, XyzDestination, krilla, rgb, write,
 };
 use wordcraft_doc::picfx::PicFx;
 
@@ -199,9 +199,9 @@ impl Exporter<'_> {
                     g = TagGroup::with_children(Tag::Link, vec![Node::Group(g)]);
                 }
                 self.figure_links.clear();
-                // A figure in a text box belongs to its section even outside a table.
-                let source = source.filter(|(st, p)| matches!(st, StoryRef::Part(_)) || p.0.len() >= 4).map(|(st, p)| (st, p.clone()));
-                self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source, at: self.at });
+                // A figure goes in its anchor's text box section, table cell or list item.
+                let source = source.map(|(st, p)| (st, p.clone()));
+                self.tags.push(TagEntry::new(Tag::Div.into(), vec![Node::Group(g)], source, self.at));
             }
         }
     }
@@ -280,7 +280,7 @@ impl Exporter<'_> {
             LinkTag::Group { at, .. } | LinkTag::Standalone(at) => at,
         };
         let g = TagGroup::with_children(Tag::Link, vec![Node::Leaf(annot_id)]);
-        self.tags.push(TagEntry { kind: Tag::Div.into(), children: vec![Node::Group(g)], source: None, at });
+        self.tags.push(TagEntry::new(Tag::Div.into(), vec![Node::Group(g)], None, at));
     }
 
     /// One draw of a paragraph's line, tagged for what it is: text as the paragraph's content
@@ -294,7 +294,12 @@ impl Exporter<'_> {
             // A rotated inline picture, or a rotated group holding pictures: turned as a
             // whole, each picture tagged on its own (see `rotated_pictures`).
             Draw::Rotated { items, .. } if items.iter().any(holds_picture) => self.rotated_pictures(s, d, Some((story, path))),
-            Draw::Turned { .. } | Draw::Rotated { .. } if self.opts.links && draw::has_turned_link(d) => self.draw_linked_turn(s, d, idx, clip),
+            Draw::Turned { .. } | Draw::Rotated { .. }
+                if (self.opts.links && draw::has_turned_link(d))
+                    || (self.tags.get(idx).is_some_and(|e| e.list.is_some()) && draw::has_list_label(d)) =>
+            {
+                self.draw_turn_in_pieces(s, d, idx, clip)
+            }
             Draw::Turned { .. } => self.tagged(s, Role::Para(idx), None, |me, s| me.draw(s, d)),
             // A clip (a turned picture cut at its line, an exact-height cell's lines, a canvas's
             // members): each draw in it tagged as it would be outside it.
@@ -442,8 +447,9 @@ impl Exporter<'_> {
     fn entry(&mut self, story: StoryRef, path: &DocPath, pl: &wordcraft_layout::para::ParaLayout, lines: std::ops::Range<usize>) -> usize {
         let key = (story, path.clone());
         let existing = self.tag_index.get(&key).copied();
-        let heading: Option<TagKind> = match self.doc.para(story, path).map(|p| self.doc.styles.resolve_para(&p.props).outline_level) {
-            Some(Some(l)) if l < 6 && lines.contains(&nav::first_heading_line(pl)) => {
+        let outline_level = self.doc.para(story, path).and_then(|p| self.doc.styles.resolve_para(&p.props).outline_level);
+        let heading: Option<TagKind> = match outline_level {
+            Some(l) if l < 6 && lines.contains(&nav::first_heading_line(pl)) => {
                 let title = self.doc.para(story, path).map(|p| self.title_text(p, pl).trim().chars().take(200).collect::<String>());
                 Some(Tag::Hn(NonZeroU16::new(u16::from(l) + 1).unwrap_or(NonZeroU16::MIN), title).into())
             }
@@ -462,7 +468,14 @@ impl Exporter<'_> {
             }
             return i;
         }
-        self.tags.push(TagEntry { kind: heading.unwrap_or_else(|| Tag::P.into()), children: Vec::new(), source: Some(key.clone()), at: self.at });
+        // A paragraph that shows a number or bullet is a list item; a numbered heading stays a heading.
+        let list = pl.rp.numbering.filter(|n| n.num != 0 && pl.label.is_some() && outline_level.is_none()).map(|n| ListKind {
+            num: n.num,
+            level: n.level,
+            numbering: self.doc.numbering.level(n.num, n.level).map_or(ListNumbering::None, |l| list_numbering(l.format)),
+        });
+        let entry = TagEntry::new(heading.unwrap_or_else(|| Tag::P.into()), Vec::new(), Some(key.clone()), self.at);
+        self.tags.push(TagEntry { list, ..entry });
         let i = self.tags.len() - 1;
         self.tag_index.insert(key, i);
         i
