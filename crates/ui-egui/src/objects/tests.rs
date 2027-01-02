@@ -2107,3 +2107,61 @@ fn dragging_a_selected_text_box_along_its_border_moves_it() {
     assert!(!moved_gesture && !frame_gesture, "interior selects text instead of moving or resizing");
     assert!(matches!(h.state().session.sel.focus.story, StoryRef::Part(_)), "caret entered text box story");
 }
+
+/// #12681: the border of a selected Behind Text box that body text covers moves the box too, as
+/// its uncovered border does, instead of starting a text selection under it.
+#[test]
+fn dragging_a_covered_behind_text_box_border_moves_it() {
+    use crate::table_resize::tests::{H, button, steps};
+    use egui::Event;
+
+    let body = vec!["Body text that runs under the box and keeps on going across the whole line"; 40].join("\n");
+    let mut a = WordApp::new(wordcraft_engine::Session::new(Document::from_text(&body)), Default::default());
+    a.run("view.commentsPane", json!({"value": false})).unwrap();
+    a.run("caret.docStart", json!({})).unwrap();
+    a.run("insert.textBox", json!({"text": "Move or resize", "width": 160, "height": 60})).unwrap();
+    let bx = a.session.layout().find_object(0, |o| o.text_box.is_some()).expect("the box");
+    let pos = bx.pos();
+    let end = Pos { off: bx.off + OBJ.len_utf8(), ..pos.clone() };
+    a.run("select.range", json!({"anchor": pos, "focus": end})).unwrap();
+    a.run("arrange.wrap", json!({"wrap": "behindText"})).unwrap();
+    a.run("arrange.bounds", json!({"page": 0, "x": 150, "y": 200})).unwrap();
+
+    let mut h: H = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    steps(&mut h, 6);
+
+    let box_rect = |h: &mut H| h.state_mut().session.layout().find_object(0, |o| o.text_box.is_some()).expect("laid out").rect;
+    let before = box_rect(&mut h);
+    for (label, dx, dy) in [("top line", 0.25, 0.0f32), ("top outer", 0.75, -2.0)] {
+        let (x, y) = (before.x + before.w * dx, before.y + dy);
+        assert!(h.state_mut().session.layout().object_at(0, x, y, EDGE).is_none(), "{label}: body text covers the border here");
+        let from = crate::canvas::page_to_screen(h.state_mut(), 0, x, y).expect("on screen");
+        let by = egui::vec2(40.0, 30.0);
+        h.event(Event::PointerMoved(from));
+        steps(&mut h, 2);
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Move, "{label}: covered border hover shows Move cursor");
+        button(&h, from, true);
+        h.step();
+        for k in 1..=4 {
+            h.event(Event::PointerMoved(from + by * (k as f32 / 4.0)));
+            h.step();
+        }
+        let gestures = (h.state().canvas.object_gesture().is_some(), h.state().canvas.frame_gesture());
+        button(&h, from + by, false);
+        steps(&mut h, 3);
+        let after = box_rect(&mut h);
+        assert!(gestures.0 && !gestures.1, "{label}: covered border drag uses ObjectGesture");
+        assert!(after.x > before.x + 10.0 && after.y > before.y + 10.0, "{label}: box moved: {before:?} -> {after:?}");
+        assert!((after.w - before.w).abs() < 0.5 && (after.h - before.h).abs() < 0.5, "{label}: size kept: {before:?} -> {after:?}");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        steps(&mut h, 2);
+        assert_eq!(box_rect(&mut h), before, "{label}: undo restores the box");
+    }
+}

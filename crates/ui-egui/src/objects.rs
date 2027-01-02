@@ -988,8 +988,23 @@ fn grab_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) -> Opti
     if selected_picture.is_some() && o.as_ref().is_none_or(|o| o.behind()) {
         return selected_picture;
     }
+    // The border bands of the selected text box (the ones `border_drag_regions` claims) move it
+    // even where body text covers them, as an uncovered border does (#12681).
+    if o.as_ref().is_none_or(|o| o.behind())
+        && let Some(target) = selected_border_at(app, layout, page, (x, y), pp.scale as f32)
+    {
+        return Some(target);
+    }
     let o = o?;
     Some(member_at(app, &o, x, y, edge).unwrap_or(o))
+}
+
+/// The selected text box when `(x, y)` on `page` is in one of its border bands between the resize
+/// handles, at `scale` screen points per page point.
+fn selected_border_at(app: &WordApp, layout: &DocLayout, page: usize, (x, y): (f32, f32), scale: f32) -> Option<ObjectHit> {
+    let o = border_target(app, layout).filter(|o| o.page == page)?;
+    let size = &Env::of_root(app.ctx.as_ref()?).tokens.size;
+    border_bands(&o, scale, size.handle.md, size.hit.target).iter().any(|quad| in_quad(quad, x, y)).then_some(o)
 }
 
 /// Objects that can be dragged to a new place: those in the own paragraphs of the body or of a
@@ -1121,26 +1136,51 @@ fn box_quad(pp: &PlacedPage, view: &CanvasView, o: &ObjectHit) -> [Point; 4] {
 /// side bands) moves the text box via [`ObjectGesture`] instead of resizing it (#12681).
 /// The 8 resize handles and the rotate handle remain clear for resizing and rotating.
 pub(crate) fn border_drag_regions(app: &WordApp, ui: &Ui, layout: &DocLayout, page_scale: f32, fitted: bool) -> Vec<PageRegion> {
-    if app.canvas.table_tool.is_some() || crate::crop::active(app).is_some() {
-        return Vec::new();
-    }
-    let Some((o, editing)) = active(app, layout) else { return Vec::new() };
-    if editing || o.text_box.is_none() || !selectable_story(app, o.story) || fixed(app, &o) || size_only(app, &o) || !movable(app, &o) {
-        return Vec::new();
-    }
-    let scale =
-        if fitted { app.canvas.shown.pages.iter().find(|p| p.page == o.page).map_or(page_scale, |p| p.scale as f32) } else { page_scale }.max(0.01);
+    let Some(o) = border_target(app, layout) else { return Vec::new() };
+    let scale = if fitted { app.canvas.shown.pages.iter().find(|p| p.page == o.page).map_or(page_scale, |p| p.scale as f32) } else { page_scale };
     let size = &Env::of(ui).tokens.size;
+    border_bands(&o, scale, size.handle.md, size.hit.target).into_iter().map(|quad| PageRegion::polygon(o.page, quad.to_vec())).collect()
+}
+
+/// The selected text box whose border bands move it: one that is unfixed and movable, and neither
+/// being edited nor cropped, with no table pen tool active.
+fn border_target(app: &WordApp, layout: &DocLayout) -> Option<ObjectHit> {
+    if app.canvas.table_tool.is_some() || crate::crop::active(app).is_some() {
+        return None;
+    }
+    let (o, editing) = active(app, layout)?;
+    if editing || o.text_box.is_none() || !selectable_story(app, o.story) || fixed(app, &o) || size_only(app, &o) || !movable(app, &o) {
+        return None;
+    }
+    Some(o)
+}
+
+/// Whether `(x, y)` lies in `quad` (convex, either winding), its edges included.
+fn in_quad(quad: &[Point; 4], x: f32, y: f32) -> bool {
+    let (x, y) = (f64::from(x), f64::from(y));
+    let side = |i: usize| {
+        let (a, b) = (quad[i], quad[(i + 1) % 4]);
+        (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+    };
+    let signs = (0..4).map(side);
+    signs.clone().all(|s| s >= 0.0) || signs.into_iter().all(|s| s <= 0.0)
+}
+
+/// The border bands of `o` between its resize handles, as quads in page points. `scale` is the page's
+/// screen points per page point, `handle_md` and `hit_target` the `handle.md` and `hit.target` sizes
+/// in screen points.
+fn border_bands(o: &ObjectHit, scale: f32, handle_md: f32, hit_target: f32) -> Vec<[Point; 4]> {
+    let scale = scale.max(0.01);
     // Match `TransformBox`'s handle reach (`handle.md`) and side band (`1.375 * handle.md`) in screen points.
-    let handle_reach = size.handle.md;
-    let side_band = size.handle.md * 1.375;
-    let outer_screen = (side_band + 0.5).max(size.hit.target / 2.0 + 0.5);
+    let handle_reach = handle_md;
+    let side_band = handle_md * 1.375;
+    let outer_screen = (side_band + 0.5).max(hit_target / 2.0 + 0.5);
     let outer = f64::from(outer_screen / scale);
     let inner = f64::from(1.0 / scale);
     let handle_pt = f64::from(handle_reach / scale);
     let band_pt = f64::from(side_band / scale);
-    let corners = page_quad(&o);
-    let mut regions = Vec::new();
+    let corners = page_quad(o);
+    let mut bands = Vec::new();
     for k in 0..4 {
         let a = corners[k];
         let b = corners[(k + 1) % 4];
@@ -1165,10 +1205,10 @@ pub(crate) fn border_drag_regions(app: &WordApp, ui: &Ui, layout: &DocLayout, pa
             let p1 = a + along * t1 - out * inward;
             let p2 = a + along * t1 + out * outer;
             let p3 = a + along * t0 + out * outer;
-            regions.push(PageRegion::polygon(o.page, vec![p0, p1, p2, p3]));
+            bands.push([p0, p1, p2, p3]);
         }
     }
-    regions
+    bands
 }
 
 /// `l` page points as document units, along the page's x axis.
