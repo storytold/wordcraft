@@ -2,6 +2,8 @@
 //! the framework's `BalloonItem`s, shows `CommentBalloons` and applies the edits its cards report. The selected card
 //! and its drafts are `CanvasState::comments`, the one copy the Comments pane shares.
 
+use std::rc::Rc;
+
 use craft::behavior::{Input, Metrics, Sense};
 use craft::pages::ui::PlacedPage;
 use craft::review::ui::{BalloonItem, BalloonPlace, CommentBalloons, CommentEdit};
@@ -21,7 +23,7 @@ const MAX_REVISIONS: usize = 500;
 /// What a card shows.
 enum What {
     Thread(CommentThread),
-    Revision(Revision),
+    Revision(Rc<Revision>),
 }
 
 /// A card with the page, anchor (page points) and document position it hangs from.
@@ -52,6 +54,7 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
         deselect_balloon(app);
     }
     if mw <= 0.0 && !float {
+        app.canvas.revision_balloons.set(None);
         return;
     }
     let only_shown = app.session.prefs.markup.comment_display == CommentDisplay::Selected;
@@ -363,33 +366,66 @@ fn collect_items(app: &WordApp, layout: &DocLayout, only_shown: bool, shown: Opt
             cards.push(Card { page: anchor.0, anchor: anchor.1, pos, what: What::Thread(thread) });
         }
     }
-    let revision = |cards: &mut Vec<Card>, pos: Pos, kind: RevisionKind, author: String, text: String| {
-        if let Some((page, anchor)) = anchor_of(layout, app.session.page_hint, &pos) {
-            let revision = Revision { kind, heading: author_name(&author), details: vec![text] };
-            cards.push(Card { page, anchor, pos, what: What::Revision(revision) });
-        }
+    let key = RevisionKey {
+        document: app.session.document_id(),
+        rev: app.session.rev(),
+        language: crate::i18n::current(),
+        formatting: markup.formatting,
+        moves: markup.insertions_deletions,
+        deletions: app.session.revisions_in_balloons(),
     };
-    if markup.formatting {
+    let revisions = app.canvas.revision_balloons.take().filter(|r| r.key == key).unwrap_or_else(|| revision_balloons(app, key));
+    // The text survives reflow. A new layout or page hint can put it on a different page.
+    for (pos, revision) in &revisions.items {
+        if let Some((page, anchor)) = anchor_of(layout, app.session.page_hint, pos) {
+            cards.push(Card { page, anchor, pos: pos.clone(), what: What::Revision(Rc::clone(revision)) });
+        }
+    }
+    app.canvas.revision_balloons.set(Some(revisions));
+    BalloonItems { cards }
+}
+
+#[derive(PartialEq)]
+struct RevisionKey {
+    document: u64,
+    rev: u64,
+    language: crate::i18n::Lang,
+    formatting: bool,
+    moves: bool,
+    deletions: bool,
+}
+
+pub(super) struct RevisionBalloons {
+    key: RevisionKey,
+    items: Vec<(Pos, Rc<Revision>)>,
+}
+
+fn revision_balloons(app: &WordApp, key: RevisionKey) -> RevisionBalloons {
+    let mut items = Vec::new();
+    let mut revision = |pos: Pos, kind: RevisionKind, author: String, text: String| {
+        items.push((pos, Rc::new(Revision { kind, heading: author_name(&author), details: vec![text] })));
+    };
+    if key.formatting {
         for (pos, author, props, style_id) in wordcraft_engine::cmd::review::format_changes(&app.session).into_iter().take(MAX_REVISIONS) {
             let style = style_id.as_deref().and_then(|id| app.session.doc.styles.get(id)).map(crate::i18n::style_name);
             let what = crate::panes::describe_format_change(&props, style.as_deref()).join(", ");
             let text = if what.is_empty() { tl!("Formatted").to_string() } else { format!("{}: {what}", tl!("Formatted")) };
-            revision(&mut cards, pos, RevisionKind::Changed, author, text);
+            revision(pos, RevisionKind::Changed, author, text);
         }
     }
-    if markup.insertions_deletions {
+    if key.moves {
         for (pos, author, from) in wordcraft_engine::cmd::review::move_changes(&app.session).into_iter().take(MAX_REVISIONS) {
             let (kind, text) = if from { (RevisionKind::Deleted, tl!("Moved from")) } else { (RevisionKind::Inserted, tl!("Moved to")) };
-            revision(&mut cards, pos, kind, author, text.to_string());
+            revision(pos, kind, author, text.to_string());
         }
     }
-    if app.session.revisions_in_balloons() {
+    if key.deletions {
         for deletion in wordcraft_engine::cmd::review::deletion_balloons(&app.session) {
             let text = format!("{}: {}", tl!("Deleted"), deletion.text);
-            revision(&mut cards, deletion.at, RevisionKind::Deleted, deletion.author, text);
+            revision(deletion.at, RevisionKind::Deleted, deletion.author, text);
         }
     }
-    BalloonItems { cards }
+    RevisionBalloons { key, items }
 }
 
 /// The page and the point (page points) a card at `pos` hangs from: the bottom of the commented line.
@@ -443,6 +479,41 @@ pub fn deselect_balloon(app: &mut WordApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deletion_balloons_reuse_unchanged_revisions_and_follow_markup_and_edits() {
+        let session = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Keep this part."));
+        let mut app = WordApp::new(session, Default::default());
+        app.run("review.trackingOptions", json!({"balloons": "revisions"})).unwrap();
+        app.run("review.trackChanges", json!({"value": true})).unwrap();
+        app.run("select.text", json!({"text": "this"})).unwrap();
+        app.run("text.delete", json!({})).unwrap();
+
+        let deletion = |app: &mut WordApp| {
+            let layout = app.session.layout();
+            collect_items(app, &layout, false, None, &[]).cards.into_iter().find_map(|card| match card.what {
+                What::Revision(r) if r.kind == RevisionKind::Deleted => Some(r),
+                _ => None,
+            })
+        };
+        let first = deletion(&mut app).unwrap();
+        assert!(first.details[0].contains("this"));
+        app.run("select.text", json!({"text": "part"})).unwrap();
+        assert!(Rc::ptr_eq(&first, &deletion(&mut app).unwrap()), "moving the selection reuses the balloon");
+
+        let previous = crate::i18n::current();
+        crate::i18n::apply_language(crate::i18n::fixture_lang("x-fixture", "\tDeleted\tDeleted-FX\n"));
+        let translated = deletion(&mut app);
+        crate::i18n::apply_language(previous);
+        assert!(translated.unwrap().details[0].starts_with("Deleted-FX"));
+
+        app.run("review.trackingOptions", json!({"insertionsDeletions": false})).unwrap();
+        assert!(deletion(&mut app).is_none());
+        app.run("review.trackingOptions", json!({"insertionsDeletions": true})).unwrap();
+        assert!(deletion(&mut app).is_some());
+        app.run("review.acceptAll", json!({})).unwrap();
+        assert!(deletion(&mut app).is_none(), "accepted changes leave the margin");
+    }
 
     #[test]
     fn tracked_formatting_balloon_uses_readable_script_labels() {
