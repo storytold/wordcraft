@@ -98,3 +98,31 @@ fn emoji_page_with(opts: &RenderOptions, cp: wordcraft_doc::CharProps) -> Option
     assert_eq!(boxes.len(), 2, "both emoji use the colour emoji font");
     Some((img, boxes))
 }
+
+/// A colour glyph must land on the same pixel row as neighbouring outlines (#9441).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn emoji_follow_screen_baseline_snapping() {
+    let doc = Document::from_text("🧠");
+    let l = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
+    let items = page_display(&doc, &l.pages[0], &DisplayOptions::default());
+    let Some(run @ Draw::Glyphs { glyphs, .. }) = items.iter().find(|it| {
+        matches!(it, Draw::Glyphs { face, glyphs, .. }
+        if face.has_color_glyphs() && !glyphs.is_empty())
+    }) else {
+        eprintln!("skipped: no colour emoji font installed");
+        return;
+    };
+    let (_, x, y) = glyphs[0];
+    let render = |dy, baseline_snap| {
+        let area = wordcraft_geom::Rect::new(x - 8.0, y - 24.0 + dy, 40.0, 40.0);
+        let opts = RenderOptions { baseline_snap, ..Default::default() };
+        crate::render_items(&doc, std::slice::from_ref(run), area, 2.0, &opts).pixels
+    };
+    let aligned = render(0.0, false);
+    assert!(aligned.as_chunks::<4>().0.iter().copied().any(colourful));
+    for dy in [-0.1875, 0.1875] {
+        assert!(render(dy, false) != aligned, "fractional placement without snapping");
+        assert!(render(dy, true) == aligned, "snap to the nearest pixel from either side");
+    }
+}

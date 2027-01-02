@@ -897,13 +897,18 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
         if !near {
             continue;
         }
-        if colour && let Some(d) = color_glyph::drawable(face, *gid, ppem, true) {
+        let pen = view * kurbo::Point::new(gx, gy);
+        // Keep colour glyphs and unhinted outlines on the same device-pixel baseline.
+        let placement = || {
             let at = view * Affine::translate((gx, gy)) * skew * Affine::scale(k);
-            color_glyph::draw(ctx, &d, at, face.upem, color(opts.ink(*c), 1.0), *alpha);
+            let lift = if snap && pen.y.is_finite() { pen.y.round() - pen.y } else { 0.0 };
+            Affine::translate((0.0, lift)) * at
+        };
+        if colour && let Some(d) = color_glyph::drawable(face, *gid, ppem, true) {
+            color_glyph::draw(ctx, &d, placement(), face.upem, color(opts.ink(*c), 1.0), *alpha);
             ctx.set_paint(color(opts.ink(*c), *alpha));
             continue;
         }
-        let pen = view * kurbo::Point::new(gx, gy);
         let hinted = hint_ppem.and_then(|p| db.hinted_outline(face, *gid, p));
         let hinted_now = hinted.is_some();
         let (o, at) = if let Some(o) = hinted {
@@ -918,10 +923,7 @@ fn draw_glyphs(ctx: &mut RenderContext, fr: &Frame, it: &Draw) {
                 ctx.set_stroke(kurbo::Stroke::new(outline_stroke).with_join(kurbo::Join::Miter));
                 hinted_stroke = false;
             }
-            let at = view * Affine::translate((gx, gy)) * skew * Affine::scale(k);
-            // The same baseline for text drawn from the font's own outlines.
-            let lift = if snap && pen.y.is_finite() { pen.y.round() - pen.y } else { 0.0 };
-            (db.outline(face, *gid), Affine::translate((0.0, lift)) * at)
+            (db.outline(face, *gid), placement())
         };
         if o.elements().is_empty() {
             continue;
