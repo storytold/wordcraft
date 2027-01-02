@@ -98,7 +98,7 @@ const TITLE_FIT_GAP: f32 = 16.0;
 fn leading(app: &mut WordApp, ui: &mut Ui) -> Option<egui::Rect> {
     let switch = autosave(app, ui);
     // Hidden (#1945): neither the buttons nor the … menu; the title centres as before.
-    let toolbar = if app.ui.quick_access_toolbar { quick_access(app, ui) } else { None };
+    let toolbar = if app.quick_access_visibility() == Some(true) { quick_access(app, ui) } else { None };
     super::union([Some(switch), toolbar].into_iter().flatten())
 }
 

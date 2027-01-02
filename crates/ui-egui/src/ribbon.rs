@@ -170,7 +170,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) -> RibbonOutput<String> {
     ];
     // The context menu's body captures these, never `app`, which the row body borrows.
     let qat: Vec<String> = app.session.ribbon.qat().into_iter().map(str::to_string).collect();
-    let qat_shown = app.ui.quick_access_toolbar;
+    let qat_shown = app.quick_access_visibility();
     // The collapse state is written through `ui.collapseRibbon`, the one write path, when the strip toggles it.
     let mut collapsed = app.ui.ribbon_collapsed;
     let context_open = std::cell::Cell::new(false);

@@ -273,6 +273,11 @@ impl WordApp {
         if let Some(error) = self.document_required_error(id) {
             return Err(error);
         }
+        if let Some(reason) = self.services.hidden_control_reason(id) {
+            let error = tl!(reason).to_string();
+            self.status(error.clone());
+            return Err(error);
+        }
         if let Some(r) = self.ui_command(id, &params) {
             return r;
         }

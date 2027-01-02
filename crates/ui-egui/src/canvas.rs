@@ -943,6 +943,7 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     let areas = mark_areas(app, layout, &selected);
     let bodies = app.canvas.cached_page_bodies(layout);
     let show_rulers = app.session.view.ruler
+        && !app.services.hide_rulers
         && app.session.view.mode == wordcraft_layout::ViewMode::Print
         && crate::chrome::Screen::of(&app.session.view) == crate::chrome::Screen::Normal;
     let options =

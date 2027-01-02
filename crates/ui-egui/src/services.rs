@@ -31,6 +31,9 @@ pub struct Services {
     pub refresh_user_fonts: Option<Box<dyn Fn()>>,
     /// Web: request browser to query and load local installed fonts (`window.queryLocalFonts()`).
     pub load_system_fonts: Option<Box<dyn Fn(std::collections::BTreeSet<String>)>>,
+    /// An embedding page can hide these for this editor without changing the saved view or toolbar.
+    pub hide_rulers: bool,
+    pub hide_quick_access_toolbar: bool,
     /// Desktop: File › Options › General › Make WordCraft the default for Word documents (#295),
     /// only from that button (never a programmatic command). Windows opens the Settings app's
     /// Default apps page (apps can't set defaults themselves); Linux and BSD set it with
@@ -46,4 +49,16 @@ pub struct Services {
     pub intake: Option<craft::platform::open::FileIntake>,
     /// Desktop (Linux/BSD): publish `text` to the X11/Wayland primary selection (#6473).
     pub set_primary_text: Option<Box<dyn Fn(&str) -> bool>>,
+}
+
+impl Services {
+    /// Also cover shortcuts, custom groups and automation, which can run a toggle without its checkbox.
+    pub(crate) fn hidden_control_reason(&self, id: &str) -> Option<&'static str> {
+        let hidden = match id {
+            "view.ruler" => self.hide_rulers,
+            "ui.quickAccessToolbar" => self.hide_quick_access_toolbar,
+            _ => false,
+        };
+        hidden.then_some("The host page has hidden this control.")
+    }
 }

@@ -34,6 +34,9 @@ impl RibbonPainterRelease {
 /// settings; engine commands answer for themselves; the interface commands that depend on state
 /// (Zotero, link text box, crop) say so; every other `ui.*` command is enabled.
 fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
+    if let Some(reason) = app.services.hidden_control_reason(id) {
+        return (false, Some(reason));
+    }
     if !app.has_document() && !super::commands::works_without_document(id) {
         return (false, None);
     }
@@ -177,7 +180,7 @@ fn gate_registered(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
     if !app.has_document() && !super::commands::works_without_document(id) {
         return (false, None);
     }
-    let reason = app.session.why_disabled(id);
+    let reason = app.services.hidden_control_reason(id).or_else(|| app.session.why_disabled(id));
     (reason.is_none(), reason)
 }
 

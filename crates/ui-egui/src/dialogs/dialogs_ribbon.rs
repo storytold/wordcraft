@@ -92,7 +92,7 @@ pub(crate) struct RibbonDialog {
     commands: Vec<(String, String)>,
     /// The picked command's location and id, under the lists.
     detail: String,
-    show_qat: bool,
+    show_qat: Option<bool>,
     /// The names of the custom tabs: only those, and groups, can be renamed.
     custom_tabs: Vec<String>,
     /// Whether Reset… has anything to reset, per page (ribbon, toolbar).
@@ -121,7 +121,7 @@ impl RibbonDialog {
             categories: Vec::new(),
             commands: Vec::new(),
             detail: String::new(),
-            show_qat: true,
+            show_qat: Some(true),
             custom_tabs: Vec::new(),
             can_reset: [false; 2],
             reset: None,
@@ -328,10 +328,10 @@ impl RibbonDialog {
                 });
             });
             // The same switch as the toolbar menu's Hide Quick Access Toolbar.
-            let mut shown = self.show_qat;
+            let Some(mut shown) = self.show_qat else { return };
             Checkbox::new(Bind::bound(&mut shown)).label(word("Show Quick Access Toolbar")).show(ui);
-            if shown != self.show_qat {
-                self.show_qat = shown;
+            if Some(shown) != self.show_qat {
+                self.show_qat = Some(shown);
                 self.file("ui.quickAccessToolbar", json!(shown));
             }
         });
@@ -364,7 +364,7 @@ struct Snapshot {
     categories: Vec<(String, String)>,
     commands: Vec<(String, String)>,
     detail: String,
-    show_qat: bool,
+    show_qat: Option<bool>,
     custom_tabs: Vec<String>,
     can_reset: [bool; 2],
 }
@@ -710,7 +710,7 @@ fn prepare(app: &mut WordApp, id: DialogId) {
         categories,
         commands,
         detail: String::new(),
-        show_qat: app.ui.quick_access_toolbar,
+        show_qat: app.quick_access_visibility(),
         custom_tabs,
         can_reset: [!app.session.ribbon.ribbon_is_default(), app.session.ribbon.qat.is_some()],
     };

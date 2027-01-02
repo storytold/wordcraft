@@ -204,6 +204,11 @@ pub type MissingFontsCache =
 pub type MissingFontsMemo = (std::sync::Weak<wordcraft_layout::DocLayout>, MissingFontsCache);
 
 impl WordApp {
+    /// The toolbar's visibility setting, or no switch when the embedding page hides it.
+    pub(crate) fn quick_access_visibility(&self) -> Option<bool> {
+        (!self.services.hide_quick_access_toolbar).then_some(self.ui.quick_access_toolbar)
+    }
+
     /// [`wordcraft_engine::cmd::font::missing_fonts`] for `layout`, and the font box's warnings
     /// by [`font_key`](wordcraft_engine::cmd::font::font_key) (the layout-changing ones, with the
     /// faces drawn instead), read again only when the document is laid out again (adding or
@@ -325,7 +330,7 @@ impl WordApp {
         self.session.ribbon.qat().hash(&mut h);
         std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
         self.ui.language.hash(&mut h);
-        self.ui.quick_access_toolbar.hash(&mut h);
+        self.quick_access_visibility().hash(&mut h);
         self.ui.show_discord.hash(&mut h);
         self.ui.backstage.hash(&mut h);
         self.chrome.title_fit.step().hash(&mut h);
@@ -512,7 +517,8 @@ impl WordApp {
         self.ui.nav_tab.hash(&mut h);
         std::mem::discriminant(&self.ui.theme).hash(&mut h);
         self.ui.ribbon_collapsed.hash(&mut h);
-        self.ui.quick_access_toolbar.hash(&mut h);
+        self.quick_access_visibility().hash(&mut h);
+        self.services.hide_rulers.hash(&mut h);
         self.ui.language.hash(&mut h);
         self.ui.recent_colors.hash(&mut h);
         self.ui.recent_symbols.len().hash(&mut h);

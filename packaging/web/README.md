@@ -182,6 +182,19 @@ const { data } = await wordcraft.screenshot();            // the canvas as PNG (
 
 The API is there in every mode, with or without a host. Opening a file, handing a saved or exported file to the page, the file name and the unsaved flag stay with the host messages above.
 
+## Hiding rulers and the Quick Access Toolbar
+
+With an active parent or same-document bridge, add `rulers=hidden` or
+`quickAccess=hidden` to the editor page's query string. Use either option
+alone or combine them, for example `?host=parent&rulers=hidden&quickAccess=hidden`.
+For `data-host="page"`, put the options on the page containing the canvas.
+
+The hidden controls stay out of view for this editor, including across document
+changes. Their visibility switches are unavailable and the toolbar's numbered
+KeyTips disappear with it. Other shortcuts keep working. Omit an option to use
+the user's settings again on the next load. Standalone pages ignore both options.
+These settings affect only presentation. They grant or revoke no editing permissions.
+
 ## Renderer selection and fallback flags
 
 WordCraft renders with wgpu. It uses **WebGPU** when the browser has it and falls back to
