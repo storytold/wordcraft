@@ -68,15 +68,20 @@ pub(super) fn tabs(s: &mut Session, v: &Value) -> CmdResult {
     })
 }
 
-/// A `sides` object: exactly the sides it names, each `{"style", "width", "color"}`.
+/// The side `k` of a `sides` object, `{"style", "width", "color"}`; `None` when the object doesn't name it.
+pub fn border_side(sides: &Value, k: &str, space: f32) -> Option<Border> {
+    let x = sides.get(k).filter(|x| x.is_object())?;
+    let style = p::str(x, "style").map(BorderStyle::from_ooxml).unwrap_or(BorderStyle::Single);
+    let width = p::f32(x, "width").unwrap_or(0.5).clamp(0.25, 6.0);
+    Some(Border { style, width, color: p::str(x, "color").and_then(Rgb::parse), space })
+}
+
+/// A `sides` object: exactly the sides it names ([`border_side`]).
 pub fn border_sides(v: &Value, space_tb: f32, space_lr: f32) -> Result<Borders, CmdError> {
-    let obj = v.as_object().ok_or_else(|| CmdError::Params("`sides` is an object".into()))?;
-    let side = |k: &str, space: f32| -> Option<Border> {
-        let x = obj.get(k).filter(|x| x.is_object())?;
-        let style = p::str(x, "style").map(BorderStyle::from_ooxml).unwrap_or(BorderStyle::Single);
-        let width = p::f32(x, "width").unwrap_or(0.5).clamp(0.25, 6.0);
-        Some(Border { style, width, color: p::str(x, "color").and_then(Rgb::parse), space })
-    };
+    if !v.is_object() {
+        return Err(CmdError::Params("`sides` is an object".into()));
+    }
+    let side = |k: &str, space: f32| border_side(v, k, space);
     Ok(Borders {
         top: side("top", space_tb),
         left: side("left", space_lr),

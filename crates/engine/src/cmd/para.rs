@@ -27,7 +27,7 @@ use lists::{list, restart_numbering};
 pub(crate) use outline::{ensure_builtin_style, ensure_heading_style, set_heading};
 use outline::{move_paras, outline_step, sort};
 use styles::{apply_paragraph_style, apply_style, apply_styles, create_style, delete_style, modify_style, set_visibility, style_id, update_to_match};
-pub use tabs_borders::border_sides;
+pub use tabs_borders::{border_side, border_sides};
 use tabs_borders::{borders, tabs};
 use tools::{
     blank_between, convert_breaks, indent_to_spaces, remove_blank, remove_extra_spaces, remove_line_breaks, separate_paragraphs, spaces_to_indent,
