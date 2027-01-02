@@ -16,7 +16,7 @@ pub enum InlineObject {
         alt: String,
         #[serde(default)]
         float: Float,
-        /// Crop (left, top, right, bottom) fractions 0..1.
+        /// Crop (left, top, right, bottom) fractions, up to 1; a negative side (down to -100) pads the picture.
         #[serde(default)]
         crop: [f32; 4],
         /// Brightness, contrast and transparency read from the file (see [`crate::picfx`]).

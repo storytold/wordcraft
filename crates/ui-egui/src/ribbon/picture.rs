@@ -148,6 +148,7 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 size_field(ui, app, "H:", "height", h0, true, 1.0..=4000.0);
                 rotation_field(ui, app);
             });
+
             Row::new().show(ui, |ui, _| {
                 ToggleButton::command(CommandRef::new("ui.crop"))
                     .label(tl!("Crop"))
@@ -157,14 +158,12 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 for (i, side) in ["L", "T", "R", "B"].into_iter().enumerate() {
                     Text::new(tl!(side)).role(TypeRole::Caption).show(ui);
                     let mut v = Some(f64::from(crop0[i]) * 100.0);
-                    let out = NumberField::new(tl!(side), Bind::bound(&mut v)).unit_kind(UnitKind::Percent).range(0.0..=95.0).show(ui);
+                    // A padded picture has a negative side: the range reaches down to it, so the field keeps it.
+                    let low = f64::from(crop0[i].min(0.0)) * 100.0;
+                    let out = NumberField::new(tl!(side), Bind::bound(&mut v)).unit_kind(UnitKind::Percent).range(low..=95.0).show(ui);
                     apply_edits(app, out.edit.events, |app, v: Option<f64>| {
                         let Some(v) = v else { return };
-                        let mut c = crop0;
-                        c[i] = (v as f32 / 100.0).clamp(0.0, 0.95);
-                        // The two sides of an axis keep 5% of the source between them.
-                        let other = c[if i < 2 { i + 2 } else { i - 2 }];
-                        c[i] = c[i].min((0.95 - other).max(0.0));
+                        let Some(c) = crop_edit(crop0, i, v) else { return };
                         let _ = app.run("picture.crop", json!({"left": c[0], "top": c[1], "right": c[2], "bottom": c[3]}));
                     });
                 }
@@ -188,6 +187,22 @@ pub(super) fn picture_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             });
         });
     });
+}
+
+/// The crop after `percent` is entered for side `i` (left, top, right, bottom), or `None` when the
+/// entry changes nothing: cropping replaces padding, so a padded side committed unchanged (or with
+/// another negative number) must not reach `picture.crop`.
+fn crop_edit(crop: [f32; 4], i: usize, percent: f64) -> Option<[f32; 4]> {
+    let current = f64::from(crop[i]) * 100.0;
+    if (percent - current).abs() < 0.05 || (percent < 0.0 && current < 0.0) {
+        return None;
+    }
+    let mut c = crop;
+    c[i] = (percent as f32 / 100.0).clamp(0.0, 0.95);
+    // The two sides of an axis keep 5% of the source between them.
+    let other = c[if i < 2 { i + 2 } else { i - 2 }];
+    c[i] = c[i].min((0.95 - other).max(0.0));
+    Some(c)
 }
 
 #[cfg(test)]
@@ -241,6 +256,15 @@ mod tests {
             }
         }
         sig
+    }
+
+    #[test]
+    fn a_padded_side_committed_unchanged_keeps_its_padding() {
+        let padded = [-0.25, 0.0, -1.5, 0.1];
+        assert!(super::crop_edit(padded, 0, f64::from(padded[0]) * 100.0).is_none());
+        assert!(super::crop_edit(padded, 2, -40.0).is_none());
+        assert!(super::crop_edit(padded, 1, 0.0).is_none());
+        assert!(super::crop_edit(padded, 0, 10.0).is_some_and(|c| c[0] > 0.0));
     }
 
     #[test]

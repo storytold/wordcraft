@@ -292,7 +292,7 @@ impl Vector {
             return items;
         }
         // Placed without the lock, so another frame or crop of this picture is not kept waiting.
-        let mut items = self.pic.place(*r, wordcraft_layout::crop_sides(*crop));
+        let mut items = self.pic.place(*r, *crop);
         items.shrink_to_fit();
         let bytes = placed_bytes(&items);
         let items = Arc::new(items);

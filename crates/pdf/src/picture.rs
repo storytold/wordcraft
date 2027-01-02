@@ -70,7 +70,7 @@ pub(crate) fn vector_picture(ex: &mut Exporter, s: &mut Surface, v: &Vector, r: 
         s.push_opacity(norm(alpha));
     }
     s.push_clip_path(clip, &FillRule::NonZero);
-    for it in v.pic.place(target, wordcraft_layout::crop_sides(*crop)) {
+    for it in v.pic.place(target, *crop) {
         match it {
             PlacedItem::Path { path, fill, stroke, line, even_odd, region, clips } => {
                 let Some(p) = path_from(&path) else { continue };

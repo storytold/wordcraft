@@ -287,11 +287,14 @@ fn metafile_dashes_follow_the_output_pixel() {
     assert_eq!(crate::metafile_dashes(&[0.0, 0.0], true, 0.5, 100.0), None, "no length at all");
 }
 
-/// A negative crop side is no crop; the others stay as they are.
+/// A negative crop side pads the source, also past -100%: the window starts before the source and
+/// is wider than it.
 #[test]
-fn negative_crop_sides_are_no_crop() {
-    assert_eq!(crate::crop_sides([-0.5, 0.25, f32::NAN, 1.5]), [0.0, 0.25, 0.0, 1.5]);
-    assert_eq!(crate::crop_window([-0.5, 0.0, 0.0, 0.0]), [0.0, 0.0, 1.0, 1.0]);
+fn negative_crop_sides_pad_the_source() {
+    let [x, _, w, _] = crate::crop_window([0.0, 0.0, -1.4, 0.0]);
+    assert!(x.abs() < 1e-9 && w > 2.0, "{x} {w}");
+    let [x, _, w, _] = crate::crop_window([-0.5, 0.0, 0.0, 0.0]);
+    assert!(x < 0.0 && w > 1.0, "{x} {w}");
 }
 
 /// The opaque background of a run whose advances move backward covers every pen position, not
