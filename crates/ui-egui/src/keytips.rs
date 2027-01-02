@@ -259,6 +259,11 @@ fn controls(tab: &str) -> Vec<Control> {
             m("Select", "select.all"),
             c("Dictate", "tools.dictate"),
             c("Editor", "review.spelling"),
+            // Group launchers run along the bottom of Home, after the main button rows.
+            c("Clipboard settings", "edit.clipboardPane"),
+            c("Font settings", "format.fontDialog"),
+            c("Paragraph settings", "para.dialog"),
+            c("Styles settings", "styles.pane"),
         ],
         "Insert" => vec![
             m("Cover Page", "insert.coverPage"),
