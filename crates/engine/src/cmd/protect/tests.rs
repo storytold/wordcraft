@@ -491,6 +491,42 @@ fn the_post_check_compares_the_glossary() {
     assert!(!super::outside_unchanged(&before, &after, "someone"), "a relanguaged building block is a change");
 }
 
+/// The note separators reach every page, so the post-check compares them.
+#[test]
+fn the_post_check_compares_the_note_separators() {
+    let before = Document::from_text("Some text.");
+    let mut after = before.clone();
+    after.footnote_separators.separator = Some(Vec::new());
+    assert!(!super::outside_unchanged(&before, &after, "someone"), "the footnote separators aren't compared");
+    let mut after = before.clone();
+    after.endnote_separators.separator = Some(Vec::new());
+    assert!(!super::outside_unchanged(&before, &after, "someone"), "the endnote separators aren't compared");
+}
+
+/// `references.noteSeparator` changes the whole document's separators, so a protected document
+/// refuses it even when an editable exception or a fillable control exists.
+#[test]
+fn note_separator_is_refused_in_protected_documents_with_editable_regions() {
+    let params = json!({"kind": "footnote", "slot": "separator", "align": "center"});
+    let mut s = Session::new(Document::from_text("Locked intro.\nFill in here."));
+    select(&mut s, "Fill in here.");
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    let before = s.doc.clone();
+    assert!(s.run("references.noteSeparator", &params).is_err());
+    assert_eq!(s.doc.footnote_separators, before.footnote_separators);
+    assert_eq!(s.doc.endnote_separators, before.endnote_separators);
+
+    let mut s = Session::new(Document::from_text("Locked intro.\nFill name."));
+    select(&mut s, "Fill name.");
+    s.run("developer.plainText", &json!({"tag": "name"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "forms"})).unwrap();
+    let before = s.doc.clone();
+    assert!(s.run("references.noteSeparator", &params).is_err());
+    assert_eq!(s.doc.footnote_separators, before.footnote_separators);
+    assert_eq!(s.doc.endnote_separators, before.endnote_separators);
+}
+
 /// Read only, no exceptions: going to a header the document doesn't have doesn't create
 /// one, and loading or filtering recipients doesn't rewrite the merge fields' shown results
 /// (both used to change the document from a non-mutating command, #1327).

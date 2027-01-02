@@ -30,6 +30,7 @@ pub(crate) mod snapshot;
 pub mod speech;
 pub mod strict;
 pub(crate) mod view;
+pub use view::{NoteSeparatorSlot, NotesPaneView};
 
 use std::collections::HashMap;
 
