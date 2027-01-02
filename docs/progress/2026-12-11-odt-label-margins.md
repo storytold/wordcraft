@@ -1,0 +1,1 @@
+- 2026-12-11 · Documented and tested how WordCraft adjusts and saves ODT label margins on pages without headers or footers (#8457).
