@@ -200,19 +200,23 @@ fn autocorrect_delimiter(c: char) -> bool {
     c == ' ' || ",.;:!?".contains(c)
 }
 
-/// IMEs can commit several finishing keys together (`word! `): correct the word when the
-/// first delimiter ends it, then let the final delimiter run the usual checks (including an
-/// ellipsis before a space). The surrounding typing command records one AutoCorrect undo step.
+/// IMEs can commit several finishing keys together (`word! `, `((*word*))`): correct the word
+/// when the first delimiter or emphasis closer ends it, then let the final key run the usual
+/// checks (including an ellipsis before a space). The surrounding typing command records one
+/// AutoCorrect undo step.
 fn autocorrect_finished_word(s: &mut Session, text: &str) -> Result<(), CmdError> {
-    use crate::cmd::tools::autocorrect;
+    use crate::cmd::tools::{EMPHASIS_CLOSERS, autocorrect};
     if s.is_ime_command() {
-        let prefix = text.trim_end_matches(autocorrect_delimiter);
+        // The suffix runs the word-ending keys the typed trigger accepts (`insert`); the
+        // AutoCorrect delimiter set itself stays as it is, the closers join it only here.
+        let prefix = text.trim_end_matches(|c| autocorrect_delimiter(c) || EMPHASIS_CLOSERS.contains(c));
         let suffix = &text[prefix.len()..];
         let mut focus = s.sel.focus.clone();
-        // These delimiters are ASCII. Confirm that the actual insertion ends there, rather
-        // than moving back into a grapheme that overtype or a joined cluster kept at the caret.
+        // Confirm that the actual insertion ends there, rather than moving back into a grapheme
+        // that overtype or a joined cluster kept at the caret. The closing quotes are not ASCII,
+        // so the step back to the first key keeps whole characters.
         if suffix.len() > 1 && s.doc.para_at(&focus).and_then(|p| p.text.get(..focus.off)).is_some_and(|before| before.ends_with(suffix)) {
-            let remaining = suffix.len() - 1;
+            let remaining = suffix.len() - suffix.chars().next().map_or(1, char::len_utf8);
             focus.off -= remaining;
             s.sel = Selection::caret(focus);
             autocorrect(s)?;

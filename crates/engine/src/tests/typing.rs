@@ -605,6 +605,56 @@ fn ime_word_boundary_respects_preferences_and_literal_insertions() {
     }
 }
 
+/// An IME commit can deliver the word together with several finishing closing brackets
+/// (#4098 follow-up). The first closing key finishes the word for the emphasis trigger, as its
+/// own key does, so the span converts exactly like the typed keys — curly quotes included.
+#[test]
+fn ime_finishing_emphasis_closers_match_typed_word_boundaries() {
+    for (commit, text, bold_at) in [("((*word*))", "((word))", 2), ("*word*””", "word””", 0)] {
+        let mut keyboard = self::s();
+        let mut ime = self::s();
+        for session in [&mut keyboard, &mut ime] {
+            run(session, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+        }
+        typ(&mut keyboard, commit);
+        ime.run_ime("text.insert", &json!({"text": commit})).unwrap();
+        assert_eq!(keyboard.doc.plain_text(StoryRef::Body), text, "{commit:?}");
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), text, "{commit:?}");
+        assert_eq!(ime.sel, keyboard.sel, "{commit:?}");
+        assert!(ime.ime_edit_outcome().transformed, "{commit:?}");
+        // The marks are gone and the text between them is bold; the characters outside the span
+        // keep the formatting they have when typed.
+        let p = ime.doc.para_at(&Pos::body(0, 0)).unwrap();
+        let kp = keyboard.doc.para_at(&Pos::body(0, 0)).unwrap();
+        assert_eq!(p.props_of_char(bold_at).bold, Some(true), "{commit:?}");
+        for off in 0..p.text.len() {
+            assert_eq!(p.props_of_char(off).bold, kp.props_of_char(off).bold, "{commit:?} at {off}");
+        }
+        // One Undo step brings the marks back, as after a space.
+        run(&mut ime, "edit.undo", json!({}));
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), commit, "{commit:?}");
+    }
+}
+
+/// A closing-bracket suffix without a convertible span stays as typed through the IME path: the
+/// suffix recognition runs no conversion and reports no transform, as the typed keys do.
+#[test]
+fn ime_finishing_closers_without_a_span_stay_as_typed() {
+    for commit in ["word))", "word)””", "2*3*))"] {
+        let mut keyboard = self::s();
+        let mut ime = self::s();
+        for session in [&mut keyboard, &mut ime] {
+            run(session, "tools.autocorrect", json!({"boldItalic": true, "capSentences": false, "smartQuotes": false}));
+        }
+        typ(&mut keyboard, commit);
+        ime.run_ime("text.insert", &json!({"text": commit})).unwrap();
+        assert_eq!(keyboard.doc.plain_text(StoryRef::Body), commit, "{commit:?}");
+        assert_eq!(ime.doc.plain_text(StoryRef::Body), commit, "{commit:?}");
+        assert_eq!(ime.sel, keyboard.sel, "{commit:?}");
+        assert!(!ime.ime_edit_outcome().transformed, "{commit:?}");
+    }
+}
+
 #[test]
 fn smart_quotes_nested_and_opening_delimiters() {
     let s = typed("\"'nested'\" '\"inner\"' (\"'parens'\")");
