@@ -1,4 +1,4 @@
-use super::boxes::{BoxInput, Joint, box_rules, layout_box};
+use super::boxes::{Band, BoxInput, Joint, box_rules, layout_box};
 use super::ctx::{Ctx, with_pin};
 use super::floats::{EarlyFloats, WrapArea};
 use super::notes::{NOTE_SEP, NOTE_SEP_W, NoteBox, NoteSeps, v_span};
@@ -75,8 +75,9 @@ pub(crate) struct PageBuilder<'a> {
     pub(crate) page_valign: wordcraft_doc::section::PageVAlign,
     /// The document's own footnote separators, laid out for the section's text width.
     pub(crate) seps: NoteSeps,
-    /// Where the last paragraph's lines ended: page count, column and y.
-    pub(crate) para_end: Option<(usize, usize, f32)>,
+    /// Where the last paragraph's lines ended: page count, column and y; and its shading, if it
+    /// has no borders.
+    pub(crate) para_end: Option<(usize, usize, f32, Option<Band>)>,
     /// Per page: how many items were inserted at the front of its list (behind the text), so a
     /// [`Snap`] can take them out again.
     pub(crate) behind: Vec<usize>,
@@ -685,7 +686,7 @@ pub(crate) fn foot_top_for(ctx: &mut Ctx, sect: &SectionProps, footer: Option<u3
             }
             _ => None,
         })
-        .fold(top, f32::min)
+        .fold(top - laid.reach_above, f32::min)
 }
 
 /// Where a box of laid-out items sits on its page, for floating objects positioned relative to

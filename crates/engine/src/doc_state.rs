@@ -108,9 +108,10 @@ pub struct FindState {
     pub match_suffix: bool,
     pub ignore_punct: bool,
     pub ignore_space: bool,
-    /// Matches from the last search: (start, end).
+    /// Matches from the last search: (start, end). Shared: [`Self::saved_results`] copies them
+    /// for every command.
     #[serde(skip)]
-    pub results: Vec<(Pos, Pos)>,
+    pub results: std::sync::Arc<Vec<(Pos, Pos)>>,
     /// Revision and story of `results`; absent when Navigation has cleared its results.
     #[serde(skip)]
     pub results_revision: Option<(u64, StoryRef)>,
@@ -149,34 +150,19 @@ impl FindState {
     /// after a Navigation pane search) keeps the generation, also when an edit in between has
     /// moved or removed matches (#9929).
     pub fn set_results(&mut self, results: Vec<(Pos, Pos)>, story: StoryRef, in_selection: bool) {
-        let key = SearchKey {
-            query: self.query.clone(),
-            options: [
-                self.match_case,
-                self.whole_word,
-                self.regex,
-                self.wildcards,
-                self.literal,
-                self.match_prefix,
-                self.match_suffix,
-                self.ignore_punct,
-                self.ignore_space,
-            ],
-            story,
-            in_selection,
-        };
+        let key = SearchKey { query: self.query.clone(), options: self.options(), story, in_selection };
         if self.results_from.as_ref() != Some(&key) {
             self.results_from = Some(key);
             self.results_gen = self.results_gen.wrapping_add(1);
         }
-        self.results = results;
+        self.results = results.into();
     }
 
     pub fn clear_results(&mut self) {
         self.results_revision = None;
         self.results_selection = None;
         if self.results_from.take().is_some() || !self.results.is_empty() {
-            self.results.clear();
+            self.results = Default::default();
             self.results_gen = self.results_gen.wrapping_add(1);
         }
     }
@@ -192,11 +178,57 @@ impl FindState {
             current: self.current,
             results_gen: self.results_gen,
             from: self.results_from.take(),
+            search: None,
         }
     }
 
-    /// Puts back what [`Self::stash_results`] took out.
+    /// A copy of the results, whether or not the search was limited to a selection, with the
+    /// query and options that made them, for [`Self::restore_results`]: a command that fails
+    /// after a search of its own leaves neither behind.
+    pub(crate) fn saved_results(&self) -> StashedResults {
+        StashedResults {
+            selection: self.results_selection.clone(),
+            results: self.results.clone(),
+            revision: self.results_revision,
+            current: self.current,
+            results_gen: self.results_gen,
+            from: self.results_from.clone(),
+            search: Some((self.query.clone(), self.replace.clone(), self.options())),
+        }
+    }
+
+    /// The options of the search, in the order of [`SearchKey::options`].
+    fn options(&self) -> [bool; 9] {
+        [
+            self.match_case,
+            self.whole_word,
+            self.regex,
+            self.wildcards,
+            self.literal,
+            self.match_prefix,
+            self.match_suffix,
+            self.ignore_punct,
+            self.ignore_space,
+        ]
+    }
+
+    /// Puts back what [`Self::stash_results`] took out or [`Self::saved_results`] copied.
     pub fn restore_results(&mut self, stashed: StashedResults) {
+        if let Some((query, replace, options)) = stashed.search {
+            self.query = query;
+            self.replace = replace;
+            [
+                self.match_case,
+                self.whole_word,
+                self.regex,
+                self.wildcards,
+                self.literal,
+                self.match_prefix,
+                self.match_suffix,
+                self.ignore_punct,
+                self.ignore_space,
+            ] = options;
+        }
         self.results = stashed.results;
         self.results_revision = stashed.revision;
         self.results_selection = stashed.selection;
@@ -209,12 +241,15 @@ impl FindState {
 /// Find results set aside by [`FindState::stash_results`].
 #[derive(Debug)]
 pub struct StashedResults {
-    results: Vec<(Pos, Pos)>,
+    results: std::sync::Arc<Vec<(Pos, Pos)>>,
     revision: Option<(u64, StoryRef)>,
     selection: Option<(Pos, Pos)>,
     current: usize,
     results_gen: u64,
     from: Option<SearchKey>,
+    /// The query, the replacement and the options the results are for, when they go back with
+    /// them.
+    search: Option<(String, String, [bool; 9])>,
 }
 
 #[derive(Clone)]

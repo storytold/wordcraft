@@ -1,6 +1,6 @@
 # MCP server
 
-> **Last updated:** 2026-12-12 · Command-line scripts document where a successful command reports a warning (#8927). Earlier: `insert_table` uses the normal table style when the imported document lacks GridTable1Light (#7669). Earlier: turning agents off in File › Options › Agents applies even while an agent sends input; with the flag, roots given to `mcp` are for headless work only and calls to the window work in its agent folders, as before. Earlier: `mcp` without the flag needs both roots also for the window, and goes to the window only when they are its agent folders (shared rule 18, RFC-0015 §6); two setups with the CLI alone: agents in the open window (File › Options › Agents › Let AI agents use this window, then `wordcraft-cli mcp`), or headless (`wordcraft-cli mcp --headless` with both roots). Earlier: command `format.set`/`para.set`/`styles.modify`/table-style `para` params refuse unknown field names, and a `null` keeps the current value (#8350). Earlier: agents in the open window (#8415); `--connect` is deprecated. Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: a `tools/call` with an extra top-level argument the tool's schema does not list still runs, while declared arguments are checked as before (#6972). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
+> **Last updated:** 2026-12-21 · Headless typing documents AutoCorrect defaults and how to opt out (#969). Earlier: Command-line scripts document where a successful command reports a warning (#8927). Earlier: `insert_table` uses the normal table style when the imported document lacks GridTable1Light (#7669). Earlier: turning agents off in File › Options › Agents applies even while an agent sends input; with the flag, roots given to `mcp` are for headless work only and calls to the window work in its agent folders, as before. Earlier: `mcp` without the flag needs both roots also for the window, and goes to the window only when they are its agent folders (shared rule 18, RFC-0015 §6); two setups with the CLI alone: agents in the open window (File › Options › Agents › Let AI agents use this window, then `wordcraft-cli mcp`), or headless (`wordcraft-cli mcp --headless` with both roots). Earlier: command `format.set`/`para.set`/`styles.modify`/table-style `para` params refuse unknown field names, and a `null` keeps the current value (#8350). Earlier: agents in the open window (#8415); `--connect` is deprecated. Earlier: `wordcraft-cli mcp` starts only with both `--automation-read-root` and `--automation-write-root` (#7124, shared rule 18). Earlier: a `tools/call` with an extra top-level argument the tool's schema does not list still runs, while declared arguments are checked as before (#6972). Earlier: The protocol core is the shared `craft-mcp-server` crate (#778); `click` and `key` list every argument they accept. Delivery review fixes for #2596: unknown outcomes are not replayed, including image exports to a path; invalid UTF-8 returns a parse error without stopping later requests.
 
 WordCraft speaks the [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so
 Claude and other agents can write and edit documents.
@@ -174,6 +174,35 @@ with a warning, the default output includes one warning on stderr. With `--print
 `warning` field carries the message. For example, `insert.link` reports when a selection across
 paragraphs keeps its original text despite a supplied display label. Use the MCP server
 for framed JSON responses.
+
+### AutoCorrect in headless typing
+
+New `wordcraft-cli run` and headless MCP sessions start with AutoCorrect enabled. A single space
+typed through `text.insert` or an Enter (`text.newParagraph`) can finish a word and trigger
+corrections. The MCP `type_text` tool inserts raw text, but with `paragraphs: true` each break
+still runs Enter's corrections. For example, typing `x` at the start of a blank paragraph and
+then running `text.newParagraph` capitalizes it.
+
+When a script supplies text that should keep its typed spelling and capitalization, disable
+AutoCorrect and AutoFormat-as-you-type before the first typing command:
+
+```sh
+wordcraft-cli run --template blank \
+  --cmd 'tools.autocorrect={"enabled":false}' \
+  --cmd 'text.insert={"text":"x"}' --cmd text.newParagraph --save out.docx
+wordcraft-cli text out.docx   # x
+```
+
+In a headless MCP session, make the equivalent `execute` tool call before `type_text` or
+`execute` of `text.insert`:
+
+```json
+{"name":"execute", "arguments":{"command":"tools.autocorrect", "params":{"enabled":false}}}
+```
+
+The setting applies to subsequent typing commands, including `type_text` with `paragraphs: true`,
+in every open document in that headless session. Set `enabled` to `true` to restore automatic
+corrections for later commands. A new CLI invocation or headless server starts with its defaults.
 
 ## Tracked changes by an agent
 

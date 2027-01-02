@@ -3,6 +3,7 @@ use craft::keymap::CommandRef;
 use craft::menu::ribbon::{Gallery, GalleryFace, GalleryItem, RibbonGroup, RibbonRow};
 use craft::ui::buttons::{Arrangement, Button, ToggleButton};
 use craft::ui::contract::{Gap, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::Divider;
 use craft::ui::layout_components::Stack;
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::MenuItem;
@@ -137,6 +138,9 @@ pub(super) fn chart_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             {
                 MenuItem::command(CommandRef::with_params("chart.title", params)).label(tl!(label).to_string()).radio_mark(on).show(ui);
             }
+            // The title's words: None and Above Chart only say whether there is a title (#11920).
+            Divider::horizontal().show(ui);
+            MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "chartTitle"}))).label(tl!("Edit Title…").to_string()).show(ui);
         });
         let face = Button::new(tl!("Legend").to_string()).icon(IconId::new("legend")).arrangement(Arrangement::Stacked);
         let _ = menu_button(ui, face, tl!("Legend").to_string(), None, |ui, _| {

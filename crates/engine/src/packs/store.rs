@@ -91,6 +91,8 @@ impl super::Backend for FontStoreBackend {
     }
 
     fn remove(&self, locale: &str) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        super::flatpak_store::removing(self.store.dir(), locale);
         self.store.remove_language_pack(locale).map_err(|e| e.to_string())
     }
 

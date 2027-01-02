@@ -105,6 +105,19 @@ pub fn visible(app: &WordApp) -> bool {
     !app.session.sel.is_collapsed()
 }
 
+/// Keeps the bar away from the current selection: Find and the accessibility checker select text to show it,
+/// not to format it (#5017). The next selection gets the bar as usual.
+pub(crate) fn put_away(app: &mut WordApp) {
+    app.canvas.mini_dismissed = Some(app.session.sel.clone());
+}
+
+/// [`put_away`] for a search, which leaves the selection at `before` when it finds nothing to go to.
+pub(crate) fn put_away_if_moved(app: &mut WordApp, before: &wordcraft_engine::Selection) {
+    if app.session.sel != *before {
+        put_away(app);
+    }
+}
+
 /// Shows the bar over the selection's anchor (`CanvasState::mini_anchor`, computed in this pass
 /// from this pass's selection rects). It runs inside the page view's body, because the task bar
 /// maps its anchor through the canvas view of its environment, and stays inside the view's rect.
@@ -188,7 +201,6 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                     let family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
                     // The picker keeps its wheel proposal until Commit; the document still supplies the last committed font.
                     let picked = crate::widgets::font_box(ui, app, tl!("Font").to_string(), Bind::given(family));
-                    crate::ribbon::common::painted_ibeam_over(ui, &picked.edit.response);
                     follow_list(app, preview, &picked.preview, |f| Some(("format.font".to_string(), json!({"name": f}))));
                     if let Some(f) = &picked.picked {
                         let _ = app.run("format.font", json!({"name": f}));
@@ -204,7 +216,6 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                     let (combo, editing) = craft::ui::runtime::edit::watch_gestures(&ui.ctx().clone(), || {
                         ComboBox::new(tl!("Font Size").to_string(), Bind::bound(&mut text).policy(EditPolicy::OnCommit), &sizes).show(ui)
                     });
-                    crate::ribbon::common::painted_ibeam_over(ui, &combo.edit.response);
                     follow_list(app, preview, &combo.preview, |v| {
                         v.trim().parse::<f64>().ok().map(|x| ("format.size".to_string(), json!({"size": x})))
                     });

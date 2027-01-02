@@ -28,6 +28,7 @@ use craft::ui::text::NumberField;
 use egui::{Ui, pos2};
 use serde_json::json;
 use wordcraft_doc::Rgb;
+use wordcraft_doc::effects::{MAX_BLUR, MAX_DISTANCE, MAX_GLOW, ShapeEffects};
 use wordcraft_doc::fill::{Fill, Gradient, GradientKind, PathShape};
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::wordart::GradStop;
@@ -294,6 +295,93 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
 
     if let Some(layout) = current_layout(app) {
         Section::fixed(tl!("Layout & Properties")).show(ui, |ui, _| layout_section(app, ui, &layout));
+    }
+    let (positions, effects): (Vec<_>, Vec<_>) = shapes
+        .iter()
+        .filter_map(|(pos, o)| match o {
+            InlineObject::Shape { effects, .. } => Some((pos, *effects)),
+            _ => None,
+        })
+        .unzip();
+    if !effects.is_empty() {
+        let target = egui::Id::unique((app.session.document_id(), positions));
+        Section::fixed(tl!("Effects")).show(ui, |ui, _| effects_section(app, ui, target, &effects));
+    }
+}
+
+/// Display a mixed selection without choosing one shape's value for the others.
+fn common_value<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Mixed<T> {
+    match values.next() {
+        Some(first) if values.all(|v| v == first) => Mixed::Same(first),
+        _ => Mixed::Mixed,
+    }
+}
+
+fn effect_toggle(app: &mut WordApp, ui: &mut Ui, label: &str, key: &str, enabled: Mixed<bool>) -> bool {
+    let active = enabled.same() == Some(&true);
+    let out = Checkbox::new(Bind::given(enabled)).label(label.to_owned()).id_salt(key).show(ui);
+    if let Some(on) = out.events.committed().copied() {
+        let value = if on { json!({}) } else { serde_json::Value::Null };
+        let _ = app.run("shape.effects", json!({"merge": true, key: value}));
+        return false;
+    }
+    active
+}
+
+/// The number field and slider share a gesture. A pending typed edit belongs to
+/// this selection only. The document stores transparency, the pane shows opacity.
+fn effect_slider(
+    app: &mut WordApp,
+    ui: &mut Ui,
+    target: egui::Id,
+    label: &str,
+    (effect, field): (&str, &str),
+    values: impl Iterator<Item = f32>,
+    (unit, max): (UnitKind, f32),
+) {
+    let opacity = field == "transparency";
+    let shown = common_value(values.map(|v| f64::from(if opacity { 100.0 - v } else { v })));
+    let min = if effect == "glow" && field == "size" { 0.1 } else { 0.0 };
+    let out = SliderField::new(label.to_owned(), Bind::given(shown), min..=f64::from(max))
+        .id_salt((effect, field))
+        .edit_target(target)
+        .unit_kind(unit)
+        .step(0.1)
+        .show(ui);
+    crate::undo_marks::apply_edits(app, out.events.clone(), |app, value| {
+        let value = if opacity { 100.0 - value } else { value };
+        let _ = app.run("shape.effects", json!({"merge": true, effect: {field: value}}));
+    });
+}
+
+fn effects_section(app: &mut WordApp, ui: &mut Ui, target: egui::Id, effects: &[ShapeEffects]) {
+    let shadows = || effects.iter().filter_map(|e| e.shadow);
+    let glows = || effects.iter().filter_map(|e| e.glow);
+    if effect_toggle(app, ui, tl!("Shadow"), "shadow", common_value(effects.iter().map(|e| e.shadow.is_some()))) {
+        effect_slider(app, ui, target, tl!("Shadow angle"), ("shadow", "angle"), shadows().map(|s| s.angle), (UnitKind::Degrees, 360.0));
+        effect_slider(
+            app,
+            ui,
+            target,
+            tl!("Shadow distance"),
+            ("shadow", "distance"),
+            shadows().map(|s| s.distance),
+            (UnitKind::Points, MAX_DISTANCE),
+        );
+        effect_slider(app, ui, target, tl!("Shadow blur"), ("shadow", "blur"), shadows().map(|s| s.blur), (UnitKind::Points, MAX_BLUR));
+        effect_slider(
+            app,
+            ui,
+            target,
+            tl!("Shadow opacity"),
+            ("shadow", "transparency"),
+            shadows().map(|s| s.transparency),
+            (UnitKind::Percent, 100.0),
+        );
+    }
+    if effect_toggle(app, ui, tl!("Glow"), "glow", common_value(effects.iter().map(|e| e.glow.is_some()))) {
+        effect_slider(app, ui, target, tl!("Glow size"), ("glow", "size"), glows().map(|g| g.size), (UnitKind::Points, MAX_GLOW));
+        effect_slider(app, ui, target, tl!("Glow opacity"), ("glow", "transparency"), glows().map(|g| g.transparency), (UnitKind::Percent, 100.0));
     }
 }
 
@@ -731,6 +819,56 @@ mod tests {
             },
             a,
         )
+    }
+
+    /// #6644: edit the distance with the keyboard while the other effects stay
+    /// in place. The accessible slider and the document must agree after Undo.
+    #[test]
+    fn format_shape_edits_shadow_and_glow_with_the_keyboard() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::NodeT;
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+        a.run("shape.effects", json!({"shadow": {"color": "aabbcc", "distance": 8, "angle": 35}, "glow": {"size": 6}})).unwrap();
+        a.run("view.formatShapePane", json!({"value": true})).unwrap();
+        let effects = |app: &WordApp| {
+            let Some((_, InlineObject::Shape { effects, .. })) = super::current_object(app) else { panic!("expected a shape") };
+            effects
+        };
+        let original = effects(&a);
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 1300.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            a,
+        );
+        h.run_steps(3);
+        let before = h.state().session.undo_depth();
+        for label in ["Shadow angle", "Shadow distance", "Shadow blur", "Shadow opacity", "Glow size", "Glow opacity"] {
+            assert!(h.get_by_role_and_label(Role::Slider, label).accesskit_node().numeric_value().is_some(), "{label}");
+            assert!(h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().numeric_value().is_some(), "{label}");
+        }
+        h.get_by_role_and_label(Role::Slider, "Shadow distance").focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::ArrowRight);
+        h.run_steps(3);
+        let changed = effects(h.state());
+        let distance = changed.shadow.unwrap().distance;
+        assert!(distance > original.shadow.unwrap().distance);
+        let mut expected = original;
+        expected.shadow.as_mut().unwrap().distance = distance;
+        assert_eq!(changed, expected);
+        assert_eq!(h.state().session.undo_depth(), before + 1);
+        assert!(h.state_mut().session.undo());
+        h.run_steps(3);
+        assert_eq!(effects(h.state()), original);
+        assert_eq!(h.get_by_role_and_label(Role::Slider, "Shadow distance").accesskit_node().numeric_value(), Some(8.0));
+        h.get_by_role_and_label(Role::CheckBox, "Glow").click();
+        h.run_steps(3);
+        assert!(effects(h.state()).glow.is_none());
+        assert_eq!(effects(h.state()).shadow, original.shadow);
     }
 
     /// The Format Shape pane switches a gradient fill to solid and back to no fill, each one undo

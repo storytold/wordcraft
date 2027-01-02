@@ -3855,6 +3855,138 @@ fn described_shapes_are_figures_with_their_description() {
     }
 }
 
+/// A floating text box showing story `part`, just below its anchor paragraph's first line.
+fn floating_box(part: u32, wrap: wordcraft_doc::para::Wrap) -> InlineObject {
+    use wordcraft_doc::para::{Anchor, Float, ShapeKind};
+    InlineObject::Shape {
+        kind: ShapeKind::TextBox,
+        w: 90.0,
+        h: 60.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 0.0,
+        float: Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 10.0, y: 18.0, ..Default::default() },
+        story: Some(part),
+        freeform: None,
+        effects: Default::default(),
+        extra: Default::default(),
+    }
+}
+
+/// A paragraph of `text` anchoring `boxes` at its end.
+fn anchoring(text: &str, boxes: Vec<InlineObject>) -> Arc<Block> {
+    let mut p = Paragraph::with_text(text, CharProps::default());
+    for b in boxes {
+        p.insert_object(p.len(), b, &CharProps::default()).unwrap();
+    }
+    para_block(p)
+}
+
+/// A table of one row with these cells.
+fn one_row<const N: usize>(cells: [Arc<Block>; N]) -> Arc<Block> {
+    let mut t = Table::new(1, N, 400.0);
+    for (cell, block) in t.rows[0].cells.iter_mut().zip(cells) {
+        cell.blocks = vec![block];
+    }
+    Arc::new(Block::Table(t))
+}
+
+/// The tagged PDF's structure tree as `Table[TR[TD[P] TD[P]]] P`, checking each parent link.
+fn structure(d: &Document) -> String {
+    use hayro_syntax::Pdf;
+    use hayro_syntax::object::{Dict, Name, Object};
+    fn kids<'a>(dict: &Dict<'a>) -> Vec<Dict<'a>> {
+        let all = match dict.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().collect(),
+            Some(Object::Dict(one)) => vec![one],
+            _ => Vec::new(),
+        };
+        all.into_iter().filter(|k| k.contains_key(b"S")).collect()
+    }
+    fn role(dict: &Dict) -> String {
+        dict.get::<Name>(b"S").unwrap().as_str().to_owned()
+    }
+    fn list(parent: &Dict) -> String {
+        let one = |k: &Dict| {
+            assert_eq!(k.get_ref(b"P").map(Into::into), parent.obj_id(), "parent of {}", role(k));
+            let inside = list(k);
+            if inside.is_empty() { role(k) } else { format!("{}[{inside}]", role(k)) }
+        };
+        kids(parent).iter().map(one).collect::<Vec<_>>().join(" ")
+    }
+    let pdf = Pdf::new(export(d, &PdfOptions { tagged: true, ..Default::default() }).unwrap()).unwrap();
+    let mut top = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap().get::<Dict>(b"StructTreeRoot").unwrap();
+    if let [only] = &kids(&top)[..]
+        && role(only) == "Document"
+    {
+        top = only.clone();
+    }
+    list(&top)
+}
+
+fn box_part(d: &mut Document, blocks: Vec<Arc<Block>>) -> u32 {
+    d.add_part(wordcraft_doc::PartKind::TextBox, blocks)
+}
+
+/// #11448: the section of a text box anchored in a table cell is in that cell, read before the
+/// later cells.
+#[test]
+fn a_text_box_anchored_in_a_table_cell_is_a_section_of_that_cell() {
+    use wordcraft_doc::para::Wrap;
+    for (wrap, cell) in [(Wrap::InFrontOfText, "P Sect[P]"), (Wrap::BehindText, "Sect[P] P")] {
+        let mut d = Document::new();
+        let part = box_part(&mut d, vec![anchoring("Inside", vec![])]);
+        d.body = vec![one_row([anchoring("A", vec![floating_box(part, wrap)]), anchoring("B", vec![])])];
+        assert_eq!(structure(&d), format!("Table[TR[TD[{cell}] TD[P]]]"));
+    }
+    // Also in a cell that holds nothing else.
+    let mut d = Document::new();
+    let part = box_part(&mut d, vec![anchoring("Inside", vec![])]);
+    d.body = vec![one_row([anchoring("", vec![floating_box(part, Wrap::InFrontOfText)]), anchoring("B", vec![])])];
+    assert_eq!(structure(&d), "Table[TR[TD[Sect[P]] TD[P]]]");
+    // A box anchored straight in that box's text goes with it.
+    let mut d = Document::new();
+    let inner = box_part(&mut d, vec![anchoring("Inner", vec![])]);
+    let outer = box_part(&mut d, vec![anchoring("Outer", vec![floating_box(inner, Wrap::InFrontOfText)])]);
+    d.body = vec![one_row([anchoring("A", vec![floating_box(outer, Wrap::InFrontOfText)]), anchoring("B", vec![])])];
+    assert_eq!(structure(&d), "Table[TR[TD[P Sect[P] Sect[P]] TD[P]]]");
+    // A note's table stands at the root as the body's does.
+    let mut d = Document::from_text("Body");
+    let part = box_part(&mut d, vec![anchoring("Inside", vec![])]);
+    let table = one_row([anchoring("A", vec![floating_box(part, Wrap::InFrontOfText)]), anchoring("B", vec![])]);
+    let id = d.add_part(wordcraft_doc::PartKind::Footnote, vec![table]);
+    let mark = InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id, custom: String::new() };
+    d.insert_object(&wordcraft_doc::Pos::body(0, 4), mark, &CharProps::default()).unwrap();
+    let tree = structure(&d);
+    assert!(tree.ends_with("Table[TR[TD[P Sect[P]] TD[P]]]"), "{tree}");
+}
+
+/// Where no one cell can be told from the story alone, the section stays at the root: a box in a
+/// table inside a text box (no second table there), linked boxes, one story shown twice.
+#[test]
+fn some_text_boxes_in_table_cells_keep_their_section_at_the_root() {
+    use wordcraft_doc::para::Wrap;
+    let boxed = |part| floating_box(part, Wrap::InFrontOfText);
+    let mut d = Document::new();
+    let inner = box_part(&mut d, vec![anchoring("Inner", vec![])]);
+    let outer = box_part(&mut d, vec![one_row([anchoring("A", vec![]), anchoring("B", vec![boxed(inner)])])]);
+    d.body = vec![anchoring("Body", vec![boxed(outer)])];
+    assert_eq!(structure(&d), "P Sect[Table[TR[TD[P] TD[P]]]] Sect[P]");
+
+    let mut d = Document::new();
+    let head = box_part(&mut d, vec![anchoring(&"word ".repeat(40), vec![])]);
+    let next = box_part(&mut d, Vec::new());
+    d.parts.get_mut(&head).unwrap().body.next = Some(next);
+    d.body = vec![one_row([anchoring("A", vec![boxed(head)]), anchoring("B", vec![boxed(next)])])];
+    assert_eq!(structure(&d), "Table[TR[TD[P] TD[P]]] Sect[P]");
+
+    let mut d = Document::new();
+    let part = box_part(&mut d, vec![anchoring("Inside", vec![])]);
+    d.body = vec![one_row([anchoring("A", vec![boxed(part)]), anchoring("B", vec![boxed(part)])])];
+    let tree = structure(&d);
+    assert!(tree.starts_with("Table[TR[TD[P] TD[P]]] Sect["), "{tree}");
+}
+
 #[test]
 fn a_watermark_fills_its_box() {
     // Word stretches the watermark's text over its shape (`fitshape`): one em down the box's

@@ -13,9 +13,7 @@ pub fn caret_screen(app: &mut WordApp) -> Option<(Pos2, f32)> {
 
 /// The document position under screen point `p`, from the last pass's page placement.
 pub fn pos_from_screen(app: &mut WordApp, p: Pos2) -> Option<Pos> {
-    let placed = app.canvas.shown.pages.iter().find(|pl| pl.rect.contains(p))?;
-    let at = placed.to_page(p);
-    let (page, x, y) = (placed.page, at.x as f32, at.y as f32);
+    let (page, x, y) = super::input::page_of(&app.canvas.shown.pages, p)?;
     let story = app.session.sel.focus.story;
     app.session.layout().hit(page, x, y, story)
 }

@@ -907,10 +907,8 @@ fn snap_targets(pg: &wordcraft_layout::Page, me: Option<&ObjectHit>) -> Vec<Snap
 /// either way, linking is over.
 fn link_click(app: &mut WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) {
     let Some(from) = app.canvas.link_from.take() else { return };
-    let target = page_at(body, layout, at).and_then(|(pp, x, y)| {
-        let page = pp.page;
-        layout.find_object(page, |o| o.page == page && o.text_box.is_some() && o.rect.contains(wordcraft_geom::Point::new(x, y)))
-    });
+    let target = page_at(body, layout, at)
+        .and_then(|(pp, x, y)| layout.find_object_on_page(pp.page, |o| o.text_box.is_some() && o.rect.contains(wordcraft_geom::Point::new(x, y))));
     let Some(target) = target else {
         app.status(tl!("Not linked: click a text box"));
         return;
@@ -1020,14 +1018,12 @@ fn behind_draggable(app: &WordApp, o: &ObjectHit) -> bool {
 fn behind_drag_at(app: &WordApp, layout: &DocLayout, body: &PageBody, at: Pos2) -> Option<ObjectHit> {
     let story = active_story(app, layout);
     let (pp, x, y) = page_at(body, layout, at)?;
-    let (page, edge) = (pp.page, edge_of(pp));
-    layout.find_object(page, |o| {
-        o.page == page
-            && o.story == story
-            && o.behind()
-            && movable(app, o)
-            && behind_draggable(app, o)
-            && o.rect.expand(edge).contains(o.unspin(x, y))
+    behind_drag_on_page(app, layout, story, pp.page, (x, y), edge_of(pp))
+}
+
+fn behind_drag_on_page(app: &WordApp, layout: &DocLayout, story: StoryRef, page: usize, (x, y): (f32, f32), edge: f32) -> Option<ObjectHit> {
+    layout.find_object_on_page(page, |o| {
+        o.story == story && o.behind() && movable(app, o) && behind_draggable(app, o) && o.rect.expand(edge).contains(o.unspin(x, y))
     })
 }
 

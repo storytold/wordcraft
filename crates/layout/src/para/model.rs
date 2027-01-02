@@ -338,6 +338,9 @@ pub struct Label {
     pub runs: Vec<LabelRun>,
     pub x: f32,
     pub width: f32,
+    /// Where the text after the label starts, from the line's start edge and before the paragraph's
+    /// alignment moves it: past the label's own alignment and its tab or space.
+    pub(crate) text_x: f32,
 }
 
 /// Ruby text laid out over its base text's cluster.
@@ -424,8 +427,8 @@ pub struct ParaEnv<'a> {
     pub read_line_spacing: Option<f32>,
     /// The section's document grid (`Grid::default()`: none).
     pub grid: Grid,
-    /// Shrink inline drawings wider than the line to fit it: in text boxes, which don't clip what
-    /// runs past their sides. Elsewhere such a drawing keeps its size and the page edge clips it.
+    /// Shrink inline drawings wider than the line to fit it in text boxes or reading columns.
+    /// Elsewhere such a drawing keeps its size and the page edge clips it.
     pub fit_objects: bool,
     /// Heights of the paragraph's inline text boxes that resize to fit their text, by object
     /// index: they take these instead of their saved heights.
