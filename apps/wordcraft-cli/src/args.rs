@@ -56,7 +56,7 @@ pub(crate) enum Command {
     /// makes one active. PNG saves use `--page` (1-based, default 1) and `--scale` (default 2).
     #[command(after_help = EXIT_STATUS)]
     Run(RunArgs),
-    /// List every command
+    /// List every command or print the schema for a subset of editing commands
     #[command(after_help = EXIT_STATUS)]
     Commands(JsonArgs),
     /// Feature-catalog parity
@@ -263,6 +263,9 @@ pub(crate) struct RunArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct JsonArgs {
+    /// JSON Schema for one object in a run script's commands array (text editing, selection and inspection subset)
+    #[arg(long, conflicts_with = "json")]
+    pub(crate) json_schema: bool,
     /// JSON alone on stdout
     #[arg(long)]
     pub(crate) json: bool,
