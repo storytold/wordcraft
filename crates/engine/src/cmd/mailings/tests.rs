@@ -1213,3 +1213,64 @@ fn merge_uses_only_filtered_records_in_sort_order() {
     assert!(s.run("mailings.finish", &json!({})).is_err());
     assert!(s.run("mailings.editRecipients", &json!({})).is_ok());
 }
+
+#[test]
+fn email_draft_pairs_one_filtered_address_with_its_own_text_without_moving_preview() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "Team,To\nBlue,blue@example.org\nRed,red@example.org\nBlack,"})).unwrap();
+    s.run("mailings.filterRecipients", &json!({"rules": [{"field": "To", "op": "notBlank"}], "sort": [{"field": "Team", "descending": true}]}))
+        .unwrap();
+    s.run("text.insert", &json!({"text":"Hello "})).unwrap();
+    s.run("mailings.insertField", &json!({"field": "Team"})).unwrap();
+    s.run("mailings.preview", &json!({"value":true})).unwrap();
+    let before = s.doc.clone();
+    let draft = s.run("mailings.emailDraft", &json!({"toField": "To", "subject": "Update", "record": 2})).unwrap();
+    assert_eq!(draft["to"], "blue@example.org");
+    assert_eq!(draft["body"], "Hello Blue");
+    assert_eq!(draft["subject"], "Update");
+    assert!(s.doc == before);
+    let current = s.run("mailings.emailDraft", &json!({"toField": "To", "subject": "Update"})).unwrap();
+    assert_eq!(current["to"], "red@example.org");
+    assert_eq!(current["body"], "Hello Red");
+}
+
+#[test]
+fn email_draft_refuses_bad_headers_record_changes_and_hidden_text() {
+    let mut s = Session::new(Document::from_text("News"));
+    s.run("mailings.recipients", &json!({"csv": "To,Group\none@example.org,one@example.org;two@example.org"})).unwrap();
+    let params = json!({"toField": "To", "subject": "Update"});
+    for bad in [
+        json!({"toField": "Group"}),
+        json!({"subject": "Update\r\nBcc: other@example.org"}),
+        json!({"record": 0}),
+        json!({"record":1.5}),
+        json!({"record":2}),
+    ] {
+        let mut v = params.clone();
+        v.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(s.run("mailings.emailDraft", &v).is_err());
+    }
+    s.run("select.all", &json!({})).unwrap();
+    s.run("format.set", &json!({"props":{"hidden":true}})).unwrap();
+    assert!(s.run("mailings.emailDraft", &params).is_err());
+    s.run("format.set", &json!({"props":{"hidden":false}})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("mailings.rules", &json!({"rule":"NEXT"})).unwrap();
+    assert!(s.run("mailings.emailDraft", &params).unwrap_err().to_string().contains("record"));
+}
+
+#[test]
+fn email_draft_returns_no_message_for_a_skipped_record_and_bounds_field_expansion() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.recipients", &json!({"csv": "To,Group\nblue@example.org,Blue\nred@example.org,Red"})).unwrap();
+    s.run("mailings.rules", &json!({"rule":"SKIPIF", "field":"Group", "value":"Blue"})).unwrap();
+    let mut params = json!({"toField":"To", "subject":"Update"});
+    assert_eq!(s.run("mailings.emailDraft", &params).unwrap(), json!({"record":1,"skipped":true}));
+    params["record"] = json!(2);
+    for _ in 0..2 {
+        s.run("mailings.insertField", &json!({"field": "Group"})).unwrap();
+    }
+    assert_eq!(s.run("mailings.emailDraft", &params).unwrap()["body"], "RedRed");
+    s.merge.rows[1][1] = "x".repeat(600_000);
+    assert!(s.run("mailings.emailDraft", &params).unwrap_err().to_string().contains("exceeds"));
+}

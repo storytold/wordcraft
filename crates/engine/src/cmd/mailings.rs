@@ -203,6 +203,10 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"ok": missing.is_empty(), "unknownFields": missing, "records": s.merge.rows.len()}))
         })
         .pure(),
+        CommandSpec::new("mailings.emailDraft", "Preview Email Draft", "Mailings › Finish", merge::email_draft)
+            .params(r#"{"toField": string, "subject": string, "record"?: n (1-based, default current)} → {record, skipped, to?, subject?, body?} for an external client. Plain text only. Sends nothing."#)
+            .when(has_recipients)
+            .pure(),
         CommandSpec::new("mailings.finish", "Finish & Merge", "Mailings › Finish", finish)
             .params(r#"{"path"?: string (save the merged document; a protected document's merge is encrypted with its password, and a format that can't keep it is refused), "records"?: "all|current" (current: the previewed record; default all, or from/to), "from"?: n, "to"?: n (record numbers, 1 = the first)}"#)
             .key(super::non_mac("Alt+Shift+N"))

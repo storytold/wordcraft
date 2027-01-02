@@ -289,6 +289,92 @@ pub fn merge_range(s: &Session, v: &Value) -> Result<(usize, usize), CmdError> {
     Ok((from, to))
 }
 
+/// The draft interface takes a single bare address in a conservative ASCII subset.
+/// No display names, recipient lists, comments or URI parameters.
+fn draft_address(address: &str) -> bool {
+    let Some((local, domain)) = address.split_once('@') else { return false };
+    address.len() <= 254
+        && local.len() <= 64
+        && local.split('.').all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || b"_+-".contains(&c)))
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+}
+
+/// Read one record directly, without changing Preview Results or expanding a whole batch.
+/// Fail closed on content that could use a different recipient or expose hidden text.
+pub(super) fn email_draft(s: &mut Session, v: &Value) -> CmdResult {
+    let row = match v.get("record") {
+        None => s.merge.record,
+        Some(n) => n
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(|| CmdError::Params("record must be a positive record number".into()))?,
+    };
+    let cells = s.merge.rows.get(row).ok_or_else(|| CmdError::Params("record is outside the selected recipients".into()))?;
+    let field = p::req_str(v, "toField")?.trim();
+    let mut columns = s.merge.headers.iter().enumerate().filter(|(_, header)| header.eq_ignore_ascii_case(field));
+    let (Some((col, _)), None) = (columns.next(), columns.next()) else {
+        return Err(CmdError::Params("toField must name exactly one recipient column".into()));
+    };
+    let to = cells.get(col).map_or("", String::as_str);
+    if field.is_empty() || !draft_address(to) {
+        return Err(CmdError::Params("the selected recipient needs one plain email address".into()));
+    }
+    let subject = p::req_str(v, "subject")?;
+    if subject.len() > 998 || subject.trim().is_empty() || subject.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        return Err(CmdError::Params("subject must be a single line of 1 to 998 bytes".into()));
+    }
+
+    // Bound the expanded draft too: one long cell may be referenced many times.
+    let mut body = String::new();
+    let mut append = |text: &str| {
+        if body.len().saturating_add(text.len()) > 1 << 20 {
+            return Err(CmdError::Failed("email draft exceeds 1 MiB of text".into()));
+        }
+        body.push_str(text);
+        Ok(())
+    };
+    for (i, block) in s.doc.body.iter().enumerate() {
+        let Block::Para(para) = block.as_ref() else {
+            return Err(CmdError::Failed("email drafts require a body of text paragraphs".into()));
+        };
+        if para.mark.del.is_some()
+            || para.runs.iter().any(|r| r.props.del.is_some() || s.doc.styles.resolve_char(para.props.style.as_deref(), &r.props).hidden)
+        {
+            return Err(CmdError::Failed("resolve deletions and remove hidden text before drafting an email".into()));
+        }
+        if i != 0 {
+            append("\n")?;
+        }
+        let mut start = 0;
+        for (off, object) in para.objects_with_offsets() {
+            append(&para.text[start..off])?;
+            start = off + wordcraft_doc::para::OBJ.len_utf8();
+            let InlineObject::Field { instr, .. } = object else {
+                return Err(CmdError::Failed("email drafts support only text and merge fields".into()));
+            };
+            let name = mergefield_name(instr).or_else(|| rule_field(instr));
+            if name.is_some_and(|n| field_column(&s.merge.headers, &n).is_none()) {
+                return Err(CmdError::Failed("email draft refers to an unknown merge field".into()));
+            }
+            match act(s, instr, row) {
+                Some(Act::Text(text)) => append(&text)?,
+                Some(Act::Next) => return Err(CmdError::Failed("an email draft cannot advance to another record".into())),
+                Some(Act::Skip) => return Ok(json!({"record": row + 1, "skipped": true})),
+                None => return Err(CmdError::Failed("email drafts support only text and merge fields".into())),
+            }
+        }
+        append(&para.text[start..])?;
+    }
+    Ok(json!({"record": row + 1, "skipped": false, "to": to, "subject": subject, "body": body}))
+}
+
 /// Most merged documents' worth of body blocks Finish & Merge builds.
 const MAX_MERGED_BLOCKS: usize = 200_000;
 
