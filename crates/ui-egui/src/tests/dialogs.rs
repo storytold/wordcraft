@@ -354,6 +354,67 @@ fn recipient_grid_edits_the_right_record_through_the_ui() {
     assert!(dlg(&h).1.find.is_empty() && !dlg(&h).1.only_merged);
 }
 
+/// #3023: scan a filtered list without a form around each value, then edit just the
+/// activated record. A change to the compact view must never change merge inputs.
+#[test]
+fn compact_recipient_grid_edits_only_the_activated_source_record() {
+    use egui_kittest::kittest::Queryable;
+    for keyboard in [true, false] {
+        let mut a = app();
+        a.run("mailings.recipients", json!({"csv":"Name,City\nAda,London\nAlan,Wilmslow\nGrace,London East"})).unwrap();
+        dialogs::open(&mut a, "recipientList", &json!({})).unwrap();
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_eframe(|_| a);
+        h.run_steps(4);
+        h.get_by_label("Compact view").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Field name").is_none());
+        assert!(h.query_by_label("Remove recipient").is_none());
+        let grace = h.get_by_label("Grace").rect();
+        let ada = h.get_by_label("Ada").rect();
+        assert!((grace.left() - ada.left()).abs() < 1.0, "data shares a column");
+        assert!(h.get_by_label("Wilmslow").rect().left() > grace.left());
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Find in list:").click();
+        h.run_steps(2);
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Find in list:").type_text("London");
+        h.run_steps(4);
+        assert!(h.query_by_label("Alan").is_none());
+        let (cell, text) = if keyboard { ("Name, record 3", "Grace") } else { ("City, record 3", "London East") };
+        if keyboard {
+            h.get_by_label(text).click();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+        } else {
+            let pos = h.get_by_label(text).rect().center();
+            h.event(egui::Event::PointerMoved(pos));
+            for pressed in [true, false, true, false] {
+                h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                h.step();
+            }
+        }
+        h.run_steps(4);
+        let field = h.get_by_label(cell);
+        assert!(field.is_focused(), "the activated row takes keyboard focus");
+        assert_eq!(field.value().as_deref(), Some(text));
+        assert!(h.query_by_label("Name, record 1").is_none());
+        h.event(egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { command: true, ..Default::default() },
+        });
+        h.get_by_label(cell).type_text("Kim");
+        h.run_steps(3);
+        h.get_by_label("Compact view").click();
+        h.run_steps(4);
+        let draft = &h.state().dialog_host.get::<RecipientListDialog>().unwrap().draft;
+        assert_eq!(draft.rows[2], if keyboard { ["Kim", "London East"] } else { ["Grace", "Kim"] });
+        assert_eq!(draft.rows[0][0], "Ada");
+        assert!(draft.filter.held.is_none());
+        assert_eq!(h.state().session.merge.source[2], ["Grace", "London East"], "the dialog is still a draft");
+    }
+}
+
 /// Desktop: Use an Existing List… picks a file and loads it as recipients, not as a document.
 #[test]
 fn an_existing_list_picked_on_the_desktop_loads_recipients() {
