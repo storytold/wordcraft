@@ -1520,6 +1520,32 @@ fn an_embedded_program_is_only_saved() {
     a.run("ui.embeddedFile", json!({"answer": "cancel"})).unwrap();
 }
 
+/// #11902: an older workbook, kept in OLE storage, can hold macros: the question offers only Save As,
+/// under a name that opens it.
+#[test]
+fn an_older_workbook_in_ole_storage_is_only_saved() {
+    use std::io::{Cursor, Write};
+    let mut storage = cfb::CompoundFile::create(Cursor::new(Vec::new())).unwrap();
+    storage.create_stream("/Workbook").unwrap().write_all(b"cells").unwrap();
+    let workbook = storage.into_inner().into_inner();
+    let mut doc = with_embedded_workbooks(&[("word/embeddings/oleObject1.bin", &workbook)]);
+    doc.objects_mut(&|o| matches!(o, wordcraft_doc::InlineObject::Image { ole: Some(_), .. }), &mut |o| {
+        if let wordcraft_doc::InlineObject::Image { ole: Some(object), .. } = o {
+            Arc::make_mut(object).refs[0].kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject".into();
+        }
+    });
+    let files = Arc::new(ScriptedFiles::held());
+    let mut a = app_over(&files, doc);
+    let ctx = crate::test_harness::context();
+    a.ctx = Some(ctx.clone());
+    select_object(&mut a, 0);
+    let asked = a.run("ui.embeddedFile", json!({})).unwrap();
+    assert_eq!(asked["openWith"], false);
+    a.run("ui.embeddedFile", json!({"answer": "saveAs"})).unwrap();
+    crate::dialogs::host::settle(&mut a, &ctx);
+    assert_eq!(request(&files, 0).file_name.as_deref(), Some("oleObject1.xls"));
+}
+
 /// #8823 review: Open With writes a copy, so an agent confined to its folders can't use it to write
 /// to the temp folder outside them. (Elsewhere Open With is refused for every file.)
 #[cfg(any(target_os = "linux", windows))]

@@ -9045,6 +9045,7 @@ version = "0.22.0"
 dependencies = [
  "cfb",
  "chrono",
+ "craft-cfb",
  "craft-codepage",
  "craft-font-catalog",
  "craft-font-store",
