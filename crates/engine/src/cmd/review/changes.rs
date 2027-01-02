@@ -166,7 +166,8 @@ fn resolve_styles_sel(s: &mut Session, whole_body: bool, accept: bool) -> Result
 /// The change Next / Previous Change selected when the selection alone can't say which one it is,
 /// for the Accept or Reject that follows, while the selection stays where the navigation left it:
 /// a style-definition change (`style`; every one sits at the same collapsed anchor at the start
-/// of the document, #2697), or a table's, row's or cell's change (`style` `None`: formatting, or
+/// of the document, #2697), a paragraph's own change (its range holds the paragraph's tracked text
+/// too), or a table's, row's or cell's change (`style` `None`: formatting, or
 /// a cell's tracked merge or split, at the start of the cell, where tracked text may start too).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReviewTarget {
@@ -174,15 +175,17 @@ pub(crate) struct ReviewTarget {
     sel: Selection,
     style: Option<String>,
     rev: u32,
-    /// For a table's, row's or cell's change, which one: several share the cell's start, and
+    /// For a paragraph's, table's, row's or cell's change, which one: several share the cell's start, and
     /// one revision may have made more than one of them.
     pub(crate) scope: Option<Scope>,
 }
 
-/// Which of the changes at the start of a table cell a change is: the table's formatting, its
-/// row's, the cell's, or the cell's tracked merge or split.
+/// What a change belongs to when its range doesn't say: the paragraph (its formatting or list
+/// numbering), or at the start of a table cell the table's formatting, its row's, the cell's, or
+/// the cell's tracked merge or split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
+    Para,
     Table,
     Row,
     Cell,
@@ -207,7 +210,7 @@ fn resolve_style_change(s: &mut Session, style: &str, rev: u32, accept: bool) ->
     true
 }
 
-/// Select change `c` and remember which style or table change it is, if it is one.
+/// Select change `c` and remember which style, paragraph or table change it is, if it is one.
 fn select_change(s: &mut Session, c: &Change) {
     s.sel = Selection { anchor: c.a.clone(), focus: c.b.clone() };
     s.review_target = c.rev.filter(|_| c.style.is_some() || c.scope.is_some()).map(|rev| ReviewTarget {
@@ -224,13 +227,23 @@ fn is_target(c: &Change, t: &ReviewTarget) -> bool {
     c.rev == Some(t.rev) && c.style == t.style && c.scope == t.scope && (t.style.is_some() || c.a == t.sel.anchor)
 }
 
-/// Accept or reject the one table, row or cell change `scope` of the table cell `path` is in.
+/// Accept or reject the one change `scope` of the paragraph at `path` or the table cell it is in.
 /// Returns whether it was still there.
 fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, scope: Scope, accept: bool) -> Result<bool, CmdError> {
+    if scope == Scope::Para {
+        if !s.doc.para(story, path).is_some_and(|p| p.props.fmt_change.is_some() || p.props.num_change.is_some()) {
+            return Ok(false);
+        }
+        let para = s.doc.para_mut(story, path)?;
+        fmt_revisions::resolve_para(&mut para.props, accept);
+        para.touch();
+        return Ok(true);
+    }
     let Some((tp, r, c)) = path.cell() else { return Ok(false) };
     let Some(t) = s.doc.table(story, &tp) else { return Ok(false) };
     let cell = t.rows.get(r).and_then(|x| x.cells.get(c));
     let there = match scope {
+        Scope::Para => false,
         Scope::Table => t.props.fmt_change.is_some(),
         Scope::Row => t.rows.get(r).is_some_and(|x| x.props.fmt_change.is_some()),
         Scope::Cell => cell.is_some_and(|x| x.props.fmt_change.is_some()),
@@ -241,6 +254,7 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
     }
     let t = s.doc.table_mut(story, &tp)?;
     match scope {
+        Scope::Para => {}
         Scope::Table => fmt_revisions::resolve_table(t, accept),
         Scope::Row => {
             if let Some(row) = t.rows.get_mut(r) {
@@ -267,8 +281,8 @@ fn resolve_scope(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, s
 
 /// A tracked change, for navigation and the Reviewing Pane: its range, kind (`insert`,
 /// `delete`, `format`, `cellMerge`, `cellSplit`), revision, and for a formatting change the
-/// properties it set; for a style-definition change, the style's id; whether it is a table's,
-/// row's or cell's (resolved with the cell, [`resolve_cell`]).
+/// properties it set; for a style-definition change, the style's id; whether it is a paragraph's,
+/// table's, row's or cell's own ([`resolve_scope`]).
 struct Change {
     a: Pos,
     b: Pos,
@@ -1129,14 +1143,17 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
     if let Some(t) = navigated {
         let done = match &t.style {
             Some(style) => resolve_style_change(s, style, t.rev, accept),
-            // A table's, row's or cell's change: that one, not the cell's others nor tracked text
-            // that starts there too.
+            // A paragraph's, table's, row's or cell's change: that one, not the cell's others nor
+            // tracked text there too.
             None => match t.scope {
                 Some(scope) => resolve_scope(s, t.sel.anchor.story, &t.sel.anchor.path, scope, accept)?,
                 None => false,
             },
         };
         if done {
+            // A paragraph's change had the whole paragraph selected: another Accept or Reject must
+            // not take its tracked text as a selected range.
+            s.sel = Selection::caret(s.sel.ordered().0);
             return if next { select_next_unresolved(s) } else { sel_result(s) };
         }
     }
@@ -1245,8 +1262,11 @@ fn changes(s: &Session) -> Vec<Change> {
                 });
             }
         }
-        if let Some(ch) = &p.props.fmt_change {
-            out.push(Change::format(mk(&path, 0), mk(&path, p.len()), ch.rev, fmt_revisions::para_diff(&p.props)));
+        if let Some(rev) = p.props.fmt_change.as_ref().map(|ch| ch.rev).or_else(|| p.props.num_change.as_ref().map(|nc| nc.rev)) {
+            out.push(Change {
+                scope: Some(Scope::Para),
+                ..Change::format(mk(&path, 0), mk(&path, p.len()), rev, fmt_revisions::para_diff(&p.props))
+            });
         }
         for (r, c) in p.run_ranges() {
             let kind = run_kind(&s.doc, c.ins, c.del);
@@ -1314,6 +1334,7 @@ pub fn has_format_changes(doc: &wordcraft_doc::Document) -> bool {
     doc.para_paths(StoryRef::Body).iter().any(|path| {
         doc.para(StoryRef::Body, path).is_some_and(|p| {
             p.props.fmt_change.is_some()
+                || p.props.num_change.is_some()
                 || p.mark.fmt_change.is_some()
                 || p.runs.iter().any(|r| r.props.fmt_change.is_some())
                 || p.section.as_ref().is_some_and(|x| x.fmt_change.is_some())
@@ -1399,6 +1420,62 @@ fn push_deletion(out: &mut Vec<(DeletionBalloon, Pos, usize)>, at: Pos, end: Pos
 /// with a move name).
 fn plain_deletion(doc: &wordcraft_doc::Document, del: Option<u32>) -> Option<u32> {
     del.filter(|_| doc.move_name(del).is_none())
+}
+
+/// Whether the body has any tracked change at all: what Next Change and Previous Change
+/// navigate to.
+pub fn has_changes(s: &Session) -> bool {
+    !changes(s).is_empty()
+}
+
+fn para_has_change(p: &Paragraph) -> bool {
+    p.props.fmt_change.is_some()
+        || p.props.num_change.is_some()
+        || p.mark.ins.is_some()
+        || p.mark.del.is_some()
+        || p.mark.fmt_change.is_some()
+        || p.section.as_ref().is_some_and(|sec| sec.fmt_change.is_some())
+        || p.runs.iter().any(|r| r.props.ins.is_some() || r.props.del.is_some() || r.props.fmt_change.is_some())
+}
+
+/// Whether `blocks` has any tracked change resolved by `resolve_all` (`nested_paras` is `false`
+/// for note separators, matching `resolve_loose_blocks`).
+fn blocks_have_change(blocks: &wordcraft_doc::Blocks, nested_paras: bool, depth: usize) -> bool {
+    if depth > fmt_revisions::MAX_DEPTH {
+        return false;
+    }
+    blocks.iter().any(|b| match &**b {
+        wordcraft_doc::Block::Para(p) => {
+            if depth == 0 || nested_paras {
+                para_has_change(p)
+            } else {
+                p.section.as_ref().is_some_and(|sec| sec.fmt_change.is_some())
+            }
+        }
+        wordcraft_doc::Block::Table(t) => {
+            t.props.fmt_change.is_some()
+                || t.rows.iter().any(|r| {
+                    r.props.fmt_change.is_some()
+                        || r.cells.iter().any(|c| {
+                            c.props.fmt_change.is_some() || c.props.merge_change.is_some() || blocks_have_change(&c.blocks, nested_paras, depth + 1)
+                        })
+                })
+        }
+    })
+}
+
+/// Whether the document has any tracked change that Accept/Reject (or Accept/Reject All) can
+/// resolve, including headers, footers, footnotes, endnotes, text boxes, and note separators.
+pub fn has_resolvable_changes(s: &Session) -> bool {
+    let doc = &s.doc;
+    doc.last_section.fmt_change.is_some()
+        || doc.styles.styles.iter().any(|st| st.para_change.is_some() || st.chr_change.is_some())
+        || blocks_have_change(&doc.body, true, 0)
+        || doc.parts.values().any(|part| blocks_have_change(&part.blocks, true, 0))
+        || [&doc.footnote_separators, &doc.endnote_separators]
+            .into_iter()
+            .flat_map(|sep| [&sep.separator, &sep.continuation_separator, &sep.continuation_notice].into_iter().flatten())
+            .any(|blocks| blocks_have_change(blocks, false, 0))
 }
 
 /// Whether the body has any tracked deletion other than a move's source (cheap: stops at the
