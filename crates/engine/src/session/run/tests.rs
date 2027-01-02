@@ -50,6 +50,7 @@ const FIELDS: &[Field] = &[
     ("page_hint", Navigation, |s| format!("{:?}", s.page_hint), |s| s.page_hint = 0),
     ("also_selected", Navigation, |s| format!("{:?}", s.also_selected), |s| s.also_selected.clear()),
     ("member", Navigation, |s| format!("{:?}", s.member), |s| s.member = None),
+    ("hide_leading", Navigation, |s| format!("{:?}", s.view.outline.hide_leading), |s| s.view.outline.hide_leading = false),
     ("collapsed", Navigation, |s| format!("{:?}", s.view.outline.collapsed), |s| s.view.outline.collapsed.clear()),
     ("lasso", Navigation, |s| format!("{:?}", s.view.draw.lasso), |s| s.view.draw.lasso = None),
     ("typing", Navigation, |s| format!("{:?}", s.typing), |s| s.typing = None),
@@ -141,6 +142,7 @@ fn full_session() -> Session {
     s.goal_x = Some(7.0);
     s.page_hint = 3;
     s.also_selected = vec![Pos::body(1, 0)];
+    s.view.outline.hide_leading = true;
     s.view.outline.collapsed = vec![(0, 1)];
     s.view.draw.lasso = Some(Default::default());
     s.typing = Some(TypedWord { at: caret.focus.clone(), start: 0, end: 2 });

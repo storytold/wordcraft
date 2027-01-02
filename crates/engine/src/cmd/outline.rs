@@ -28,6 +28,9 @@ pub struct OutlineState {
     pub first_line_only: bool,
     /// Show Text Formatting turned off.
     pub hide_formatting: bool,
+    /// Hide body content before the first heading (preserved when Show Level settles into
+    /// collapsed headings).
+    pub hide_leading: bool,
 }
 
 impl OutlineState {
@@ -38,6 +41,7 @@ impl OutlineState {
             show_level: self.show_level,
             first_line_only: self.first_line_only,
             plain: self.hide_formatting,
+            hide_leading: self.hide_leading,
         }
     }
 }
@@ -250,6 +254,9 @@ fn settle_show_level(s: &mut Session) -> BTreeSet<usize> {
                 }
             }
         }
+        if levels.iter().position(|l| *l < BODY).is_some_and(|first| (0..first).any(|i| hidden.get(i).copied().unwrap_or(false))) {
+            s.view.outline.hide_leading = true;
+        }
         s.view.outline.show_level = 0;
     }
     set
@@ -327,6 +334,7 @@ fn collapse(s: &mut Session, v: &Value, all: bool) -> CmdResult {
 fn show_level(s: &mut Session, level: u8) -> CmdResult {
     s.view.outline.show_level = level;
     s.view.outline.collapsed.clear();
+    s.view.outline.hide_leading = false;
     Ok(json!({"showLevel": level}))
 }
 

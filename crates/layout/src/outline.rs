@@ -39,6 +39,9 @@ pub struct OutlineView {
     pub first_line_only: bool,
     /// Show Text Formatting off: every paragraph is drawn in the Normal style.
     pub plain: bool,
+    /// Hide body content before the first heading (kept hidden after Show Level turns into
+    /// collapsed headings so single headings can expand or collapse).
+    pub hide_leading: bool,
 }
 
 impl OutlineView {
@@ -82,6 +85,9 @@ pub fn has_children(levels: &[u8], i: usize) -> bool {
 
 /// Which blocks the outline hides: deeper than Show Level, or under a collapsed heading.
 pub fn hidden(levels: &[u8], view: &OutlineView) -> Vec<bool> {
+    let Some(first_heading) = levels.iter().position(|l| *l < BODY) else {
+        return vec![false; levels.len()];
+    };
     let deepest = view.deepest();
     // While inside a collapsed heading: its level (blocks deeper than it are hidden).
     let mut under: Option<u8> = None;
@@ -89,6 +95,9 @@ pub fn hidden(levels: &[u8], view: &OutlineView) -> Vec<bool> {
         .iter()
         .enumerate()
         .map(|(i, &l)| {
+            if view.hide_leading && i < first_heading {
+                return true;
+            }
             if let Some(h) = under {
                 if l > h {
                     return true;
@@ -246,5 +255,17 @@ mod tests {
         assert_eq!(subtree_end(&levels, 99), 99);
         assert_eq!(indent(&levels, 3), 2.0 * LEVEL_INDENT);
         assert_eq!(indent(&levels, 0), 0.0);
+    }
+
+    #[test]
+    fn show_level_keeps_headingless_document_visible() {
+        let levels = [BODY, BODY];
+        let one = OutlineView { show_level: 1, ..Default::default() };
+        assert_eq!(hidden(&levels, &one), vec![false, false]);
+        let lead = OutlineView { hide_leading: true, ..Default::default() };
+        assert_eq!(hidden(&levels, &lead), vec![false, false]);
+        // With headings present, hide_leading hides only blocks before the first heading.
+        let with_h = [BODY, BODY, 1, BODY, 1, BODY];
+        assert_eq!(hidden(&with_h, &lead), vec![true, true, false, false, false, false]);
     }
 }
