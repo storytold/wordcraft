@@ -1172,18 +1172,20 @@ fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
     let mut out = Vec::with_capacity(n);
     for (k, slot) in slots.iter().enumerate() {
         let Some(&first) = glyphs.get(slot.start) else { continue };
-        // The cluster's advance along the line, which centres its ink in its em square: up to the
-        // next cluster's first glyph, else the cluster's own width from the face (a lone half-width
-        // digit is narrower than a whole em), so the glyph does not shift along the line.
-        let advance = match glyphs.get(slot.end) {
-            Some(next) => (first.1 - next.1).abs(),
-            None => slot
-                .clone()
-                .filter_map(|i| {
-                    glyphs.get(i).map(|&(gid, gx, _)| gx + face.advance(gid) as f32 * size / face.upem.max(1.0) as f32 * x_scale - first.1)
-                })
-                .fold(0.0, f32::max)
-                .abs(),
+        // The cluster's anchor along the line, which centres its extent on `cx`: up to the next
+        // cluster's first glyph for a non-final slot, else the midpoint of `[min_left, max_right]`
+        // across all glyphs in the cluster so leftward combining-mark overhang is included.
+        let mid = match glyphs.get(slot.end) {
+            Some(next) => first.1 + (first.1 - next.1).abs() / 2.0,
+            None => {
+                let (min_l, max_r) = slot
+                    .clone()
+                    .filter_map(|i| {
+                        glyphs.get(i).map(|&(gid, gx, _)| (gx, gx + face.advance(gid) as f32 * size / face.upem.max(1.0) as f32 * x_scale))
+                    })
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), (l, r)| (lo.min(l), hi.max(r)));
+                if min_l.is_finite() && max_r.is_finite() { (min_l + max_r) / 2.0 } else { first.1 }
+            }
         };
         // Reading order runs left to right on the turned page, so the first cluster is the
         // leftmost: x of a cluster is `turn origin - cy`, and frame y grows toward the line's start.
@@ -1192,10 +1194,8 @@ fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
             Some(t) => (t.to_string(), 0..t.len()),
             None => (String::new(), 0..0),
         };
-        let items = slot
-            .clone()
-            .filter_map(|i| glyphs.get(i).map(|&(gid, gx, gy)| (gid, cx - advance / 2.0 + (gx - first.1), cy + size * 0.38 + (gy - first.2))))
-            .collect();
+        let items =
+            slot.clone().filter_map(|i| glyphs.get(i).map(|&(gid, gx, gy)| (gid, cx + (gx - mid), cy + size * 0.38 + (gy - first.2)))).collect();
         out.push(Draw::Rotated {
             cx,
             cy,
@@ -1301,6 +1301,51 @@ fn equation(items: &[MItem], x: f32, base: f32, alpha: f32, screen: bool, out: &
                     equation(std::slice::from_ref(inner), x, base, alpha, screen, out);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_tate_chu_yoko {
+    use super::*;
+
+    /// A final multi-glyph cluster whose combining mark sits left of its base glyph (`gx < first.1`)
+    /// is centred on the full `[min_left, max_right]` extent, not only the rightward extent from `first.1`.
+    #[test]
+    fn tate_chu_yoko_final_slot_includes_leftward_overhang() {
+        crate::test_fonts();
+        let face = wordcraft_fonts::word::resolve("Source Sans 3", false, false).face;
+        let base_gid = face.glyph_for('1');
+        let mark_gid = face.glyph_for('\u{301}');
+        let size = 10.0;
+        let k = size / face.upem.max(1.0) as f32;
+        let base_adv = face.advance(base_gid) as f32 * k;
+        let mark_adv = face.advance(mark_gid) as f32 * k;
+        let paint =
+            RunPaint { face, size, color: Rgb(0, 0, 0), alpha: 1.0, synth_bold: false, synth_italic: false, text_bg: None, x_scale: 1.0, link: None };
+        let text = "1\u{301}".to_string();
+        let run = GlyphRun {
+            start: 0,
+            end: 1,
+            glyphs: vec![(base_gid, 10.0, 0.0), (mark_gid, 7.0, 0.0)],
+            ranges: vec![0..text.len(), 0..text.len()],
+            text,
+        };
+        let draws = tate_chu_yoko(&paint, run, Placement { start: 10.0, end: 10.0 + base_adv, base: 10.0 });
+        assert_eq!(draws.len(), 1);
+        let mut found = None;
+        if let Draw::Rotated { cx, items, .. } = &draws[0]
+            && let [Draw::Glyphs { glyphs, .. }] = items.as_slice()
+        {
+            found = Some((*cx, glyphs.as_slice()));
+        }
+        assert!(found.is_some(), "expected one rotated glyphs draw: {draws:?}");
+        if let Some((cx, glyphs)) = found {
+            assert_eq!(glyphs.len(), 2);
+            let min_x = glyphs[0].1.min(glyphs[1].1);
+            let max_x = (glyphs[0].1 + base_adv).max(glyphs[1].1 + mark_adv);
+            let mid = (min_x + max_x) / 2.0;
+            assert!((mid - cx).abs() < 0.01, "cluster span [{min_x}, {max_x}] midpoint {mid} vs cx {cx}");
         }
     }
 }
