@@ -13,6 +13,7 @@ use wordcraft_layout::{DocLayout, NumeralMode, ViewMode};
 pub struct EditSnapshot {
     pub(super) doc: Document,
     pub(super) sel: Selection,
+    pub(super) hf_return: Option<Selection>,
     /// `Session::pending` and `Session::pending_at` then: they go together, so a restored caret
     /// gets back the formatting it had, carried by Backspace or set there (#6518).
     pub(super) pending: Option<wordcraft_doc::props::CharProps>,

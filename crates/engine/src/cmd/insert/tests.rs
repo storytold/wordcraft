@@ -101,6 +101,28 @@ fn close_header_returns_to_the_body_selection() {
     assert_eq!(s.doc.last_section.footers, Default::default());
 }
 
+#[test]
+fn undoing_empty_header_removal_from_a_footer_restores_the_body_caret() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First paragraph.\nSecond paragraph."));
+    s.run("insert.footer", &json!({"text": "Keep this footer"})).unwrap();
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    let before = Selection::caret(Pos::body(1, 6));
+    s.sel = before.clone();
+    s.run("insert.editHeader", &json!({})).unwrap();
+    let header = s.sel.focus.story;
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert!(s.doc.story(header).is_none());
+
+    // Entering an existing footer adds no undo step. Undo reopens the empty header, which
+    // should remember its own return position, even if the footer was opened elsewhere.
+    s.sel = Selection::caret(Pos::body(0, 3));
+    s.run("insert.editFooter", &json!({})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.sel.focus.story, header);
+    s.run("insert.closeHeader", &json!({})).unwrap();
+    assert_eq!(s.sel, before);
+}
+
 /// #960: editing the header of a page that has none creates the one that page shows (first
 /// page, even page or default); typing goes into it, and closing an unwritten one takes it
 /// away again so the saved file stays as it was.
