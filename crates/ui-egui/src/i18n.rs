@@ -81,7 +81,7 @@ pub struct LangInfo {
 
 /// The languages WordCraft offers, when their catalogs are embedded. English first: it is the
 /// fallback and the source language.
-pub static LANGUAGES: [LangInfo; 36] = [
+pub static LANGUAGES: [LangInfo; 37] = [
     LangInfo { code: "en", prefer_hans: false, editing_lang: None },
     // Simplified Chinese; `zh`, `zh-CN`, `zh-SG` and `zh-Hans-*` resolve here (the crate's matching).
     LangInfo { code: "zh-hans", prefer_hans: true, editing_lang: None },
@@ -160,6 +160,8 @@ pub static LANGUAGES: [LangInfo; 36] = [
     LangInfo { code: "ml", prefer_hans: false, editing_lang: None },
     // Odia; `or`, `or-IN` and `or_IN.UTF-8` resolve here.
     LangInfo { code: "or", prefer_hans: false, editing_lang: None },
+    // Georgian; `ka`, `ka-GE` and `ka_GE.UTF-8` resolve here.
+    LangInfo { code: "ka", prefer_hans: false, editing_lang: None },
 ];
 
 /// Interface languages written right to left. Their catalogs are written in typing order and
@@ -276,7 +278,7 @@ impl Lang {
     /// Every registered language in the order a picker lists them: English first (the source
     /// language and the fallback), then the rest by their own name with accents folded, so
     /// Čeština sits under C rather than after Z. Names in other scripts follow the Latin ones in
-    /// code point order: Greek, Cyrillic, Arabic, the Indian scripts, then the CJK languages.
+    /// code point order: Greek, Cyrillic, Arabic, the Indian scripts, Georgian, then the CJK languages.
     pub fn for_picker() -> Vec<Lang> {
         let mut rest: Vec<Lang> = Lang::all().filter(|l| l.code() != Lang::EN.code()).collect();
         rest.sort_by_cached_key(|l| name_sort_key(l.name()));
@@ -343,7 +345,7 @@ fn first_starting<'a>(tags: impl IntoIterator<Item = &'a str>, starts: impl Fn(&
 }
 
 /// Whether the system language may pick `code` on this build. The web build embeds no face for
-/// Arabic, Korean or the Indian scripts and can't read installed fonts, so there these languages
+/// Arabic, Korean, Georgian or the Indian scripts and can't read installed fonts, so there these languages
 /// would start as boxes: they stay a choice in Options, and the next preferred language is used instead.
 fn starts_by_itself(code: &str) -> bool {
     !cfg!(target_arch = "wasm32") || script_is_embedded(code, crate::app::fonts::CRAFT_FONTS)
@@ -361,6 +363,7 @@ fn script_is_embedded(code: &str, faces: &[craft::ui::fonts::EmbeddedFace]) -> b
         "ml" => "Mlym",
         "or" => "Orya",
         "gu" => "Gujr",
+        "ka" => "Geor",
         _ => return true,
     };
     faces.iter().any(|f| f.has_script(script))
