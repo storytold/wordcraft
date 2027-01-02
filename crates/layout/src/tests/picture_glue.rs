@@ -187,3 +187,41 @@ fn glue_runs_of_sized_objects_before_text() {
     assert_eq!(glued("OO_"), "|||");
     assert_eq!(glued("TOT"), "|-|");
 }
+
+#[test]
+fn a_floating_object_anchored_after_a_picture_as_wide_as_the_column_stays_on_its_line() {
+    // A cover: a picture of the whole page, then text boxes anchored after it. The anchor takes no
+    // room, so it doesn't start a line, which would send its object to the next page.
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::InFrontOfText, ..Default::default() };
+    let objects = [(0, picture(400.1, 50.0, Default::default())), (0, picture(80.0, 40.0, float))];
+    // Inserted from the end at one offset: the picture comes first.
+    assert_eq!(lines_of("", &objects, Some(400.0)), ["OO"]);
+    assert_eq!(lines_of("word", &objects, Some(400.0)), ["OO", "TTTT"]);
+}
+
+#[test]
+fn a_floating_object_after_trailing_spaces_leaves_them_out_of_the_alignment() {
+    // The spaces run past the right edge and hang. The anchor after them takes no room, so the
+    // text is still centred or at the right.
+    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::InFrontOfText, ..Default::default() };
+    for align in [wordcraft_doc::props::Align::Center, wordcraft_doc::props::Align::Right] {
+        let left = |anchored: bool| {
+            crate::test_fonts();
+            let text = format!("word{}", " ".repeat(200));
+            let mut d = Document::from_text(&text);
+            d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().props.align = Some(align);
+            if anchored {
+                d.insert_object(&Pos::body(0, text.len()), picture(80.0, 40.0, float.clone()), &Default::default()).unwrap();
+            }
+            let l = lay(&d);
+            let para = l.pages[0].items.iter().find_map(|i| if let Placed::Lines { para, .. } = i { Some(para.clone()) } else { None });
+            let para = para.unwrap();
+            let lines = &para.lines;
+            assert_eq!(lines.len(), 1);
+            assert_eq!(para.caret_limit(0), Some(lines[0].right), "the caret stays at the edge");
+            lines[0].cl_left(lines[0].c0).unwrap()
+        };
+        assert!(left(false) > 100.0, "{align:?}");
+        assert_eq!(left(true), left(false), "{align:?}");
+    }
+}
