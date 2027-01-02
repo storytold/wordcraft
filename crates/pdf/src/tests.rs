@@ -4781,6 +4781,66 @@ fn tables_are_tagged_with_table_tr_th_and_td() {
     assert!(raw.contains("/Scope/Column") || raw.contains("/Scope /Column"), "missing /Scope /Column on TH");
 }
 
+/// Grid columns a row leaves out (`w:gridBefore`, `w:gridAfter`) get an empty `TD`, so every row
+/// covers the table's columns and its cells stay under their headers (#12975).
+#[test]
+fn grid_columns_a_row_leaves_out_get_an_empty_cell() {
+    use hayro_syntax::object::{Dict, Name, Object};
+    use wordcraft_doc::{Cell, Row, Table, props::RowProps};
+    fn kids<'a>(d: &Dict<'a>) -> Vec<Dict<'a>> {
+        match d.get::<Object>(b"K") {
+            Some(Object::Array(a)) => a.iter::<Dict>().filter(|k| k.contains_key(b"S")).collect(),
+            Some(Object::Dict(one)) if one.contains_key(b"S") => vec![one],
+            _ => Vec::new(),
+        }
+    }
+    fn role(d: &Dict<'_>) -> String {
+        d.get::<Name>(b"S").map(|s| s.as_str().to_owned()).unwrap_or_default()
+    }
+    fn rows<'a>(d: &Dict<'a>, out: &mut Vec<Dict<'a>>) {
+        for k in kids(d) {
+            if role(&k) == "TR" { out.push(k) } else { rows(&k, out) }
+        }
+    }
+    fn col_span(d: &Dict<'_>) -> i32 {
+        match d.get::<Object>(b"A") {
+            Some(Object::Dict(a)) => a.get::<i32>(b"ColSpan"),
+            Some(Object::Array(arr)) => arr.iter::<Dict>().find_map(|a| a.get::<i32>(b"ColSpan")),
+            _ => None,
+        }
+        .unwrap_or(1)
+    }
+
+    let mut d = Document::from_text("A table.");
+    let header = Row {
+        props: RowProps { header: true, ..Default::default() },
+        cells: vec![Cell::with_text("A"), Cell::with_text("B"), Cell::with_text("C")],
+        ..Default::default()
+    };
+    let indented = Row {
+        props: RowProps { grid_before: 1, w_before: Some(144.0), ..Default::default() },
+        cells: vec![Cell::with_text("Indented"), Cell::with_text("Last")],
+        ..Default::default()
+    };
+    let short = Row {
+        props: RowProps { grid_after: 2, w_after: Some(288.0), ..Default::default() },
+        cells: vec![Cell::with_text("Short")],
+        ..Default::default()
+    };
+    let t = Table { grid: vec![144.0; 3], rows: vec![header, indented, short], ..Default::default() };
+    d.body.push(Arc::new(wordcraft_doc::Block::Table(t)));
+
+    assert!(structure(&d).contains("Table[TR[TH[P] TH[P] TH[P]] TR[TD TD[P] TD[P]] TR[TD[P] TD]]"), "{}", structure(&d));
+    let pdf = hayro_syntax::Pdf::new(export(&d, &PdfOptions { tagged: true, ..Default::default() }).unwrap()).unwrap();
+    let root = pdf.xref().get::<Dict>(pdf.xref().root_id()).unwrap().get::<Dict>(b"StructTreeRoot").unwrap();
+    let mut trs = Vec::new();
+    rows(&root, &mut trs);
+    assert_eq!(trs.len(), 3);
+    for tr in &trs {
+        assert_eq!(kids(tr).iter().map(col_span).sum::<i32>(), 3, "every row covers the table's columns");
+    }
+}
+
 /// Only the run of header rows at the top of the table are headers, as layout counts them: a
 /// header-flagged row further down is a body row, so its cells are TD and not TH.
 #[test]

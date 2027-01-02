@@ -328,7 +328,16 @@ fn build_row_cells(cx: &RowContext<'_>, r: RowNode, parts: &mut Parts, covered: 
         return r.cells.into_iter().map(|c| build_cell_node(cx, c.index, None, c.children, None, parts, covered)).collect();
     };
     let mut present = r.cells.into_iter().peekable();
-    let mut cell_nodes = Vec::with_capacity(dr.cells.len());
+    let mut cell_nodes = Vec::with_capacity(dr.cells.len().saturating_add(2));
+    // The grid columns the row leaves out (`w:gridBefore`, `w:gridAfter`) have no cell of their
+    // own; an empty `TD` stands for them so the row's cells stay under their headers (#12975).
+    let skipped = |cols: usize| {
+        let col_span = u32::try_from(cols).ok().and_then(NonZeroU32::new).filter(|n| n.get() > 1);
+        Node::Group(TagGroup::with_children(Tag::TD.with_col_span(col_span), Vec::new()))
+    };
+    if dr.first_grid() > 0 {
+        cell_nodes.push(skipped(dr.first_grid()));
+    }
     let mut grid_col = dr.first_grid();
     for (ci, dc) in dr.cells.iter().enumerate() {
         let span = dc.span();
@@ -345,6 +354,9 @@ fn build_row_cells(cx: &RowContext<'_>, r: RowNode, parts: &mut Parts, covered: 
     }
     for c in present {
         cell_nodes.push(build_cell_node(cx, c.index, None, c.children, None, parts, covered));
+    }
+    if dr.grid_after() > 0 {
+        cell_nodes.push(skipped(dr.grid_after()));
     }
     cell_nodes
 }
