@@ -1,11 +1,10 @@
-//! The title bar: AutoSave, the Quick Access Toolbar, the document title, search, community and account.
+//! The title bar: AutoSave, the Quick Access Toolbar, the document title, search and community.
 
 use std::cell::RefCell;
 
 use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::menu::RibbonMenuRequest;
-use craft::review::ui::Avatar;
 use craft::theme::variant::Tone;
 use craft::theme::{ControlSize, CustomVariant, Emphasis, RadiusStep, Tokens, Variant, VariantLook};
 use craft::ui::buttons::button::ButtonStyleKey;
@@ -287,11 +286,9 @@ fn discord_icon_look(tokens: &Tokens) -> VariantLook {
 const DISCORD_PILL: CustomVariant = CustomVariant::new::<ButtonStyleKey>("wordcraft.discord-pill", discord_pill_look);
 const DISCORD_ICON: CustomVariant = CustomVariant::new::<IconButtonStyleKey>("wordcraft.discord-icon", discord_icon_look);
 
-/// Search, the community button and the account, at the end of the bar; returns the rect they took. In a narrow
-/// window they give way by `step` (#5886, as the old bar's fit): at 1 the Discord button drops its label, at 2 the
-/// search shows its magnifier alone as well.
+/// Search and the optional community button. In a narrow window the latter drops its label (#5886).
 fn trailing(app: &mut WordApp, ui: &mut Ui, step: usize) -> Option<egui::Rect> {
-    let mut rects = vec![super::search::show(app, ui, step >= 2)];
+    let mut rects = vec![super::search::show(app, ui)];
     if app.ui.show_discord {
         let tip = TooltipSpec::new(tl!("Join the ArtCraft community on Discord").to_string());
         let clicked = if step >= 1 {
@@ -313,15 +310,5 @@ fn trailing(app: &mut WordApp, ui: &mut Ui, step: usize) -> Option<egui::Rect> {
             let _ = app.run("ui.discord", json!({}));
         }
     }
-    let initials: String = app.session.user_initials().chars().take(2).collect();
-    let out = Avatar::new(app.session.author.clone())
-        .initials(initials)
-        .pressable(true)
-        .tooltip(TooltipSpec::new(format!("{} — {}", app.session.author, tl!("set your name in File › Options"))))
-        .show(ui);
-    if out.clicked {
-        let _ = app.run("ui.backstage", json!({"value": true, "page": "options", "pane": "general"}));
-    }
-    rects.push(out.response.rect);
     super::union(rects)
 }

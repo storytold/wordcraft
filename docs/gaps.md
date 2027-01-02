@@ -10,6 +10,8 @@
 
 > **Subpixel page text update** · 2026-12-19 · Newly requested page rasters await an exact settled pixel size before using LCD text (#9441).
 
+> **Command search** · 2026-12-30 · WordCraft uses a magnifier and launcher even on wide screens. This deliberately differs from Word’s title bar field (#12663).
+
 > **Selection toolbar update** · 2026-12-12 · A hover that would add or remove a page waits for a click before reflowing the document (#10591).
 
 > **Pagination update** · 2026-12-17 · Gap 4 narrowed. A dropped initial now keeps following body paragraphs clear of the letter and its gap (#7934).
@@ -286,6 +288,7 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 ## Revision history
 
 > 2026-12-25 · Document the separate AutoFit and wrap gap thresholds (#9142).
+> 2026-12-30 · Documented the command launcher and its keyboard shortcuts (#12663).
 > 2026-12-25 · The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
 > 2026-12-25 · CREATEDATE and SAVEDATE without a picture now show the date and time with seconds in US English (#11983).
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).

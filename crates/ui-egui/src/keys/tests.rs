@@ -199,6 +199,7 @@ fn user_assignments_become_overrides() {
                     None
                 },
             ),
+            (None, "Mod+Alt+K", if mac { tell_me.clone() } else { None }),
             (Some(("Mod+F1", "view.focus")), "Mod+F1", command("view.focus")),
             (Some(("Alt+Q", "view.focus")), "Alt+Q", if mac { command("view.focus") } else { tell_me.clone() }),
             (None, "Mod+R", command("para.alignRight")),

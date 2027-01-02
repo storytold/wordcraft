@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use craft::print::spool::{Pending, Spool, SpoolBackend};
 use craft::print::ui::Feedback;
 
-/// The title bar's search field.
+/// The title bar's search button.
 const SEARCH_NAME: &str = "Search commands and help";
 /// The title bar's community button.
 const DISCORD_TITLE_NAME: &str = "Discord";
@@ -187,9 +187,9 @@ fn shows_tabs(h: &egui_kittest::Harness<'_, WordApp>) -> bool {
     h.query_by_label("Insert").is_some()
 }
 
-/// The text the title bar's search field holds, or `None` while no field shows.
+/// The launcher's query, or `None` while no field shows.
 fn search_text(h: &egui_kittest::Harness<'_, WordApp>) -> Option<String> {
-    h.query(By::new().role(egui::accesskit::Role::TextInput).label(SEARCH_NAME)).map(|n| n.value().map(|v| v.to_string()).unwrap_or_default())
+    h.query(By::new().role(egui::accesskit::Role::TextInput).label("Search commands")).map(|n| n.value().map(|v| v.to_string()).unwrap_or_default())
 }
 
 /// #1678: Focus hides the title bar and ribbon; the screen bar's button drops the ribbon over the
@@ -1167,26 +1167,16 @@ fn cancelling_a_waiting_print_job_frees_the_print_page() {
     assert_ne!(texts[0], texts[1], "a stopped job and one that could not be stopped read differently");
 }
 
-/// #819: Alt+Q opens Search with its box focused, as in Word: the Q isn't typed into the
-/// document, and what is typed next goes into the search box.
+/// #819, #12663: the shortcut opens Search with the editor focused. Typing goes there.
 #[test]
-fn alt_q_opens_search_and_typing_goes_there() {
+fn shortcut_opens_search_and_typing_goes_there() {
     let mut h = harness(app());
     h.run_steps(6);
     let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
     h.event(egui::Event::Text("Kilns".into()));
     h.step();
-    // Some platforms send the key's text with an Alt shortcut; it isn't typed.
-    // The chord the keymap gives Search on this platform; macOS has none (Option+Q types a character).
-    // Off macOS the chord is the interface's Search Commands (`app/command_board.rs`), which the engine's own
-    // `tools.search` binding gives way to: it opens Search in the title bar's box where the window shows one.
     let search = craft::ui::runtime::commands::CommandRef::with_params("ui.dialog", json!({"name": "commands"}));
-    let Some(chord) = craft::ui::runtime::commands::chord(&h.ctx, &search) else {
-        #[cfg(not(target_os = "macos"))]
-        panic!("Search has a chord off macOS");
-        #[cfg(target_os = "macos")]
-        return;
-    };
+    let chord = craft::ui::runtime::commands::chord(&h.ctx, &search).expect("Search has a shortcut on every platform");
     let Some(open) = chord_event(&chord) else {
         panic!("the chord {chord} names a key egui knows");
     };
@@ -1196,15 +1186,19 @@ fn alt_q_opens_search_and_typing_goes_there() {
         other => other,
     });
     // Both in one frame's input, as the platform sends them: kittest's `event` runs a frame for each queued event.
-    h.input_mut().events.extend([open.clone(), egui::Event::Text("q".into())]);
+    h.input_mut().events.push(open.clone());
+    // Some platforms send the key's text with Alt+Q. It must not reach the document.
+    if !cfg!(target_os = "macos") {
+        h.input_mut().events.push(egui::Event::Text("q".into()));
+    }
     if let Some(rel) = open_release.clone() {
         h.input_mut().events.push(rel);
     }
     h.step();
     // The chord fires the command in that pass; the app runs it before the next pass (`raw_input_hook`).
     h.step();
-    // The title bar shows the Search box, so Search opens there, in place (#5398).
-    assert!(h.state().dialog_host.open_dialogs().is_empty(), "no Search Commands dialog over the page");
+    // The title bar owns the launcher. The dialog host must not open another one.
+    assert!(h.state().dialog_host.open_dialogs().is_empty(), "no duplicate Search Commands dialog");
     assert!(crate::chrome::search::is_open(h.state()), "Search is open");
     h.step();
     assert_eq!(search_text(&h).as_deref(), Some(""), "the field is empty");
@@ -1244,7 +1238,7 @@ fn alt_q_opens_search_and_typing_goes_there() {
     assert_eq!(h.state().session.find.results.len(), 1);
 }
 
-/// #5398 (review): Tab / Down arrow moves from the Search box to its results, and Enter / Tab runs the command.
+/// #12663: Tab moves from the launcher's search field to its results. Enter runs the command.
 #[test]
 fn tab_moves_to_a_search_result_and_enter_runs_it() {
     let mut h = harness(app());
@@ -1262,11 +1256,13 @@ fn tab_moves_to_a_search_result_and_enter_runs_it() {
     let edit = h.ctx.memory(|m| m.focused());
     assert!(edit.is_some(), "the box has the keys");
 
-    // In the craft-libs CommandPalette architecture, a text opener driving a popup list accepts/activates
-    // the lead match on Tab or Enter:
-    h.event(key(egui::Key::Tab));
+    h.key_press(egui::Key::Tab);
     h.run_steps(4);
-    assert!(!crate::chrome::search::is_open(h.state()), "Tab activates the match and closes Search");
+    assert!(crate::chrome::search::is_open(h.state()), "Tab stays in the launcher");
+    assert_ne!(h.ctx.memory(|m| m.focused()), edit, "Tab moves off the search field");
+    h.event(key(egui::Key::Enter));
+    h.run_steps(4);
+    assert!(!crate::chrome::search::is_open(h.state()), "Enter activates the match and closes Search");
     assert!(
         h.state().dialog_host.open_dialogs().iter().any(|d| d.key.as_deref() == Some("wordCount")),
         "its dialog is open, not closed by the activation key"
@@ -1324,7 +1320,7 @@ fn search_command_matches_every_word() {
     assert_eq!(a.run("tools.search", json!({"query": "zzqqxx"})).unwrap()["matches"], json!([]));
     assert!(a.dialog_host.open_dialogs().is_empty(), "a query never opens the box");
     a.run("tools.search", json!({})).unwrap();
-    // The title bar's in-place field takes the request (#5398), where there is a box to show it; no dialog opens.
+    // Without a query the title bar opens the launcher.
     assert!(crate::chrome::search::is_open(&a), "no query opens Search");
 }
 

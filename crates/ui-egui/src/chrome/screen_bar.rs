@@ -35,7 +35,7 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
         }
         // The slim bar holds the field alone, so it always has its room.
         _ => {
-            super::search::show(app, ui, false);
+            super::search::show(app, ui);
         }
     }
 }

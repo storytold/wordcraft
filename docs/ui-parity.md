@@ -1,5 +1,7 @@
 # UI parity with Microsoft Word
 
+> **Command search** · 2026-12-30 · The magnifier opens a searchable list of commands at all window widths (#12663).
+
 > **Subpixel page text update** · 2026-12-19 · New LCD rasters wait for the exact settled device-pixel size (#9441).
 
 > **Find update** · 2026-12-24 · The selection toolbar no longer covers a match that Find selects, or text the accessibility checker goes to (#5017).
@@ -36,7 +38,9 @@ own (`AGENTS.md`: no Microsoft iconography, ever).
 
 > **Editing update:** 2026-12-11 · Picture Format distinguishes Corrections, Color and Transparency with dedicated icons (#9595). Table Layout › Cell Size applies wheel steps during the gesture and uses the field’s displayed precision to recognize an unchanged value (#9394, #9593). Accept follows the Reviewing Pane’s insertion label for doubly marked text, except at the source of a tracked move (#10076). Get the Missing Fonts tells readers to check their browser after Download (#10175).
 
-Document title opens Rename Document; the account badge opens Options › General for user name and initials. Saved documents retain their format and refuse conflicting names; desktop renaming requires a filesystem that supports hard links. Web renaming changes the next download name. An unsaved document's name is only the name Save suggests: its Title property is left alone.
+Click the magnifier or press Alt+Q (Command+Option+K on macOS) to open the command launcher. Type a command name and press Enter to run it. If no command matches, Enter looks for the text in the document (#12663).
+
+The document title opens Rename Document. File › Options › General holds the user name and initials. Saved documents retain their format and refuse conflicting names; desktop renaming requires a filesystem that supports hard links. Web renaming changes the next download name. An unsaved document's name is only the name Save suggests: its Title property is left alone.
 
 **Dimension: ~65% (estimated), 59–92 h to full** (the sum of the rows below; dialog depth is counted here, not under features).
 
@@ -183,6 +187,7 @@ View › Macros and the tools.macros command report the failing step by its posi
 
 ## Revision history
 
+> 2026-12-30 · Documented the command launcher and its keyboard shortcuts (#12663).
 > 2026-12-25 · The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
 
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).

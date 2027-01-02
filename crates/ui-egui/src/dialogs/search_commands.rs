@@ -69,10 +69,8 @@ impl StackDialog for SearchCommandsDialog {
     }
 }
 
-/// Opens Search Commands, or `None` when the title bar's in-place field took the request. This is
-/// the only place that decides between the two faces.
+/// The dialog host handles Search Commands in Focus, where neither bar can show the launcher.
 pub(super) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
-    // PLAN: assumed `chrome::search::open(app) -> bool` and `help_entries(app) -> Vec<HelpEntry>` (chrome-w8).
     if crate::chrome::search::open(app) {
         return None;
     }

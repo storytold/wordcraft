@@ -574,8 +574,7 @@ fn controls_on_row_of(h: &egui_kittest::Harness<'static, WordApp>, anchor: egui:
 }
 
 /// #5886: down to the 600 pt minimum width (and half-screen split widths, at 100 % and 150 %) the title bar's
-/// controls stay inside the window and none covers another: the search gives way instead of covering the Quick
-/// Access Toolbar.
+/// controls stay inside the window and none covers another, including the search button and Quick Access Toolbar.
 #[test]
 fn title_bar_controls_never_overlap_in_a_narrow_window() {
     for percent in [100, 150] {
@@ -1000,7 +999,8 @@ fn title_bar_discord_button_keeps_accent_fill_and_icon_contrast_in_wide_and_narr
     }
 
     for theme in ["light", "dark"] {
-        for (width, expect_compact) in [(1440.0_f32, false), (520.0_f32, true)] {
+        // With only a magnifier beside it the label now fits at 520 pt (#12663).
+        for (width, expect_compact) in [(1440.0_f32, false), (360.0_f32, true)] {
             let mut a = new_app();
             a.ui.show_discord = true;
             a.run("ui.theme", json!({"value": theme})).unwrap();
@@ -1223,21 +1223,22 @@ fn status_bar_view_mode_toggles_and_zoom_slider_proportions() {
     assert!(has_14pt_knob, "Zoom slider should paint a {glyph_md} pt thumb (ControlSize::Md) matching 14 pt IconButton icons inside {slider:?}");
 }
 
-/// #11667: clicking the text in the closed field must open the palette. Previously the
-/// text accepted input while the list stayed closed and Enter did nothing.
+/// #12663, #11667: the title bar has a launcher button at full width too. Its first click
+/// must both show the list and focus the editor so Enter can run the typed command.
 #[test]
 fn clicking_command_search_lists_matches_and_runs_the_typed_command() {
     use crate::test_harness::frames;
     use egui::accesskit::Role;
 
     let mut h = integrated_harness(new_app());
-    let field = h.get_by_role_and_label(Role::TextInput, "Search commands and help").rect();
-    click_at(&mut h, field.center(), egui::PointerButton::Primary);
+    let button = h.get_by_role_and_label(Role::Button, "Search commands and help").rect();
+    assert!(h.query_by_role_and_label(Role::TextInput, "Search commands and help").is_none());
+    click_at(&mut h, button.center(), egui::PointerButton::Primary);
     assert!(h.query_by_label_contains("Word Count").is_some(), "a click shows suggestions");
 
     h.event(egui::Event::Text("word count".into()));
     frames(&mut h, 3);
-    let field = h.get_by_role_and_label(Role::TextInput, "Search commands and help");
+    let field = h.get_by_role_and_label(Role::TextInput, "Search commands");
     assert_eq!(field.value().as_deref(), Some("word count"));
     h.key_press(egui::Key::Enter);
     frames(&mut h, 5);

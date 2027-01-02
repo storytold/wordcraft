@@ -273,6 +273,8 @@ impl WordApp {
                 interface(CommandRef::new("ui.collapseRibbon"), "Collapse the Ribbon", "Ctrl+F1");
             } else {
                 interface(CommandRef::new("ui.collapseRibbon"), "Collapse the Ribbon", "Mod+Alt+R");
+                // Leave Option+Q available for text input.
+                interface(CommandRef::with_params("ui.dialog", json!({"name": "commands"})), "Search Commands", "Mod+Alt+K");
             }
             interface(CommandRef::new("ui.resetInterfaceSize"), "Reset Interface Size", "Mod+Shift+0");
             // The File keytips fire it (one badge per page); without an entry it shows its id as its label.
