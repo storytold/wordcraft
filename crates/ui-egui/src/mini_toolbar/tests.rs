@@ -1222,3 +1222,52 @@ fn an_explicit_pick_from_the_filtered_size_box_applies() {
     click_at(&mut h, row);
     assert_eq!(format_state(&mut h).get("size").and_then(Value::as_f64), Some(48.0));
 }
+
+fn margin_comment(h: &H) -> Option<Rect> {
+    h.query_all_by_role_and_label(Role::Button, "New Comment on Selection").map(|n| n.rect()).find(|r| canvas(h).contains_rect(*r))
+}
+
+#[test]
+fn margin_comment_keeps_the_selected_range_and_focuses_the_draft() {
+    let mut h = bar_over("quick brown");
+    let button = margin_comment(&h).expect("New Comment beside the selection");
+    let anchor = h.state().canvas.mini_anchor.unwrap();
+    assert!(button.left() > anchor.right() && button.contains(pos2(button.center().x, anchor.center().y)));
+    click_at(&mut h, button.center());
+    let doc = &h.state().session.doc;
+    let p = doc.body[0].as_para().unwrap();
+    let marks = p.object_offsets();
+    assert_eq!(doc.comments.len(), 1);
+    assert_eq!(&p.text[marks[0] + wordcraft_doc::para::OBJ.len_utf8()..marks[1]], "quick brown");
+    assert!(margin_comment(&h).is_none());
+    assert!([Role::MultilineTextInput, Role::TextInput].into_iter().any(|role| h.query_all_by_role_and_label(role, "Edit").any(|n| n.is_focused())));
+}
+
+#[test]
+fn margin_comment_follows_paragraph_direction_and_its_own_preference() {
+    let mut h = wrapped_selection("مرحبا بالعالم ", true, 0);
+    h.state_mut().ui.mini_toolbar = false;
+    steps(&mut h);
+    let button = margin_comment(&h).expect("New Comment without formatting tools");
+    assert!(button.right() < h.state().canvas.mini_anchor.unwrap().left());
+    h.state_mut().run("file.options", json!({"selectionCommentBubble": false})).unwrap();
+    steps(&mut h);
+    assert!(margin_comment(&h).is_none());
+}
+
+#[test]
+fn margin_comment_accepts_enter_and_leaves_existing_anchors_alone() {
+    let mut h = bar_over("quick");
+    h.query_all_by_role_and_label(Role::Button, "New Comment on Selection").find(|n| canvas(&h).contains_rect(n.rect())).unwrap().focus();
+    steps(&mut h);
+    press_key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(h.state().session.doc.comments.len(), 1);
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("quick brown fox")), Default::default());
+    app.run("select.text", json!({"text": "quick"})).unwrap();
+    app.run("review.newComment", json!({"text": "Existing note"})).unwrap();
+    app.run("select.text", json!({"text": "fox"})).unwrap();
+    let h = bar_over_app(app);
+    assert!(bar_shown(&h));
+    assert!(margin_comment(&h).is_none());
+}

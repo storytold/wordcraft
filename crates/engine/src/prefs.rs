@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub struct Prefs {
     /// Word Count includes text boxes, footnotes and endnotes (Word's default).
     pub count_notes: bool,
+    /// Offer New Comment beside selected text in Print Layout.
+    pub selection_comment_bubble: bool,
     /// On-screen paper for pages without a document background; excluded from saved documents.
     #[serde(deserialize_with = "lenient_paper_color")]
     pub paper_color: crate::cmd::view::PaperColor,
@@ -92,6 +94,7 @@ impl Default for Prefs {
             paper_color: Default::default(),
             text_smoothing: Default::default(),
             count_notes: true,
+            selection_comment_bubble: true,
             markup: Default::default(),
             print_markup: false,
             typing_replaces_selection: true,

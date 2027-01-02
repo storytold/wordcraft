@@ -70,6 +70,11 @@ pub(crate) fn starts_rtl(app: &WordApp) -> bool {
 
 /// Whether the bar may be shown for the current app state.
 pub fn visible(app: &WordApp) -> bool {
+    // A click outside the toolbar puts only the toolbar away for this selection.
+    app.canvas.mini_dismissed.as_ref() != Some(&app.session.sel) && selection_visible(app)
+}
+
+fn selection_visible(app: &WordApp) -> bool {
     // Reading Mode permits text selection and copying, but never formatting controls.
     if app.session.view.read_mode {
         return false;
@@ -97,12 +102,76 @@ pub fn visible(app: &WordApp) -> bool {
     if app.session.cell_range().is_some() {
         return false;
     }
-    // Nor once a click outside the document put it away for this selection (`TaskBarOutput::closed`).
-    if app.canvas.mini_dismissed.as_ref() == Some(&app.session.sel) {
-        return false;
-    }
     // Never for a collapsed caret.
     !app.session.sel.is_collapsed()
+}
+
+/// The selection action belongs to the margin of the page containing the first visible line.
+/// It has its own preference, independent of the formatting bar.
+pub(crate) fn margin_comment(app: &mut WordApp, ui: &Ui, pages: &[craft::pages::ui::PlacedPage], layout: &wordcraft_layout::DocLayout, view: Rect) {
+    if !app.session.prefs.selection_comment_bubble
+        || app.session.view.mode != wordcraft_layout::ViewMode::Print
+        || !selection_visible(app)
+        || !text_context(app)
+        || app.session.sel.focus.story != wordcraft_doc::StoryRef::Body
+        || crate::panes::has_comment_drafts(app)
+        || !crate::app::command_board::command_enabled(app, "review.newComment")
+    {
+        return;
+    }
+    let Some(anchor) = app.canvas.mini_anchor else { return };
+    let Some(placed) = pages.iter().find(|p| p.rect.contains(anchor.center())) else { return };
+    let Some(page) = layout.pages.get(placed.page) else { return };
+    let rtl = starts_rtl(app);
+    let scale = placed.scale as f32;
+    let margin = if rtl { page.body.x } else { page.w - page.body.right() } * scale;
+    let env = craft::ui::runtime::env::Env::of(ui);
+    let size = env.tokens.size.button;
+    // Keep the outer margin available to place the caret after selecting a line.
+    let inset = (margin - size * 0.5 - env.tokens.space.gap.row).max(size * 0.5);
+    let x = if rtl { placed.rect.left() + inset } else { placed.rect.right() - inset };
+    let rect = Rect::from_center_size(pos2(x, anchor.center().y), egui::Vec2::splat(size));
+    if margin < size || !view.contains_rect(rect) || rect.intersects(anchor) || app.canvas.balloon_rects.iter().any(|(_, card)| card.intersects(rect))
+    {
+        return;
+    }
+    // A hidden balloon still owns its line. Inspect only the lines beside the button,
+    // so an idle frame never walks the whole document for comment anchors.
+    if !app.session.doc.comments.is_empty() {
+        let doc = &app.session.doc;
+        let occupied = |line: wordcraft_layout::hit::LineHit<'_>| {
+            if placed.rect.top() + line.top * scale >= rect.bottom() || placed.rect.top() + line.bottom * scale <= rect.top() {
+                return false;
+            }
+            doc.para(line.story, line.path).is_some_and(|p| {
+                p.objects_with_offsets().any(|(off, object)| {
+                    matches!(object, wordcraft_doc::InlineObject::CommentStart { id } | wordcraft_doc::InlineObject::CommentEnd { id }
+                        if doc.comments.contains_key(id) && line.para.line_of(off) == line.li)
+                })
+            })
+        };
+        if wordcraft_engine::cmd::review::comment_range_at_caret(&app.session).is_some()
+            || wordcraft_layout::hit::page_lines(page, wordcraft_doc::StoryRef::Body).into_iter().any(occupied)
+        {
+            return;
+        }
+    }
+    // A separate layer takes the press before the page tool can collapse the selection.
+    let button = egui::Area::new(egui::Id::unique("selection_comment"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .default_size(rect.size())
+        .movable(false)
+        .show(ui.ctx(), |ui| {
+            craft::ui::buttons::IconButton::new(crate::icons::spec("newComment"))
+                .label(tl!("New Comment on Selection").to_string())
+                .tooltip(tl!("New Comment").to_string())
+                .show(ui)
+        })
+        .inner;
+    if button.clicks > 0 {
+        let _ = app.run("review.newComment", json!({}));
+    }
 }
 
 /// Keeps the bar away from the current selection: Find and the accessibility checker select text to show it,
@@ -155,8 +224,11 @@ pub(crate) fn show(app: &mut WordApp, ui: &mut Ui, body: &PageBody<'_>) {
 /// A text context menu offers formatting at a caret too. Object and equation menus keep their
 /// own controls; the standalone selection toolbar remains hidden while this popup is open.
 pub fn context_menu_visible(app: &WordApp) -> bool {
-    app.ui.mini_toolbar
-        && !app.session.view.read_mode
+    app.ui.mini_toolbar && text_context(app)
+}
+
+fn text_context(app: &WordApp) -> bool {
+    !app.session.view.read_mode
         && app.session.math.is_none()
         && app.session.cell_range().is_none()
         && !crate::ribbon::has_picture_selected(&app.session)

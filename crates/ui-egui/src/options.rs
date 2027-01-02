@@ -287,6 +287,7 @@ impl<'a> OptionsModel<'a> {
                 ("general.paperColor", Choice(id_of(&prefs.paper_color))),
                 ("general.textSmoothing", Choice(id_of(&prefs.text_smoothing))),
                 ("general.miniToolbar", Bool(ui.mini_toolbar)),
+                ("general.selectionCommentBubble", Bool(prefs.selection_comment_bubble)),
                 ("general.darkPage", Bool(view.dark_mode)),
                 ("general.showCommunity", Bool(ui.show_discord)),
                 ("general.fontDownloadNotice", Bool(ui.font_download_notice)),
@@ -387,6 +388,7 @@ impl PreferencesModel for OptionsModel<'_> {
                         RowSpec::new("general.textSmoothing", tl!("Screen text smoothing:"), RowKind::choice(&s.smoothing_id, owned(&s.smoothing))).help(tl!(
                             "Screen only. Subpixel smoothing makes the edges of page text finer sideways, with faint colour in them, and takes longer to draw. Printing and exports are unchanged."
                         )),
+                        b("general.selectionCommentBubble", tl!("Show New Comment in the margin when text is selected"), app.session.prefs.selection_comment_bubble),
                         b("general.miniToolbar", tl!("Show the mini toolbar when text is selected"), app.ui.mini_toolbar),
                         b("general.darkPage", tl!("Dark page (white text on black)"), app.session.view.dark_mode)
                             .help(tl!("Show documents with their colours inverted, like View › Switch Modes. Saving, printing and PDFs are unchanged.")),
@@ -717,6 +719,7 @@ impl PreferencesModel for OptionsModel<'_> {
             },
             ("general.paperColor", Choice(c)) => self.run("view.paperColor", json!({"value": c})),
             ("general.textSmoothing", Choice(c)) => self.run("view.textSmoothing", json!({"value": c})),
+            ("general.selectionCommentBubble", Bool(v)) => self.options(json!({"selectionCommentBubble": v})),
             ("general.miniToolbar", Bool(v)) => self.app.ui.mini_toolbar = v,
             ("general.showCommunity", Bool(v)) => self.app.ui.show_discord = v,
             ("general.fontDownloadNotice", Bool(v)) => self.app.ui.font_download_notice = v,
