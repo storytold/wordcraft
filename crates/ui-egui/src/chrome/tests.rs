@@ -598,7 +598,7 @@ fn title_bar_controls_never_overlap_in_a_narrow_window() {
 }
 
 /// Flattens nested `Shape::Vec` and replayed `Shape::PaintChunk` groups into `out`.
-fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
+pub(crate) fn collect_shapes<'a>(shapes: &'a [egui::epaint::ClippedShape], out: &mut Vec<&'a egui::Shape>) {
     fn walk<'a>(shape: &'a egui::Shape, out: &mut Vec<&'a egui::Shape>) {
         match shape {
             egui::Shape::Vec(children) => children.iter().for_each(|c| walk(c, out)),

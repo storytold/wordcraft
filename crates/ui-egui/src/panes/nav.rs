@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use craft::behavior::{DisplayOrder, EditEvent, ItemSource, Selection, SelectionChange, keyed};
+use craft::keymap::Mods;
 use craft::ui::contract::{Bind, CollectionEvent, Props, SelectMode, Show, ShowCollection};
 use craft::ui::display::Text;
 use craft::ui::list::{List, ListRow, RowEvent};
@@ -76,6 +77,20 @@ fn search(app: &mut WordApp, ui: &mut Ui, ctx: &egui::Context) {
             app.session.find.clear_results();
             app.nav_results_gen = None;
         }
+    }
+    // Enter goes to the next result and Shift+Enter to the previous one, as Find Next and Find Previous do (#5019). With
+    // Ctrl, Cmd or Alt held, Enter is another command's key (Page Break), and the field reports it all the same.
+    let step = match out.submit_mods {
+        Mods::NONE => Some("edit.findNext"),
+        Mods::SHIFT => Some("edit.findPrevious"),
+        _ => None,
+    };
+    if let Some(step) = step
+        && out.submitted
+        && !q.is_empty()
+    {
+        let _ = app.run(step, json!({"text": q}));
+        app.nav_results_gen = Some(app.session.find.results_gen);
     }
 }
 

@@ -169,8 +169,12 @@ fn body(app: &mut WordApp, ui: &mut Ui, form: &mut SpellingForm) {
     } else {
         heading.tooltip(lang).show(ui);
     }
-    let message = if spelling { tl!("Not in Dictionary") } else { tl!(form.issue.get("message").and_then(Value::as_str).unwrap_or("")) };
-    Text::new(message.to_owned()).shade(Shade::Muted).show(ui);
+    let message = if spelling {
+        tl!("Not in Dictionary").to_string()
+    } else {
+        crate::i18n::proof_message(form.issue.get("message").and_then(Value::as_str).unwrap_or(""))
+    };
+    Text::new(message).shade(Shade::Muted).show(ui);
 
     let mut ask: Option<Ask> = None;
     let flagged = form.issue.get("text").and_then(Value::as_str).unwrap_or("").to_string();
@@ -336,6 +340,22 @@ mod tests {
 
     fn form(app: &WordApp) -> &SpellingForm {
         app.spelling_review.as_ref().expect("proofing pane expected")
+    }
+
+    #[test]
+    fn repeated_word_is_translated_in_the_pane_without_changing_the_issue() {
+        use crate::i18n::{apply_language, current, fixture_lang};
+
+        let mut app = app("This is is fine.");
+        app.run("review.spelling", json!({})).unwrap();
+        let issue = form(&app).issue.clone();
+        let previous = current();
+        apply_language(fixture_lang("fr", "\tRepeated word: \"{word}\"\tMot répété : \"{word}\"\n"));
+        let mut h = crate::test_harness::builder().build_ui_state(|ui, app| show(app, ui), app);
+        h.run_steps(2);
+        apply_language(previous);
+        assert!(h.query_by_label("Mot répété : \"is\"").is_some());
+        assert_eq!(form(h.state()).issue, issue);
     }
 
     #[test]

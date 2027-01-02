@@ -107,7 +107,7 @@ pub(super) fn bookmark_ends_in_its_paragraph(doc: &wordcraft_doc::Document, name
 /// Does the text [`bookmark_text_at`] gives for the bookmark `name` that starts at `start` hold an
 /// equation? Its text is the linear source it is edited as, which a field's plain result would
 /// show as raw code.
-pub(super) fn bookmark_holds_equation(doc: &wordcraft_doc::Document, name: &str, start: &Pos) -> bool {
+pub(crate) fn bookmark_holds_equation(doc: &wordcraft_doc::Document, name: &str, start: &Pos) -> bool {
     let Some(para) = doc.para(start.story, &start.path) else { return false };
     para.objects_with_offsets()
         .filter(|(o, _)| *o > start.off)

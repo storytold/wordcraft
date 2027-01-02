@@ -11,6 +11,7 @@ use super::{
     Anchor, Arc, Block, Blocks, Border, Document, Float, FloatAlign, HashMap, InlineObject, ParaLayout, Paragraph, Path, Rect, StoryRef, TableFloat,
     TextDirection, Wrap, WrapText, display, para, table,
 };
+use wordcraft_doc::props::Rgb;
 
 /// Cell identity is independent of optional table-style formatting.
 pub(crate) enum BoxContext<'a> {
@@ -81,6 +82,7 @@ struct TableBlockContext<'ctx, 'state, 'doc> {
     table_areas: &'state mut Vec<Rect>,
     page_table_wraps: &'state mut Vec<WrapArea>,
     previous_after: &'state mut f32,
+    previous_leading: &'state mut f32,
     previous_style: &'state mut Option<(String, bool)>,
 }
 
@@ -150,6 +152,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         table_areas,
         page_table_wraps,
         previous_after,
+        previous_leading,
         previous_style,
     } = input;
     if depth > 8 {
@@ -193,6 +196,7 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
     if t.props.float.is_none() {
         *y = row_y;
         *previous_after = 0.0;
+        *previous_leading = 0.0;
         *previous_style = None;
     }
     true
@@ -273,6 +277,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
         BoxContext::Other => (false, None, None),
         BoxContext::Cell { text, left, right, top, clamp } => (true, Some(text.unwrap_or(&empty_cell)), clamp.then_some((left, right, top))),
     };
+    let cell_sides = cell_edges.map(|(left, right, _)| (left, right));
     // Word 16.113.3: the override applies in modes 11/12/14, but not mode 15.
     let allow_same_style_space =
         in_cell && ctx.doc.settings.allow_space_of_same_style_in_table && matches!(ctx.doc.settings.effective_compat_mode(), 11 | 12 | 14);
@@ -324,6 +329,8 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
     let cell_frame = |fr: &wordcraft_doc::props::TextFrame| !in_cell || fr.v_anchor == "text";
     // The bottom of the last paragraph's lines.
     let mut prev_end = 0.0f32;
+    // And its shading, if it has no borders.
+    let mut prev_band: Option<Band> = None;
     // Where the last paragraph, whose mark is hidden, ended: the next one goes on from there.
     let mut joint: Option<Joint> = None;
     let outer_joined = ctx.joined;
@@ -337,17 +344,31 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
             Block::Para(p) => {
                 // A paragraph after one whose mark is hidden goes on from that one's last line
                 // (Word, #3986; see `Joint`); one that shows nothing passes the place on.
-                let (mark_hidden, shows_nothing, taken) = Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame);
+                // A cell's fields show the pages the pass before found for its lines: the probe of a
+                // paragraph going on from a shared line sees them too.
+                let paged = in_cell && story == StoryRef::Body && !ctx.cell_pages.is_empty();
+                let (mark_hidden, shows_nothing, taken) = if paged {
+                    crate::table_flow::with_cell_pages(ctx, &path, |ctx| Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame))
+                } else {
+                    Joint::arrive(ctx, &mut joint, (i, p), (width, frames), table, cell_frame)
+                };
                 let p = taken.as_ref().map_or(p, |t| &t.para);
                 let label = ctx.next_label(p);
                 let listed = label.is_some();
-                let mut pl = ctx.para_labelled(p, width, table, &[], 0.0, label.clone());
+                let layout = |ctx: &mut Ctx, width, exclusions: &[para::Exclusion], before, label| {
+                    if paged {
+                        crate::table_flow::with_cell_pages(ctx, &path, |ctx| ctx.para_labelled(p, width, table, exclusions, before, label))
+                    } else {
+                        ctx.para_labelled(p, width, table, exclusions, before, label)
+                    }
+                };
+                let mut pl = layout(ctx, width, &[], 0.0, label.clone());
                 // A text frame (a footer's page number in a frame, say) is placed apart, like a
                 // floating object, and the text after it wraps around it; it takes no room in
                 // the flow.
                 if let Some(fr) = pl.rp.frame.clone().filter(|fr| frames && cell_frame(fr)) {
                     let fw = fr.w.unwrap_or_else(|| natural_width(&pl)).clamp(1.0, 1584.0);
-                    let pf = if (fw - width).abs() > 0.01 { ctx.para_labelled(p, fw, table, &[], 0.0, label) } else { pl };
+                    let pf = if (fw - width).abs() > 0.01 { layout(ctx, fw, &[], 0.0, label) } else { pl };
                     let h = match fr.h {
                         Some(h) if fr.h_exact => h,
                         Some(h) => h.max(pf.height),
@@ -411,7 +432,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     let mut r = float_rect(frame, (0.0, width), float_y, w, h, float);
                     // Only move an offset-positioned float when its box crosses the outer
                     // cell edge. Cell text margins and wrap distances do not move the object.
-                    if let Some((left, right, _)) = cell_edges
+                    if let Some((left, right)) = cell_sides
                         && !float.outside_cell
                         && float.h_align.is_none()
                         && float.wrap != Wrap::InFrontOfText
@@ -432,7 +453,7 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 let rel = rel_exclusions(&excl, 0.0, y, applied);
                 if !rel.is_empty() {
-                    pl = ctx.para_labelled(p, width, table, &rel, applied, label);
+                    pl = layout(ctx, width, &rel, applied, label);
                 }
                 TakenUp::clear(taken.as_ref(), &mut excl);
                 // Bordered paragraphs: room for their borders, those of a group joined in one box.
@@ -447,13 +468,15 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 }
                 edges.joined = [above, below];
                 let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0)) + edges.top;
-                if above {
+                if above && Band::reaches_up(prev_band, &pl, 0.0, width, cell_sides) {
                     edges.up = (y + lead - prev_end).max(0.0);
                 }
                 let pushed = items.len();
-                prev_end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
+                let end = push_para(&mut items, (story, &path), &pl, (0, pl.lines.len()), (0.0, y + lead), width, edges);
+                (prev_end, prev_band) =
+                    Band::after((prev_end, prev_band), (end, &pl), items.get(pushed..).unwrap_or_default(), (0.0, width, cell_sides));
                 mark_top = mark_line_top(&pl, y + lead);
-                shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_edges);
+                shade_to_cell_edges(items.get_mut(pushed..).unwrap_or_default(), &pl, width, cell_sides);
                 joint = Joint::after(&pl, (0, pl.lines.len()), i, (0.0, y + lead), edges.bottom)
                     .filter(|_| mark_hidden && !shows_nothing)
                     .map(|j| j.with_previous(taken.as_ref().map(|t| t.joint)))
@@ -530,12 +553,10 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                     table_areas: &mut table_areas,
                     page_table_wraps: &mut page_table_wraps,
                     previous_after: &mut prev_after,
+                    previous_leading: &mut prev_leading,
                     previous_style: &mut prev_style,
                 }) {
                     continue;
-                }
-                if t.props.float.is_none() {
-                    prev_leading = 0.0;
                 }
                 // Over that paragraph alone, not earlier text too.
                 let over = over.filter(|over| {
@@ -870,13 +891,17 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
 /// Word joins neighbouring paragraphs with the same borders and indents into one box: the top
 /// border goes above the first of them only, the bottom one below the last, and the shading and
 /// side borders run on through the space between them (`table`: the cell's paragraph properties).
+/// Paragraphs with no borders and the same shading are of one group too: their shading runs on
+/// when it is drawn with the same sides, which only their layouts tell ([`Band::reaches_up`]).
 fn border_group(doc: &Document, a: &Paragraph, b: &Paragraph, table: Option<&wordcraft_doc::props::ParaProps>) -> bool {
-    // An empty paragraph that ends a section has no borders (see `paragraph_props`), so it is no part of a group.
+    // An empty paragraph that ends a section has no borders or shading (see `paragraph_props`), so it is no part of a group.
     if [a, b].iter().any(|p| p.section.is_some() && p.text.is_empty()) {
         return false;
     }
     let (a, b) = (doc.styles.resolve_para_in(&a.props, table), doc.styles.resolve_para_in(&b.props, table));
-    a.borders.is_some() && a.borders == b.borders && a.indent_left == b.indent_left && a.indent_right == b.indent_right
+    let same_borders = a.borders.is_some() && a.borders == b.borders && a.indent_left == b.indent_left && a.indent_right == b.indent_right;
+    let same_shading = a.borders.is_none() && b.borders.is_none() && a.shading.is_some() && a.shading == b.shading;
+    same_borders || same_shading
 }
 
 /// Whether paragraph `i` of `blocks` and the one at `j` are of one border group.
@@ -932,6 +957,62 @@ impl Edges {
             }
         }
         self
+    }
+}
+
+/// The left and right edges of paragraph `pl`'s text area, `width` wide at `x`: where its
+/// borders and shading go from.
+fn text_sides(pl: &ParaLayout, x: f32, width: f32) -> (f32, f32) {
+    // Indents are logical: a right-to-left paragraph's start indent (and hanging indent) is on the right.
+    let start = pl.rp.indent_left.min(pl.rp.indent_left + pl.rp.indent_first);
+    let (li, ri) = if pl.rp.bidi { (pl.rp.indent_right, start) } else { (start, pl.rp.indent_right) };
+    (x + li, x + width - ri)
+}
+
+/// The shading of a paragraph without borders: its colour and the sides it is drawn with.
+#[derive(Clone, Copy)]
+pub(crate) struct Band {
+    color: Rgb,
+    left: f32,
+    right: f32,
+}
+
+impl Band {
+    /// That of paragraph `pl`, `width` wide at `x`, in a cell with `cell_edges` if it is in one
+    /// (its shading runs out to them, [`shade_to_cell_edges`]); `None` with borders or without
+    /// shading.
+    pub(crate) fn of(pl: &ParaLayout, x: f32, width: f32, cell_edges: Option<(f32, f32)>) -> Option<Band> {
+        let color = pl.rp.shading.filter(|_| pl.rp.borders.is_none())?;
+        let (left, right) = reach_cell_edges(text_sides(pl, x, width), width, cell_edges.map_or((None, None), |(l, r)| (Some(l), Some(r))));
+        Some(Band { color, left, right })
+    }
+
+    /// Whether paragraph `pl`, `width` wide at `x` (in a cell with `cell_edges`) and of one group
+    /// with the one above it ([`joined`]), reaches up to that one, whose band is `above`: with
+    /// borders it does; without, only when both are shaded in the same colour between the same
+    /// sides, as drawn (indents in characters, a list level's, a hanging or mirrored one, the
+    /// cell's edges).
+    pub(crate) fn reaches_up(above: Option<Band>, pl: &ParaLayout, x: f32, width: f32, cell_edges: Option<(f32, f32)>) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        pl.rp.borders.is_some()
+            || matches!((above, Band::of(pl, x, width, cell_edges)), (Some(a), Some(b)) if a.color == b.color && near(a.left, b.left) && near(a.right, b.right))
+    }
+
+    /// Where the paragraphs so far end and the band they end with, `before`, after paragraph
+    /// `pl` (`end`: the bottom of its lines; `items`: what `push_para` made of it; `x`, `width`
+    /// and `cell_edges` as for [`Band::of`]) is laid out. A shaded paragraph that goes on from
+    /// the line of the one before shows no fill of its own on that line, so what follows joins
+    /// the fill that is drawn, the one before's: `before` stays.
+    pub(crate) fn after(
+        before: (f32, Option<Band>),
+        (end, pl): (f32, &ParaLayout),
+        items: &[Placed],
+        (x, width, cell_edges): (f32, f32, Option<(f32, f32)>),
+    ) -> (f32, Option<Band>) {
+        if pl.rp.shading.is_some() && !items.iter().any(|it| matches!(it, Placed::Fill { .. })) {
+            return before;
+        }
+        (end, Band::of(pl, x, width, cell_edges))
     }
 }
 
@@ -1005,9 +1086,13 @@ impl Joint {
     /// above it), and the areas it keeps clear of: its first line, this paragraph's text, down to
     /// the bottom of that line only; its later lines, the rest of the shared line (a heading's,
     /// taller than the text going on from it), with the room for its bottom border (Word).
-    pub(crate) fn fit(&self, ctx: &mut Ctx, q: &Paragraph, width: f32, table: Option<&para::CellText>) -> (f32, Vec<WrapArea>) {
+    /// A first line with bidirectional boxes cannot share the preceding line (as in [`Joint::after`]).
+    pub(crate) fn fit(&self, ctx: &mut Ctx, q: &Paragraph, width: f32, table: Option<&para::CellText>) -> Option<(f32, Vec<WrapArea>)> {
         let eq = ctx.eq_count;
         let probe = again(ctx, eq, |ctx| ctx.para_labelled(q, width, table, &[], 0.0, None));
+        if probe.rp.bidi || probe.lines.first().is_some_and(|l| !l.vis.is_empty()) {
+            return None;
+        }
         let (gap, height) = probe.lines.first().map_or((0.0, self.height), |l| ((self.baseline - (l.baseline - l.top)).max(0.0), l.height));
         let rect = Rect::new(self.left, self.top, (self.end - self.left).max(0.0), (gap + height - 0.01).max(0.01));
         let mut areas = vec![(rect, false, None, WrapText::Right, AreaKind::Joint)];
@@ -1020,7 +1105,7 @@ impl Joint {
         if self.bottom > below {
             areas.push((Rect::new(self.left, below, width.max(0.01), self.bottom - below), true, None, WrapText::BothSides, AreaKind::Joint));
         }
-        (gap, areas)
+        Some((gap, areas))
     }
 
     /// The areas [`Joint::fit`] gave taken out of `excl` again, the paragraph laid out.
@@ -1052,8 +1137,11 @@ impl Joint {
         para.props.space_before = Some(0.0);
         para.props.space_before_lines = Some(0.0);
         para.props.space_before_auto = Some(false);
-        ctx.joined = Some(Joining::new(para.rev, 0.0));
-        let (gap, areas) = self.fit(ctx, &para, width, table);
+        let outer = ctx.joined.replace(Joining::new(para.rev, 0.0));
+        let Some((gap, areas)) = self.fit(ctx, &para, width, table) else {
+            ctx.joined = outer;
+            return None;
+        };
         Some(TakenUp { joint: self, para, gap, areas })
     }
 }
@@ -1095,8 +1183,8 @@ impl TakenUp {
 /// In a cell (`cell_edges`), shading that reaches the text column's edge runs on over the cell
 /// margin to the cell's edge, so the cell's own fill doesn't show beside it (Word). A side with a
 /// border keeps its shading inside the border (Word). Other fills are left alone.
-fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_edges: Option<(f32, f32, f32)>) {
-    let (Some((left, right, _)), Some(shade)) = (cell_edges, pl.rp.shading) else { return };
+fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_edges: Option<(f32, f32)>) {
+    let (Some((left, right)), Some(shade)) = (cell_edges, pl.rp.shading) else { return };
     let b = pl.rp.borders.unwrap_or_default();
     let left = b.left.is_none_or(|l| !l.is_visible()).then_some(left);
     let right = b.right.is_none_or(|r| !r.is_visible()).then_some(right);
@@ -1105,17 +1193,24 @@ fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_e
         if *color != shade {
             continue;
         }
-        let l = match left {
-            Some(left) if rect.x <= 0.01 => rect.x.min(left),
-            _ => rect.x,
-        };
-        let r = rect.right();
-        let r = match right {
-            Some(right) if r >= width - 0.01 => r.max(right),
-            _ => r,
-        };
+        let (l, r) = reach_cell_edges((rect.x, rect.right()), width, (left, right));
         *rect = Rect::new(l, rect.y, r - l, rect.h);
     }
+}
+
+/// The sides `(l, r)` of a fill in a text column `width` wide once it reaches out to the cell's
+/// edges `(left, right)` (a side without one stays): a side at the column's edge, or beyond it,
+/// goes out to the cell's.
+fn reach_cell_edges((l, r): (f32, f32), width: f32, (left, right): (Option<f32>, Option<f32>)) -> (f32, f32) {
+    let l = match left {
+        Some(left) if l <= 0.01 => l.min(left),
+        _ => l,
+    };
+    let r = match right {
+        Some(right) if r >= width - 0.01 => r.max(right),
+        _ => r,
+    };
+    (l, r)
 }
 
 /// Paragraph lines plus their shading and borders; returns the bottom of the lines. The
@@ -1142,11 +1237,7 @@ pub(crate) fn push_para(
         return y + h;
     };
     let (y_own, e) = if shared { (y + own.top - first.top, Edges { top: 0.0, up: 0.0, ..e }) } else { (y, e) };
-    // Indents are logical: a right-to-left paragraph's start indent (and hanging indent) is on the right.
-    let start = pl.rp.indent_left.min(pl.rp.indent_left + pl.rp.indent_first);
-    let (li, ri) = if pl.rp.bidi { (pl.rp.indent_right, start) } else { (start, pl.rp.indent_right) };
-    let left = x + li;
-    let right = x + width - ri;
+    let (left, right) = text_sides(pl, x, width);
     let (top, bottom) = (y_own - e.top - e.up, y + h + e.bottom);
     // The outer edges of the side borders.
     let sides = pl.rp.borders.unwrap_or_default();

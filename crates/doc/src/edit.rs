@@ -277,12 +277,10 @@ impl Fragment {
         }
         self.blocks.append(&mut piece.blocks);
     }
+    /// A paragraph per line of `s`, with vertical tabs as manual line breaks.
     pub fn from_text(s: &str) -> Fragment {
-        let lines: Vec<&str> = s.split('\n').collect();
-        Fragment {
-            blocks: lines.iter().map(|l| Block::Para(Paragraph::with_text(l.trim_end_matches('\r'), CharProps::default()))).collect(),
-            ..Default::default()
-        }
+        let para = |l: &str| Paragraph::with_text(&l.trim_end_matches('\r').replace('\u{B}', "\n"), CharProps::default());
+        Fragment { blocks: s.split('\n').map(|l| Block::Para(para(l))).collect(), ..Default::default() }
     }
 }
 
@@ -1177,10 +1175,28 @@ fn trim_para(para: &Paragraph, from: usize, to: usize, clear_section: bool) -> P
     p
 }
 
-/// Whether `p` holds more than bookmark starts and ends.
-fn has_content(p: &Paragraph) -> bool {
-    let marks = p.objects.iter().filter(|o| matches!(o, InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. })).count();
-    p.len() > marks * crate::para::OBJ.len_utf8()
+/// Flatten any tables in `frag` that would exceed `MAX_TABLE_DEPTH` at `pos` into their paragraphs,
+/// matching `insert_fragment`.
+pub fn fit_fragment_tables(pos: &Pos, frag: &mut Fragment) {
+    let room = MAX_TABLE_DEPTH.saturating_sub(pos.path.depth());
+    if frag.blocks.iter().all(|b| b.as_table().is_none_or(|t| table_height(t) <= room)) {
+        return;
+    }
+    let mut blocks = Vec::with_capacity(frag.blocks.len());
+    for b in frag.blocks.drain(..) {
+        fit_tables(b, room, &mut blocks);
+    }
+    frag.blocks = blocks;
+}
+
+/// Whether `p` holds more than bookmark starts and ends from `off` onward.
+fn has_content(p: &Paragraph, off: usize) -> bool {
+    let Some(text) = p.text.get(off..) else { return false };
+    if text.chars().any(|c| c != crate::para::OBJ) {
+        return true;
+    }
+    let count = text.len() / crate::para::OBJ.len_utf8();
+    p.objects.iter().rev().take(count).any(|o| !matches!(o, InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. }))
 }
 
 /// Where whole pasted paragraphs go in `p` for a caret at `off`: at the start when nothing but
@@ -2462,6 +2478,18 @@ impl Document {
         self.insert_fragment_inner(pos, frag, false, add_part)
     }
 
+    /// Where a multi-block paste splits the destination paragraph, and whether the last pasted
+    /// paragraph takes the formatting of the destination text that follows it.
+    pub fn fragment_split(&self, pos: &Pos, last: Option<&Block>) -> (usize, bool) {
+        // A pasted list item at the end takes the words after the caret into the list.
+        if matches!(last, Some(Block::Para(p)) if has_content(p, 0) && self.styles.resolve_para(&p.props).numbering.is_some()) {
+            return (pos.off, false);
+        }
+        let Some(p) = self.para_at(pos) else { return (pos.off, false) };
+        let off = paste_off(p, pos.off);
+        (off, matches!(last, Some(Block::Para(_))) && has_content(p, off))
+    }
+
     fn insert_fragment_inner<F>(&mut self, pos: &Pos, frag: &Fragment, same_doc: bool, add_part: &mut F) -> Result<Pos>
     where
         F: FnMut(&mut Self, Blocks) -> Result<u32>,
@@ -2530,11 +2558,8 @@ impl Document {
             target.section = sect;
             return Ok(Pos { off: pos.off + added, ..pos.clone() });
         }
-        // Multi-block: split, merge first into left part, last into right part. Bookmarks that
-        // start the paragraph stay with its text: the paste goes in front of them. A list item at the
-        // end of the paste takes the words after it into the list, so there the caret's place counts.
-        let item = matches!(blocks.last(), Some(Block::Para(p)) if has_content(p) && self.styles.resolve_para(&p.props).numbering.is_some());
-        let off = if item { pos.off } else { self.para_at(pos).map_or(pos.off, |p| paste_off(p, pos.off)) };
+        // Multi-block: split, merge first into left part, last into right part.
+        let (off, keep_tail_format) = self.fragment_split(pos, blocks.last());
         let pos = &Pos { off, ..pos.clone() };
         // Taken before the split, which gives the second half the formatting and revision at the caret.
         let end_mark = self.para_at(pos).map(|p| p.mark.clone()).unwrap_or_default();
@@ -2585,7 +2610,15 @@ impl Document {
                 let off = r.len();
                 let sect = tail.section.clone();
                 // Words after the paste end with the paragraph's own mark and keep its formatting.
-                let own = (has_content(&tail) && !item).then(|| (tail.props.clone(), end_mark));
+                let own = keep_tail_format.then(|| {
+                    let mut props = tail.props.clone();
+                    // A split at zero (also before leading bookmarks) keeps the drop cap.
+                    // Keep it on the tail only when the paste leaves its first letter intact.
+                    if pos.off == 0 && has_content(r, 0) {
+                        clear_drop_cap(&mut props);
+                    }
+                    (props, end_mark)
+                });
                 r.append(tail);
                 r.section = sect;
                 if let Some((props, mark)) = own {

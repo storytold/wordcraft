@@ -1,13 +1,15 @@
 name: Cache prune
 
-# Keeps one rolling gate entry on main, so the repository stays within its 10 GB Actions cache
-# budget, where GitHub evicts entries a run still needs. Each main CI attempt's `cache warm` leg
-# saves a new rolling entry; this deletes the entry it replaced once the attempt ends. It runs once
-# after every attempt, re-runs of failed jobs and canceled runs included (craft-common-actions
-# actions/cache-prune).
+# Keeps one rolling gate entry on main, so the repository stays within its 20 GB Actions cache
+# budget, where GitHub evicts entries a run still needs. Each main CI attempt's gate leg saves a new
+# rolling entry and the gate deletes the one it replaced; this deletes what that missed. It runs once
+# after every attempt of a push, re-runs of failed jobs and canceled runs included; the nightly run
+# prunes in ci.yml (craft-common-actions actions/cache-prune).
 on:
   workflow_run:
-    workflows: [CI]
+    # Printing too: a run on main that waited behind another one deletes only what is older than its
+    # own start, so the entry the first one saved meanwhile would stay beside the new one.
+    workflows: [CI, Printing]
     types: [completed]
     branches: [main]
 
@@ -31,5 +33,5 @@ jobs:
           egress-policy: audit
       # A failed pass warns; the next run's prune deletes what it missed.
       - name: Prune replaced cache entries
-        uses: storytold/craft-common-actions/actions/cache-prune@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9 # craft-common-actions PR #407 merge (reviewed)
+        uses: storytold/craft-common-actions/actions/cache-prune@main
         continue-on-error: true

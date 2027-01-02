@@ -684,6 +684,27 @@ fn deep_nesting_is_bounded() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
 }
 
+/// An equation inserted or edited in WordCraft stores this crate's linear text, which writes a script
+/// on a script as `〖a^b〗^c` (#6075). LaTeX export turns that into a TeX group; the brackets
+/// themselves can't be set by the export's preamble.
+#[test]
+fn a_script_on_a_script_exports_as_a_tex_group() {
+    use wordcraft_doc::math::{MNode, MRun, ScriptKind, to_linear};
+    let run = |t: &str| vec![MNode::Run(MRun::new(t))];
+    let sup = |base, s| MNode::Script { kind: ScriptKind::Sup, base, sub: Vec::new(), sup: s };
+    let linear = to_linear(&[sup(vec![sup(run("a"), run("b"))], run("c"))]);
+    assert_eq!(crate::latex::linear_to_latex(&linear), "{a^b}^c", "{linear}");
+    // The same through a whole `.tex` export of a document holding that equation: the stored
+    // linear text comes out as a TeX group, with no `〖`/`〗` left for pdflatex to stop on.
+    let mut p = Paragraph::with_text("See ", CharProps::default());
+    let n = p.len();
+    p.insert_object(n, InlineObject::Equation { linear: linear.clone(), display: false, math: Default::default() }, &CharProps::default()).unwrap();
+    let mut d = Document::new();
+    d.body = vec![para_block(p)];
+    let tex = String::from_utf8(export("tex", &d).unwrap().unwrap()).unwrap();
+    assert!(tex.contains("{a^b}^c") && !tex.contains('〖') && !tex.contains('〗'), "{tex}");
+}
+
 /// What a document says in an equation or a bookmark name is not written to the exported file as
 /// TeX commands: compiling the export must not read files or run programs the document names.
 #[test]
