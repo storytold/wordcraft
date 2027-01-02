@@ -1,4 +1,6 @@
 use super::{Align, CmdError, CmdResult, LineSpacing, NumRef, ParaProps, Pos, Session, Value, json, p, sel_result};
+use std::collections::BTreeMap;
+use wordcraft_doc::{Document, Path, StoryRef};
 
 /// Resolved paragraph props of the selection: those of the paragraph the caret is in, or of the
 /// last paragraph a selection covers when it ends at the next paragraph's start.
@@ -206,6 +208,67 @@ pub(in crate::cmd) fn drop_direct_indents(p: &mut ParaProps) {
     p.indent_first = None;
     p.indent_left_chars = None;
     p.indent_first_chars = None;
+}
+
+/// The start indent before a hanging step, without laying out the document or including ODF padding.
+fn hanging_start(doc: &Document, story: StoryRef, path: &Path, table_cols: &mut BTreeMap<Path, usize>) -> wordcraft_doc::Result<f32> {
+    let para = doc.para(story, path).ok_or_else(|| wordcraft_doc::DocError::BadPath(path.to_string()))?;
+    let p = &para.props;
+    let mut rp = doc.styles.resolve_para(p);
+    // Layout finds the list without the table style. Switching a list off drops inherited
+    // indents. A direct list beats the style; a style giving the list can set its own indent.
+    if p.indent_left.is_none() && p.indent_left_chars.unwrap_or(0.0) == 0.0 {
+        if p.numbering.is_some_and(|n| n.num == 0) {
+            return Ok(0.0);
+        }
+        if let Some(n) = rp.numbering
+            && (p.numbering.is_some() || !doc.styles.indents_over_list(&rp.style).0)
+            && doc.numbering.abstract_of(n.num).is_some()
+            && let Some(level) = doc.numbering.level(n.num, n.level.min(8))
+        {
+            return Ok(level.indent);
+        }
+    }
+    // A table can supply the indent and the paragraph mark's size, including a conditional
+    // size for just this cell. Only character indents need the cell's character formatting.
+    let mut table_chr = None;
+    if let Some((parent, row, col)) = path.cell()
+        && let Some(t) = doc.table(story, &parent)
+        && let Some(st) = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id))
+    {
+        rp = doc.styles.resolve_para_in(p, Some(&st.para));
+        if rp.indent_chars[0] != 0.0
+            && let Some(cell) = t.rows.get(row).and_then(|r| r.cells.get(col))
+        {
+            let bands = (st.parts.band_size.unwrap_or(0), st.parts.col_band_size.unwrap_or(0));
+            // Counting columns walks every row, so do it only once per selected table.
+            let cols = *table_cols.entry(parent).or_insert_with(|| t.cols());
+            let grid = (t.grid_col(row, col), cell.span(), cols);
+            let mut chr = wordcraft_doc::CharProps::default();
+            for part in wordcraft_doc::styles::PartSet::of_cell(&t.props.look, bands, (row, t.rows.len()), grid).iter() {
+                chr.overlay(&st.part(part).chr);
+            }
+            table_chr = Some(chr);
+        }
+    }
+    if rp.indent_chars[0] != 0.0 {
+        rp.set_char_unit(doc.styles.resolve_char_in(p.style.as_deref(), table_chr.as_ref(), &para.mark).size);
+    }
+    Ok(rp.indent_left)
+}
+
+pub(super) fn hanging_indent(s: &mut Session, reduce: bool) -> CmdResult {
+    let story = s.sel.focus.story;
+    let mut table_cols = BTreeMap::new();
+    for path in crate::cmd::selected_paths(s) {
+        let left = hanging_start(&s.doc, story, &path, &mut table_cols)?;
+        let para = s.doc.para_mut(story, &path)?;
+        para.props.indent_left = Some(if reduce { (left - 36.0).max(0.0) } else { left + 36.0 });
+        para.props.indent_first = Some(if reduce { 0.0 } else { -36.0 });
+        para.props.cancel_char_indents(true, false, true);
+        para.touch();
+    }
+    sel_result(s)
 }
 
 pub fn indent(s: &mut Session, _: &Value) -> CmdResult {

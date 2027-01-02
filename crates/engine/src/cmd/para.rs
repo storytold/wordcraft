@@ -63,23 +63,10 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"value"?: bool (false = right to left)}"#),
         CommandSpec::new("para.indent", "Increase Indent", "Home › Paragraph", indent).key("Mod+M"),
         CommandSpec::new("para.outdent", "Decrease Indent", "Home › Paragraph", outdent).key("Mod+Shift+M"),
-        CommandSpec::new("para.hangingIndent", "Hanging Indent", "Home › Paragraph › Paragraph", |s, _| {
-            fmt(s, &|p| {
-                let l = p.indent_left.unwrap_or(0.0) + 36.0;
-                p.indent_left = Some(l);
-                p.indent_first = Some(-36.0);
-                p.cancel_char_indents(true, false, true);
-            })
-        })
-        .key("Mod+T"),
-        CommandSpec::new("para.removeHanging", "Reduce Hanging Indent", "Home › Paragraph › Paragraph", |s, _| {
-            fmt(s, &|p| {
-                p.indent_left = Some((p.indent_left.unwrap_or(0.0) - 36.0).max(0.0));
-                p.indent_first = Some(0.0);
-                p.cancel_char_indents(true, false, true);
-            })
-        })
-        .key("Mod+Shift+T"),
+        CommandSpec::new("para.hangingIndent", "Hanging Indent", "Home › Paragraph › Paragraph", |s, _| format::hanging_indent(s, false))
+            .key("Mod+T"),
+        CommandSpec::new("para.removeHanging", "Reduce Hanging Indent", "Home › Paragraph › Paragraph", |s, _| format::hanging_indent(s, true))
+            .key("Mod+Shift+T"),
         CommandSpec::new("para.indents", "Indents", "Layout › Paragraph", |s, v| {
             let (l, r, f) = (p::f32(v, "left"), p::f32(v, "right"), p::f32(v, "firstLine"));
             fmt(s, &|p| {
