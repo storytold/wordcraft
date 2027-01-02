@@ -217,6 +217,25 @@ pub(crate) fn location_path(location: &str) -> Option<Vec<&str>> {
 }
 
 impl WordApp {
+    pub(super) fn select_shortcut_layout(&mut self, lang: &str, platform_defaults: bool) {
+        let old = &self.session.registry;
+        let next = old.for_desktop_shortcuts(lang, platform_defaults);
+        if Arc::ptr_eq(old, &next) {
+            return;
+        }
+        wordcraft_engine::keymap::switch_shortcut_defaults(
+            old,
+            &next,
+            self.session.keymap(),
+            &self.ui.keyboard_initial.0,
+            &mut self.ui.keyboard_other.0,
+        );
+        std::mem::swap(self.session.keymap_mut(), &mut self.ui.keyboard_other.0);
+        self.ui.keyboard_initial.0 = self.session.keymap().clone();
+        self.ui.keyboard_spanish = lang == "es" && !platform_defaults;
+        self.session.registry = next;
+    }
+
     /// The app's commands as the keymap knows them: every engine command with its default
     /// chords, then the interface commands. The interface commands come last because a tie in the
     /// application scope goes to the first command in catalog order, so a chord the user bound to
@@ -225,7 +244,6 @@ impl WordApp {
     /// The catalog is rebuilt when the session holds another registry than the one it was built
     /// from. `None` only when the registry's rows cannot form a catalog (logged).
     pub(crate) fn catalog(&mut self) -> Option<AppCatalog> {
-        let registry = self.session.registry.clone();
         // The interface chords are per platform: the window's own, which tests set.
         let mac = self.ctx.as_ref().map_or(cfg!(target_os = "macos"), |ctx| craft::ui::runtime::windows::os_of(ctx) == craft::host::target::Os::Mac);
         let os_changed = std::mem::replace(&mut self.command_catalog_mac, mac) != mac;
@@ -233,6 +251,8 @@ impl WordApp {
         // the command search show them, so the catalog is rebuilt when the language changes.
         let lang = crate::i18n::current().code();
         let lang_changed = std::mem::replace(&mut self.command_catalog_lang, lang) != lang;
+        self.select_shortcut_layout(lang, mac || cfg!(target_arch = "wasm32"));
+        let registry = self.session.registry.clone();
         if os_changed || lang_changed || !self.command_catalog.as_ref().is_some_and(|(built_from, _)| Arc::ptr_eq(built_from, &registry)) {
             let generation = self.command_catalog.as_ref().map_or(0, |(_, catalog)| catalog.generation().wrapping_add(1));
             let mut seen = HashSet::new();
@@ -294,6 +314,14 @@ impl WordApp {
                         let chords = registry.get(command.id()).map(|spec| default_bindings(spec.shortcut).collect()).unwrap_or_default();
                         catalog.replace_defaults(command.id(), chords)
                     });
+                    // The framework's Select All would otherwise take Ctrl+A before Open.
+                    // WordCraft's select.all still has its own binding in the registry.
+                    let catalog = if !cfg!(target_arch = "wasm32") && lang == "es" && !mac {
+                        use craft::ui::runtime::commands::{CommandSet as _, EditCommands};
+                        catalog.replace_defaults(EditCommands::SelectAll.id(), Vec::new())
+                    } else {
+                        catalog
+                    };
                     self.command_catalog = Some((registry, with_word_chords(catalog)));
                 }
                 Err(error) => {
@@ -318,11 +346,12 @@ impl WordApp {
     /// This frame's command state: the catalog, the overrides and, for each command, whether it
     /// is enabled, whether it is checked and the reason a surface shows.
     pub(crate) fn command_input(&mut self) -> CommandInput {
-        let registry = self.session.registry.clone();
+        let catalog = self.catalog();
         let mut input = CommandInput::new().overrides(self.overrides());
-        if let Some(catalog) = self.catalog() {
+        if let Some(catalog) = catalog {
             input = input.catalog(catalog);
         }
+        let registry = self.session.registry.clone();
         let lang = crate::i18n::current().code();
         let (mut cache, fresh_cache) = match self.command_states_cache.take() {
             Some(cache) if cache.matches(&registry, lang) => (cache, false),

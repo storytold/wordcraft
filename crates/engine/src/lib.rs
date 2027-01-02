@@ -147,6 +147,8 @@ impl CommandSpec {
 pub struct Registry {
     specs: Vec<CommandSpec>,
     by_id: HashMap<&'static str, usize>,
+    /// The original commands when the interface supplies its own shortcut defaults.
+    shortcut_base: Option<std::sync::Arc<Registry>>,
 }
 
 impl Registry {
@@ -155,7 +157,7 @@ impl Registry {
         for (i, s) in specs.iter().enumerate() {
             by_id.insert(s.id, i);
         }
-        Registry { specs, by_id }
+        Registry { specs, by_id, shortcut_base: None }
     }
     pub fn get(&self, id: &str) -> Option<&CommandSpec> {
         self.by_id.get(id).and_then(|i| self.specs.get(*i))

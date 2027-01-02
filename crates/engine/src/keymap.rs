@@ -7,11 +7,113 @@
 //! keymap reads that spelling. The overrides are saved with the front end's preferences.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use craft_keymap::{Binding, Chord, CommandDef, CommandRef, Keymap, Overrides, Platform, Scope, Scopes};
 use serde_json::Value;
 
 use crate::{CommandSpec, Registry};
+
+/// Spanish interface defaults for desktop Ctrl keyboards. Keep the existing function keys
+/// and give each command displaced by a mnemonic another route from the page.
+fn spanish_shortcut(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "file.open" => "Mod+A / Mod+O / Mod+F12 / Mod+Alt+F2",
+        "file.save" => "Mod+G / Shift+F12 / Alt+Shift+F2",
+        "file.new" => "Mod+U",
+        "format.bold" => "Mod+N / Mod+B",
+        "format.underline" => "Mod+S",
+        "format.italic" => "Mod+K / Mod+I",
+        "para.alignLeft" => "Mod+E / Mod+L",
+        "para.alignRight" => "Mod+D / Mod+R",
+        "para.alignCenter" => "Mod+T",
+        "edit.findNext" => "F3 / Shift+F4 / Mod+PageDown",
+        "select.all" => "Mod+Alt+A",
+        "insert.link" => "Mod+Alt+K",
+        "format.fontDialog" => "Mod+Alt+U",
+        "para.hangingIndent" => "Mod+Alt+B",
+        _ => return None,
+    })
+}
+
+impl Registry {
+    /// Keep a window's command board, command search and Customize Keyboard on the same
+    /// defaults. Sharing the original registry lets a language switch restore even a custom
+    /// command set without rebuilding it from the standard commands or changing saved overrides.
+    pub fn for_desktop_shortcuts(self: &Arc<Self>, language: &str, mac: bool) -> Arc<Self> {
+        if language != "es" || mac {
+            return self.shortcut_base.as_ref().unwrap_or(self).clone();
+        }
+        if self.shortcut_base.is_some() {
+            return self.clone();
+        }
+        let mut specs = self.specs.clone();
+        for spec in &mut specs {
+            if let Some(shortcut) = spanish_shortcut(spec.id) {
+                spec.shortcut = shortcut;
+            }
+        }
+        let mut localized = Self::new(specs);
+        localized.shortcut_base = Some(self.clone());
+        Arc::new(localized)
+    }
+}
+
+/// Replay edits since this layout was selected onto the other layout's saved
+/// overrides. A shortcut that becomes a default in one language is still an
+/// explicit assignment (or removal) in the other. Compare full bindings so
+/// scoped keys, double presses and holds survive too.
+pub fn switch_shortcut_defaults(old: &Registry, new: &Registry, current: &Overrides, initial: &Overrides, other: &mut Overrides) {
+    let keys = |reg: &Registry, map: &Overrides, id: &str| -> Vec<String> {
+        map.get(id).map(<[_]>::to_vec).unwrap_or_else(|| reg.get(id).into_iter().flat_map(pieces).map(str::to_owned).collect())
+    };
+    let same = |a: &str, b: &str| {
+        if a == b {
+            return true;
+        }
+        let (Ok(a), Ok(b)) = (Binding::parse(a), Binding::parse(b)) else { return false };
+        let platform = Platform::current();
+        a.scope == b.scope && a.trigger.effective(platform) == b.trigger.effective(platform)
+    };
+    let mut changes = BTreeMap::new();
+    for (id, _) in initial.iter().chain(current.iter()) {
+        if initial.get(id) == current.get(id) {
+            continue;
+        }
+        let before = keys(old, initial, id);
+        let after = keys(old, current, id);
+        let mut target = keys(new, other, id);
+        for key in before.iter().filter(|key| !after.iter().any(|k| same(k, key))) {
+            target.retain(|k| !same(k, key));
+        }
+        let mut added = Vec::new();
+        for key in after.iter().filter(|key| !before.iter().any(|k| same(k, key))) {
+            if !target.iter().any(|k| same(k, key)) {
+                target.push(key.clone());
+            }
+            added.push(key.clone());
+        }
+        changes.insert(id.to_owned(), (target, added));
+    }
+    if changes.is_empty() {
+        return;
+    }
+    // A user assignment wins even when its new layout has a different default holder.
+    let mut owners: Vec<String> = new.all().iter().map(|spec| spec.id.to_owned()).collect();
+    owners.extend(other.iter().map(|(id, _)| id.to_owned()));
+    owners.extend(changes.keys().cloned());
+    owners.sort_unstable();
+    owners.dedup();
+    for id in owners {
+        let mut list = changes.get(&id).map(|(list, _)| list.clone()).unwrap_or_else(|| keys(new, other, &id));
+        list.retain(|key| !changes.iter().any(|(owner, (_, added))| owner != &id && added.iter().any(|k| same(k, key))));
+        if list.iter().map(String::as_str).eq(new.get(&id).into_iter().flat_map(pieces)) {
+            other.remove(&id);
+        } else {
+            other.insert(id, list);
+        }
+    }
+}
 
 /// At most this many entries of an old saved map are read (a hand-edited settings file can't
 /// balloon memory).
@@ -124,6 +226,42 @@ mod tests {
     fn holder(s: &mut crate::Session, key: &str) -> Option<String> {
         let r = s.run("tools.customizeKeyboard", &json!({"key": key})).unwrap();
         r["assignedTo"].as_str().map(str::to_string)
+    }
+
+    #[test]
+    fn switching_shortcut_defaults_keeps_assignments_and_releases_old_mnemonics() {
+        let en = Arc::new(crate::cmd::registry());
+        let es = en.for_desktop_shortcuts("es", false);
+        let spanish = overrides_from_legacy(&es, &json!({"assigned": {"Mod+N": "format.italic"}}));
+        let mut overrides = Overrides::new();
+        switch_shortcut_defaults(&es, &en, &spanish, &Overrides::new(), &mut overrides);
+        let check = |reg: &Registry, keys: &Overrides, key: &str| registry_keymap(reg, keys).holder(&Chord::parse(key).unwrap()).map(|cmd| cmd.id);
+        assert_eq!(check(&en, &overrides, "Mod+K").as_deref(), Some("insert.link"));
+        assert_eq!(check(&en, &overrides, "Mod+N").as_deref(), Some("format.italic"));
+        let mut spanish = spanish;
+        switch_shortcut_defaults(&en, &es, &overrides, &overrides, &mut spanish);
+        assert_eq!(check(&es, &spanish, "Mod+N").as_deref(), Some("format.italic"));
+        assert_eq!(check(&es, &spanish, "Mod+K").as_deref(), Some("format.italic"));
+    }
+
+    #[test]
+    fn switching_shortcut_defaults_preserves_hidden_edits_and_non_single_keys() {
+        let en = Arc::new(crate::cmd::registry());
+        let es = en.for_desktop_shortcuts("es", false);
+        let mut english = overrides_from_legacy(&en, &json!({"assigned": {"Mod+N": "format.bold"}}));
+        english.insert("insert.link", vec![]);
+        english.insert("format.italic", vec!["Mod+I".into(), "F2 F2".into()]);
+        let mut spanish = Overrides::new();
+        switch_shortcut_defaults(&en, &es, &english, &Overrides::new(), &mut spanish);
+        assert!(spanish.get("format.italic").unwrap().iter().any(|key| key == "F2 F2"));
+        let initial = spanish.clone();
+        spanish.insert("file.save", vec!["F6".into()]);
+        switch_shortcut_defaults(&es, &en, &spanish, &initial, &mut english);
+        let map = registry_keymap(&en, &english);
+        assert_eq!(map.holder(&Chord::parse("Mod+N").unwrap()).unwrap().id, "format.bold");
+        assert!(map.holder(&Chord::parse("Mod+K").unwrap()).is_none());
+        assert_eq!(map.holder(&Chord::parse("F6").unwrap()).unwrap().id, "file.save");
+        assert!(english.get("format.italic").unwrap().iter().any(|key| key == "F2 F2"));
     }
 
     /// #368: an assignment takes a built-in key from its command, a removed built-in key runs
