@@ -311,6 +311,37 @@ fn tate_chu_yoko_ignores_trailing_line_spaces() {
     let om = rotated_marks(&display::page_display(&only_space, &ol.pages[0], &Default::default()));
     assert!(om.is_empty(), "a space-only vert run allocates no upright slot: {om:?}");
 
+    // A trailing `vert` space followed by differently formatted blank text (e.g. a non-`vert`
+    // space or manual line break) is still a trailing line space and must not allocate a slot.
+    for tail in [" ", "\n"] {
+        let mut d = Document::from_text("12 ");
+        d.last_section.text_direction = TextDirection::Down;
+        let p = d.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        p.format(0, 3, &|c: &mut CharProps| {
+            c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+        })
+        .unwrap();
+        p.insert_text(3, tail, &CharProps::default()).unwrap();
+        let dl = lay(&d);
+        let dm = rotated_marks(&display::page_display(&d, &dl.pages[0], &Default::default()));
+        assert_eq!(dm.len(), 2, "tail {tail:?}: trailing vert space before non-vert blank must not allocate a slot: {dm:?}");
+        for ch in ["1", "2"] {
+            let a = pm.iter().find(|m| m.0 == ch).expect("digit in plain");
+            let b = dm.iter().find(|m| m.0 == ch).expect("digit in split-style");
+            assert!((a.1 - b.1).abs() < 0.01 && (a.2 - b.2).abs() < 0.01, "tail {tail:?} {ch}: {a:?} vs {b:?}");
+        }
+    }
+
+    // A trailing space carrying a combining mark forms a single `ClKind::Space` cluster whose
+    // text is not all whitespace; keep it upright in `tate_chu_yoko`.
+    let accented = vert_doc("12 \u{301}");
+    let al = lay(&accented);
+    let apl = para_of(&al, 0);
+    assert_eq!(apl.clusters.last().map(|c| c.kind), Some(crate::para::ClKind::Space), "expected trailing ' \\u{{301}}' to stay ClKind::Space");
+    let am = rotated_marks(&display::page_display(&accented, &al.pages[0], &Default::default()));
+    assert_eq!(am.len(), 3, "trailing space with combining mark stays upright: {am:?}");
+    assert!(am.iter().any(|m| m.0 == " \u{301}"), "the accented space cluster stays in Draw::Rotated: {am:?}");
+
     // Under `DeleteMark::Hash`, the trailing space glyph becomes a visible `#`, so it stays
     // upright in `tate_chu_yoko` with the rest of the run instead of being emitted lying down.
     let mut hashed = vert_doc("12 ");
