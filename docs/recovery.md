@@ -12,6 +12,10 @@ nothing. Save As chooses where to keep it. Recovery never writes to the original
 The restored document has no AutoSave permission to write to an earlier file, and keeps its
 copy in the record it came from.
 
+File › Recover shows the last failed recovery action alongside any outstanding
+automatic copy warning. A successful background retry clears its own warning.
+The action result stays on this page until you start another recovery action.
+
 File › Recover lists copies from earlier runs: crashed sessions, documents replaced in this
 one, and copies whose deletion failed. The copies the open documents keep are not listed;
 they are not lost. Continue without restoring leaves copies available. Discard asks for
@@ -89,12 +93,18 @@ interval, English fallback for new labels, and no cloud, version-history or brow
 
 ## Commands and verification
 
-`file.recover={}` reads cached `{enabled,busy,documents,retainedBackupCount,error}`. Each document has `id`, `name`
+`file.recover={}` reads cached `{enabled,busy,documents,retainedBackupCount,error,warning}`. Each document has `id`, `name`
 and `savedAt`. `{"refresh":true}`, `{"restore":"id"}`, `{"discard":"id"}` and `{"reclaimBackups":true}` queue worker
-operations, and `restore`/`discard` accept only listed ids. Poll until `busy` is false; inspect `error` for failure.
-A restore asked for in an untouched blank document replaces it once that document is active,
-and is cancelled if the document changes or closes while the copy loads. Restores never open
-dialogs.
+operations, and `restore`/`discard` accept only listed ids. Poll until `busy` is false.
+Then `error` reports the last requested operation’s failure, or null on success. Background work
+does not overwrite that result. The separate `warning` field reports the current session warning,
+giving an unresolved automatic copy failure priority over a later command result. Before the
+first request, `error` also reports that warning.
+A restore requested in an untouched blank document waits for that document to become active.
+While it waits, `busy` stays true. Polls still work, but a new explicit operation is refused
+until the restore completes or is cancelled. Editing, renaming, saving, password-protecting or closing the
+target cancels the restore even if another document is active or the password is removed
+before the next check. Restores never open dialogs.
 `ui.recoveryDiscard={"id":"id"}` opens confirmation; `{"answer":"discard"}` or
 `{"answer":"cancel"}` answers it. `ui.recoveryReclaim={}` opens the confirmation for reclaiming
 retained save backups; `{"answer":"reclaim"}` or `{"answer":"cancel"}` answers it.
