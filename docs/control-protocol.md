@@ -23,6 +23,27 @@ document unchanged. Before authentication, a line that isn't a valid `auth` gets
 port can't run a command). After it, a line that isn't valid JSON gets a `bad JSON` error and the
 connection stays open.
 
+## Stored fonts in the browser host
+
+The web app sends `wordcraft:ready` when its runner is listening. A host can open a document at
+that point. IndexedDB font restoration may still be in progress.
+
+Before checking which fonts to supply, call `window.wordcraft.request("font.storeStatus", {})`
+in the WordCraft window. Use the iframe's `contentWindow` for the same-origin `?host=parent`
+bridge, or the current window for `data-host="page"`. The promise resolves to:
+
+| Result | Meaning |
+| --- | --- |
+| `{"settled":false,"status":"pending"}` | The startup font restore is still running. |
+| `{"settled":true,"status":"complete"}` | The store was read and all usable faces were installed or already available. An empty store also completes. Individual entries that could not be installed are skipped. |
+| `{"settled":true,"status":"failed"}` | The store could not be opened or read. |
+
+After either settled result, call `wordcraft.execute("font.list", {all: true})` in that window
+to see which fonts are available. If pending, check again before sending any missing faces.
+The outcome remains readable for the life of the page, including by a host that missed
+`wordcraft:ready`. The query is available only when the host bridge was enabled. It describes
+the one startup restore. Fonts added later are available through the existing font commands.
+
 ## Token
 
 Any local program (and possibly a web page) can reach a loopback port, so every connection must

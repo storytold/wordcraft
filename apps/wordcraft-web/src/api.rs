@@ -7,6 +7,7 @@
 //! reply. A call the page gave up on still runs when the app reaches it, as it does for a desktop
 //! client that timed out.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -16,6 +17,8 @@ use craft::web_api::page::{PageApi, Request};
 use serde_json::{Value, json};
 use wasm_bindgen_futures::JsFuture;
 
+use super::page_params::{FontStoreStatus, control_params, font_store_reply};
+
 /// The app id in `window.<app>`.
 const APP: &str = "wordcraft";
 
@@ -24,10 +27,13 @@ const POLL_MS: i32 = 16;
 
 /// Put `window.wordcraft` on the page and return the queue the app drains each frame (hand it to
 /// `ControlChannel::new`). An existing `window.wordcraft` keeps the functions it already has.
-pub fn install(ctx: egui::Context) -> Receiver<ControlRequest> {
+pub fn install(ctx: egui::Context, font_store: Option<Rc<Cell<FontStoreStatus>>>) -> Receiver<ControlRequest> {
     let (queue, requests) = channel::<ControlRequest>();
     let request: Request = Rc::new(move |method, params| {
-        let params = super::page_params::control_params(&method, params);
+        if let Some(reply) = font_store_reply(&method, font_store.as_deref().map(Cell::get)) {
+            return Box::pin(async move { reply });
+        }
+        let params = control_params(&method, params);
         let (control, reply) = ControlRequest::new(method, params);
         if queue.send(control).is_err() {
             return Box::pin(async { json!({"ok": false, "error": "the app is not running"}) });
