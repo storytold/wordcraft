@@ -530,15 +530,25 @@ impl Document {
 
     /// The same reading order and note/header reachability as [`Self::shown_stories`], with a
     /// caller-provided list of text boxes to follow at each encountered drawing.
-    pub fn shown_stories_with_text_boxes(&self, mut text_boxes: impl FnMut(&InlineObject) -> Vec<u32>) -> Vec<StoryRef> {
+    pub fn shown_stories_with_text_boxes(&self, text_boxes: impl FnMut(&InlineObject) -> Vec<u32>) -> Vec<StoryRef> {
+        self.shown_stories_in(text_boxes, false)
+    }
+
+    /// Like [`Self::shown_stories`], omitting stories reachable only through anchors in tracked
+    /// deletions (`accepted = true`).
+    pub(crate) fn live_shown_stories(&self) -> Vec<StoryRef> {
+        self.shown_stories_in(InlineObject::text_boxes, true)
+    }
+
+    fn shown_stories_in(&self, mut text_boxes: impl FnMut(&InlineObject) -> Vec<u32>, accepted: bool) -> Vec<StoryRef> {
         let followers = self.text_box_followers();
         let mut follow = |o: &InlineObject| match o {
             InlineObject::NoteRef { .. } => notes_and_boxes(o),
             _ => text_boxes(o).into_iter().filter(|id| !followers.contains(id)).map(|id| (id, &[PartKind::TextBox][..])).collect(),
         };
-        let mut out = self.reachable(vec![StoryRef::Body], &mut follow);
+        let mut out = self.reachable_in(vec![StoryRef::Body], &mut follow, accepted);
         let mut seen: std::collections::BTreeSet<StoryRef> = out.iter().copied().collect();
-        for st in self.reachable(self.active_header_footer_roots(), &mut follow) {
+        for st in self.reachable_in(self.active_header_footer_roots(), &mut follow, accepted) {
             if seen.insert(st) {
                 out.push(st);
             }

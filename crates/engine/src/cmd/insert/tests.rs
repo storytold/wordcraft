@@ -999,3 +999,311 @@ fn a_heading_keeps_its_style_when_paragraphs_are_pasted_in_front_of_it() {
     s.run("edit.paste", &json!({})).unwrap();
     assert_eq!(bullets(&s), [true, true, true, false]);
 }
+
+fn bookmark_marker_counts(doc: &wordcraft_doc::Document, name: &str) -> (usize, usize) {
+    let mut starts = 0;
+    let mut ends = 0;
+    for story in doc.shown_stories() {
+        for path in doc.para_paths(story) {
+            if let Some(p) = doc.para(story, &path) {
+                for obj in &p.objects {
+                    match obj {
+                        InlineObject::BookmarkStart { name: n } if n == name => starts += 1,
+                        InlineObject::BookmarkEnd { name: n } if n == name => ends += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    (starts, ends)
+}
+
+#[test]
+fn copy_and_paste_bookmark_keeps_single_target_through_docx_round_trip() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("text.insert", &json!({"text": "Alpha Beta Gamma"})).unwrap();
+    s.run("select.text", &json!({"text": "Beta"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "intro"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("insert.field", &json!({"instr": "REF intro"})).unwrap();
+
+    // Copy the bookmarked paragraph and paste it before the original.
+    let len0 = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, len0) };
+    s.run("edit.copy", &json!({})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+
+    // Single-step undo restores the pre-paste paragraph and single bookmark; redo puts the paste back.
+    assert_eq!(s.doc.body.len(), 3);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().plain_text(), "");
+    assert_eq!(bookmark_marker_counts(&s.doc, "intro"), (1, 1));
+    s.run("edit.redo", &json!({})).unwrap();
+
+    // Edit the pasted first paragraph so we can tell which paragraph Go To and REF target.
+    s.run("select.text", &json!({"text": "Beta"})).unwrap();
+    s.run("text.insert", &json!({"text": "Copy"})).unwrap();
+    assert_eq!(bookmark_marker_counts(&s.doc, "intro"), (1, 1));
+    assert_eq!(s.doc.bookmarks().iter().filter(|(n, _)| n == "intro").count(), 1);
+
+    s.run("edit.goto", &json!({"bookmark": "intro"})).unwrap();
+    assert_eq!(s.selected_text(), "Beta");
+    s.run("references.updateFields", &json!({})).unwrap();
+    let ref_result = s.doc.para(StoryRef::Body, &Path::top(2)).unwrap().objects.iter().find_map(|o| match o {
+        InlineObject::Field { result, .. } => Some(result.as_str()),
+        _ => None,
+    });
+    assert_eq!(ref_result, Some("Beta"));
+
+    // DOCX round-trip writes one bookmarkStart / bookmarkEnd and reopens with one `intro`.
+    let bytes = crate::io::save_bytes("bookmarks.docx", &s.doc).unwrap();
+    let mut zr = craft_zip::Archive::open(&bytes, craft_zip::Limits { max_entries: 10_000, max_total_bytes: 64 << 20 }).unwrap();
+    let doc_xml = String::from_utf8(zr.read("word/document.xml", 16 << 20).unwrap().unwrap()).unwrap();
+    assert_eq!(doc_xml.matches(r#"w:name="intro""#).count(), 1, "doc_xml={doc_xml}");
+    assert_eq!(doc_xml.matches("<w:bookmarkEnd ").count(), 1, "doc_xml={doc_xml}");
+    let mut reopened = Session::new(crate::io::open_bytes("bookmarks.docx", &bytes).unwrap());
+    assert_eq!(bookmark_marker_counts(&reopened.doc, "intro"), (1, 1));
+    reopened.run("edit.goto", &json!({"bookmark": "intro"})).unwrap();
+    assert_eq!(reopened.selected_text(), "Beta");
+}
+
+#[test]
+fn cut_paste_partial_and_cross_doc_bookmark_rules() {
+    // 1) Cut + Paste once moves the bookmark; a second Paste does not duplicate it; pasting over it keeps it.
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("text.insert", &json!({"text": "Alpha Beta Gamma"})).unwrap();
+    s.run("select.text", &json!({"text": "Beta"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "moved"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.newParagraph", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": "Second"})).unwrap();
+
+    let len0 = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, len0) };
+    s.run("edit.cut", &json!({})).unwrap();
+    assert_eq!(bookmark_marker_counts(&s.doc, "moved"), (0, 0));
+
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    assert_eq!(bookmark_marker_counts(&s.doc, "moved"), (1, 1));
+    s.run("edit.goto", &json!({"bookmark": "moved"})).unwrap();
+    assert_eq!(s.selected_text(), "Beta");
+
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    assert_eq!(bookmark_marker_counts(&s.doc, "moved"), (1, 1));
+
+    s.run("select.all", &json!({})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    assert_eq!(bookmark_marker_counts(&s.doc, "moved"), (1, 1));
+
+    // 2) Partial copy leaves (1, 1); partial cut + paste back in place restores (1, 1) and Go To hits "Beta".
+    let mut p = Session::new(wordcraft_doc::Document::new());
+    p.run("text.insert", &json!({"text": "Alpha Beta Gamma"})).unwrap();
+    p.run("select.text", &json!({"text": "Beta"})).unwrap();
+    p.run("insert.bookmark", &json!({"name": "half"})).unwrap();
+    let mid = p.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text.find("ta").unwrap();
+    p.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, mid) };
+    p.run("edit.copy", &json!({})).unwrap();
+    p.run("caret.docEnd", &json!({})).unwrap();
+    p.run("text.newParagraph", &json!({})).unwrap();
+    p.run("edit.paste", &json!({})).unwrap();
+    assert_eq!(bookmark_marker_counts(&p.doc, "half"), (1, 1));
+
+    // Cut "Alpha Be" and paste it right back at (0, 0): bookmark is restored whole.
+    let mid = p.doc.para(StoryRef::Body, &Path::top(0)).unwrap().text.find("ta").unwrap();
+    p.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, mid) };
+    p.run("edit.cut", &json!({})).unwrap();
+    assert_eq!(bookmark_marker_counts(&p.doc, "half"), (0, 1));
+    p.run("edit.paste", &json!({})).unwrap();
+    assert_eq!(bookmark_marker_counts(&p.doc, "half"), (1, 1));
+    p.run("edit.goto", &json!({"bookmark": "half"})).unwrap();
+    assert_eq!(p.selected_text(), "Beta");
+
+    // 3) Cross-document `insert.textFromFile` strips colliding bookmark and keeps distinct ones; Undo is one step.
+    let mut src = Session::new(wordcraft_doc::Document::new());
+    src.run("text.insert", &json!({"text": "FromFile"})).unwrap();
+    src.run("select.all", &json!({})).unwrap();
+    src.run("insert.bookmark", &json!({"name": "shared"})).unwrap();
+    src.run("caret.docEnd", &json!({})).unwrap();
+    src.run("text.newParagraph", &json!({})).unwrap();
+    src.run("text.insert", &json!({"text": "Unique"})).unwrap();
+    src.run("select.text", &json!({"text": "Unique"})).unwrap();
+    src.run("insert.bookmark", &json!({"name": "extra"})).unwrap();
+    let dir = std::env::temp_dir().join(format!("wc-bm-paste-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("src.docx");
+    std::fs::write(&file, crate::io::save_bytes("src.docx", &src.doc).unwrap()).unwrap();
+
+    let mut dst = Session::new(wordcraft_doc::Document::new());
+    dst.run("text.insert", &json!({"text": "KeepMe"})).unwrap();
+    dst.run("select.all", &json!({})).unwrap();
+    dst.run("insert.bookmark", &json!({"name": "shared"})).unwrap();
+    dst.run("caret.docStart", &json!({})).unwrap();
+    dst.run("insert.textFromFile", &json!({"path": file.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(bookmark_marker_counts(&dst.doc, "shared"), (1, 1));
+    assert_eq!(bookmark_marker_counts(&dst.doc, "extra"), (1, 1));
+    dst.run("edit.goto", &json!({"bookmark": "shared"})).unwrap();
+    assert_eq!(dst.selected_text(), "KeepMe");
+    dst.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(bookmark_marker_counts(&dst.doc, "shared"), (1, 1));
+    assert_eq!(bookmark_marker_counts(&dst.doc, "extra"), (0, 0));
+}
+
+#[test]
+fn tracked_cut_and_paste_preserves_single_bookmark_on_accept_and_reject() {
+    // Both a short tracked cut (plain tracked deletion, not a move) and a full-sentence tracked cut
+    // (`moves.rs` tracked move) must keep exactly one bookmark after Accept All and after Reject All,
+    // and a second paste must not duplicate it.
+    for (text, target, expect_move) in [("Alpha Beta Gamma", "Beta", false), ("Alpha Beta Gamma.", "Beta", true)] {
+        let setup = || {
+            let mut s = Session::new(wordcraft_doc::Document::new());
+            s.run("text.insert", &json!({"text": text})).unwrap();
+            s.run("select.text", &json!({"text": target})).unwrap();
+            s.run("insert.bookmark", &json!({"name": "bm"})).unwrap();
+            s.run("caret.docEnd", &json!({})).unwrap();
+            s.run("text.newParagraph", &json!({})).unwrap();
+            s.run("text.insert", &json!({"text": "Dest"})).unwrap();
+            s.run("file.setAuthor", &json!({"name": "Reviewer"})).unwrap();
+            s.run("review.trackChanges", &json!({"value": true})).unwrap();
+
+            let len0 = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+            s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, len0) };
+            s.run("edit.cut", &json!({})).unwrap();
+            s.run("caret.docEnd", &json!({})).unwrap();
+            s.run("edit.paste", &json!({})).unwrap();
+            assert_eq!(crate::cmd::moves::has_moves(&s.doc), expect_move, "case {text:?}");
+            // Second paste must not introduce a second live bookmark.
+            s.run("caret.docEnd", &json!({})).unwrap();
+            s.run("edit.paste", &json!({})).unwrap();
+            s
+        };
+
+        let mut acc = setup();
+        acc.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(bookmark_marker_counts(&acc.doc, "bm"), (1, 1), "Accept All ({text:?})");
+        acc.run("edit.goto", &json!({"bookmark": "bm"})).unwrap();
+        assert_eq!(acc.selected_text(), target, "Accept All goto ({text:?})");
+
+        let mut rej = setup();
+        rej.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(bookmark_marker_counts(&rej.doc, "bm"), (1, 1), "Reject All ({text:?})");
+        rej.run("edit.goto", &json!({"bookmark": "bm"})).unwrap();
+        assert_eq!(rej.selected_text(), target, "Reject All goto ({text:?})");
+    }
+}
+
+#[test]
+fn tracked_cut_and_paste_of_text_box_with_bookmark_survives_accept_and_reject() {
+    let setup = || {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("text.insert", &json!({"text": "Lead "})).unwrap();
+        let res = s.run("insert.textBox", &json!({"text": "Boxed"})).unwrap();
+        let box_id = res["story"].as_u64().unwrap() as u32;
+        s.sel = Selection { anchor: Pos::new(StoryRef::Part(box_id), Path::top(0), 0), focus: Pos::new(StoryRef::Part(box_id), Path::top(0), 5) };
+        s.run("insert.bookmark", &json!({"name": "box_bm"})).unwrap();
+        s.sel = Selection::caret(s.doc.end_of(StoryRef::Body));
+        s.run("text.newParagraph", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": "Dest"})).unwrap();
+        s.run("file.setAuthor", &json!({"name": "Reviewer"})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+
+        let len0 = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+        s.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, len0) };
+        s.run("edit.cut", &json!({})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        s
+    };
+
+    let check_single_box_bookmark = |s: &Session, label: &str| {
+        assert_eq!(bookmark_marker_counts(&s.doc, "box_bm"), (1, 1), "{label}: expected one box_bm");
+        let mut starts = Vec::new();
+        for st in s.doc.shown_stories() {
+            for path in s.doc.para_paths(st) {
+                if let Some(p) = s.doc.para(st, &path) {
+                    for (off, o) in p.objects_with_offsets() {
+                        if let InlineObject::BookmarkStart { name } = o {
+                            starts.push((name.clone(), Pos::new(st, path.clone(), off)));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(starts.len(), 1, "{label}: no duplicate bookmark names allowed: {starts:?}");
+        let (from, to) = super::bookmark_span(&s.doc, "box_bm", &starts[0].1);
+        let p = s.doc.para(from.story, &from.path).unwrap();
+        assert_eq!(&p.text[from.off..to.off], "Boxed", "{label}: bookmark span text");
+    };
+
+    let mut acc = setup();
+    acc.run("review.acceptAll", &json!({})).unwrap();
+    check_single_box_bookmark(&acc, "Accept All");
+
+    let mut rej = setup();
+    rej.run("review.rejectAll", &json!({})).unwrap();
+    check_single_box_bookmark(&rej, "Reject All");
+}
+
+#[test]
+fn insert_text_from_file_with_unresolved_tracked_move_preserves_bookmark_on_accept_and_reject() {
+    // Source document with an unresolved tracked move of a bookmarked sentence (deleted pair first, inserted pair second).
+    let mut src = Session::new(wordcraft_doc::Document::new());
+    src.run("text.insert", &json!({"text": "Alpha Beta Gamma."})).unwrap();
+    src.run("select.text", &json!({"text": "Beta"})).unwrap();
+    src.run("insert.bookmark", &json!({"name": "mv"})).unwrap();
+    src.run("caret.docEnd", &json!({})).unwrap();
+    src.run("text.newParagraph", &json!({})).unwrap();
+    src.run("text.insert", &json!({"text": "After."})).unwrap();
+    src.run("file.setAuthor", &json!({"name": "Reviewer"})).unwrap();
+    src.run("review.trackChanges", &json!({"value": true})).unwrap();
+    let len0 = src.doc.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    src.sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(0, len0) };
+    src.run("edit.cut", &json!({})).unwrap();
+    src.run("caret.docEnd", &json!({})).unwrap();
+    src.run("edit.paste", &json!({})).unwrap();
+    assert!(crate::cmd::moves::has_moves(&src.doc));
+
+    let dir = std::env::temp_dir().join(format!("wc-bm-move-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Save in native JSON so the bookmark markers' `del`/`ins` revision flags survive serialization
+    // (craft-docx's writer currently emits `w:bookmarkStart`/`w:bookmarkEnd` outside revision tags).
+    let file = dir.join("moved.json");
+    std::fs::write(&file, crate::io::save_bytes("moved.json", &src.doc).unwrap()).unwrap();
+    let path_str = file.to_string_lossy().into_owned();
+
+    // 1) Destination without `mv`: both Accept All and Reject All keep one `mv` bookmark targeting "Beta".
+    for accept in [true, false] {
+        let mut dst = Session::new(wordcraft_doc::Document::new());
+        dst.run("text.insert", &json!({"text": "Dest"})).unwrap();
+        dst.run("caret.docEnd", &json!({})).unwrap();
+        dst.run("insert.textFromFile", &json!({"path": path_str})).unwrap();
+        dst.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+        assert_eq!(bookmark_marker_counts(&dst.doc, "mv"), (1, 1), "empty dst accept={accept}");
+        dst.run("edit.goto", &json!({"bookmark": "mv"})).unwrap();
+        assert_eq!(dst.selected_text(), "Beta", "empty dst goto accept={accept}");
+    }
+
+    // 2) Counter-probe: destination already has `mv` on "KeepMe"; both Accept All and Reject All keep only "KeepMe".
+    for accept in [true, false] {
+        let mut dst = Session::new(wordcraft_doc::Document::new());
+        dst.run("text.insert", &json!({"text": "KeepMe"})).unwrap();
+        dst.run("select.all", &json!({})).unwrap();
+        dst.run("insert.bookmark", &json!({"name": "mv"})).unwrap();
+        dst.run("caret.docStart", &json!({})).unwrap();
+        dst.run("insert.textFromFile", &json!({"path": path_str})).unwrap();
+        dst.run(if accept { "review.acceptAll" } else { "review.rejectAll" }, &json!({})).unwrap();
+        assert_eq!(bookmark_marker_counts(&dst.doc, "mv"), (1, 1), "taken dst accept={accept}");
+        dst.run("edit.goto", &json!({"bookmark": "mv"})).unwrap();
+        assert_eq!(dst.selected_text(), "KeepMe", "taken dst goto accept={accept}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
