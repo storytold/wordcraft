@@ -869,6 +869,11 @@ impl WordApp {
                 return Err(error);
             }
         };
+        if let Err(error) = wordcraft_engine::print::PrintMargins::read(&settings, &self.session.doc) {
+            let message = error.to_string();
+            self.status(message.clone());
+            return Err(message);
+        }
         // Print Markup is a print setting too: keep the choice the dialog opened with, so a
         // later change can't put tracked changes or comments into a copy asked for without them.
         settings["markup"] = json!(self.session.prefs.print_markup);

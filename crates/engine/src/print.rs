@@ -66,7 +66,12 @@ impl PrintMargins {
     /// Change only the output copy, including section breaks before the final section.
     fn apply(self, doc: &mut wordcraft_doc::Document) {
         let set = |s: &mut wordcraft_doc::SectionProps| {
-            [s.margin_top, s.margin_bottom, s.margin_left, s.margin_right] = self.points();
+            // Negative vertical margins fix the body edge even under a tall header or footer.
+            let [top, bottom, left, right] = self.points();
+            s.margin_top = top.copysign(s.margin_top);
+            s.margin_bottom = bottom.copysign(s.margin_bottom);
+            s.margin_left = left;
+            s.margin_right = right;
         };
         for block in &mut doc.body {
             if matches!(&**block, wordcraft_doc::Block::Para(p) if p.section.is_some())
@@ -359,6 +364,27 @@ pub(crate) fn print_pdf_to_file(s: &mut Session, v: &Value) -> Result<Value, Cmd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fixed body edge may overlap a tall running head or foot, unlike a minimum margin.
+    #[test]
+    fn custom_print_margins_keep_fixed_edges_under_tall_headers_and_footers() {
+        use wordcraft_doc::{Document, Paragraph, PartKind, para_block};
+        let mut doc = Document::from_text(&"Body line\n".repeat(150));
+        let band = || (0..6).map(|_| para_block(Paragraph::with_text("Running text", Default::default()))).collect();
+        let head = doc.add_part(PartKind::Header, band());
+        let foot = doc.add_part(PartKind::Footer, band());
+        doc.last_section.headers.default = Some(head);
+        doc.last_section.footers.default = Some(foot);
+        let job = json!({"customMarginsCm":{"top":2.54,"bottom":2.54,"left":2.54,"right":2.54}});
+        let count = |doc| Session::new(doc).print_layout_for(&job, false).unwrap().pages.len();
+        let minimum = count(doc.clone());
+        doc.last_section.margin_top = -36.0;
+        doc.last_section.margin_bottom = -36.0;
+        let session = Session::new(doc);
+        let printed = session.print_document(&job).unwrap();
+        assert_eq!((printed.last_section.margin_top, printed.last_section.margin_bottom), (-72.0, -72.0));
+        assert!(session.print_layout_for(&job, false).unwrap().pages.len() < minimum);
+    }
 
     #[test]
     fn custom_print_margins_repaginate_both_outputs_without_editing() {

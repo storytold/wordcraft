@@ -531,6 +531,27 @@ fn templates_and_files_open_from_the_start_screen() {
 /// `ui.print` hands the document's PDF to the host's spool, and is an error (with nothing
 /// printed) when the host has none; a failure of the job reaches the status.
 #[test]
+fn custom_print_margins_block_enter_before_spooling_or_picking_a_pdf() {
+    use crate::printing::Destination;
+    for destination in [Destination::Printer("Test queue".into()), Destination::File] {
+        let files = Arc::new(craft::host::ScriptedFiles::held());
+        let host =
+            craft::host::Host::builder(craft::host::AppInfo { id: "wordcraft-test", name: "WordCraft", version: "0" }).files(files.clone()).build();
+        let mut a = typed().with_host(Arc::new(host));
+        let rec = Recorder::new(Reply::Sent);
+        a.services.print = Some(rec.spool());
+        discover_printers(&mut a);
+        a.printing.settings.destination = destination;
+        a.print.settings.margins = Some(wordcraft_engine::print::PrintMargins { top: 99.0, bottom: 1.0, left: 1.0, right: 1.0 });
+        crate::print_page::print_requested(&mut a, &egui::Context::default());
+        assert!(a.status.as_ref().is_some_and(|s| s.text.contains("margins")));
+        assert!(a.run("ui.printSubmit", a.print.settings.params()).is_err());
+        assert!(files.requests().is_empty());
+        assert_eq!(rec.sent_count(), 0);
+    }
+}
+
+#[test]
 fn ui_print_needs_the_hosts_print_hook() {
     let mut a = typed();
     assert!(a.run("ui.print", json!({})).is_err(), "no spool: an error");

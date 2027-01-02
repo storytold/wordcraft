@@ -288,7 +288,7 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
             // Shown here, so the next opening needn't repeat it.
             app.print.said = result(&message).then_some(generation);
         }
-        let ready = lay.is_some() && (!chooses || (app.printing.ready() && app.properties_error().is_none()));
+        let ready = print_ready(app, chooses, lay.is_some());
         // The row takes the page, so the preview beside the settings column fills the room left (production: the
         // preview takes the page's height beside a 380 pt column).
         Row::new().fill().gap(Gap::Section).show(ui, |ui, _| {
@@ -315,11 +315,25 @@ pub fn show(app: &mut WordApp, ui: &mut Ui) {
 /// Enter on the Print page: prints with the page's settings when a job can start. The File page's key scope
 /// routes the key here while nothing has focus; a focused control takes Enter itself.
 pub(crate) fn print_requested(app: &mut WordApp, _ctx: &egui::Context) {
-    let chooses = app.services.print.as_ref().is_some_and(|spool| spool.chooses_printer());
-    let can_print = app.services.print.is_some();
-    if can_print && (!chooses || (app.printing.ready() && app.properties_error().is_none())) {
-        let params = app.print.settings.params();
-        let _ = app.run("ui.print", params);
+    let Some(spool) = app.services.print.as_ref() else { return };
+    let chooses = spool.chooses_printer();
+    let mut cache = app.print.layout.take();
+    let valid = layout_of(app, &mut cache).is_some();
+    app.print.layout = cache;
+    if !valid {
+        app.status(tl!("Reduce the print margins to leave room for text in every section.").to_owned());
+    } else if print_ready(app, chooses, valid) {
+        submit_print(app);
+    }
+}
+
+fn print_ready(app: &WordApp, chooses: bool, valid: bool) -> bool {
+    valid && (!chooses || (app.printing.ready() && app.properties_error().is_none()))
+}
+
+fn submit_print(app: &mut WordApp) {
+    if let Err(error) = app.run("ui.print", app.print.settings.params()) {
+        app.status(error.to_string());
     }
 }
 
@@ -327,8 +341,7 @@ pub(crate) fn print_requested(app: &mut WordApp, _ctx: &egui::Context) {
 fn settings(app: &mut WordApp, ui: &mut Ui, lay: Option<&DocLayout>, hide_message: bool, chooses: bool, can_print: bool, ready: bool) {
     // #2958: as in Word, the page's action leads the settings, in the accent of a dialog's primary button.
     if can_print && clicked(&Button::new(tl!("Print")).variant(Variant::PRIMARY).enabled(ready).id_salt("print").show(ui)) {
-        let params = app.print.settings.params();
-        let _ = app.run("ui.print", params);
+        submit_print(app);
     }
     if chooses {
         if let Some(discover) = app.services.print.as_ref().map(|spool| spool.discoverer()) {
@@ -749,8 +762,7 @@ mod tests {
         assert_eq!(app.session.print_pdf(&params).unwrap().1.chosen, preview.pages.len());
     }
 
-    /// The preview pages as the print job does (#5269 review): without Print Markup tracked
-    /// deletions take no space, whatever Track Changes Options mark them with.
+    /// Changing or resetting margins refreshes the preview without accepting partial edits.
     #[test]
     fn custom_print_margins_refresh_preview_and_reset_atomically() {
         let doc = wordcraft_doc::Document::from_text(&"line\n".repeat(120));
@@ -770,6 +782,8 @@ mod tests {
         assert_eq!(layout_of(&app, &mut cache).unwrap().pages.len(), original.pages.len());
     }
 
+    /// The preview pages as the print job does (#5269 review): without Print Markup tracked
+    /// deletions take no space, whatever Track Changes Options mark them with.
     #[test]
     fn the_preview_pages_as_the_print_job() {
         let text: Vec<String> = (0..200).map(|i| format!("Line {i} of the old text")).collect();
