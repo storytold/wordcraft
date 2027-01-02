@@ -8,7 +8,7 @@ use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use quote::{ToTokens, quote};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{self, BufRead, Write},
 };
 use syn::{
@@ -181,6 +181,8 @@ struct Audit {
     file: String,
     names: semantics::Names,
     self_type: String,
+    impl_self_tys: Vec<Type>,
+    impl_generics: Vec<Generics>,
     error: Option<String>,
     units: Vec<Value>,
     surface: Vec<String>,
@@ -194,6 +196,13 @@ struct Audit {
     depth: usize,
     in_unit: usize,
     syntax_depth: usize,
+    active_macros: HashSet<String>,
+    macro_expansions: usize,
+}
+const MAX_MACRO_EXPANSIONS: usize = 256;
+#[cfg(test)]
+std::thread_local! {
+    static PRECOLLECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 impl Audit {
     fn reader_derives(&mut self, name: &proc_macro2::Ident, attrs: &[Attribute], generics: &Generics, shape: Value) {
@@ -221,7 +230,21 @@ impl Audit {
         self.units.push(json!({"name":name,"header":header,"body":body}));
     }
     fn function(&mut self, sig: &Signature, block: &Block) {
-        let semantic = semantics::analyze(sig, block, &self.names, &self.file, &self.self_type);
+        let sig_names = self.names.clone();
+        let mut body_names = self.names.clone();
+        let mut fn_templates = self.templates.clone();
+        let mut active = self.active_macros.clone();
+        precollect_names_from_block(block, &mut fn_templates, &mut body_names, &mut active, &mut self.macro_expansions, 0);
+        let ctx = semantics::AnalyzeCtx {
+            sig_names: &sig_names,
+            body_names: &body_names,
+            file: &self.file,
+            self_type: &self.self_type,
+            impl_self_ty: self.impl_self_tys.last(),
+            impl_generics: &self.impl_generics,
+            top_level: self.in_unit == 0,
+        };
+        let semantic = semantics::analyze(sig, block, &ctx);
         self.units.push(json!({"name":ident(&sig.ident),"header":tokens(sig),"body":tokens(block),"semantic":semantic}));
         self.in_unit += 1;
         self.scope.push(format!("<function {}>", ident(&sig.ident)));
@@ -233,23 +256,43 @@ impl Audit {
     fn initializer(&mut self, name: &proc_macro2::Ident, ty: &Type, expr: &Expr) {
         let sig: Signature = syn::parse_quote!(fn initializer());
         let block: Block = syn::parse_quote!({ #expr });
-        let semantic = semantics::analyze(&sig, &block, &self.names, &self.file, &self.self_type);
+        let ctx = semantics::AnalyzeCtx {
+            sig_names: &self.names,
+            body_names: &self.names,
+            file: &self.file,
+            self_type: &self.self_type,
+            impl_self_ty: self.impl_self_tys.last(),
+            impl_generics: &self.impl_generics,
+            top_level: false,
+        };
+        let semantic = semantics::analyze(&sig, &block, &ctx);
         self.units.push(json!({"name":format!("<initializer {}>", ident(name)),"header":tokens(ty),"body":tokens(expr),"semantic":semantic}));
         self.in_unit += 1;
         self.visit_type(ty);
         self.visit_expr(expr);
         self.in_unit -= 1;
     }
-    fn expanded_items(&mut self, stream: TokenStream) {
+    fn expanded_items(&mut self, stream: TokenStream, restore_names: bool) {
         if self.depth >= 32 {
             self.fail("macro expansion depth exceeded".into());
             return;
         }
         match syn::parse2::<File>(stream) {
             Ok(file) => {
+                let saved = restore_names.then(|| self.names.clone());
+                for item in &file.items {
+                    if self.in_unit > 0 {
+                        self.names.record_block_item(item);
+                    } else {
+                        self.names.record_item(item);
+                    }
+                }
                 self.depth += 1;
                 self.visit_file(&file);
                 self.depth -= 1;
+                if let Some(saved) = saved {
+                    self.names = saved;
+                }
             }
             Err(e) => self.fail(format!("unsupported item macro expansion: {e}")),
         }
@@ -266,6 +309,14 @@ impl Audit {
     }
 }
 impl<'ast> Visit<'ast> for Audit {
+    fn visit_block(&mut self, block: &'ast Block) {
+        let saved = self.names.clone();
+        let mut block_templates = self.templates.clone();
+        let mut active = self.active_macros.clone();
+        precollect_names_from_block(block, &mut block_templates, &mut self.names, &mut active, &mut self.macro_expansions, 0);
+        visit::visit_block(self, block);
+        self.names = saved;
+    }
     fn visit_type_param_bound(&mut self, bound: &'ast TypeParamBound) {
         match bound {
             TypeParamBound::Trait(_) | TypeParamBound::Lifetime(_) => visit::visit_type_param_bound(self, bound),
@@ -380,7 +431,11 @@ impl<'ast> Visit<'ast> for Audit {
                     self.surface.push(self_type);
                 }
                 let old = std::mem::replace(&mut self.self_type, tokens(&i.self_ty));
+                self.impl_self_tys.push((*i.self_ty).clone());
+                self.impl_generics.push(i.generics.clone());
                 visit::visit_item_impl(self, i);
+                self.impl_generics.pop();
+                self.impl_self_tys.pop();
                 self.self_type = old;
             }
             Item::Struct(s) => {
@@ -439,7 +494,7 @@ impl<'ast> Visit<'ast> for Audit {
                         match instantiate(&t, None) {
                             Ok(stream) => {
                                 self.scope.push(format!("<template {name}>"));
-                                self.expanded_items(stream);
+                                self.expanded_items(stream, true);
                                 self.scope.pop();
                             }
                             Err(e) => self.fail(e),
@@ -457,11 +512,22 @@ impl<'ast> Visit<'ast> for Audit {
                     self.fail("macro name identity cannot be verified".into());
                     return;
                 }
+                if self.active_macros.contains(&name) {
+                    self.fail("recursive macro expansion is unsupported".into());
+                    return;
+                }
+                if self.macro_expansions >= MAX_MACRO_EXPANSIONS {
+                    self.fail("macro expansion budget exceeded".into());
+                    return;
+                }
                 if let Some(t) = self.templates.get(&name).cloned() {
+                    self.macro_expansions += 1;
+                    self.active_macros.insert(name.clone());
                     match instantiate(&t, Some(m.mac.tokens.clone())) {
-                        Ok(stream) => self.expanded_items(stream),
+                        Ok(stream) => self.expanded_items(stream, false),
                         Err(e) => self.fail(e),
                     }
+                    self.active_macros.remove(&name);
                 } else {
                     self.fail(bad("item macro", m));
                 }
@@ -676,12 +742,99 @@ impl<'ast> Visit<'ast> for Audit {
     }
 }
 
+fn precollect_names_from_items(
+    items: &[Item],
+    templates: &mut HashMap<String, Template>,
+    names: &mut semantics::Names,
+    active: &mut HashSet<String>,
+    expansions: &mut usize,
+    depth: usize,
+    in_block: bool,
+) {
+    #[cfg(test)]
+    PRECOLLECT_CALLS.with(|c| c.set(c.get() + 1));
+    if depth >= 32 || *expansions >= MAX_MACRO_EXPANSIONS {
+        return;
+    }
+    for item in items {
+        if in_block {
+            names.record_block_item(item);
+        } else {
+            names.record_item(item);
+        }
+        match item {
+            Item::Macro(m) if tokens(&m.mac.path) == "macro_rules" => {
+                if let Some(ident_name) = &m.ident {
+                    let name = ident(ident_name);
+                    if name.is_ascii()
+                        && !matches!(name.as_str(), "format" | "vec" | "matches" | "debug_assert")
+                        && ascii_captures(m.mac.tokens.clone())
+                        && !templates.contains_key(&name)
+                        && let Ok(t) = template(&m.mac)
+                    {
+                        templates.insert(name, t);
+                    }
+                }
+            }
+            Item::Macro(m) => {
+                let name = tokens(&m.mac.path);
+                if !name.is_ascii() || active.contains(&name) || *expansions >= MAX_MACRO_EXPANSIONS {
+                    continue;
+                }
+                if let Some(t) = templates.get(&name).cloned() {
+                    *expansions += 1;
+                    active.insert(name.clone());
+                    if let Ok(stream) = instantiate(&t, Some(m.mac.tokens.clone()))
+                        && let Ok(expanded) = syn::parse2::<File>(stream)
+                    {
+                        precollect_names_from_items(&expanded.items, templates, names, active, expansions, depth + 1, in_block);
+                    }
+                    active.remove(&name);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn precollect_names_from_block(
+    block: &Block,
+    templates: &mut HashMap<String, Template>,
+    names: &mut semantics::Names,
+    active: &mut HashSet<String>,
+    expansions: &mut usize,
+    depth: usize,
+) {
+    if depth >= 32 || *expansions >= MAX_MACRO_EXPANSIONS {
+        return;
+    }
+    let items: Vec<Item> = block
+        .stmts
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Item(item) => Some(item.clone()),
+            _ => None,
+        })
+        .collect();
+    if !items.is_empty() {
+        precollect_names_from_items(&items, templates, names, active, expansions, depth, true);
+    }
+}
+
 fn audit(name: &str, source: &str, templates: HashMap<String, Template>) -> Check<(Value, HashMap<String, Template>)> {
     let file = syn::parse_file(source).map_err(|e| format!("Rust parse failed: {e}"))?;
+    let mut names = semantics::Names::from_file(&file);
+    names.set_observed_provider(name == "observed.rs");
+    let mut pre_templates = templates.clone();
+    let mut pre_active = HashSet::new();
+    let mut macro_expansions = 0usize;
+    precollect_names_from_items(&file.items, &mut pre_templates, &mut names, &mut pre_active, &mut macro_expansions, 0, false);
     let mut audit = Audit {
         file: name.into(),
-        names: semantics::Names::from_file(&file),
+        names,
         self_type: String::new(),
+        impl_self_tys: vec![],
+        impl_generics: vec![],
         error: None,
         units: vec![],
         surface: vec![],
@@ -695,6 +848,8 @@ fn audit(name: &str, source: &str, templates: HashMap<String, Template>) -> Chec
         depth: 0,
         in_unit: 0,
         syntax_depth: 0,
+        active_macros: HashSet::new(),
+        macro_expansions,
     };
     audit.visit_file(&file);
     if let Some(e) = audit.error {
@@ -986,5 +1141,75 @@ mod cache_tests {
         assert_eq!(template_fingerprint(&left), template_fingerprint(&right));
         left.insert("a".into(), parse("macro_rules! a { ($name:literal) => { const N: u8 = $name; }; }"));
         assert_ne!(template_fingerprint(&left), template_fingerprint(&right));
+    }
+
+    #[test]
+    fn branching_and_shadowing_macro_expansions_stay_within_budget() {
+        let audit_err = |src: &str| match audit("lib.rs", src, HashMap::new()) {
+            Err(err) => err,
+            Ok(_) => String::new(),
+        };
+        PRECOLLECT_CALLS.with(|c| c.set(0));
+        let shadow_src = "macro_rules! vec { () => { vec!(); vec!(); }; }\n#[cfg(any())]\nvec!();\n";
+        let err = audit_err(shadow_src);
+        let calls = PRECOLLECT_CALLS.with(|c| c.get());
+        assert!(err.contains("standard expression macro shadowing"), "unexpected err: {err}");
+        assert!(calls <= 2, "forbidden shadowing macro must not expand in prepass: calls={calls}");
+
+        PRECOLLECT_CALLS.with(|c| c.set(0));
+        let rec_src = "macro_rules! boom { () => { boom!(); boom!(); }; }\nboom!();\n";
+        let err = audit_err(rec_src);
+        let calls = PRECOLLECT_CALLS.with(|c| c.get());
+        assert!(err.contains("recursive macro expansion") || err.contains("unrecognized item macro"), "recursive macro must be rejected: {err}");
+        assert!(calls <= 4, "recursive branching macro must stop at cycle detection: calls={calls}");
+
+        // Non-cyclic binary DAG (2^12 = 4096 leaves if unbounded) must hit the shared budget.
+        let mut dag = String::new();
+        for i in 0..12 {
+            let next = i + 1;
+            dag.push_str(&format!("macro_rules! m{i} {{ () => {{ m{next}!(); m{next}!(); }}; }}\n"));
+        }
+        dag.push_str("macro_rules! m12 { () => { const _: u8 = 1; }; }\nm0!();\n");
+        PRECOLLECT_CALLS.with(|c| c.set(0));
+        let err = audit_err(&dag);
+        let calls = PRECOLLECT_CALLS.with(|c| c.get());
+        assert!(err.contains("macro expansion budget exceeded"), "DAG blowup must hit shared budget: {err}");
+        assert!(calls <= MAX_MACRO_EXPANSIONS + 2, "prepass calls must stay bounded by MAX_MACRO_EXPANSIONS: calls={calls}");
+    }
+
+    #[test]
+    fn unused_macro_template_names_do_not_leak_into_enclosing_scope() {
+        let issues_for = |src: &str, fn_name: &str| -> Vec<String> {
+            let (out, _) = audit("lib.rs", src, HashMap::new()).unwrap();
+            out["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|u| u["name"].as_str() == Some(fn_name))
+                .flat_map(|u| u["semantic"]["issues"].as_array().into_iter().flatten())
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        };
+
+        // A/B: baseline without unused macro vs identical file with unused macro redefining ReviewSet = u8.
+        let baseline = "type ReviewSet = std::collections::BTreeSet<u8>;\nfn miss(s: &ReviewSet, k: &u8) -> bool { s.get(k).is_none() }\n";
+        let with_unused = "type ReviewSet = std::collections::BTreeSet<u8>;\nmacro_rules! unused { () => { type ReviewSet = u8; }; }\nfn miss(s: &ReviewSet, k: &u8) -> bool { s.get(k).is_none() }\n";
+        let issues_a = issues_for(baseline, "miss");
+        let issues_b = issues_for(with_unused, "miss");
+        assert!(!issues_a.is_empty(), "baseline must reject unchecked raw absence");
+        assert_eq!(issues_b, issues_a, "unused macro template must not leak type ReviewSet = u8 into enclosing scope");
+
+        // Block-local unused macro must likewise not shadow an enclosing collection alias.
+        let block_unused = "type ReviewSet = std::collections::BTreeSet<u8>;\nfn outer(s: &ReviewSet, k: &u8) -> bool {\n    macro_rules! unused { () => { type ReviewSet = u8; }; }\n    fn miss(s: &ReviewSet, k: &u8) -> bool { s.get(k).is_none() }\n    miss(s, k)\n}\n";
+        assert_eq!(issues_for(block_unused, "miss"), issues_a, "block-local unused template must not leak into block scope");
+
+        // Template-local declarations remain active inside the template itself, without leaking out.
+        let template_only_raw = "type ReviewSet = u8;\nmacro_rules! unused {\n    () => {\n        type ReviewSet = std::collections::BTreeSet<u8>;\n        fn bad(s: &ReviewSet, k: &u8) -> bool { s.get(k).is_none() }\n    };\n}\nfn ok(s: &ReviewSet, k: &u8) -> bool { *s == *k }\n";
+        assert!(!issues_for(template_only_raw, "bad").is_empty(), "template body must still audit its own raw collection alias");
+        assert!(issues_for(template_only_raw, "ok").is_empty(), "template-only raw alias must not leak to enclosing ok fn");
+
+        // Actual macro invocation keeps its declared type alias visible in its real scope.
+        let invoked = "macro_rules! def_set { () => { type MacroSet = std::collections::BTreeSet<u8>; }; }\ndef_set!();\nfn miss(s: &MacroSet, k: &u8) -> bool { s.get(k).is_none() }\n";
+        assert!(!issues_for(invoked, "miss").is_empty(), "invoked macro declaration must stay visible in enclosing scope");
     }
 }

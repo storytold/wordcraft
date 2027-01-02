@@ -103,12 +103,73 @@ pub(crate) struct Entry {
     pub content_unavailable: bool,
 }
 
+const CT_SEEN_XML: u8 = 1 << 0;
+const CT_SEEN_NON_XML: u8 = 1 << 1;
+const CT_SEEN_TEXT_XML: u8 = 1 << 2;
+const CT_SEEN_INKML: u8 = 1 << 3;
+const CT_SEEN_OTHER_CUSTOM_XML: u8 = 1 << 4;
+const CT_SEEN_NON_GENERIC_XML: u8 = 1 << 5;
+
+/// Package-stable identity of one `[Content_Types].xml` selection entry (`Override` or `Default`),
+/// allowing callers to resolve an owner's selection once per `.rels` part and compare against
+/// targets in O(1) without re-normalizing the owner path per edge.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ManifestSelectionId(usize);
+
+/// Stable manifest entry identity and union of `scan::CAT_*` categories across all competing
+/// declarations sharing that `[Content_Types].xml` entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ManifestSelection {
+    pub(crate) id: ManifestSelectionId,
+    pub(crate) declared_cats: u16,
+}
+
+/// Combined manifest selection and effective `text/xml` / `application/inkml+xml` flags for one
+/// `contentPart` target, computed from a single path normalization and cached per first-bound
+/// relationship ID so repeated occurrences never re-normalize the target path.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExemptionTargetInfo {
+    pub(crate) selection: Option<ManifestSelection>,
+    pub(crate) is_text_xml: bool,
+    pub(crate) is_inkml: bool,
+}
+
+#[cfg(test)]
+pub(crate) mod manifest_selection_probe {
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+        static BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        CALLS.with(|c| c.set(0));
+        BYTES.with(|c| c.set(0));
+    }
+
+    pub(crate) fn record(len: usize) {
+        CALLS.with(|c| c.set(c.get() + 1));
+        BYTES.with(|c| c.set(c.get() + len));
+    }
+
+    pub(crate) fn counts() -> (usize, usize) {
+        (CALLS.with(Cell::get), BYTES.with(Cell::get))
+    }
+}
+
 /// One validated manifest entry: the normalized content-type string (`type/subtype` lowercased,
-/// `;...` parameters preserved verbatim) and whether its essence denotes XML (`+xml`, `text/xml`,
-/// or `application/xml`), computed once at parse time.
+/// `;...` parameters preserved verbatim), whether its last-wins essence denotes XML (`+xml`,
+/// `text/xml`, or `application/xml`), parse-time union flags accumulated across all declarations
+/// for the same key (for O(1) order-independent XML classification and exemption-need queries),
+/// the union of `scan::CAT_*` `(target-mismatch, owner-role)` categories declared for that key,
+/// and a package-stable selection entry ID.
 struct ContentTypeEntry {
     value: String,
     is_xml: bool,
+    flags: u8,
+    declared_cats: u16,
+    selection_id: usize,
 }
 
 /// `[Content_Types].xml`: Override by part name, else Default by extension (both case-insensitive).
@@ -130,6 +191,7 @@ pub(crate) struct ContentTypes {
     pub dup_defaults: BTreeSet<String>,
     /// Part names with more than one Override entry (lowercased, leading `/` stripped).
     pub dup_overrides: BTreeSet<String>,
+    next_selection_id: usize,
 }
 
 impl ContentTypes {
@@ -165,6 +227,26 @@ impl ContentTypes {
     /// `application/xml`), using the flag precomputed when the manifest entry was recorded.
     pub fn of_is_xml(&self, part: &str) -> bool {
         self.entry(part).is_some_and(|e| e.is_xml)
+    }
+
+    /// Whether any selecting declaration for `part` specifies a content type other than generic
+    /// XML (`application/xml` or `text/xml`, ignoring `;...` parameters), or the manifest is
+    /// incomplete so a non-generic declaration cannot be ruled out. On a complete manifest, an
+    /// undeclared part returns `false`.
+    pub(crate) fn has_non_generic_xml_type(&self, part: &str) -> bool {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "non-generic XML content-type check for one package part";
+            loss: "incomplete content-type manifest";
+            fallback: "return true when the manifest is incomplete so unexamined declarations never manufacture store-only evidence; keep undeclared parts false on a complete manifest";
+            package_loss: "independent";
+        }
+
+        if self.incomplete {
+            return true;
+        }
+        self.entry(part).is_some_and(|e| (e.flags & CT_SEEN_NON_GENERIC_XML) != 0)
     }
 
     /// Whether `ct` is among the values declared for `part`'s selecting
@@ -223,6 +305,119 @@ impl ContentTypes {
         }
         let Some(ext) = part.rsplit_once('.').map(|(_, e)| e) else { return false };
         self.default_values.get(ext).is_some_and(|values| values.len() == 1 && values.contains(ct))
+    }
+
+    /// Whether the selecting manifest declaration for `part` establishes its XML status:
+    /// `Some(true)` when every recorded selecting value denotes XML (`+xml`, `text/xml`, or
+    /// `application/xml`), `Some(false)` when every recorded selecting value is non-XML, and
+    /// `None` when the manifest is incomplete, undeclared, or carries conflicting XML and
+    /// non-XML values.
+    pub(crate) fn established_xml_status(&self, part: &str) -> Option<bool> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "declared XML vs non-XML classification for one package part from a complete manifest";
+            loss: "incomplete manifest, missing declaration, or conflicting XML and non-XML values";
+            fallback: "return None so callers withhold XML or non-XML certainty when declarations conflict or are incomplete";
+            package_loss: "independent";
+        }
+
+        if self.incomplete {
+            return None;
+        }
+        let entry = self.entry(part)?;
+        #[cfg(test)]
+        xml_classification_probe::record_visit();
+        match ((entry.flags & CT_SEEN_XML) != 0, (entry.flags & CT_SEEN_NON_XML) != 0) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Order-independent `contentPart` exemption-flavor needs for a `customXml` target on a
+    /// complete manifest: returns a bitmask of `scan::REL_NEED_*` flags covering every selecting
+    /// non-`application/xml` declaration for `part`. On an incomplete manifest or undeclared part,
+    /// requires all flavors (so only an active `w:contentPart` covers it).
+    pub(crate) fn custom_xml_exemption_needs(&self, part: &str) -> u8 {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "order-independent parse-time exemption-flavor needs for one customXml target part";
+            loss: "incomplete manifest or undeclared part";
+            fallback: "return REL_EXEMPT_NEED_MASK when manifest is incomplete or part is undeclared so only active w:contentPart exempts";
+            package_loss: "independent";
+        }
+
+        if self.incomplete {
+            return crate::scan::REL_EXEMPT_NEED_MASK;
+        }
+        let Some(entry) = self.entry(part) else {
+            return crate::scan::REL_EXEMPT_NEED_MASK;
+        };
+        let mut need = 0;
+        if (entry.flags & CT_SEEN_TEXT_XML) != 0 {
+            need |= crate::scan::REL_NEED_SKIPPED_CP;
+        }
+        if (entry.flags & CT_SEEN_INKML) != 0 {
+            need |= crate::scan::REL_NEED_NATIVE_INK;
+        }
+        if (entry.flags & CT_SEEN_OTHER_CUSTOM_XML) != 0 {
+            need |= crate::scan::REL_NEED_ACTIVE_CP;
+        }
+        need
+    }
+
+    /// Stable manifest entry identity and union of `scan::CAT_*` categories across all selecting
+    /// declarations for `part` on a complete manifest. Returns `None` when the manifest is
+    /// incomplete or `part` is undeclared.
+    pub(crate) fn selection_of(&self, part: &str) -> Option<ManifestSelection> {
+        observation_contract! {
+            rules: "-";
+            collections: "field.defaults*1,field.incomplete*1,field.overrides*1";
+            scope: "stable manifest entry identity and union of CAT_* manifest categories for one package part";
+            loss: "incomplete manifest or undeclared part";
+            fallback: "return None when manifest is incomplete or part is undeclared";
+            package_loss: "independent";
+        }
+
+        if self.incomplete {
+            return None;
+        }
+        #[cfg(test)]
+        manifest_selection_probe::record(part.len());
+        let part = part.trim_start_matches('/').to_ascii_lowercase();
+        if let Some(entry) = self.overrides.get(&part) {
+            return Some(ManifestSelection { id: ManifestSelectionId(entry.selection_id), declared_cats: entry.declared_cats });
+        }
+        let ext = part.rsplit_once('.').map(|(_, e)| e)?;
+        self.defaults.get(ext).map(|entry| ManifestSelection { id: ManifestSelectionId(entry.selection_id), declared_cats: entry.declared_cats })
+    }
+
+    /// Resolve both the order-independent manifest selection (when complete) and the effective
+    /// `text/xml` / `application/inkml+xml` flags for a `contentPart` target with one path
+    /// normalization.
+    pub(crate) fn exemption_target_info(&self, part: &str) -> ExemptionTargetInfo {
+        observation_contract! {
+            rules: "-";
+            collections: "field.incomplete*1";
+            scope: "single-normalization manifest selection and effective text/xml or InkML flags for one contentPart target";
+            loss: "incomplete manifest suppresses selection while preserving Override effective types";
+            fallback: "return default flags when undeclared or unexamined";
+            package_loss: "independent";
+        }
+
+        #[cfg(test)]
+        manifest_selection_probe::record(part.len());
+        let Some(entry) = self.entry(part) else {
+            return ExemptionTargetInfo::default();
+        };
+        ExemptionTargetInfo {
+            selection: (!self.incomplete)
+                .then_some(ManifestSelection { id: ManifestSelectionId(entry.selection_id), declared_cats: entry.declared_cats }),
+            is_text_xml: entry.value.eq_ignore_ascii_case("text/xml"),
+            is_inkml: entry.value.eq_ignore_ascii_case("application/inkml+xml"),
+        }
     }
 }
 
@@ -1010,7 +1205,7 @@ pub(crate) fn is_text_part(name: &str) -> bool {
 /// Relationship kinds whose target is an XML part, for the single XML-part classification (J4).
 /// Package-level `core-properties` is handled separately in [`classified_xml_parts`] so only
 /// `_rels/.rels` can grant that role.
-fn is_xml_relationship_kind(kind: &str) -> bool {
+pub(crate) fn is_xml_relationship_kind(kind: &str) -> bool {
     relationship_kind(kind).is_some_and(|kind| {
         matches!(
             kind,
@@ -2813,8 +3008,16 @@ fn record_content_type(pending: PendingContentType, ct: &mut ContentTypes) {
         (&mut ct.defaults, &mut ct.dup_defaults, &mut ct.default_values)
     };
     values.entry(pending.key.clone()).or_default().insert(pending.entry.value.clone());
-    if map.insert(pending.key.clone(), pending.entry).is_some() {
+    if let Some(prev) = map.insert(pending.key.clone(), pending.entry) {
+        if let Some(curr) = map.get_mut(&pending.key) {
+            curr.flags |= prev.flags;
+            curr.declared_cats |= prev.declared_cats;
+            curr.selection_id = prev.selection_id;
+        }
         dups.insert(pending.key);
+    } else if let Some(curr) = map.get_mut(&pending.key) {
+        ct.next_selection_id += 1;
+        curr.selection_id = ct.next_selection_id;
     }
 }
 
@@ -2924,6 +3127,8 @@ fn valid_extension(raw: &str) -> bool {
 /// Whether a validated `type/subtype` essence denotes XML (`+xml` suffix, `text/xml`, or
 /// `application/xml`), evaluated once at manifest parse time.
 fn is_xml_media_type(ty: &str, subtype: &str) -> bool {
+    #[cfg(test)]
+    xml_classification_probe::record_eval();
     subtype.as_bytes().last_chunk::<4>().is_some_and(|s| s.eq_ignore_ascii_case(b"+xml"))
         || (subtype.eq_ignore_ascii_case("xml") && (ty.eq_ignore_ascii_case("text") || ty.eq_ignore_ascii_case("application")))
 }
@@ -2941,6 +3146,7 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
         return None;
     }
     let is_xml = is_xml_media_type(ty, subtype);
+    let is_generic_xml = subtype.eq_ignore_ascii_case("xml") && (ty.eq_ignore_ascii_case("application") || ty.eq_ignore_ascii_case("text"));
     let value = if let Some(params) = params_raw {
         if !valid_media_params(params) {
             return None;
@@ -2952,7 +3158,36 @@ fn normalize_content_type(raw: &str) -> Option<ContentTypeEntry> {
     } else {
         media_raw.to_ascii_lowercase()
     };
-    Some(ContentTypeEntry { value, is_xml })
+    let mut flags = if is_xml { CT_SEEN_XML } else { CT_SEEN_NON_XML };
+    if !is_generic_xml {
+        flags |= CT_SEEN_NON_GENERIC_XML;
+    }
+    if value != XML_CONTENT_TYPE {
+        if value.eq_ignore_ascii_case("text/xml") {
+            flags |= CT_SEEN_TEXT_XML;
+        } else if value.eq_ignore_ascii_case("application/inkml+xml") {
+            flags |= CT_SEEN_INKML;
+        } else {
+            flags |= CT_SEEN_OTHER_CUSTOM_XML;
+        }
+    }
+    let declared_cats = if value == XML_CONTENT_TYPE {
+        crate::scan::CAT_APP_XML
+    } else if value.eq_ignore_ascii_case("text/xml") {
+        crate::scan::CAT_TEXT_XML
+    } else if value.eq_ignore_ascii_case("application/inkml+xml") {
+        crate::scan::CAT_INKML
+    } else {
+        match value.as_str() {
+            COMMENTS_CONTENT_TYPE => crate::scan::CAT_COMMENTS,
+            FOOTNOTES_CONTENT_TYPE => crate::scan::CAT_FOOTNOTES,
+            ENDNOTES_CONTENT_TYPE => crate::scan::CAT_ENDNOTES,
+            HEADER_CONTENT_TYPE | FOOTER_CONTENT_TYPE => crate::scan::CAT_STORY,
+            GLOSSARY_CONTENT_TYPE => crate::scan::CAT_GLOSSARY,
+            _ => crate::scan::CAT_OTHER,
+        }
+    };
+    Some(ContentTypeEntry { value, is_xml, flags, declared_cats, selection_id: 0 })
 }
 
 /// Whether `b` is a legal HTTP / OPC `ST_ContentType` token character.
@@ -3128,6 +3363,33 @@ fn attr_plain(e: &BytesStart, name: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) mod xml_classification_probe {
+    use std::cell::Cell;
+
+    std::thread_local! {
+        static XML_MEDIA_TYPE_EVALS: Cell<usize> = const { Cell::new(0) };
+        static XML_STATUS_VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_eval() {
+        XML_MEDIA_TYPE_EVALS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn record_visit() {
+        XML_STATUS_VISITS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn reset() {
+        XML_MEDIA_TYPE_EVALS.with(|c| c.set(0));
+        XML_STATUS_VISITS.with(|c| c.set(0));
+    }
+
+    pub(crate) fn counts() -> (usize, usize) {
+        (XML_MEDIA_TYPE_EVALS.with(Cell::get), XML_STATUS_VISITS.with(Cell::get))
+    }
 }
 
 #[cfg(test)]
@@ -3782,5 +4044,47 @@ mod tests {
             assert!(entry.decoded.is_some(), "package-level decoded for {target}");
             assert!(is_xml_part(&root_pkg, target), "package-level classified for {target}");
         }
+    }
+
+    #[test]
+    fn established_xml_status_tracks_conflicts_and_completeness_at_parse_time() {
+        let parse = |body: &str, cap: usize| {
+            let mut ct = ContentTypes::default();
+            let mut guard = ParseGuard::new(100_000, 64);
+            parse_content_types(body, &mut ct, cap, &mut guard);
+            ct
+        };
+        let all_xml = parse(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="foo" ContentType="application/xml"/><Default Extension="foo" ContentType="text/xml"/><Override PartName="/word/a.bin" ContentType="application/vnd.test+xml"/><Override PartName="/word/a.bin" ContentType="application/xml"/></Types>"#,
+            64,
+        );
+        assert_eq!(all_xml.established_xml_status("word/x.foo"), Some(true));
+        assert_eq!(all_xml.established_xml_status("word/a.bin"), Some(true));
+        assert_eq!(all_xml.established_xml_status("word/undeclared.zzz"), None);
+
+        let all_non_xml = parse(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="foo" ContentType="application/octet-stream"/><Default Extension="foo" ContentType="image/png"/></Types>"#,
+            64,
+        );
+        assert_eq!(all_non_xml.established_xml_status("word/x.foo"), Some(false));
+
+        for (first, second) in [("application/xml", "application/octet-stream"), ("application/octet-stream", "application/xml")] {
+            let mixed = parse(
+                &format!(
+                    r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="foo" ContentType="{first}"/><Default Extension="foo" ContentType="{second}"/><Override PartName="/word/a.xml" ContentType="{first}"/><Override PartName="/word/a.xml" ContentType="{second}"/></Types>"#
+                ),
+                64,
+            );
+            assert_eq!(mixed.established_xml_status("word/x.foo"), None, "default order {first}");
+            assert_eq!(mixed.established_xml_status("word/a.xml"), None, "override order {first}");
+        }
+
+        let truncated = parse(
+            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/a.xml" ContentType="application/xml"/><Default Extension="foo" ContentType="application/octet-stream"/></Types>"#,
+            1,
+        );
+        assert!(truncated.incomplete);
+        assert_eq!(truncated.established_xml_status("word/a.xml"), None);
+        assert_eq!(truncated.established_xml_status("word/x.foo"), None);
     }
 }
