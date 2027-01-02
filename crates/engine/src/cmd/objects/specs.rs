@@ -2,7 +2,7 @@ use super::arrange::{MAX_OFFSET, bounds, copy_to, move_with_text, unalign};
 use super::embedded::{has_embedded_file, save_embedded};
 use super::group::{add_object, group, ungroup};
 use super::picture::{
-    adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, remove_background, reset, shape_size, size,
+    adjust, adjust_media, clear_lum, crop, each_picture, original_media, recolor, relook, relook_with_fx, remove_background, reset, shape_size, size,
 };
 use super::select::{
     all_objects, alt_text, can_group, edit_obj, has_any_movable, has_any_picture, has_any_shape, has_floating, has_group, has_movable, has_object,
@@ -208,10 +208,14 @@ pub fn specs() -> Vec<CommandSpec> {
             each_picture(s, |s| {
                 // A style replaces the picture's style and border, as Word's gallery does (#2052).
                 let style = p::str(v, "style").unwrap_or("simpleFrame").to_string();
-                relook(s, move |l| {
-                    l.style = Some(style);
-                    l.border = None;
-                })
+                relook_with_fx(
+                    s,
+                    move |l| {
+                        l.style = Some(style);
+                        l.border = None;
+                    },
+                    |fx| fx.soft_edge_emu = None,
+                )
             })
         })
         .params(r#"{"style": "simpleFrame|thickFrame|rounded|softEdge|shadow"} (replaces the picture's style and border)"#)
