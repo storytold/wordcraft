@@ -615,10 +615,42 @@ fn replace_toc_above_break(s: &mut Session, v: &Value, start: usize, tabs: &[(St
 /// A hidden `_Toc` bookmark around the heading at body block `i` (after its leading page breaks),
 /// reusing one already there; its name.
 pub(crate) fn toc_bookmark(s: &mut Session, i: usize, lead: usize) -> Result<String, CmdError> {
-    bookmark_heading(s, &Path::top(i), lead)
+    bookmark_heading(s, &Path::top(i), lead, &mut None)
 }
 
-fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String, CmdError> {
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static TOC_BOOKMARK_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Allocate names for one rebuild. Imported numbers can already reach u64::MAX, so
+/// after wrapping to 1 skip any lower numbers that were present at the start.
+struct TocNumbers {
+    used: std::collections::HashSet<u64>,
+    last: u64,
+}
+
+impl TocNumbers {
+    fn new(doc: &wordcraft_doc::Document) -> Self {
+        #[cfg(test)]
+        TOC_BOOKMARK_SCANS.with(|n| n.set(n.get() + 1));
+        let used: std::collections::HashSet<_> =
+            doc.bookmarks().into_iter().filter_map(|(name, _)| name.strip_prefix("_Toc")?.parse::<u64>().ok()).collect();
+        let last = used.iter().copied().max().unwrap_or(0);
+        Self { used, last }
+    }
+
+    fn allocate(&mut self) -> String {
+        loop {
+            self.last = self.last.checked_add(1).unwrap_or(1);
+            if !self.used.contains(&self.last) {
+                return format!("_Toc{:09}", self.last);
+            }
+        }
+    }
+}
+
+fn bookmark_heading(s: &mut Session, path: &Path, lead: usize, numbers: &mut Option<TocNumbers>) -> Result<String, CmdError> {
     const MARK: usize = wordcraft_doc::para::OBJ.len_utf8();
     let para = s.doc.para(StoryRef::Body, path).ok_or_else(|| CmdError::Failed("heading is gone".into()))?;
     // Other marks (a cross-reference's `_Ref`, a comment) may come before the `_Toc` one.
@@ -630,9 +662,7 @@ fn bookmark_heading(s: &mut Session, path: &Path, lead: usize) -> Result<String,
     if let Some(name) = old {
         return Ok(name);
     }
-    let next =
-        s.doc.bookmarks().iter().filter_map(|(n, _)| n.strip_prefix("_Toc").and_then(|d| d.parse::<u64>().ok())).max().unwrap_or(0).saturating_add(1);
-    let name = format!("_Toc{next:09}");
+    let name = numbers.get_or_insert_with(|| TocNumbers::new(&s.doc)).allocate();
     let end = para.len();
     let props = CharProps::default();
     let pos = |off| Pos { story: StoryRef::Body, path: path.clone(), off };
@@ -703,10 +733,11 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
     }
     let links: Vec<Option<String>> = if f.has('h') {
         let mut v = Vec::new();
+        let mut numbers = None;
         for e in &entries {
             // TC fields link to their paragraph's start.
             let lead = leading_breaks(&s.doc, &Pos::new(StoryRef::Body, e.path.clone(), 0));
-            v.push(Some(format!("#{}", bookmark_heading(s, &e.path, lead)?)));
+            v.push(Some(format!("#{}", bookmark_heading(s, &e.path, lead, &mut numbers)?)));
         }
         v
     } else {
