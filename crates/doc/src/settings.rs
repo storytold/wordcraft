@@ -177,6 +177,9 @@ pub struct Settings {
     /// without a fit mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zoom: Option<Zoom>,
+    /// View to use on opening native WordCraft files. Older files inherit the window's view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opening_view: Option<OpeningView>,
     /// Remove personal information when saving (`w:removePersonalInformation`, ECMA-376
     /// §17.15.1.70): the saved file names comment and revision authors "Author" and leaves out
     /// the document's creator and last-modified-by. The open document keeps its real values.
@@ -210,6 +213,17 @@ pub struct OdfLayout {
     /// explicit stops are held from the margin either way; the default ones are counted from the
     /// indent.
     pub tabs_from_indent: bool,
+}
+
+/// The document view saved in a native file, independent of its zoom and the window chrome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OpeningView {
+    Print,
+    Web,
+    Draft,
+    Outline,
+    Read,
 }
 
 /// A saved zoom: a percentage, or a fit mode (the percentage it last came to).
@@ -365,6 +379,7 @@ impl Default for Settings {
             attached_template: None,
             link_styles: false,
             zoom: None,
+            opening_view: None,
             remove_personal_info: false,
             remove_date_time: false,
             hide_spelling_errors: false,

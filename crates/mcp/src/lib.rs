@@ -105,7 +105,7 @@ fn answer_on(session: &mut Session, method: &str, params: Value) -> Result<Value
 
 impl Default for Headless {
     fn default() -> Self {
-        Headless { session: Session::new(wordcraft_doc::Document::new()), roots: None }
+        Headless { session: Session::headless(wordcraft_doc::Document::new()), roots: None }
     }
 }
 

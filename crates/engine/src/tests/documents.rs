@@ -559,3 +559,47 @@ fn the_pen_gallery_follows_window_switches_but_the_tool_stays_with_its_window() 
     assert!(s.view.draw.pens.is_empty(), "returning to the drawing window must not bring the pen back");
     assert_ne!(s.view.draw.mode, original_mode);
 }
+
+#[test]
+fn native_files_restore_the_saved_view_only_when_opened() {
+    use wordcraft_layout::ViewMode;
+    let path = std::env::temp_dir().join(format!("wordcraft-view-{}.wcraft.json", std::process::id()));
+    let mut writer = s();
+    run(&mut writer, "text.insert", json!({"text":"First draft"}));
+    run(&mut writer, "view.draft", json!({}));
+    run(&mut writer, "file.save", json!({"path": path}));
+    let mut reader = s();
+    run(&mut reader, "file.open", json!({"path": path}));
+    assert_eq!(reader.view.mode, ViewMode::Draft);
+    let mut cli = Session::headless(reader.doc.clone());
+    assert_eq!(cli.view.mode, ViewMode::Print);
+    let mut mcp = Session::headless(Document::new());
+    run(&mut mcp, "file.open", json!({"path": path}));
+    assert_eq!(mcp.view.mode, ViewMode::Print);
+    let mut read = Document::new();
+    read.settings.opening_view = Some(wordcraft_doc::OpeningView::Read);
+    cli.add_document(read.clone());
+    assert!(!cli.view.read_mode);
+    let mut window = s();
+    window.view.read_zoom = 1.5;
+    window.view.read_line_spacing = Some(2.0);
+    window.view.read_column_width = Some(300.0);
+    window.set_document(read);
+    assert!(window.view.read_mode);
+    assert_eq!((window.view.read_zoom, window.view.read_column_width, window.view.read_line_spacing), (1.0, None, None));
+    assert!(!reader.dirty);
+    run(&mut reader, "view.webLayout", json!({}));
+    assert!(!reader.dirty);
+    let first = reader.document_id();
+    run(&mut reader, "file.new", json!({}));
+    reader.activate(first).unwrap();
+    assert_eq!(reader.view.mode, ViewMode::Web, "switching back keeps the live view");
+    run(&mut reader, "file.save", json!({}));
+    let mut other = s();
+    run(&mut other, "text.insert", json!({"text":"A different file"}));
+    run(&mut other, "view.readMode", json!({}));
+    run(&mut other, "file.open", json!({"path": path}));
+    assert_eq!(other.view.mode, ViewMode::Web);
+    assert!(!other.view.read_mode, "the previous file's reader must not mask web layout");
+    std::fs::remove_file(path).unwrap();
+}

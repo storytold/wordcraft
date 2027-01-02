@@ -1235,6 +1235,7 @@ pub(crate) struct DocRecovery<'a> {
     pub wants_copy: bool,
     pub rev: u64,
     pub doc: &'a Document,
+    pub opening_view: wordcraft_doc::OpeningView,
     pub path: Option<&'a Path>,
     pub slot: &'a mut Slot,
 }
@@ -1488,7 +1489,12 @@ impl Recovery {
             };
             let name = d.path.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled draft".into());
             let info = RecoveryInfo { id: id.clone(), name, saved_at: crate::cmd::now_iso() };
-            self.queue(Job::Save(Box::new(Snapshot { version: 1, info, generation: 0, document: d.doc.clone() }), d.id))?;
+            let mut document = d.doc.clone();
+            // Keep a default Print document without a saved preference unchanged.
+            if document.settings.opening_view.is_some() || d.opening_view != wordcraft_doc::OpeningView::Print {
+                document.settings.opening_view = Some(d.opening_view);
+            }
+            self.queue(Job::Save(Box::new(Snapshot { version: 1, info, generation: 0, document }), d.id))?;
             d.slot.id = Some(id);
             d.slot.revision = Some(d.rev);
             d.slot.due = now + INTERVAL;

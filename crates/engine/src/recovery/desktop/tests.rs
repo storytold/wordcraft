@@ -53,6 +53,20 @@ fn snapshot(id: &str, text: &str) -> Snapshot {
 }
 
 #[test]
+fn native_files_restore_the_live_view_from_recovery() {
+    use wordcraft_doc::OpeningView;
+    let profile = Temp::new();
+    let mut s = session(&profile.0);
+    s.doc.settings.opening_view = Some(OpeningView::Draft);
+    s.run("text.insert", &json!({"text": "in progress"})).unwrap();
+    save_now(&mut s);
+    let id = s.recovery_slot.id.clone().unwrap();
+    let files = Store::files(&profile.0.join(id)).unwrap();
+    assert_eq!(read_snapshot(&files[0]).unwrap().document.settings.opening_view, Some(OpeningView::Print));
+    assert_eq!(s.doc.settings.opening_view, Some(OpeningView::Draft));
+}
+
+#[test]
 fn deepest_editable_equations_keep_a_readable_recovery_snapshot() {
     for (structure, count) in [("frac.stacked", 31), ("mat.2x2", 15)] {
         let profile = Temp::new();

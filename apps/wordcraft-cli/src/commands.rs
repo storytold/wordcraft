@@ -62,7 +62,7 @@ fn unicode(path: &Path) -> Result<&str> {
 /// A headless session in the system region: every way the CLI starts one gives `file.new` the
 /// same paper (#1381).
 fn session(doc: wordcraft_doc::Document) -> Session {
-    let mut s = Session::new(doc);
+    let mut s = Session::headless(doc);
     s.system_region = system_region();
     s
 }
