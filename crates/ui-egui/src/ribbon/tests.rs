@@ -3477,3 +3477,33 @@ fn showing_a_ribbon_tab_leaves_values_outside_a_fields_range_alone() {
     assert_eq!(widths(h.state()), before, "the column keeps its width");
     assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
 }
+
+#[test]
+fn colors_menu_previews_the_accents_it_applies() {
+    fn swatches(shape: &egui::Shape, row: egui::Rect, out: &mut Vec<egui::Color32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| swatches(s, row, out)),
+            egui::Shape::Rect(r) if row.contains_rect(r.rect) && r.fill.a() > 0 => out.push(r.fill),
+            _ => {}
+        }
+    }
+
+    let mut doc = wordcraft_doc::Document::from_text("Title");
+    doc.settings.theme_colors.swap(5, 6);
+    let before = doc.settings.theme_colors.clone();
+    let mut h = tab_harness(WordApp::new(Session::new(doc), crate::Services::default()), "Design");
+    click_button(&mut h, "Colors");
+    let row = h.get(menu_row("Studio"));
+    let label = row.accesskit_node().label().unwrap().to_owned();
+    let mut fills = Vec::new();
+    for s in &h.output().shapes {
+        swatches(&s.shape, row.rect(), &mut fills);
+    }
+    assert_eq!(h.state().session.doc.settings.theme_colors, before);
+    click_row(&mut h, "Studio");
+    let after = &h.state().session.doc.settings.theme_colors;
+    assert_ne!(before[4], after[4]);
+    assert!(label.contains(&after[4].hex()));
+    let accents: Vec<_> = after[4..10].iter().copied().map(crate::colors::color32).collect();
+    assert!(fills.windows(accents.len()).any(|strip| strip == accents), "{fills:?}");
+}

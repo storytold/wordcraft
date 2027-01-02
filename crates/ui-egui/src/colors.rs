@@ -106,7 +106,7 @@ fn rgb_of(c: Srgba) -> Rgb {
     Rgb(q(r), q(g), q(b))
 }
 
-fn color32(c: Rgb) -> Color32 {
+pub(crate) fn color32(c: Rgb) -> Color32 {
     Color32::from_rgb(c.0, c.1, c.2)
 }
 
