@@ -10474,6 +10474,34 @@ fn body_starts_right_below_a_tall_header() {
     assert!((body - header_bottom - 14.0).abs() < 0.01, "body at {body}, header ends at {header_bottom}");
 }
 
+/// A picture placed from its paragraph never runs off the foot of the paper: Word moves it up, and
+/// when it then takes its own paragraph's line, both go to the next page.
+#[test]
+fn a_wrapped_picture_that_does_not_fit_goes_with_its_line_to_the_next_page() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    let place = |wrap: Wrap, width: f32| {
+        let mut d = Document::from_text(&"line\n".repeat(200));
+        // The last line that starts above the foot of page 1.
+        let l = lay(&d);
+        let last = (0..200).take_while(|i| l.caret(&Pos::body(*i, 0)).unwrap().page == 0).last().unwrap() - 2;
+        let float = Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, y: 20.0, ..Default::default() };
+        d.insert_object(&Pos::body(last, 0), picture(width, 200.0, float), &Default::default()).unwrap();
+        let l = lay(&d);
+        let (page, rect) = l
+            .pages
+            .iter()
+            .enumerate()
+            .find_map(|(n, p)| p.items.iter().find_map(|i| if let Placed::Shape { rect, .. } = i { Some((n, *rect)) } else { None }))
+            .unwrap();
+        (l.caret(&Pos::body(last, 0)).unwrap().page, page, rect.bottom() <= l.pages[page].h + 0.01)
+    };
+    // As wide as the text: no room is left for the line beside it.
+    assert_eq!(place(Wrap::Square, 468.0), (1, 1, true));
+    // Behind the text it takes no room and stays where it was placed.
+    assert_eq!(place(Wrap::BehindText, 468.0), (0, 0, false));
+}
+
 #[test]
 fn inline_picture_keeps_room_for_its_effects() {
     crate::test_fonts();

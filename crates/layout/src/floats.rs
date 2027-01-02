@@ -274,6 +274,21 @@ pub(crate) fn merge_early(early: &mut EarlyFloats, found: EarlyFloats) {
     }
 }
 
+/// How far up Word moves an object that text wraps around and that is placed from its paragraph
+/// (at `r`), so that it doesn't run off the foot of the paper. When that puts it over its own
+/// paragraph's line, the line has no room left on the page and goes to the next with the object.
+/// The bottom margin is no limit, by the page breaks Word saved (12 documents, one against).
+fn below_paper(ctx: &Ctx, sect: &wordcraft_doc::SectionProps, r: Rect, float: &Float) -> f32 {
+    let wraps = !matches!(float.wrap, Wrap::Inline | Wrap::BehindText | Wrap::InFrontOfText);
+    let from_text = matches!(float.v_rel, Anchor::Paragraph | Anchor::Line) && float.v_align.is_none();
+    if !wraps || !from_text || ctx.doc.settings.odf.is_some() {
+        return 0.0;
+    }
+    let bounds = float.spin().bounds(r);
+    // One taller than the paper doesn't fit anywhere: it stays where it was placed.
+    if bounds.h > sect.page_h { 0.0 } else { (bounds.bottom() - sect.page_h).max(0.0) }
+}
+
 /// The area text keeps clear of around a floating object at `r` (its rectangle grown by the
 /// distances from text and, for Square and Top-and-Bottom, the stored effect extents;
 /// Tight and Through: around `outline`, unit coordinates across `r`, when
@@ -524,7 +539,8 @@ pub(crate) fn place_late(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, oi:
     let Some((w, h, float)) = floating(o) else { return };
     let frame = PageFrame { sect: pb.sect, margin_area: None, origin: (0.0, 0.0), number: pb.number, mirror: ctx.mirror };
     let (w, h) = drawn_size(ctx, Some(&frame), o, w, h, float);
-    let rect = float_rect(Some(frame), (pb.col_x(), pb.col_w()), top, w, h, float);
+    let mut rect = float_rect(Some(frame), (pb.col_x(), pb.col_w()), top, w, h, float);
+    rect.y -= below_paper(ctx, pb.sect, rect, float);
     let outline = ctx.wrap_outline(o, (rect.w, rect.h));
     let area = wrap_area(rect, &drawing_wrap(ctx.doc, float), outline.as_deref().map(Vec::as_slice)).map(|a| {
         let bounds = a.0;
@@ -615,6 +631,7 @@ fn anchor_floats_but(
             let (w, h) = drawn_size(ctx, Some(&frame), o, w, h, float);
             // Positions relative to the paragraph start above its space before (Word for Windows).
             let mut r = float_rect(Some(frame), (col_x, width), y0 - before, w, h, float);
+            r.y -= below_paper(ctx, pb.sect, r, float);
             let outline = ctx.wrap_outline(o, (r.w, r.h));
             let outline = outline.as_deref().map(Vec::as_slice);
             let wrap = drawing_wrap(ctx.doc, float);

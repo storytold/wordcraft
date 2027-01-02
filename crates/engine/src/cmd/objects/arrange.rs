@@ -217,19 +217,42 @@ fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w,
     }
     // Then offsets from its paragraph, as laid out with the object there.
     s.touch();
-    let origin = s.layout().object(&at, page).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?.origin;
+    let hit = s.layout().object(&at, page).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
+    let origin = hit.origin;
+    // Dropped past the foot of the paper, it keeps its height on the page.
+    let on_page_height = moved_up_from_paragraph(s, &hit);
     edit_float(s, &at, |f| {
         // On its paragraph now: a page it was anchored to is gone, not only hidden.
         f.page = 0;
         f.h_rel = Anchor::Column;
-        f.v_rel = Anchor::Paragraph;
         f.x = (x - origin.x).clamp(-MAX_OFFSET, MAX_OFFSET);
-        f.y = (y - origin.y).clamp(-MAX_OFFSET, MAX_OFFSET);
+        if !on_page_height {
+            f.v_rel = Anchor::Paragraph;
+            f.y = (y - origin.y).clamp(-MAX_OFFSET, MAX_OFFSET);
+        }
     })?;
+    if on_page_height {
+        return Ok(at);
+    }
     if let Some(offset) = shifted_float_offset(s, &at, page, y, origin.y) {
         edit_float(s, &at, |f| f.y = offset.clamp(-MAX_OFFSET, MAX_OFFSET))?;
     }
     Ok(at)
+}
+
+/// Whether the text is laid out on pages.
+fn on_pages(s: &Session) -> bool {
+    s.view.read_mode || matches!(s.view.mode, wordcraft_layout::ViewMode::Print | wordcraft_layout::ViewMode::Read)
+}
+
+/// Whether layout would move the object drawn at `hit` up if it were placed from its paragraph: one
+/// that text wraps around never runs off the foot of the paper then, unless it is taller. Only on
+/// pages: the other views have no paper to run off.
+fn moved_up_from_paragraph(s: &mut Session, hit: &wordcraft_layout::hit::ObjectHit) -> bool {
+    let foot = s.layout().pages.get(hit.page).map_or(f32::MAX, |p| p.h);
+    let wraps = !matches!(hit.wrap, Wrap::Inline | Wrap::BehindText | Wrap::InFrontOfText);
+    let drawn = hit.spin.bounds(hit.rect);
+    on_pages(s) && wraps && s.doc.settings.odf.is_none() && drawn.h <= foot && drawn.bottom() > foot + 0.01
 }
 
 /// A page-to-paragraph conversion can make a float move from the unpushed paragraph top to
@@ -237,11 +260,7 @@ fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w,
 /// Leave other layout effects, such as wrapping settlement or a change of page, to the caller.
 pub(crate) fn shifted_float_offset(s: &mut Session, at: &Pos, page: usize, y: f32, old_origin: f32) -> Option<f32> {
     let offset = y - old_origin;
-    if offset >= 0.0
-        || at.story != StoryRef::Body
-        || at.path.depth() != 0
-        || (!s.view.read_mode && !matches!(s.view.mode, wordcraft_layout::ViewMode::Print | wordcraft_layout::ViewMode::Read))
-    {
+    if offset >= 0.0 || at.story != StoryRef::Body || at.path.depth() != 0 || !on_pages(s) {
         return None;
     }
     s.touch();
@@ -306,6 +325,10 @@ pub(super) fn move_with_text(s: &mut Session, with_text: bool) -> CmdResult {
         return Ok(json!({"object": serde_json::to_value(&obj).unwrap_or(Value::Null)}));
     }
     let hit = s.layout().object(&pos, s.page_hint).ok_or_else(|| CmdError::Failed("the object isn't laid out".into()))?;
+    // Only in the body are objects moved up.
+    if with_text && pos.story == StoryRef::Body && moved_up_from_paragraph(s, &hit) {
+        return Err(CmdError::Disabled("an object past the foot of the page can't move with the text: move it up first".into()));
+    }
     // Paragraph offsets start at the paragraph's top (the hit's origin), page offsets at the page's.
     let y = if with_text { hit.rect.y - hit.origin.y } else { hit.rect.y };
     let mut o = edit_float(s, &pos, |f| {
