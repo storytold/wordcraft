@@ -78,3 +78,7 @@ wordcraft-formats = { workspace = true, features = ["test-support"] }
 encoding_rs = { workspace = true }
 craft-zip = { workspace = true }
 cfb = { workspace = true }
+
+# Compare opens a local revised file. Proptest's process timeout needs a native host.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest = { workspace = true }

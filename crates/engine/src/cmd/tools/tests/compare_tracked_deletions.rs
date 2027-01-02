@@ -48,7 +48,7 @@ fn reject_all_text(doc: &Document, story: StoryRef) -> String {
 
 /// Builds a document from `text` and marks the first occurrence of `needle` as a tracked deletion
 /// authored by `"Prior Author"`.
-fn doc_with_deleted_text(text: &str, needle: &str) -> Document {
+pub(super) fn doc_with_deleted_text(text: &str, needle: &str) -> Document {
     let mut s = Session::new(Document::from_text(text));
     s.author = "Prior Author".into();
     s.run("review.trackChanges", &json!({"value": true})).unwrap();

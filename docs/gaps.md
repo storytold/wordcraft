@@ -2,6 +2,8 @@
 
 > **Last updated:** 2026-12-25 · AutoFit now has boundary tests for the grid and row width comparisons. Floating tables still use a 20 pt minimum gap (#9142).
 
+> **Compare tests** · 2026-12-30 · The new comparison tests cover tables that survive an edit. A changed cell can still leave an extra empty table after Reject All (#5921, #8147). Section and header ownership also have open cases (#11097, #8096).
+
 > **Last updated:** 2026-12-15 · Gap 5 narrowed. Resolving a tracked paragraph break preserves the following mark's pending formatting (#10893). Terminal marks without a following paragraph remain a separate case (#8113).
 
 > **Input method update** · 2026-12-19 · Word-final IME commits run sentence capitalization and other existing word-level AutoCorrect checks (#11595).
@@ -290,6 +292,7 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 > 2026-12-25 · CREATEDATE and SAVEDATE without a picture now show the date and time with seconds in US English (#11983).
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).
 > 2026-12-25 · Joined paragraphs keep the full height of a shared line through consecutive hidden marks (#7834).
+> 2026-12-30 · Added Compare tests for both outcomes in memory and after a DOCX round trip (#11795).
 > 2026-12-25 · PDF and plain-text exports preserve the active document’s last save time and revision (#12013).
 > 2026-12-25 · Updating a contents table or page cross-reference uses page numbers with hidden text and field codes out of view (#9899).
 > 2026-12-25 · Track Changes records inserted inline fields, including page numbers at the caret and updating dates (#11824).
