@@ -102,6 +102,15 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("canvas.expand", "Expand", "Shape Format › Drawing Canvas", expand)
             .params(r#"{"by"?: pt (default 36)}  (grows the frame right and down; at least enough to show every member)"#)
             .when(has_canvas),
+        CommandSpec::new("canvas.distribute", "Distribute Canvas Members", "Shape Format › Drawing Canvas", distribute)
+            .params(r#"{"axis": "horizontal" | "vertical"}  (even gaps between visible member frames and at both canvas edges, returns gap in points)"#)
+            .when(|s| {
+                let Some((_, InlineObject::Group { children, .. })) = selected_canvas(s) else {
+                    return Some("select a drawing canvas first");
+                };
+                (children.iter().take(MAX_GROUP_CHILDREN).filter(|c| pickable(c)).nth(1).is_none())
+                    .then_some("the drawing canvas needs at least two visible members")
+            }),
         CommandSpec::new("canvas.scale", "Scale Drawing", "Shape Format › Drawing Canvas", scale)
             .params(r#"{"factor": number (0.1–10)}  (scales the frame and every member together)"#)
             .when(has_canvas),
@@ -240,6 +249,69 @@ fn scale(s: &mut Session, v: &Value) -> CmdResult {
         }
     })?;
     result(&o)
+}
+
+/// Equal gaps between the turned frames and at both edges of the canvas. Work in
+/// displayed points, then change only the requested coordinate in member space.
+fn distribute(s: &mut Session, v: &Value) -> CmdResult {
+    let axis = p::req_str(v, "axis")?;
+    let horizontal = match axis {
+        "horizontal" => true,
+        "vertical" => false,
+        _ => return Err(CmdError::Params("axis must be horizontal or vertical".into())),
+    };
+    let pos = canvas_pos(s)?;
+    let frame = s.layout().object(&pos, s.page_hint).ok_or_else(|| CmdError::Failed("the drawing canvas isn't laid out".into()))?.rect;
+    let Some((_, canvas @ InlineObject::Group { children, .. })) = selected_canvas(s) else {
+        return Err(CmdError::Disabled("select a drawing canvas first".into()));
+    };
+    let (sx, sy) = canvas.group_scale(frame.w, frame.h);
+    let (length, scale) = if horizontal { (frame.w, sx) } else { (frame.h, sy) };
+    let mut spans = Vec::new();
+    for (index, [x, y, w, h]) in canvas.member_rects(0.0, 0.0, frame.w, frame.h) {
+        let Some(child) = children.get(index).filter(|c| pickable(c)) else { continue };
+        let Some((_, _, float)) = child.obj.frame() else { continue };
+        let (bw, bh) = float.spin().extent(w, h);
+        let (center, size, extent) = if horizontal { (x + w / 2.0, w, bw) } else { (y + h / 2.0, h, bh) };
+        spans.push((index, center, size, extent));
+    }
+    if spans.len() < 2 {
+        return Err(CmdError::Disabled("the drawing canvas needs at least two visible members".into()));
+    }
+    // Sort only the placement plan. Equal centres keep drawing order, and neither
+    // the stacking order nor the index of a picked member changes.
+    spans.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let free = length - spans.iter().map(|s| s.3).sum::<f32>();
+    if !free.is_finite() || free < -0.001 || !scale.is_finite() || scale <= 0.0 {
+        return Err(CmdError::Failed("the members do not fit along this side of the drawing canvas".into()));
+    }
+    let gap = free.max(0.0) / (spans.len() + 1) as f32;
+    let mut edge = gap;
+    let mut moves = Vec::with_capacity(spans.len());
+    for (index, _, size, extent) in spans {
+        let offset = (edge + (extent - size) / 2.0) / scale;
+        if !offset.is_finite() || offset.abs() > MAX_SIDE {
+            return Err(CmdError::Failed("a member would exceed the drawing canvas coordinate limit".into()));
+        }
+        moves.push((index, offset));
+        edge += extent + gap;
+    }
+    // Preserve the coordinate system of an imported, scaled canvas.
+    let para = s.doc.para_mut(pos.story, &pos.path)?;
+    let Some(InlineObject::Group { children, .. }) = para.object_at_mut(pos.off) else {
+        return Err(CmdError::Failed("the drawing canvas vanished".into()));
+    };
+    for (index, offset) in moves {
+        let child = children.get_mut(index).ok_or_else(|| CmdError::Failed("the canvas member vanished".into()))?;
+        if horizontal {
+            child.x = offset;
+        } else {
+            child.y = offset;
+        }
+    }
+    para.touch();
+    s.touch();
+    Ok(json!({"axis": axis, "gap": gap}))
 }
 
 /// `canvas.member`: move, resize or remove one member; without index, list the members.
@@ -483,6 +555,73 @@ mod tests {
                 (c.x, c.y, w, h)
             })
             .collect()
+    }
+
+    #[test]
+    fn distribution_spaces_the_visible_frames_in_both_directions_without_reordering_members() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.canvas", &json!({"width": 320, "height": 210})).unwrap();
+        for (i, (x, y, w, h)) in [(200, 80, 60, 20), (10, 160, 30, 40), (60, 20, 40, 10), (110, 125, 45, 80)].into_iter().enumerate() {
+            s.run("insert.shape", &json!({"kind": "rectangle", "width": w, "height": h})).unwrap();
+            s.run("canvas.member", &json!({"index": i, "x": x, "y": y})).unwrap();
+        }
+        let pos = canvas_pos(&s).unwrap();
+        edit_canvas(&mut s, &pos, |_, _, children| {
+            children[0].obj.float_mut().unwrap().rot = 90.0;
+            children[3].obj.float_mut().unwrap().hidden = true;
+        })
+        .unwrap();
+        s.run("select.member", &json!({"index": 2})).unwrap();
+        let before = members(&canvas(&s));
+        for horizontal in [true, false] {
+            let axis = if horizontal { "horizontal" } else { "vertical" };
+            s.run("canvas.distribute", &json!({"axis": axis})).unwrap();
+            assert_eq!(selected_member(&s).unwrap().1, 2);
+            let c = canvas(&s);
+            let after = members(&c);
+            assert_eq!(after[3], before[3], "hidden member");
+            let (w, h, _) = c.frame().unwrap();
+            let order = if horizontal { [1, 2, 0] } else { [2, 0, 1] };
+            let mut end = 0.0;
+            let mut gaps = Vec::new();
+            for i in order {
+                let (x, y, width, height) = after[i];
+                assert_eq!((width, height), (before[i].2, before[i].3));
+                let (start, extent) = if horizontal {
+                    assert_eq!(y, before[i].1);
+                    (x, width)
+                } else {
+                    assert_eq!(x, before[i].0);
+                    (y, height)
+                };
+                // The first child's quarter turn exchanges its visible width and height.
+                let visible = if i == 0 { if horizontal { height } else { width } } else { extent };
+                let edge = start + (extent - visible) * 0.5;
+                gaps.push(edge - end);
+                end = edge + visible;
+            }
+            gaps.push(if horizontal { w } else { h } - end);
+            assert!(gaps[0] > 0.0 && gaps.iter().all(|g| (g - gaps[0]).abs() < 0.01), "{axis} gaps {gaps:?}");
+            s.run("edit.undo", &json!({})).unwrap();
+            assert_eq!(members(&canvas(&s)), before);
+            s.run("select.member", &json!({"index": 2})).unwrap();
+        }
+    }
+
+    #[test]
+    fn distribution_refuses_an_axis_without_room_before_moving_anything() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.canvas", &json!({"width": 120, "height": 150})).unwrap();
+        for _ in 0..2 {
+            s.run("insert.shape", &json!({"kind": "rectangle", "width": 90, "height": 20})).unwrap();
+        }
+        let before = members(&canvas(&s));
+        for axis in ["diagonal", "horizontal"] {
+            assert!(s.run("canvas.distribute", &json!({"axis": axis})).is_err());
+            assert_eq!(members(&canvas(&s)), before);
+        }
+        s.run("canvas.distribute", &json!({"axis": "vertical"})).unwrap();
+        assert_ne!(members(&canvas(&s)), before);
     }
 
     /// Insert › Drawing Canvas, then Shapes and Text Box: the new objects go inside the
