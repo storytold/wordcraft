@@ -386,17 +386,23 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
         // A cell's own border hides the table's line on that side, so it goes. A kind that sets
         // one direction drops only the cell sides that lie on its lines and keeps the rest.
         let rows = t.rows.len();
+        let ncols = t.cols().max(1);
         for (ri, row) in t.rows.iter_mut().enumerate() {
-            let last = row.cells.len().saturating_sub(1);
+            let after = ncols.saturating_sub(row.grid_after());
+            let mut g = row.first_grid();
             for (ci, cl) in row.cells.iter_mut().enumerate() {
+                // As the layout decides it: a cell is on the table's right edge when it reaches the
+                // row's last grid column, which a row with fewer cells than the grid does not.
+                let on_right = g.saturating_add(cl.span()) >= after;
+                g = g.saturating_add(cl.span());
                 // The cell sides (top, left, bottom, right) to clear.
                 let clear = match kind {
                     "insideH" => [ri > 0, false, ri + 1 < rows, false],
-                    "insideV" => [false, ci > 0, false, ci < last],
+                    "insideV" => [false, ci > 0, false, !on_right],
                     "top" => [ri == 0, false, false, false],
                     "bottom" => [false, false, ri + 1 == rows, false],
                     "left" => [false, ci == 0, false, false],
-                    "right" => [false, false, false, ci == last],
+                    "right" => [false, false, false, on_right],
                     _ => [true; 4],
                 };
                 let Some(mut own) = cl.props.borders else { continue };

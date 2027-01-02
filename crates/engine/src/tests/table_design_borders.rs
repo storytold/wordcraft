@@ -106,6 +106,29 @@ fn one_direction_on_the_table_keeps_the_cells_other_borders() {
 }
 
 #[test]
+fn a_row_with_fewer_cells_than_the_grid_has_its_right_edge_where_layout_puts_it() {
+    use wordcraft_doc::props::{Border, BorderStyle, Borders};
+    let line = Border { style: BorderStyle::Single, width: 2.0, color: None, space: 0.0 };
+    for kind in ["insideV", "right"] {
+        let mut s = doc();
+        let t = s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap();
+        // Delete Cells in row 1 leaves two cells over three grid columns, with no `gridAfter`.
+        t.rows[1].cells.pop();
+        for row in &mut t.rows {
+            for cell in &mut row.cells {
+                cell.props.borders = Some(Borders::all(line));
+            }
+        }
+        borders(&mut s, json!({"kind": kind}));
+        let right = |r: usize, c: usize| table(&s.doc).rows[r].cells[c].props.borders.and_then(|b| b.right).is_some();
+        // For `right`, row 0's last cell is on the table's edge and gives its own line up, while
+        // row 1's last cell is not and keeps it; `insideV` is the other way round.
+        let expect = if kind == "right" { [false, true] } else { [true, false] };
+        assert_eq!([right(0, 2), right(1, 1)], expect, "{kind}: the last cell of a full row and of a short row");
+    }
+}
+
+#[test]
 fn borders_go_on_the_selected_cells_and_survive_a_docx_round_trip() {
     let mut s = doc();
     borders(&mut s, json!({"kind": "none"}));
