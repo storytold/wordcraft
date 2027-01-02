@@ -1,6 +1,6 @@
 //! Character, paragraph, table and cell properties.
 //!
-//! Every field is an `Option`: `None` means "inherit" (from the style chain, then document
+//! An unset property inherits (from the style chain, then document
 //! defaults). [`CharProps::overlay`] and friends apply a patch on top of a base.
 
 use serde::{Deserialize, Serialize};

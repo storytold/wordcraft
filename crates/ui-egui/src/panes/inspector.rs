@@ -149,6 +149,7 @@ fn label_for(prop: &str) -> Option<&'static str> {
         "color" => "Font color",
         "highlight" => "Highlight",
         "shading" => "Shading",
+        "shadingAuto" => "Automatic shading",
         "vertAlign" => "Position",
         "caps" => "All caps",
         "smallCaps" => "Small caps",

@@ -138,7 +138,9 @@ pub(super) fn asian_typography(s: &mut Session, v: &Value) -> CmdResult {
 /// every selected paragraph, then `onPage`'s alignment and indents as seen on the page, each
 /// paragraph's own direction (once `props` is applied) saying which edge is its start.
 pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
-    let props: ParaProps = p::props(v, "props")?.ok_or_else(|| CmdError::Params("`props` is required".into()))?;
+    use crate::cmd::format::{shading_props, shading_result};
+    let props: ParaProps =
+        p::props(shading_props(v, &["props"])?.as_ref(), "props")?.ok_or_else(|| CmdError::Params("`props` is required".into()))?;
     let page = v.get("onPage").cloned().unwrap_or(Value::Null);
     let align = match p::str(&page, "align") {
         None => None,
@@ -195,7 +197,9 @@ pub(super) fn set_props(s: &mut Session, v: &Value) -> CmdResult {
     // The space given in points (the dialog's Before/After) wins over spacing in lines, unless
     // `props` gives the lines too.
     let points_only = |pt: Option<f32>, lines: Option<f32>| pt.is_some() && lines.is_none();
-    cancel_line_spacing(s, points_only(props.space_before, props.space_before_lines), points_only(props.space_after, props.space_after_lines))
+    let result =
+        cancel_line_spacing(s, points_only(props.space_before, props.space_before_lines), points_only(props.space_after, props.space_after_lines));
+    shading_result(result, props.shading_auto)
 }
 
 /// A list item that moves to another level takes that level's indents: a direct indent (a ruler
