@@ -81,6 +81,31 @@ enum Clicked {
     NoWord,
 }
 
+/// Check ordinary selected text in place, stopping at the first non-space. Leave column
+/// selections, tables and inline objects to selected_text, which knows their plain text.
+fn blank_selection(s: &wordcraft_engine::Session, from: &Pos, to: &Pos) -> Option<bool> {
+    if s.column_segments().is_some() || from.story != to.story || from.path.parent() != to.path.parent() {
+        return None;
+    }
+    let blocks = s.doc.container(from.story, &from.path)?;
+    let first = from.path.last();
+    let last = to.path.last();
+    for index in first..=last {
+        let p = blocks.get(index)?.as_para()?;
+        let start = if index == first { from.off } else { 0 };
+        let end = if index == last { to.off } else { p.len() };
+        for c in p.text.get(start..end)?.chars() {
+            if c == wordcraft_doc::para::OBJ {
+                return None;
+            }
+            if !c.is_whitespace() {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
 /// Where in the text a right click at `p` landed inside the selection (on the selection's end, the
 /// character before it): one that misses the selection has moved the caret there.
 fn clicked_in_selection(app: &mut WordApp, p: Pos2) -> Clicked {
@@ -89,12 +114,17 @@ fn clicked_in_selection(app: &mut WordApp, p: Pos2) -> Clicked {
         return Clicked::Selection;
     }
     let (from, to) = s.sel.ordered();
-    let issue = s.run("review.suggestions", &json!({})).unwrap_or_default();
-    if issue["start"] == json!(from) && issue["end"] == json!(to) {
-        return Clicked::Selection;
+    // A proofing issue cannot span paragraphs. Only check for an exact match where possible.
+    if from.story == to.story && from.path == to.path {
+        let issue = s.run("review.suggestions", &json!({})).unwrap_or_default();
+        if issue["start"] == json!(from) && issue["end"] == json!(to) {
+            return Clicked::Selection;
+        }
     }
-    let text = s.selected_text();
-    if !text.is_empty() && text.chars().all(char::is_whitespace) {
+    if blank_selection(s, &from, &to).unwrap_or_else(|| {
+        let text = s.selected_text();
+        !text.is_empty() && text.chars().all(char::is_whitespace)
+    }) {
         return Clicked::NoWord;
     }
     let Some(at) = super::pos_from_screen(app, p) else { return Clicked::Selection };
@@ -470,6 +500,32 @@ mod tests {
     use serde_json::json;
     use wordcraft_doc::{Document, Path, Pos};
     use wordcraft_engine::{CellRange, ColumnBlock, Selection, Session};
+
+    #[test]
+    fn right_click_distinguishes_selected_breaks_from_text_across_paragraphs() {
+        let mut app = WordApp::new(Session::new(Document::from_text("word  \n\n  other\n\t")), Default::default());
+        for (start, end, blank) in
+            [(Pos::body(0, 4), Pos::body(2, 2), true), (Pos::body(2, 3), Pos::body(0, 4), false), (Pos::body(0, 4), Pos::body(3, 1), false)]
+        {
+            app.session.set_selection(Selection { anchor: start, focus: end });
+            assert_eq!(matches!(clicked_in_selection(&mut app, Pos2::ZERO), Clicked::NoWord), blank);
+        }
+    }
+
+    #[test]
+    fn a_blank_column_ignores_the_words_between_its_segments() {
+        let mut app = WordApp::new(Session::new(Document::from_text("  first\n  last")), Default::default());
+        let sel = Selection { anchor: Pos::body(0, 0), focus: Pos::body(1, 2) };
+        app.session.set_selection(sel.clone());
+        app.session.column = Some(ColumnBlock {
+            sel,
+            anchor_x: 0.0,
+            focus_x: 1.0,
+            segments: vec![(Pos::body(0, 0), Pos::body(0, 2)), (Pos::body(1, 0), Pos::body(1, 2))],
+            cells: None,
+        });
+        assert!(matches!(clicked_in_selection(&mut app, Pos2::ZERO), Clicked::NoWord));
+    }
 
     fn table_session() -> Session {
         let mut s = Session::new(Document::new());
