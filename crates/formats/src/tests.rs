@@ -560,6 +560,36 @@ fn txt_export_keeps_list_labels() {
     assert_eq!(lines.next(), Some("plain"));
 }
 
+/// #10047: `txt` export writes the label the document's numbering shows: each level's own level
+/// text, counted per abstract list, so that separate lists count apart while two numbering
+/// instances of one abstract list keep counting together.
+#[test]
+fn txt_export_labels_follow_the_numbering() {
+    use wordcraft_doc::numbering::{AbstractNum, Level, Num};
+    use wordcraft_doc::section::NumFormat;
+
+    let level = |format, text: &str| Level { format, text: text.into(), ..Level::default() };
+    let mut d = Document::new();
+    let numbering = Arc::make_mut(&mut d.numbering);
+    numbering.abstracts = vec![
+        AbstractNum { id: 0, levels: vec![level(NumFormat::Decimal, "%1."), level(NumFormat::Decimal, "%1.%2.")], ..Default::default() },
+        AbstractNum { id: 1, levels: vec![level(NumFormat::LowerLetter, "%1)"), level(NumFormat::Decimal, "%2.")], ..Default::default() },
+    ];
+    numbering.nums = vec![
+        Num { id: 1, abstract_id: 0, ..Default::default() },
+        Num { id: 2, abstract_id: 1, ..Default::default() },
+        Num { id: 3, abstract_id: 1, ..Default::default() },
+    ];
+    let item = |text: &str, num: u32, level: u8| {
+        let mut p = Paragraph::with_text(text, CharProps::default());
+        p.props.numbering = Some(wordcraft_doc::props::NumRef { num, level });
+        para_block(p)
+    };
+    d.body = vec![item("Scope", 1, 0), item("Purpose", 1, 1), item("Step one", 2, 1), item("Step two", 2, 1), item("Task one", 3, 1)];
+    let out = String::from_utf8(export("txt", &d).unwrap().unwrap()).unwrap();
+    assert_eq!(out, "1.\tScope\r\n1.1.\tPurpose\r\n1.\tStep one\r\n2.\tStep two\r\n3.\tTask one", "{out:?}");
+}
+
 /// #569: a file with an extension we don't know opens as text when it is text (a playlist), and
 /// a binary file is told apart.
 #[test]
