@@ -33,7 +33,7 @@ pub use host::show;
 pub(crate) use inspector::describe_format_change;
 use inspector::inspector;
 use nav::nav;
-pub(crate) use nav::results_match;
+pub(crate) use nav::{find_with_origin, results_match};
 use side::{clipboard, styles};
 pub(crate) use state::float_rect;
 #[cfg(test)]

@@ -17,8 +17,7 @@ pub(crate) fn find_in_navigation_pane(app: &mut WordApp, ctx: &egui::Context, te
     app.ui.nav_tab = "results".into();
     let _ = app.run("view.navigationPane", json!({"value": true}));
     if !text.is_empty() {
-        let _ = app.run("edit.find", json!({"text": text}));
-        app.nav_results_gen = Some(app.session.find.results_gen);
+        crate::panes::find_with_origin(app, ctx, text, true);
     } else {
         app.session.find.clear_results();
         app.nav_results_gen = None;
