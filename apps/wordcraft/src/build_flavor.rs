@@ -41,6 +41,8 @@ mod tests {
     fn direct_nightly_launch_self_isolates_into_canonical_profile_root() {
         let spec = crate::profile_root::spec();
         let expected_root = canonical_profile_root(spec.app_id).unwrap();
+        // Agents are kept out of this folder by any WordCraft, the CLI included (#10028).
+        assert!(wordcraft_control_key::all_settings_dirs(|name| std::env::var_os(name)).contains(&expected_root));
         let launch = parse_startup(BuildFlavor::NightlyV1, &spec, [OsString::from("letter.docx")], &StartupOptions::new()).unwrap();
         assert_eq!(launch.profile, Profile::NightlyV1(expected_root));
         assert_eq!(launch.passthrough_args, vec![OsString::from("letter.docx")]);
