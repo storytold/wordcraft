@@ -131,6 +131,39 @@ fn effective_numbering(doc: &wordcraft_doc::Document, para: &wordcraft_doc::Para
     para.props.numbering.or_else(|| doc.styles.resolve_para(&para.props).numbering).filter(|n| n.num != 0)
 }
 
+/// Preserve style-derived indents that currently override the list level before writing a direct
+/// `NumRef` onto a style-numbered paragraph (`list_indents` stops letting style indents override
+/// the list level once `props.numbering` is `Some`).
+fn preserve_style_indents_over_list(styles: &wordcraft_doc::StyleSheet, props: &mut wordcraft_doc::ParaProps) {
+    if props.numbering.is_some() {
+        return;
+    }
+    let style = props.style.as_deref().unwrap_or("Normal");
+    let (style_left, style_first) = styles.indents_over_list(style);
+    let own_left = props.indent_left.is_some() || props.indent_left_chars.is_some_and(|c| c != 0.0);
+    let own_first = props.indent_first.is_some() || props.indent_first_chars.is_some_and(|c| c != 0.0);
+    if !(style_left && !own_left) && !(style_first && !own_first) {
+        return;
+    }
+    let (effective, _) = styles.para_style_props(style);
+    if style_left && !own_left {
+        if props.indent_left.is_none() {
+            props.indent_left = effective.indent_left.or_else(|| (props.indent_left_chars == Some(0.0)).then_some(0.0));
+        }
+        if props.indent_left_chars.is_none() {
+            props.indent_left_chars = effective.indent_left_chars;
+        }
+    }
+    if style_first && !own_first {
+        if props.indent_first.is_none() {
+            props.indent_first = effective.indent_first.or_else(|| (props.indent_first_chars == Some(0.0)).then_some(0.0));
+        }
+        if props.indent_first_chars.is_none() {
+            props.indent_first_chars = effective.indent_first_chars;
+        }
+    }
+}
+
 pub(super) fn restart_numbering(s: &mut Session, _: &Value) -> CmdResult {
     let f = s.sel.focus.clone();
     let Some(n) = s.doc.para_at(&f).and_then(|p| effective_numbering(&s.doc, p)) else {
@@ -138,6 +171,7 @@ pub(super) fn restart_numbering(s: &mut Session, _: &Value) -> CmdResult {
     };
     let abs = s.doc.numbering.abstract_of(n.num).map(|a| a.id);
     let new = Arc::make_mut(&mut s.doc.numbering).restart_level(n.num, n.level).ok_or_else(|| CmdError::Failed("bad list".into()))?;
+    let styles = s.doc.styles.clone();
     // This paragraph and the following ones at the same or deeper levels of this list use the new
     // instance, stopping at a higher level or a non-empty unnumbered paragraph.
     let paths: Vec<_> = s.doc.para_paths(f.story).into_iter().filter(|p| *p >= f.path).collect();
@@ -149,6 +183,7 @@ pub(super) fn restart_numbering(s: &mut Session, _: &Value) -> CmdResult {
                     break;
                 }
                 let para = s.doc.para_mut(f.story, &path)?;
+                preserve_style_indents_over_list(&styles, &mut para.props);
                 para.props.numbering = Some(NumRef { num: new, level: x.level });
                 para.touch();
             }

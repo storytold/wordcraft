@@ -799,3 +799,117 @@ fn restart_numbering_stops_at_non_empty_paragraph_with_numbering_turned_off() {
     let new_num = list_ids(&s)[1].unwrap();
     assert_eq!(list_ids(&s)[3], Some(new_num), "empty num=0 paragraph does not break the restarted list");
 }
+
+#[test]
+fn restart_numbering_preserves_style_indents_and_leaves_plain_styles_clean() {
+    let para_positions = |doc: &wordcraft_doc::Document, idx: usize| -> (f32, f32, f32) {
+        let mut sess = Session::new(doc.clone());
+        let layout = sess.layout();
+        for pg in &layout.pages {
+            for item in &pg.items {
+                if let wordcraft_layout::Placed::Lines { story: StoryRef::Body, path, para, l0: 0, .. } = item
+                    && *path == Path::top(idx)
+                {
+                    let label_x = para.label.as_ref().expect("list label").x;
+                    let line0_x = para.lines[0].xs[0];
+                    let line1_x = para.lines.get(1).expect("wrapped second line").xs[0];
+                    return (label_x, line0_x, line1_x);
+                }
+            }
+        }
+        panic!("body paragraph {idx} not laid out");
+    };
+    let long = "Word ".repeat(30);
+
+    // 1) Point-based style indents (left + hanging) overriding the list level's indents.
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("{long}\n{long}\n{long}")));
+    let list_num = std::sync::Arc::make_mut(&mut s.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    std::sync::Arc::make_mut(&mut s.doc.styles).upsert(wordcraft_doc::Style {
+        id: "WideList".into(),
+        name: "Wide List".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::ParaProps {
+            numbering: Some(wordcraft_doc::props::NumRef { num: list_num, level: 0 }),
+            indent_left: Some(64.8),
+            indent_first: Some(-24.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    for idx in 0..3 {
+        s.doc.para_mut(StoryRef::Body, &Path::top(idx)).unwrap().props.style = Some("WideList".into());
+    }
+    let before = para_positions(&s.doc, 1);
+
+    run(&mut s, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut s, "para.restartNumbering", json!({}));
+    assert_eq!(body_labels(&s.doc).iter().map(Option::as_deref).collect::<Vec<_>>(), vec![Some("1."), Some("1."), Some("2.")]);
+    let after = para_positions(&s.doc, 1);
+    assert!(
+        (after.0 - before.0).abs() < 0.01 && (after.1 - before.1).abs() < 0.01 && (after.2 - before.2).abs() < 0.01,
+        "before={before:?}, after={after:?}"
+    );
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    let roundtrip = para_positions(&reopened, 1);
+    assert!(
+        (roundtrip.0 - before.0).abs() < 0.1 && (roundtrip.1 - before.1).abs() < 0.1 && (roundtrip.2 - before.2).abs() < 0.1,
+        "before={before:?}, roundtrip={roundtrip:?}"
+    );
+
+    // 2) Character-based style indents (leftChars + firstLineChars) overriding the list level.
+    let mut sc = Session::new(wordcraft_doc::Document::from_text(&format!("{long}\n{long}")));
+    let cnum = std::sync::Arc::make_mut(&mut sc.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    std::sync::Arc::make_mut(&mut sc.doc.styles).upsert(wordcraft_doc::Style {
+        id: "CharList".into(),
+        name: "Char List".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::ParaProps {
+            numbering: Some(wordcraft_doc::props::NumRef { num: cnum, level: 0 }),
+            indent_left_chars: Some(4.0),
+            indent_first_chars: Some(-1.5),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    for idx in 0..2 {
+        sc.doc.para_mut(StoryRef::Body, &Path::top(idx)).unwrap().props.style = Some("CharList".into());
+    }
+    let before_c = para_positions(&sc.doc, 1);
+    run(&mut sc, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut sc, "para.restartNumbering", json!({}));
+    let after_c = para_positions(&sc.doc, 1);
+    assert!(
+        (after_c.0 - before_c.0).abs() < 0.01 && (after_c.1 - before_c.1).abs() < 0.01 && (after_c.2 - before_c.2).abs() < 0.01,
+        "before={before_c:?}, after={after_c:?}"
+    );
+    let reopened_c = wordcraft_docx::read(&wordcraft_docx::write(&sc.doc).unwrap()).unwrap();
+    let rt_c = para_positions(&reopened_c, 1);
+    assert!(
+        (rt_c.0 - before_c.0).abs() < 0.1 && (rt_c.1 - before_c.1).abs() < 0.1 && (rt_c.2 - before_c.2).abs() < 0.1,
+        "before={before_c:?}, roundtrip={rt_c:?}"
+    );
+
+    // 3) Counter-probe: style without its own indents does not gain unnecessary direct indent fields.
+    let mut sp = Session::new(wordcraft_doc::Document::from_text(&format!("{long}\n{long}")));
+    let pnum = std::sync::Arc::make_mut(&mut sp.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    std::sync::Arc::make_mut(&mut sp.doc.styles).upsert(wordcraft_doc::Style {
+        id: "PlainList".into(),
+        name: "Plain List".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::ParaProps { numbering: Some(wordcraft_doc::props::NumRef { num: pnum, level: 0 }), ..Default::default() },
+        ..Default::default()
+    });
+    for idx in 0..2 {
+        sp.doc.para_mut(StoryRef::Body, &Path::top(idx)).unwrap().props.style = Some("PlainList".into());
+    }
+    let before_p = para_positions(&sp.doc, 1);
+    run(&mut sp, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut sp, "para.restartNumbering", json!({}));
+    let p1 = &sp.doc.para(StoryRef::Body, &Path::top(1)).unwrap().props;
+    assert_eq!((p1.indent_left, p1.indent_first, p1.indent_left_chars, p1.indent_first_chars), (None, None, None, None));
+    let after_p = para_positions(&sp.doc, 1);
+    assert!(
+        (after_p.0 - before_p.0).abs() < 0.01 && (after_p.1 - before_p.1).abs() < 0.01 && (after_p.2 - before_p.2).abs() < 0.01,
+        "before={before_p:?}, after={after_p:?}"
+    );
+}
