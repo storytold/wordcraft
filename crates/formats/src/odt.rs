@@ -89,6 +89,11 @@ fn odf_model(doc: &Document) -> Result<craft_wordmodel::Document, String> {
             r.date = utc.clone();
         }
     }
+    for c in shared.comments.values_mut() {
+        if let Some(utc) = &c.date_utc {
+            c.date = utc.clone();
+        }
+    }
     Ok(shared)
 }
 
@@ -185,4 +190,40 @@ pub fn export_template(doc: &Document) -> Result<Vec<u8>, String> {
 
 pub fn export_flat(doc: &Document) -> Result<Vec<u8>, String> {
     craft_odf::text::export_flat(&odf_model(doc)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odf_model_prefers_date_utc_on_comments() {
+        let mut doc = Document::new();
+        let part = doc.add_part(
+            wordcraft_doc::PartKind::Comment,
+            vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Note", Default::default()))],
+        );
+        doc.comments.insert(
+            1,
+            wordcraft_doc::Comment {
+                author: "A".into(),
+                date: "2026-01-01T10:00:00".into(),
+                date_utc: Some("2026-01-01T13:00:00Z".into()),
+                part,
+                ..Default::default()
+            },
+        );
+        let text = "\u{FFFC}Hello\u{FFFC}".to_string();
+        let len = text.len();
+        doc.body = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph {
+            text,
+            objects: vec![wordcraft_doc::InlineObject::CommentStart { id: 1 }, wordcraft_doc::InlineObject::CommentEnd { id: 1 }],
+            runs: vec![wordcraft_doc::Run { len, props: Default::default() }],
+            ..wordcraft_doc::Paragraph::new()
+        })];
+
+        let fodt = String::from_utf8(export_flat(&doc).unwrap()).unwrap();
+        assert!(fodt.contains("2026-01-01T13:00:00Z"), "expected UTC date in exported ODT comment: {fodt}");
+        assert!(!fodt.contains("2026-01-01T10:00:00"), "local wall-clock date should be replaced by date_utc");
+    }
 }
