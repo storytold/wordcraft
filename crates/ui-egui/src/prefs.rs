@@ -147,6 +147,8 @@ pub struct Prefs {
     pub recent_count: usize,
     /// File › Options › General: show the mini toolbar over a selection.
     pub mini_toolbar: bool,
+    /// File › Options › General: show the quick math toolbar while editing an equation.
+    pub math_toolbar: bool,
     /// File › Options › Advanced › Editing: moving a picture or shape snaps it to alignment
     /// guides (on by default; Alt moves freely).
     pub alignment_guides: bool,
@@ -249,6 +251,7 @@ impl Default for Prefs {
             options_pane: "general".into(),
             recent_count: 12,
             mini_toolbar: true,
+            math_toolbar: true,
             alignment_guides: true,
             start_screen: true,
             print_backgrounds: false,
