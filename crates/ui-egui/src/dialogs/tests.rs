@@ -3243,6 +3243,72 @@ fn manage_styles_opens_on_caret_style() {
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
 
+#[test]
+fn modify_style_keeps_the_displayed_complex_script_font_when_it_fell_back_to_latin() {
+    let mut a = app_with("Heading عنوان");
+    a.run("styles.modify", json!({"style":"Normal","chr":{"font":"Georgia"}})).unwrap();
+    let mut h = app_harness(a);
+    h.run_steps(2);
+    open_named(&mut h, "modifyStyle", json!({"style":"Normal"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["fontCs"], "Georgia");
+    set_field(&mut h, "modifyStyle", "font", json!("Cambria"));
+    press(&mut h, "OK");
+    let style = h.state().session.doc.styles.get("Normal").unwrap();
+    assert_eq!(style.chr.font.as_deref(), Some("Cambria"));
+    assert_eq!(style.chr.font_cs.as_deref(), Some("Georgia"));
+}
+
+#[test]
+fn modify_style_keeps_the_complex_script_font_independent() {
+    use egui::accesskit::Role;
+
+    let mut app = app_with("Heading عنوان");
+    app.run("styles.modify", json!({"style": "Normal", "chr": {"font": "Georgia", "fontCs": "Arial"}})).unwrap();
+    app.run("styles.create", json!({"name": "Bilingual", "basedOn": "Normal"})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    open_named(&mut h, "modifyStyle", json!({"style": "Bilingual"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["fontCs"], "Arial");
+    h.get_by_role_and_label(Role::ComboBox, "Complex scripts:").focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::ComboBox, "Complex scripts:").is_focused());
+    set_field(&mut h, "modifyStyle", "fontCs", json!("Tahoma"));
+    press(&mut h, "OK");
+    let style = h.state().session.doc.styles.get("Bilingual").unwrap();
+    assert_eq!(style.chr.font_cs.as_deref(), Some("Tahoma"));
+    assert!(style.chr.font.is_none(), "the Latin family must still follow Normal");
+
+    open_named(&mut h, "modifyStyle", json!({"style": "Bilingual"}));
+    assert_eq!(fields_of(h.state(), "modifyStyle")["fontCs"], "Tahoma");
+    set_field(&mut h, "modifyStyle", "font", json!("Cambria"));
+    press(&mut h, "OK");
+    let style = h.state().session.doc.styles.get("Bilingual").unwrap();
+    assert_eq!(style.chr.font.as_deref(), Some("Cambria"));
+    assert_eq!(style.chr.font_cs.as_deref(), Some("Tahoma"));
+
+    let bytes = wordcraft_engine::io::save_bytes("styles.docx", &h.state().session.doc).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes("styles.docx", &bytes).unwrap();
+    let saved = &reopened.styles.get("Bilingual").unwrap().chr;
+    assert_eq!((&saved.font, &saved.font_cs), (&style.chr.font, &style.chr.font_cs));
+}
+
+#[test]
+fn modify_character_style_accepts_a_typed_complex_script_family() {
+    let mut h = app_harness(app_with("مرحبا"));
+    h.run_steps(2);
+    open_named(&mut h, "modifyStyle", json!({"style": "Strong"}));
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Complex scripts:").click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("Example Arabic".into()));
+    h.key_press(egui::Key::Tab);
+    h.run_steps(3);
+    press(&mut h, "OK");
+    let style = h.state().session.doc.styles.get("Strong").unwrap();
+    assert_eq!(style.chr.font_cs.as_deref(), Some("Example Arabic"));
+    assert!(style.chr.font.is_none());
+}
+
 /// #5833: Modify Style rejects a tab it does not draw and keeps the previous selection.
 #[test]
 fn modify_style_rejects_unsupported_tab() {

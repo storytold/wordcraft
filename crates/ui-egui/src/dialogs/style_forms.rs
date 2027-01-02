@@ -34,6 +34,7 @@ pub(crate) struct ModifyStyleForm {
     id: String,
     name: String,
     font: String,
+    font_cs: String,
     size: f64,
     bold: bool,
     italic: bool,
@@ -82,6 +83,7 @@ impl ModifyStyleForm {
             id: id.into(),
             name: st.name.clone(),
             font: rc.font,
+            font_cs: rc.font_cs,
             size: f64::from(rc.size),
             bold: rc.bold,
             italic: rc.italic,
@@ -105,13 +107,24 @@ impl ModifyStyleForm {
         Some(ModifyStyleForm { start: Some(Box::new(form.clone())), ..form })
     }
 
-    /// Builds `(name_changed, chr, para)` diffs against `self.start`; `font` is the family as the document stores it.
-    fn diff_parts(&self, font: &str, font_changed: bool, bidi: bool) -> (bool, serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
+    /// Compare the two font boxes by their stored family names. Leave inherited
+    /// families and changes made while the dialog was open alone.
+    fn diff_parts(
+        &self,
+        mut stored: impl FnMut(&str) -> String,
+        bidi: bool,
+    ) -> (bool, serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
         let w = self.start.as_deref();
         let name_changed = w.is_none_or(|w| w.name != self.name);
         let mut chr = serde_json::Map::new();
-        if font_changed {
-            chr.insert("font".into(), json!(font));
+        for (key, family, original) in [("font", &self.font, w.map(|w| &w.font)), ("fontCs", &self.font_cs, w.map(|w| &w.font_cs))] {
+            if original == Some(family) {
+                continue;
+            }
+            let name = stored(family);
+            if original.is_none_or(|old| stored(old) != name) {
+                chr.insert(key.into(), json!(name));
+            }
         }
         if w.is_none_or(|w| (self.size - w.size).abs() > 1e-3) {
             chr.insert("size".into(), json!(self.size));
@@ -173,21 +186,10 @@ impl ModifyStyleForm {
         (name_changed, chr, para)
     }
 
-    /// The `styles.modify` parameters; `font` is the family as the document stores it. Only what changed since the
-    /// dialog opened: it shows the style's resolved formatting, and sending it all would give the style a font and
-    /// size of its own, in this document and, saved for new documents, in those; and a change made meanwhile (an
-    /// agent) stays on the fields the user left alone (#4237 review).
-    #[cfg(test)]
-    fn params(&self, font: &str) -> Value {
-        let font_changed = self.start.as_deref().is_none_or(|w| w.font != self.font);
-        let (_, chr, para) = self.diff_parts(font, font_changed, self.bidi);
-        json!({"style": self.id, "name": self.name, "chr": chr, "para": para})
-    }
-
     /// The `styles.modify` parameters for fields that changed since `start`, or `None` when nothing changed so an
     /// untouched OK leaves the style's own properties and base-style inheritance intact (#5833).
-    fn edited_params(&self, font: &str, start_font: &str, bidi: bool) -> Option<Value> {
-        let (name_changed, chr, para) = self.diff_parts(font, font != start_font, bidi);
+    fn edited_params(&self, stored: impl FnMut(&str) -> String, bidi: bool) -> Option<Value> {
+        let (name_changed, chr, para) = self.diff_parts(stored, bidi);
         let mut params = serde_json::Map::new();
         params.insert("style".into(), json!(self.id));
         if name_changed {
@@ -296,15 +298,16 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
     match if form.is_char { 0 } else { form.tab } {
         0 => {
             let actions = [label(tl!("Add Font…"))];
-            Field::new(label(tl!("Font:"))).show(ui, |ui, _| {
-                let mut out =
-                    crate::widgets::font_picker(label(tl!("Font:")), Bind::bound(&mut form.font), catalog, Bind::bound(settings), &actions, None)
-                        .show(ui);
-                crate::widgets::font_box::name_picked_face(&mut out, &mut form.font, catalog);
-                if out.action == Some(0) {
-                    requests.push(Request::AddFont);
-                }
-            });
+            for (name, family) in [(tl!("Font:"), &mut form.font), (tl!("Complex scripts:"), &mut form.font_cs)] {
+                Field::new(label(name)).show(ui, |ui, _| {
+                    let mut out =
+                        crate::widgets::font_picker(label(name), Bind::bound(family), catalog, Bind::bound(settings), &actions, None).show(ui);
+                    crate::widgets::font_box::name_picked_face(&mut out, family, catalog);
+                    if out.action == Some(0) {
+                        requests.push(Request::AddFont);
+                    }
+                });
+            }
             // The form keeps a number; a cleared box leaves the value as it was.
             let mut size = Some(form.size);
             Field::new(label(tl!("Size:")))
@@ -404,6 +407,7 @@ impl StackDialog for ModifyStyleDialog {
         match field {
             "name" => f.name = value.as_str().ok_or_else(wrong)?.to_string(),
             "font" => f.font = value.as_str().ok_or_else(wrong)?.to_string(),
+            "fontCs" => f.font_cs = value.as_str().ok_or_else(wrong)?.to_string(),
             "color" => f.color = value.as_str().ok_or_else(wrong)?.to_string(),
             "size" => f.size = value.as_f64().ok_or_else(wrong)?,
             "before" => f.before = value.as_f64().ok_or_else(wrong)?,
@@ -430,6 +434,7 @@ impl StackDialog for ModifyStyleDialog {
         Some(json!({
             "name": f.name,
             "font": f.font,
+            "fontCs": f.font_cs,
             "size": f.size,
             "color": f.color,
             "bold": f.bold,
@@ -446,6 +451,12 @@ impl StackDialog for ModifyStyleDialog {
             "newDocuments": f.new_documents,
         }))
     }
+}
+
+fn script_uses_latin_fallback(app: &WordApp, id: &str, is_char: bool) -> bool {
+    let styles = &app.session.doc.styles;
+    let base = if is_char { "Normal" } else { id };
+    styles.para_style_props(base).1.font_cs.is_none() && (!is_char || styles.chain(id).iter().all(|s| s.chr.font_cs.is_none()))
 }
 
 /// Brings the recent fonts in for the font box.
@@ -470,8 +481,6 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     }
     app.set_font_picker_settings(settings);
     if let Some(form) = filed {
-        let font = app.previews.font_stored(&form.font);
-        let start_font = form.start.as_deref().map(|s| app.previews.font_stored(&s.font)).unwrap_or_default();
         // New documents too: in the same step, so a template that can't be saved changes nothing here either and the
         // dialog stays open with the user's edits (#4237 review).
         let current_bidi = app
@@ -482,7 +491,20 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
             .map(|_| app.session.doc.styles.para_style_props(&form.id).0.bidi.unwrap_or(false))
             .unwrap_or(form.bidi);
         let mut commands = Vec::new();
-        if let Some(params) = form.edited_params(&font, &start_font, current_bidi) {
+        if let Some(mut params) = form.edited_params(|name| app.previews.font_stored(name), current_bidi) {
+            // If Complex scripts only mirrored Font, changing Font would otherwise
+            // silently change both boxes. A stored or inherited fontCs wins.
+            if let Some(chr) = params.get_mut("chr").and_then(Value::as_object_mut)
+                && chr.contains_key("font")
+                && !chr.contains_key("fontCs")
+                && let Some(start) = form.start.as_deref()
+                && let Some(current) = ModifyStyleForm::read(app, &form.id)
+                && current.font_cs == start.font_cs
+                && current.font == current.font_cs
+                && script_uses_latin_fallback(app, &form.id, form.is_char)
+            {
+                chr.insert("fontCs".into(), json!(current.font_cs));
+            }
             commands.push(("styles.modify".to_string(), params));
         }
         if form.new_documents {
@@ -571,7 +593,7 @@ mod tests {
         let a = app();
         let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
         form.italic = true;
-        let params = form.params("Calibri");
+        let params = form.edited_params(str::to_owned, form.bidi).unwrap();
         assert_eq!(keys(&params, "chr"), ["italic"], "{params}");
         assert!(keys(&params, "para").is_empty(), "{params}");
     }
@@ -582,7 +604,7 @@ mod tests {
         a.run("styles.modify", json!({"style": "Strong", "chr": {"color": "FF0000"}})).unwrap();
         let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
         form.color = "auto".into();
-        a.run("styles.modify", form.params("Calibri")).unwrap();
+        a.run("styles.modify", form.edited_params(str::to_owned, form.bidi).unwrap()).unwrap();
         assert_eq!(a.session.doc.styles.get("Strong").and_then(|s| s.chr.color), Some(TextColor::Auto));
     }
 
@@ -597,7 +619,7 @@ mod tests {
         form.color = "00FF00".into();
         form.before = 7.0;
         form.after = 9.0;
-        a.run("styles.modify", form.params("Calibri")).unwrap();
+        a.run("styles.modify", form.edited_params(str::to_owned, form.bidi).unwrap()).unwrap();
         let st = a.session.doc.styles.get("Heading1").expect("Heading1");
         assert_eq!((st.chr.size, st.chr.bold), (Some(23.0), Some(false)));
         assert_eq!(st.chr.color, Some(TextColor::Rgb(wordcraft_doc::Rgb(0, 255, 0))));
@@ -612,7 +634,7 @@ mod tests {
         let mut form = ModifyStyleForm::read(&a, "Strong").expect("Strong");
         form.italic = true;
         a.run("styles.modify", json!({"style": "Strong", "chr": {"size": 30.0}})).unwrap();
-        a.run("styles.modify", form.params("Calibri")).unwrap();
+        a.run("styles.modify", form.edited_params(str::to_owned, form.bidi).unwrap()).unwrap();
         let st = a.session.doc.styles.get("Strong").expect("Strong");
         assert_eq!((st.chr.italic, st.chr.size), (Some(true), Some(30.0)), "the size set meanwhile stays");
     }
