@@ -138,6 +138,38 @@ fn relative_font_sizes_keep_the_caret_and_word_targets() {
 }
 
 #[test]
+fn relative_font_sizes_change_the_size_waiting_inside_a_word() {
+    for (command, word, typed) in
+        [("format.growFont", 14.0, 22.0), ("format.shrinkFont", 11.0, 18.0), ("format.growFont1", 13.0, 21.0), ("format.shrinkFont1", 11.0, 19.0)]
+    {
+        let mut s = Session::new(Document::from_text("ab cd"));
+        s.run("select.all", &json!({})).unwrap();
+        s.run("format.size", &json!({"size": 12})).unwrap();
+        s.run("select.range", &json!({"anchor": Pos::body(0, 2), "focus": Pos::body(0, 3)})).unwrap();
+        s.run("format.size", &json!({"size": 20})).unwrap();
+        s.run("caret.set", &json!({"pos": Pos::body(0, 3)})).unwrap();
+        s.run("text.backspace", &json!({})).unwrap();
+        // The word is 12 pt but typing here takes the deleted space's 20 pt.
+        let size = |s: &mut Session| s.run("format.state", &json!({})).unwrap()["size"].clone();
+        assert_eq!(size(&mut s), json!(20.0));
+        let before = s.doc.clone();
+        s.run(command, &json!({})).unwrap();
+        assert_eq!(size(&mut s), json!(typed), "{command}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc, before);
+        assert_eq!(size(&mut s), json!(20.0));
+        s.run("edit.redo", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text":"X"})).unwrap();
+        let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
+        assert_eq!(p.text, "abXcd");
+        for (off, expected) in [(1, word), (2, typed), (3, word)] {
+            let c = p.props_of_char(off);
+            assert_eq!((c.size, c.size_cs), (Some(expected), Some(expected)), "{command}");
+        }
+    }
+}
+
+#[test]
 fn relative_font_sizes_keep_column_cell_and_text_box_targets() {
     use wordcraft_doc::{Path, StoryRef};
 
