@@ -391,6 +391,12 @@ pub(super) fn line_end_levels(text: &str, rtl_para: bool, hints: &DirectionHints
         return Vec::new();
     }
     let orders = run_orders(&chars, hints);
+    // A bracket keeps the level its pair gives it (UAX #9 rule N0): Word ends "Scala (Lisp)"
+    // with ")" after "Lisp" where the line wraps after it.
+    let bracket = |c: char| {
+        use unicode_bidi::BidiDataSource;
+        unicode_bidi::HardcodedBidiData.bidi_matched_opening_bracket(c).is_some()
+    };
     // Outside embeddings a character laid out right to left is at level 1, and one laid out left
     // to right at the paragraph's level, or the next even one above it (UAX #9 rules I1 and I2).
     let level = |rtl: bool| if rtl { 1 } else { 2 * u8::from(rtl_para) };
@@ -398,6 +404,9 @@ pub(super) fn line_end_levels(text: &str, rtl_para: bool, hints: &DirectionHints
         .iter()
         .map(|cl| {
             let span = char_span(&chars, &(cl.start..cl.end));
+            if chars.get(span.clone()).unwrap_or_default().iter().any(|ch| ch.shown && bracket(ch.c)) {
+                return AtLineEnd::Stops;
+            }
             let mut dirs = chars
                 .get(span.clone())
                 .unwrap_or_default()
@@ -575,13 +584,18 @@ pub(super) fn reorder_line(pl: &ParaLayout, line: &mut Line, width: f32) {
     let mut levels: Vec<u8> = (c0..c1).map(|k| pl.clusters.get(k).and_then(|c| pl.bidi_levels.get(c.start)).copied().unwrap_or(para_level)).collect();
     // In Word 2013 layout, the spaces and punctuation ending a line that wraps or breaks take
     // their run's direction ([`line_end_levels`]); the break itself and the paragraph's last line
-    // keep theirs.
+    // keep theirs. Before a manual line break, rule L1 leaves those spaces at that level, as Word
+    // does: spaces typed after "Lua" stay between it and the Hebrew word before it.
+    let mut kept = vec![false; n];
     if line.end != LineEnd::Para && !pl.line_end_levels.is_empty() {
         for (i, k) in (c0..c1).enumerate().rev() {
             match pl.line_end_levels.get(k).copied().unwrap_or(AtLineEnd::Stops) {
                 AtLineEnd::Takes(l) => {
                     if let Some(v) = levels.get_mut(i) {
                         *v = l;
+                    }
+                    if let Some(kp) = kept.get_mut(i) {
+                        *kp = line.end == LineEnd::LineBreak;
                     }
                 }
                 AtLineEnd::Passes => {}
@@ -595,16 +609,20 @@ pub(super) fn reorder_line(pl: &ParaLayout, line: &mut Line, width: f32) {
         }
     }
     // L1: tabs and breaks, and the whitespace before them or at the end of the line, take the
-    // paragraph level (so trailing spaces stay at the line's end edge).
+    // paragraph level (so trailing spaces stay at the line's end edge). What takes no room (a
+    // marker, a floating picture's anchor, a hidden picture) is passed over, like the characters
+    // rule X9 removes.
     let mut trailing = true;
     for (i, k) in (c0..c1).enumerate().rev() {
-        let kind = pl.clusters.get(k).map(|c| c.kind);
-        let reset = match kind {
+        let cluster = pl.clusters.get(k);
+        let reset = match cluster.map(|c| c.kind) {
             Some(ClKind::Tab | ClKind::LineBreak) => {
                 trailing = true;
                 true
             }
-            Some(ClKind::Space | ClKind::PageBreak | ClKind::ColumnBreak | ClKind::Marker) => trailing,
+            Some(ClKind::Space) => trailing && !kept.get(i).copied().unwrap_or(false),
+            Some(ClKind::PageBreak | ClKind::ColumnBreak | ClKind::Marker) => trailing,
+            Some(ClKind::Object(_)) if cluster.is_some_and(|c| !super::takes_room(c)) => trailing,
             _ => {
                 trailing = false;
                 false

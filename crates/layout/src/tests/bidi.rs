@@ -503,6 +503,24 @@ fn run_hints(runs: &[(&str, bool)]) -> (String, DirectionHints) {
     (s, hints)
 }
 
+/// A picture: floating (wrapped square, so only its anchor is in the line) or inline and hidden.
+fn picture(float: wordcraft_doc::para::Float) -> wordcraft_doc::InlineObject {
+    wordcraft_doc::InlineObject::Image {
+        media: "m".into(),
+        w: 30.0,
+        h: 20.0,
+        alt: String::new(),
+        float,
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    }
+}
+
+fn floating_picture() -> wordcraft_doc::InlineObject {
+    picture(wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, x: 20.0, y: 300.0, ..Default::default() })
+}
+
 /// Direction marks, invisible characters and inline pictures take their run's direction, as in
 /// Word: a zero-width space that is a `w:rtl` run of its own splits two Latin words like a space, an RLM
 /// inside a Latin run doesn't, an LRM in a `w:rtl` run does, and a picture in a Latin run stays
@@ -563,24 +581,26 @@ fn marks_invisible_characters_and_pictures_take_their_runs_direction() {
     let xs = |anchored: bool| {
         let mut d = marked_rtl(doc_of(&[(&format!("{word} 5 ב"), true)]), 0, word.len());
         if anchored {
-            let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, x: 20.0, y: 300.0, ..Default::default() };
-            let pic = wordcraft_doc::InlineObject::Image {
-                media: "m".into(),
-                w: 30.0,
-                h: 20.0,
-                alt: String::new(),
-                float,
-                crop: [0.0; 4],
-                fx: Default::default(),
-                ole: None,
-            };
-            d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(word.len(), pic, &Default::default()).unwrap();
+            d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+                .unwrap()
+                .insert_object(word.len(), floating_picture(), &Default::default())
+                .unwrap();
         }
         let shift = if anchored { obj.len() } else { 0 };
         let l = lay(&d);
         [0, word.len(), word.len() + 1, word.len() + 3].map(|o| cluster_x(&l, 0, if o < word.len() { o } else { o + shift }))
     };
     assert_eq!(xs(true), xs(false), "a floating picture's anchor leaves the line as it is");
+    // A hidden inline picture is ordered as a shown one (Word still shows it): in a `w:rtl` run
+    // between two Latin words it splits them, and Ruby comes first.
+    let s = "מילה Lua Ruby.";
+    let ruby = s.find("Ruby").unwrap();
+    let mut d = marked_rtl(doc_of(&[(s, true)]), 0, "מילה ".len());
+    let hidden = picture(wordcraft_doc::para::Float { hidden: true, ..Default::default() });
+    let props = wordcraft_doc::props::CharProps { rtl: Some(true), ..Default::default() };
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(ruby, hidden, &props).unwrap();
+    let l = lay(&d);
+    assert!(cluster_x(&l, 0, ruby + obj.len()) < cluster_x(&l, 0, s.find("Lua").unwrap()), "{s:?}: Ruby is left of Lua, as in Word");
 }
 
 /// Text that isn't shown (bookmarks, hidden text, deletions that are hidden) takes no part in the
@@ -739,23 +759,52 @@ fn in_word_2013_layout_a_wrapped_line_ends_as_its_run_does() {
     let line = &pl.lines[0];
     let slash = (line.c0..line.c1).rev().find(|&k| pl.clusters[k].kind == ClKind::Text).unwrap();
     let at = pl.clusters[slash].end;
-    let float = wordcraft_doc::para::Float { wrap: wordcraft_doc::para::Wrap::Square, x: 20.0, y: 300.0, ..Default::default() };
-    let pic = wordcraft_doc::InlineObject::Image {
-        media: "m".into(),
-        w: 30.0,
-        h: 20.0,
-        alt: String::new(),
-        float,
-        crop: [0.0; 4],
-        fx: Default::default(),
-        ole: None,
-    };
     let props = wordcraft_doc::props::CharProps { rtl: Some(true), ..Default::default() };
-    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(at, pic, &props).unwrap();
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object(at, floating_picture(), &props).unwrap();
     let l = lay(&d);
     let (pl, _) = first_line(&l, 0);
     let line = &pl.lines[0];
     assert_eq!(pl.clusters[leftmost_text(pl, line)].start, at - 1, "{s:?}: with a floating picture after it, the slash is at the line's left end");
+    // Spaces typed with a Latin keyboard after "Lua" before a manual line break stay between it
+    // and the Hebrew word before it, as in Word, and a floating picture anchored after them
+    // changes nothing. In text typed in WordCraft (no `w:rtl`) they take the paragraph's level at
+    // the line's end (rule L1), the anchor or not.
+    let (word, before) = ("מילה ", "מילה Lua        ");
+    let xs = |anchored: bool, marked: bool| {
+        let (s, d) = broken_line_doc(before, "Next שורה", true);
+        let mut d = if marked { marked_rtl(marked_rtl(d, 0, word.len()), before.len(), s.len()) } else { d };
+        if anchored {
+            d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0))
+                .unwrap()
+                .insert_object(before.len(), floating_picture(), &Default::default())
+                .unwrap();
+        }
+        let l = lay(&d);
+        [0, word.len() - 1, word.len(), before.len() - 1].map(|o| cluster_x(&l, 0, o))
+    };
+    for marked in [true, false] {
+        let x = xs(false, marked);
+        assert_eq!(xs(true, marked), x, "{before:?}: a floating picture's anchor before the break leaves the line as it is");
+        assert_eq!(x[2] < x[3] && x[3] < x[0], marked, "{before:?}: the spaces are between Lua and the Hebrew word only in w:rtl text: {x:?}");
+    }
+}
+
+/// A bracket ending a wrapped line keeps the level its pair gives it (UAX #9 rule N0), as in
+/// Word: in "Go (Lua) " over and over in one `w:rtl` run, with no-break spaces so each line ends
+/// after a ")", every line starts at its left end with "Go" and ends with "(Lua)", where the
+/// line-end rule alone would send the ")" to the left end.
+#[test]
+fn a_bracket_ending_a_line_stays_with_its_pair() {
+    crate::test_fonts();
+    let (s, d) = wrapped_doc("מילה ", "Go\u{a0}(Lua) ", true);
+    let d = marked_rtl(d, 0, s.len());
+    let l = lay(&d);
+    let (pl, _) = first_line(&l, 0);
+    assert!(pl.lines.len() > 2);
+    for line in &pl.lines[..pl.lines.len() - 1] {
+        let c = &pl.clusters[leftmost_text(pl, line)];
+        assert!(s[c.start..].starts_with("Go"), "{s:?}: a line starts at its left end with Go, not {:?}", &s[c.start..c.end]);
+    }
 }
 
 /// The spaces and punctuation at the edges of a Latin run without `w:rtl` (typed with a Latin
