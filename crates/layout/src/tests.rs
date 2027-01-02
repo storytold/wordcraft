@@ -6081,6 +6081,41 @@ fn display_has_glyphs_and_marks() {
     assert!(items.iter().any(|i| matches!(i, display::Draw::Mark { ch: '→', .. })));
 }
 
+/// #12895: Word's small black square in the margin next to a paragraph with a Line and
+/// Page Breaks setting, shown with the paragraph marks and only on its first line.
+#[test]
+fn pagination_settings_show_a_square_beside_the_first_line() {
+    crate::test_fonts();
+    let mut d = Document::from_text("Plain\nBreak before\nKept with next\nLast");
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.page_break_before = Some(true);
+    {
+        let kept = d.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+        kept.props.keep_next = Some(true);
+        kept.props.indent_left = Some(144.0);
+    }
+    let l = lay(&d);
+    let squares = |opts: &display::DisplayOptions| -> Vec<(usize, f32, f32)> {
+        l.pages
+            .iter()
+            .enumerate()
+            .flat_map(|(page, p)| {
+                display::page_display(&d, p, opts).into_iter().filter_map(move |i| match i {
+                    display::Draw::Mark { ch: '■', x, baseline, .. } => Some((page, x, baseline)),
+                    _ => None,
+                })
+            })
+            .collect()
+    };
+    let shown = squares(&display::DisplayOptions { marks: true, ..Default::default() });
+    assert_eq!(shown.len(), 2, "one square for Page break before and one for Keep with next: {shown:?}");
+    assert!(shown.iter().all(|&(page, ..)| page == 1), "both squares are on the second page: {shown:?}");
+    assert!(shown[0].1 < 72.0, "the unindented paragraph's square sits in the page margin: {shown:?}");
+    assert!((180.0..216.0).contains(&shown[1].1), "the indented paragraph's square follows its first line's start edge: {shown:?}");
+    assert!(squares(&display::DisplayOptions::default()).is_empty(), "no square while formatting marks are hidden");
+    let always = display::DisplayOptions { always: display::FormattingMarks { paragraphs: true, ..Default::default() }, ..Default::default() };
+    assert_eq!(squares(&always).len(), 2, "the square follows the paragraph-marks choice");
+}
+
 #[test]
 fn a_pilcrow_is_drawn_in_its_paragraph_marks_font() {
     crate::test_fonts();
