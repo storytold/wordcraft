@@ -2634,3 +2634,70 @@ fn update_fields_under_restricted_editing_leaves_protected_tracked_page_ranges_a
     assert_eq!(title_result(&s), "Fresh form title", "forms: field inside fillable control updates");
     assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap(), &before_page_two, "forms: tracked PAGE/NUMPAGES outside stay untouched");
 }
+
+/// #9878 review (5122679903): under `readOnly` or `forms` protection, tracked PAGE/NUMPAGES
+/// ranges wholly inside an editable region or fillable control refresh on F9, while ranges
+/// outside (or inside a locked inner control) stay untouched and `trackedChanges` still skips all.
+#[test]
+fn update_fields_refreshes_tracked_page_ranges_inside_editable_regions() {
+    use wordcraft_doc::{ContentControl, ControlKind, ControlLock};
+
+    let range_span = |s: &Session, idx: usize| {
+        let f = &s.doc.field_ranges(StoryRef::Body)[idx];
+        (f.start.clone(), Pos { off: f.end.off + OBJ.len_utf8(), ..f.end.clone() })
+    };
+
+    // Case 1: readOnly with a permStart/permEnd exception tightly wrapping the first PAGE range on page 2.
+    let mut s = Session::new(synthetic_tracked_page_ranges_doc());
+    let (a, b) = range_span(&s, 0);
+    s.sel = Selection { anchor: a, focus: b };
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+    let p = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+    assert_eq!(p.plain_text(), "Open page: 2 of 89; locked page: 89 of 89.", "readOnly: PAGE inside exception refreshes, others stay stale");
+    let ranges = s.doc.field_ranges(StoryRef::Body);
+    let page_off = ranges[0].start.off + OBJ.len_utf8();
+    assert_eq!((p.props_of_char(page_off).del, p.props_of_char(page_off).ins), (None, None), "readOnly: refreshed PAGE drops old revisions");
+    let numpages_off = ranges[1].start.off + OBJ.len_utf8();
+    assert_eq!(
+        (p.props_of_char(numpages_off).del, p.props_of_char(numpages_off + 1).ins),
+        (Some(0), Some(1)),
+        "readOnly: outside NUMPAGES keeps revisions"
+    );
+
+    // Case 2: forms mode with a fillable control wrapping PAGE and a locked inner control inside a
+    // fillable control wrapping NUMPAGES.
+    let mut s = Session::new(synthetic_tracked_page_ranges_doc());
+    let (f0_start, f0_end) = range_span(&s, 0);
+    let (f1_start, f1_end) = range_span(&s, 1);
+    let mut locked = ContentControl::new(ControlKind::RichText);
+    locked.lock = ControlLock::ContentLocked;
+    let plain = CharProps::default();
+    let p_mut = s.doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    // Insert back-to-front so earlier offsets remain valid.
+    p_mut.insert_object(f1_end.off, InlineObject::ControlEnd, &plain).unwrap();
+    p_mut.insert_object(f1_end.off, InlineObject::ControlEnd, &plain).unwrap();
+    p_mut.insert_object(f1_start.off, InlineObject::ControlStart { control: Box::new(locked) }, &plain).unwrap();
+    p_mut.insert_object(f1_start.off, InlineObject::ControlStart { control: Box::new(ContentControl::new(ControlKind::RichText)) }, &plain).unwrap();
+    p_mut.insert_object(f0_end.off, InlineObject::ControlEnd, &plain).unwrap();
+    p_mut.insert_object(f0_start.off, InlineObject::ControlStart { control: Box::new(ContentControl::new(ControlKind::RichText)) }, &plain).unwrap();
+    s.run("review.restrict", &json!({"mode": "forms"})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+    let p = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+    assert_eq!(
+        p.plain_text(),
+        "Open page: 2 of 89; locked page: 89 of 89.",
+        "forms: PAGE in fillable control refreshes; locked inner control and outside ranges stay untouched"
+    );
+
+    // Case 3: trackedChanges skips all tracked PAGE/NUMPAGES ranges even with an exception, without error.
+    let mut s = Session::new(synthetic_tracked_page_ranges_doc());
+    let (a, b) = range_span(&s, 0);
+    s.sel = Selection { anchor: a, focus: b };
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "trackedChanges"})).unwrap();
+    let before = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap().clone();
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(s.doc.para(StoryRef::Body, &Path::top(1)).unwrap(), &before, "trackedChanges: all tracked ranges stay untouched");
+}

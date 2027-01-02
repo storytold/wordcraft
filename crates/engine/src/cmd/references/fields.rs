@@ -784,9 +784,17 @@ pub(super) fn update_page_ranges(s: &mut Session) -> Result<bool, CmdError> {
     use wordcraft_layout::fields::{FieldCtx, field_name, field_text};
 
     let body = StoryRef::Body;
-    if crate::cmd::protect::editing_restricted(&s.doc) {
-        return Ok(false);
-    }
+    let editable = if crate::cmd::protect::editing_restricted(&s.doc) {
+        let Some(ranges) = crate::cmd::protect::editable_ranges(s) else {
+            return Ok(false);
+        };
+        if ranges.is_empty() {
+            return Ok(false);
+        }
+        Some(ranges)
+    } else {
+        None
+    };
     let mut fields = s.doc.field_ranges(body);
     // Ranges are sorted by start. The nesting depth resets inside each
     // cell, so also skip tables enclosed by an outer field.
@@ -800,6 +808,9 @@ pub(super) fn update_page_ranges(s: &mut Session) -> Result<bool, CmdError> {
             && f.start.path == f.end.path
             && !f.instr.trim_start().starts_with('=')
             && matches!(field_name(&f.instr).as_str(), "PAGE" | "NUMPAGES")
+            && editable
+                .as_ref()
+                .is_none_or(|ranges| ranges.iter().any(|(start, end)| start.story == body && end.story == body && *start <= f.start && f.end < *end))
     });
     if fields.is_empty() {
         return Ok(false);
