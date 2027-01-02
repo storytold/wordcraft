@@ -6226,6 +6226,25 @@ fn empty_breaks_around_columns_keep_their_marks_off_the_text() {
 }
 
 #[test]
+fn an_empty_break_keeps_its_mark_off_a_following_section_with_narrower_margins() {
+    crate::test_fonts();
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut d = Document::from_text("Above\n\nBelow");
+    let first = SectionProps { margin_left: 72.0, margin_right: 72.0, ..Default::default() };
+    d.last_section = SectionProps { start: SectionStart::Continuous, margin_left: 36.0, margin_right: 36.0, ..first.clone() };
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = Some(Box::new(first));
+    let layout = lay(&d);
+    let page = &layout.pages[0];
+    let items = display::page_display(&d, page, &display::DisplayOptions { marks: true, ..Default::default() });
+    for item in &items {
+        if let display::Draw::MarkText { x, size, text, .. } = item {
+            let right = x + display::mark_text_width(text, *size);
+            assert!(right <= 36.0 || *x >= page.w - 36.0, "{text} occupies {x}..{right} inside the next section's text");
+        }
+    }
+}
+
+#[test]
 fn a_section_mark_on_a_short_line_stays_inside_its_column() {
     crate::test_fonts();
     use wordcraft_doc::section::{SectionProps, SectionStart};

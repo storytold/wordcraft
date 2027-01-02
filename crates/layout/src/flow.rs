@@ -337,8 +337,9 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
             };
             (pb.y, pb.prev, pb.content_bottom) = (y_left, prev, content_bottom);
             let mirror = ctx.mirror && !pb.sect.text_direction.is_turned();
+            let span = mark_text_span(ctx, pb, block);
             if let Some(page) = pb.page() {
-                strip_mark(page, drawn, true, closes_section.then_some(block), mirror);
+                strip_mark(page, drawn, true, closes_section.then_some(block), (span, mirror));
             }
         }
         return;
@@ -356,10 +357,11 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         if (pb.pages.len(), pb.col) == at && pb.y > bottom + 0.01 {
             (pb.y, pb.prev, pb.content_bottom) = (bottom.max(y), prev, content_bottom);
             let mirror = ctx.mirror && !pb.sect.text_direction.is_turned();
+            let span = mark_text_span(ctx, pb, block);
             if p.objects.is_empty()
                 && let Some(page) = pb.page()
             {
-                strip_mark(page, drawn, false, Some(block), mirror);
+                strip_mark(page, drawn, false, Some(block), (span, mirror));
             }
         }
         return;
@@ -367,18 +369,45 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
     place_para_in_flow(ctx, pb, p, block, body_top);
 }
 
-/// Remove the list label from a mark's lines; optionally keep its other drawing items.
-fn strip_mark(page: &mut Page, drawn: usize, keep_others: bool, section_end: Option<usize>, mirror: bool) {
-    // The following text can start on the very same line. Reserve the wider page margin
-    // for the break label without moving the caret or taking space from either section.
+/// The left and right edges across the page of the text that can stand on the line of the empty
+/// paragraph `block` closing the section being placed: that section's own text, the following
+/// continuous section's (its margins differ from the page body's, the first section's), and what
+/// the paragraph after it reaches out with negative indents. Unturned, like the page being built.
+fn mark_text_span(ctx: &Ctx, pb: &PageBuilder, block: usize) -> (f32, f32) {
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let span = |s: &SectionProps| (s.margin_left + s.gutter, s.margin_left + s.gutter + s.text_width());
+    let own = span(pb.sect);
+    let Some((_, next)) =
+        ctx.hf.sections.get(pb.sect_idx + 1).filter(|(_, n)| n.start == SectionStart::Continuous && n.text_direction == pb.sect.text_direction)
+    else {
+        return own;
+    };
+    let (mut left, mut right) = if next.text_direction.is_turned() { span(&crate::vertical::unturned_sect(next, 0.0)) } else { span(next) };
+    if let Some(after) = block.checked_add(1).and_then(|i| ctx.doc.body.get(i)).and_then(|b| b.as_para()) {
+        let r = ctx.doc.styles.resolve_para(&after.props);
+        let (out_left, out_right) = ((r.indent_left + r.indent_first.min(0.0)).min(r.indent_left).min(0.0), r.indent_right.min(0.0));
+        // Mirrored indents swap sides on even pages: allow for either.
+        let (out_left, out_right) = if r.mirror_indents { (out_left.min(out_right), out_left.min(out_right)) } else { (out_left, out_right) };
+        left += out_left;
+        right -= out_right;
+    }
+    (own.0.min(left), own.1.max(right))
+}
+
+/// Remove the list label from a mark's lines; optionally keep its other drawing items. `span` is
+/// where the text that can share the mark's line stands (see [`mark_text_span`]).
+fn strip_mark(page: &mut Page, drawn: usize, keep_others: bool, section_end: Option<usize>, (span, mirror): ((f32, f32), bool)) {
+    // The following text can start on the very same line. Reserve the wider margin, outside the
+    // page body and every section's text on that line, for the break label without moving the
+    // caret or taking space from either section.
     // Mirroring moves the body after layout. Measure from the paragraph so the mark
     // moves with it, allowing for the space on each side after the move. (`mirror` is false for
     // a turned section: the move is across the turned page, not along the margins measured here.)
-    let (mut left, mut right) = (page.body.x, page.w - page.markup - page.body.right());
-    if mirror && page.number.is_multiple_of(2) {
-        std::mem::swap(&mut left, &mut right);
-    }
-    let margin = if left >= right { (page.body.x - left, page.body.x) } else { (page.body.right(), page.body.right() + right) };
+    let (text_left, text_right) = (page.body.x.min(span.0), page.body.right().max(span.1));
+    let room = page.w - page.markup;
+    let shift = if mirror && page.number.is_multiple_of(2) { (room - page.body.right()) - page.body.x } else { 0.0 };
+    let (left, right) = (text_left + shift, room - text_right - shift);
+    let margin = if left >= right { (text_left - left, text_left) } else { (text_right, text_right + right) };
     let tail = page.items.split_off(drawn.min(page.items.len()));
     page.items.extend(tail.into_iter().filter_map(|item| match item {
         Placed::Lines { story, path, mut para, l0, l1, x, y, turn } => {
