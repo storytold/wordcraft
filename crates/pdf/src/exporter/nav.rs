@@ -2,8 +2,8 @@ use wordcraft_doc::numbering::NumberingIndex;
 use wordcraft_doc::section::NumFormat;
 
 use super::{
-    Annotation, ClKind, DocPath, Draw, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkRect, LinkTag, Outline, OutlineNode, Placed, Point,
-    StoryRef, Target, XyzDestination, krilla, write,
+    Annotation, ClKind, Draw, Exporter, Fit, HashMap, LineEnd, LinkAnnotation, LinkRect, LinkTag, Outline, OutlineNode, Placed, Point, StoryRef,
+    Target, XyzDestination, krilla, write,
 };
 
 /// A leading page or column break can be placed separately from the heading.
@@ -25,49 +25,73 @@ impl Exporter<'_> {
     /// in a paragraph split across pages need not be the paragraph's first page.
     pub(crate) fn bookmark(&self, name: &str) -> Option<(usize, f32, f32)> {
         let (exact, folded) = self.bookmarks.get_or_init(|| {
-            let (mut exact, mut folded) = (HashMap::new(), HashMap::new());
+            let mut exact = HashMap::<_, super::BookmarkCandidates>::new();
+            let mut folded = HashMap::<_, super::BookmarkCandidates>::new();
             for (n, pos) in self.doc.bookmarks() {
-                folded.entry(n.to_ascii_lowercase()).or_insert_with(|| pos.clone());
-                exact.entry(n).or_insert(pos);
+                folded.entry(n.to_ascii_lowercase()).or_default().positions.push(pos.clone());
+                exact.entry(n).or_default().positions.push(pos);
             }
             (exact, folded)
         });
-        let pos = exact.get(name).or_else(|| folded.get(&name.to_ascii_lowercase()))?.clone();
-        if let Some(c) = self.lay.caret(&pos)
-            && let Some((out, fit)) = self.out_index.get(&c.page)
-        {
-            // The left edge of the paragraph's piece on that page, at the top of the line.
-            let x = self
-                .lay
-                .index
-                .get(&(pos.story, pos.path.clone()))
-                .into_iter()
-                .flatten()
-                .filter(|(pi, _)| *pi == c.page)
-                .find_map(|(pi, ii)| match self.lay.pages.get(*pi).and_then(|p| p.items.get(*ii)) {
-                    Some(Placed::Lines { x, .. }) => Some(*x),
-                    _ => None,
-                })
-                .unwrap_or(c.x);
-            let (x, y) = fit.point(x, c.top);
-            return Some((*out, x, y));
-        }
-        self.locate(pos.story, &pos.path)
+        // Only fall back to a folded name if there was no exact match, not if an exact
+        // match exists but has no destination.
+        let candidates = exact.get(name).or_else(|| folded.get(&name.to_ascii_lowercase()))?;
+        *candidates.destination.get_or_init(|| self.first_bookmark(&candidates.positions))
     }
 
-    /// The first output page showing a paragraph, with the top of its first line.
-    fn locate(&self, story: StoryRef, path: &DocPath) -> Option<(usize, f32, f32)> {
-        let places = self.lay.index.get(&(story, path.clone()))?;
-        for (pi, ii) in places {
-            let Some((out, fit)) = self.out_index.get(pi) else { continue };
-            let Some(page) = self.lay.pages.get(*pi) else { continue };
-            let (x, y) = match page.items.get(*ii) {
-                Some(Placed::Lines { x, y, .. }) => fit.point(*x, *y),
-                _ => (0.0, 0.0),
-            };
-            return Some((*out, x, y));
+    /// Prefer the first bookmark whose own line is exported. Keep the first continuation
+    /// only in case none of the bookmarks has its own line in the output.
+    fn first_bookmark(&self, positions: &[wordcraft_doc::Pos]) -> Option<(usize, f32, f32)> {
+        let mut fallback = None;
+        for pos in positions {
+            let Some(pieces) = self.lay.index.get(&(pos.story, pos.path.clone())) else { continue };
+            let caret = self.lay.caret(pos);
+            let mut original = None;
+            for &(pi, ii) in pieces {
+                let Some(Placed::Lines { para, l0, l1, x, y, turn, .. }) = self.lay.pages.get(pi).and_then(|p| p.items.get(ii)) else { continue };
+                let line_top = |line: usize| {
+                    if !(*l0..*l1).contains(&line) {
+                        return None;
+                    }
+                    let dy = para.lines.get(line)?.top - para.lines.get(*l0)?.top;
+                    Some(wordcraft_layout::turn_point(*turn, *x, *y, 0.0, dy).1)
+                };
+                let Some((out, fit)) = self.out_index.get(&pi) else {
+                    // A table header can repeat in another column or on another page. The
+                    // caret belongs to the first copy; keep its offset from that line.
+                    if let Some(c) = &caret
+                        && c.page == pi
+                        && original.is_none()
+                    {
+                        let line = para.line_of(pos.off);
+                        original = line_top(line).map(|top| (line, c.top - top));
+                    }
+                    continue;
+                };
+                let place = |top| {
+                    let (x, y) = fit.point(*x, top);
+                    (*out, x, y)
+                };
+                // Without a caret no line of this paragraph is known to hold the bookmark, so
+                // the piece is only a continuation: a later duplicate may have its own line.
+                let Some(c) = &caret else {
+                    fallback.get_or_insert_with(|| place(*y));
+                    continue;
+                };
+                // A paragraph can span columns on one page. Use the left edge of the piece with the caret.
+                if c.page == pi && (*l0..*l1).contains(&para.line_of(pos.off)) {
+                    return Some(place(c.top));
+                }
+                if let Some((line, offset)) = original
+                    && let Some(top) = line_top(line)
+                    && para.line_of(pos.off) == line
+                {
+                    return Some(place(top + offset));
+                }
+                fallback.get_or_insert_with(|| place(*y));
+            }
         }
-        None
+        fallback
     }
 
     pub(super) fn link_target(&self, target: &str) -> Option<Target> {
