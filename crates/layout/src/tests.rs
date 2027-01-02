@@ -26677,3 +26677,178 @@ fn bare_code_wingdings_bullet_draws_its_square() {
     // own glyph at the private-use code, keeping Word's line height) or not.
     assert_eq!(label.text, "\u{25AA}");
 }
+
+/// #11051: a click picks the object drawn on top, not the one whose area is listed last: a
+/// shape in front of the text over a picture in line with it, the shape anchored before the
+/// picture; and of two objects behind the text, the one drawn over the other, whichever comes first.
+#[test]
+fn a_click_picks_the_object_drawn_on_top() {
+    crate::test_fonts();
+    use wordcraft_doc::para::{Float, Wrap};
+    // (picture's wrap, shape's wrap, shape anchored in the paragraph before, else after)
+    let cases = [
+        (Wrap::Inline, Wrap::InFrontOfText, true),
+        (Wrap::BehindText, Wrap::BehindText, true),
+        (Wrap::BehindText, Wrap::BehindText, false),
+        (Wrap::InFrontOfText, Wrap::InFrontOfText, true),
+        (Wrap::InFrontOfText, Wrap::InFrontOfText, false),
+    ];
+    for (pic_wrap, shape_wrap, shape_first) in cases {
+        let at = |x: f32, y: f32| {
+            let mut d = Document::from_text("A\nB");
+            let pic = picture(200.0, 200.0, Float { wrap: pic_wrap, ..page_float(100.0, 100.0) });
+            let shape = picture(50.0, 50.0, Float { wrap: shape_wrap, ..page_float(x, y) });
+            let (first, second) = if shape_first { (shape, pic) } else { (pic, shape) };
+            d.insert_object(&Pos::body(1, 1), second, &Default::default()).unwrap();
+            d.insert_object(&Pos::body(0, 1), first, &Default::default()).unwrap();
+            lay(&d)
+        };
+        // Over the middle of the picture, wherever it is laid out.
+        let pic = at(0.0, 0.0).pages[0].items.iter().find_map(|i| match i {
+            Placed::Object { rect, .. } if rect.w > 100.0 => Some(*rect),
+            _ => None,
+        });
+        let pic = pic.unwrap();
+        let l = at(pic.x + 75.0, pic.y + 75.0);
+        let (x, y) = (pic.x + 100.0, pic.y + 100.0);
+        // The last drawing there is on top (a picture in line is drawn with its line, under both).
+        let top = l.pages[0].items.iter().rev().find_map(|i| match i {
+            Placed::Shape { rect, object: Some(pos), .. } if rect.contains(wordcraft_geom::Point::new(x, y)) => Some(pos.clone()),
+            _ => None,
+        });
+        let case = format!("picture {pic_wrap:?}, shape {shape_wrap:?}, shape first {shape_first}");
+        let top = top.unwrap_or_else(|| panic!("{case}: drawn"));
+        assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(top), "{case}");
+    }
+    // A shape in front of the text inside a text box behind it is drawn with the box, under a
+    // picture in line with the text over it: the picture is on top.
+    let mut d = Document::from_text("A\nB");
+    d.insert_object(&Pos::body(1, 1), picture(300.0, 300.0, Float { wrap: Wrap::Inline, ..Default::default() }), &Default::default()).unwrap();
+    let id = text_box(&mut d, 1, "x", 400.0, 400.0, Float { wrap: Wrap::BehindText, ..page_float(0.0, 0.0) });
+    let held = Pos { story: StoryRef::Part(id), path: Path::top(0), off: 1 };
+    d.insert_object(&held, picture(50.0, 50.0, page_float(150.0, 150.0)), &Default::default()).unwrap();
+    let l = lay(&d);
+    let rect = |pos: &Pos| l.object(pos, 0).map(|o| o.rect).unwrap_or_else(|| panic!("{pos:?} laid out"));
+    let (pic, shape) = (Pos::body(1, 1), rect(&held));
+    let (x, y) = (shape.x + shape.w / 2.0, shape.y + shape.h / 2.0);
+    assert!(rect(&pic).contains(wordcraft_geom::Point::new(x, y)), "the picture covers the shape: {:?} {shape:?}", rect(&pic));
+    assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(pic));
+    // A picture in line with the text of a text box in front of the text, or wrapped by it, is
+    // drawn over the box: a click on it picks it, not the box's text.
+    for wrap in [Wrap::InFrontOfText, Wrap::Square] {
+        let mut d = Document::from_text("A");
+        let id = text_box(&mut d, 1, "x", 400.0, 400.0, Float { wrap, ..page_float(100.0, 100.0) });
+        let held = Pos { story: StoryRef::Part(id), path: Path::top(0), off: 1 };
+        d.insert_object(&held, picture(50.0, 50.0, Float { wrap: Wrap::Inline, ..Default::default() }), &Default::default()).unwrap();
+        let l = lay(&d);
+        let r = l.object(&held, 0).map(|o| o.rect).expect("the picture is laid out");
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(held), "box {wrap:?}");
+    }
+    // Linked boxes show one story: a picture flowing on into a box in front of the text is drawn
+    // with that box, even where an earlier box of the chain, behind the text, lies under it too.
+    let mut d = Document::from_text("A\nB");
+    // The first box is as tall as the second, but its text (a wide bottom margin) is less than a
+    // line deep: the line with the picture goes on into the second box.
+    let a = text_box(&mut d, 1, "x", 300.0, 300.0, Float { wrap: Wrap::BehindText, ..page_float(100.0, 100.0) });
+    let b = text_box_at(&mut d, &Pos::body(1, 1), "", 300.0, 300.0, page_float(100.0, 100.0));
+    let body = &mut d.parts.get_mut(&a).unwrap().body;
+    body.next = Some(b);
+    body.inset = Some([0, 0, 0, 290 * 12_700]);
+    let held = d.split_paragraph(&Pos { story: StoryRef::Part(a), path: Path::top(0), off: 1 }).unwrap();
+    d.insert_object(&held, picture(50.0, 50.0, Float { wrap: Wrap::Inline, ..Default::default() }), &Default::default()).unwrap();
+    let l = lay(&d);
+    let r = l.object(&held, 0).map(|o| o.rect).expect("the picture is laid out");
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let first = l.pages[0].items.iter().find_map(|i| match i {
+        Placed::Object { rect, wrap: Wrap::BehindText, text_box: Some(_), .. } => Some(*rect),
+        _ => None,
+    });
+    let first = first.expect("the first box is laid out");
+    let copies = l.pages[0]
+        .items
+        .iter()
+        .filter(|i| matches!(i, Placed::Object { story, path, off, .. } if *story == held.story && *path == held.path && *off == held.off))
+        .count();
+    assert!(copies == 1 && first.contains(wordcraft_geom::Point::new(x, y)), "in the second box only, over the first: {r:?} {first:?}");
+    assert_eq!(l.object_at(0, x, y, 4.0).map(|o| o.pos()), Some(held), "linked");
+}
+
+/// What a click at the middle of `over` picks, on the first page. Some copy of `under` is there too.
+fn click_where_covered(l: &DocLayout, under: &Pos, over: &Pos) -> Option<Pos> {
+    let areas = |pos: &Pos| -> Vec<wordcraft_geom::Rect> {
+        let area = |i: &Placed| match i {
+            Placed::Object { story, path, off, rect, .. } if (*story, path, *off) == (pos.story, &pos.path, pos.off) => Some(*rect),
+            _ => None,
+        };
+        l.pages[0].items.iter().filter_map(area).collect()
+    };
+    let r = *areas(over).first().unwrap_or_else(|| panic!("{over:?} laid out"));
+    let at = wordcraft_geom::Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+    assert!(areas(under).iter().any(|u| u.contains(at)), "{over:?} covers {under:?}: {r:?} {:?}", areas(under));
+    l.object_at(0, at.x, at.y, 4.0).map(|o| o.pos())
+}
+
+/// #11051: a table's header row repeated in the page's second column places its picture twice. The
+/// copy in the first column stays under a shape of a later row drawn over it there.
+#[test]
+fn a_click_ranks_each_copy_of_a_repeated_header_object() {
+    use wordcraft_doc::para::{Anchor, Float, Wrap};
+    crate::test_fonts();
+    for wrap in [Wrap::InFrontOfText, Wrap::Inline] {
+        let mut d = Document::from_text("before\nafter");
+        d.last_section.columns.count = 2;
+        let mut t = wordcraft_doc::Table::new(60, 1, 200.0);
+        t.rows[0].props.header = true;
+        d.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(t)).unwrap();
+        let cell = |row: u32| Pos { story: StoryRef::Body, path: Path(vec![1, row, 0, 0]), off: 0 };
+        let float = |wrap, y| Float { wrap, h_rel: Anchor::Column, v_rel: Anchor::Paragraph, x: 0.0, y, ..Default::default() };
+        d.insert_object(&cell(0), picture(100.0, 40.0, float(wrap, 0.0)), &Default::default()).unwrap();
+        d.insert_object(&cell(1), picture(30.0, 20.0, float(Wrap::InFrontOfText, 0.0)), &Default::default()).unwrap();
+        // Up over the header's picture, wherever that is.
+        let l = lay(&d);
+        let y = |row| {
+            let area = |i: &Placed| match i {
+                Placed::Object { path, rect, .. } if *path == cell(row).path => Some(rect.y),
+                _ => None,
+            };
+            l.pages[0].items.iter().find_map(area).unwrap()
+        };
+        let up = y(0) + 10.0 - y(1);
+        d.para_mut(StoryRef::Body, &cell(1).path).unwrap().objects[0] = picture(30.0, 20.0, float(Wrap::InFrontOfText, up));
+        let l = lay(&d);
+        let copies = l.pages[0].items.iter().filter(|i| matches!(i, Placed::Object { path, .. } if *path == cell(0).path)).count();
+        assert_eq!(copies, 2, "the header row repeats on the page");
+        assert_eq!(click_where_covered(&l, &cell(0), &cell(1)), Some(cell(1)), "{wrap:?}");
+    }
+}
+
+/// #11051: in a text box, a shape in front of the text is drawn over a picture in line with it,
+/// also when the picture comes after the shape in the same paragraph.
+#[test]
+fn a_click_in_a_text_box_picks_the_shape_over_a_later_picture_in_line() {
+    use wordcraft_doc::para::{Float, Wrap};
+    crate::test_fonts();
+    let mut d = Document::from_text("A");
+    let id = text_box(&mut d, 1, "", 400.0, 400.0, page_float(100.0, 100.0));
+    let at = |off: usize| Pos { story: StoryRef::Part(id), path: Path::top(0), off };
+    d.insert_object(&at(0), picture(200.0, 200.0, Float { wrap: Wrap::Inline, ..Default::default() }), &Default::default()).unwrap();
+    d.insert_object(&at(0), picture(50.0, 50.0, page_float(80.0, 80.0)), &Default::default()).unwrap();
+    let (shape, pic) = (at(0), at(wordcraft_doc::para::OBJ.len_utf8()));
+    assert_eq!(click_where_covered(&lay(&d), &pic, &shape), Some(shape));
+}
+
+/// #11051: what a text box in line with the text holds is drawn with the objects in front of the
+/// text, over those of the paragraphs before.
+#[test]
+fn a_click_picks_the_shape_in_a_text_box_in_line_over_an_earlier_shape() {
+    use wordcraft_doc::para::{Float, Wrap};
+    crate::test_fonts();
+    let mut d = Document::from_text("A\nB");
+    let id = text_box_at(&mut d, &Pos::body(1, 1), "x", 300.0, 200.0, Float { wrap: Wrap::Inline, ..Default::default() });
+    let held = Pos { story: StoryRef::Part(id), path: Path::top(0), off: 1 };
+    d.insert_object(&held, picture(50.0, 50.0, page_float(150.0, 150.0)), &Default::default()).unwrap();
+    let under = Pos::body(0, 1);
+    d.insert_object(&under, picture(200.0, 200.0, page_float(80.0, 80.0)), &Default::default()).unwrap();
+    assert_eq!(click_where_covered(&lay(&d), &under, &held), Some(held));
+}

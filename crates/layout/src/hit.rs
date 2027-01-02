@@ -141,23 +141,91 @@ fn all_objects(page: &Page, index: usize) -> impl Iterator<Item = ObjectHit> + '
 }
 
 fn objects_in(items: &[Placed], index: usize) -> impl Iterator<Item = ObjectHit> + '_ {
+    placed_in(items, index).map(|(_, o)| o)
+}
+
+/// As [`objects_in`], each with the place of its area among `items`: an object placed twice on a
+/// page (in a table's repeated header rows) has an area for each copy.
+fn placed_in(items: &[Placed], index: usize) -> impl Iterator<Item = (usize, ObjectHit)> + '_ {
     // Use the document counter so engine tests can see these inspections. Count every item,
     // including non-objects and items on pages where the lookup misses.
-    items.iter().rev().inspect(|_| wordcraft_doc::work::steps(1)).filter_map(move |it| match it {
-        Placed::Object { rect, spin, story, path, off, text_box, wrap, origin, .. } => Some(ObjectHit {
-            page: index,
-            rect: *rect,
-            spin: *spin,
-            story: *story,
-            path: path.clone(),
-            off: *off,
-            text_box: *text_box,
-            wrap: *wrap,
-            origin: *origin,
-            member: None,
-        }),
+    items.iter().enumerate().rev().inspect(|_| wordcraft_doc::work::steps(1)).filter_map(move |(i, it)| match it {
+        Placed::Object { rect, spin, story, path, off, text_box, wrap, origin, .. } => Some((
+            i,
+            ObjectHit {
+                page: index,
+                rect: *rect,
+                spin: *spin,
+                story: *story,
+                path: path.clone(),
+                off: *off,
+                text_box: *text_box,
+                wrap: *wrap,
+                origin: *origin,
+                member: None,
+            },
+        )),
         _ => None,
     })
+}
+
+/// The objects of `items` (on page `index`), topmost first as the page draws them: items are drawn
+/// in order, so by the item that draws each. The areas don't follow the drawing (#11051): every
+/// object's area goes with the objects in front of the text, while an object behind the text is
+/// drawn under the text and one in line with it with its line.
+fn objects_as_drawn(items: &[Placed], index: usize) -> Vec<ObjectHit> {
+    let places = DrawnPlaces::new(items);
+    let mut hits: Vec<(usize, ObjectHit)> = placed_in(items, index).map(|(area, o)| (places.of(&o, area), o)).collect();
+    // Stable: objects drawn by one item (in line on one paragraph's lines) stay as listed.
+    hits.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    hits.into_iter().map(|(_, o)| o).collect()
+}
+
+/// Where the items of a page draw its objects.
+struct DrawnPlaces<'a> {
+    items: &'a [Placed],
+    /// The drawings of each floating object, in order.
+    drawings: HashMap<(StoryRef, &'a Path, usize), Vec<usize>>,
+    /// The pieces of each paragraph, in order.
+    lines: HashMap<(StoryRef, &'a Path), Vec<usize>>,
+}
+
+impl<'a> DrawnPlaces<'a> {
+    fn new(items: &'a [Placed]) -> Self {
+        let mut places = DrawnPlaces { items, drawings: HashMap::new(), lines: HashMap::new() };
+        for (i, it) in items.iter().enumerate() {
+            wordcraft_doc::work::steps(1);
+            match it {
+                Placed::Image { story, path, off, .. } | Placed::Graphic { story, path, off, .. } => {
+                    places.drawings.entry((*story, path, *off)).or_default().push(i);
+                }
+                Placed::Shape { object: Some(o), .. } => places.drawings.entry((o.story, &o.path, o.off)).or_default().push(i),
+                Placed::Lines { story, path, .. } => places.lines.entry((*story, path)).or_default().push(i),
+                _ => {}
+            }
+        }
+        places
+    }
+
+    /// The item that draws `o`, whose area is item `area`. A copy's area comes after its own
+    /// drawing and before the next copy's, so it is the last one before the area. An object in
+    /// front of the text is drawn right before its area, which stands for it, as it does for an
+    /// object nothing draws.
+    fn of(&self, o: &ObjectHit, area: usize) -> usize {
+        let (places, in_line) = match o.wrap {
+            Wrap::Inline => (self.lines.get(&(o.story, &o.path)), true),
+            Wrap::BehindText => (self.drawings.get(&(o.story, &o.path, o.off)), false),
+            _ => (None, false),
+        };
+        let before = places.and_then(|p| p.get(..p.partition_point(|i| *i < area))).unwrap_or_default();
+        before.iter().rev().copied().find(|i| !in_line || self.items.get(*i).is_some_and(|it| shows(it, o.off))).unwrap_or(area)
+    }
+}
+
+/// Whether the piece `it` of a paragraph has the character at byte `off` on its lines.
+fn shows(it: &Placed, off: usize) -> bool {
+    let Placed::Lines { para, l0, l1, .. } = it else { return false };
+    para.lines.get(*l0..*l1).is_some_and(|l| l.first().is_some_and(|f| f.start <= off) && l.last().is_some_and(|e| off < e.stop))
 }
 
 /// A text box inside a group, on the page: the group's place (`story`, `path`, `off`), the box's
@@ -546,9 +614,12 @@ impl DocLayout {
             let pt = o.unspin(x, y);
             o.rect.expand(edge).contains(pt) && (o.text_box.is_none() || !o.rect.expand(-edge).contains(pt) || o.rect.w.min(o.rect.h) <= edge * 3.0)
         };
+        // Topmost as drawn, not as the areas are listed (#11051).
         let cands: Vec<ObjectHit> = match story {
-            StoryRef::Body => objects(p, page).collect(),
-            StoryRef::Part(_) => all_objects(p, page).filter(|o| o.story == story).collect(),
+            StoryRef::Body => objects_as_drawn(&p.items, page),
+            StoryRef::Part(_) => {
+                [&p.items, &p.header, &p.footer].into_iter().flat_map(|items| objects_as_drawn(items, page)).filter(|o| o.story == story).collect()
+            }
         };
         let text_here = match story {
             StoryRef::Body => text_at(p, page, x, y).is_some(),
