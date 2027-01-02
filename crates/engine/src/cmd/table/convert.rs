@@ -6,51 +6,106 @@ use super::{
 };
 use wordcraft_doc::props::VMerge;
 
-/// Sort the table's rows by a column. Numbers are read in each cell's language (`1,5` is one and
-/// a half in Polish) and sort first, numerically; other text sorts in the column's language.
+/// A column has a single comparison rule, even when numbers and text are mixed.
+enum CellKey {
+    Number(f64),
+    Text(SortKey),
+    Date(chrono::NaiveDate),
+    Unparsed,
+}
+
+impl CellKey {
+    fn compare(&self, other: &Self, descending: bool) -> std::cmp::Ordering {
+        use CellKey::{Date, Number, Text, Unparsed};
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let order = match (self, other) {
+            // In explicit number and date sorts, unrecognized values tie at the end in both directions.
+            (Unparsed, Unparsed) => return Equal,
+            (Unparsed, _) => return Greater,
+            (_, Unparsed) => return Less,
+            (Number(x), Number(y)) => x.total_cmp(y),
+            (Date(x), Date(y)) => x.cmp(y),
+            (Text(x), Text(y)) => x.cmp(y),
+            // Automatic puts numbers before text in ascending order.
+            (Number(_), _) | (_, Text(_)) => Less,
+            (_, Number(_)) | (Text(_), _) => Greater,
+        };
+        if descending { order.reverse() } else { order }
+    }
+}
+
+/// Sort by one column and use up to two others to break ties. Validate every
+/// column and compute its language-aware keys before moving any rows.
 pub(super) fn sort_table(s: &mut Session, v: &Value) -> CmdResult {
-    let column = match v.get("column") {
-        None => 0,
-        Some(value) => value.as_u64().ok_or_else(|| CmdError::Params("`column` must be a non-negative JSON integer".into()))?,
+    let extra = match v.get("thenBy") {
+        None => &[][..],
+        Some(Value::Array(keys)) if keys.len() <= 2 => keys.as_slice(),
+        _ => return Err(CmdError::Params("thenBy must list at most two additional sort columns".into())),
     };
-    let desc = p::bool(v, "descending").unwrap_or(false);
-    let header = p::bool(v, "header");
     let (tp, _, _) = cell(s)?;
     let t = s.doc.table(s.sel.focus.story, &tp).ok_or_else(|| CmdError::Failed("no table".into()))?;
-    let col = usize::try_from(column)
-        .ok()
-        .filter(|&col| t.rows.iter().any(|row| col < row.cells.len()))
-        .ok_or_else(|| CmdError::Params("`column` is outside the table".into()))?;
     // Moving a continuation separately from its start would break the merged cell.
     if t.rows.iter().flat_map(|row| &row.cells).any(|cell| cell.props.vmerge != VMerge::None) {
         return Err(CmdError::Failed("a table with vertically merged cells cannot be sorted".into()));
     }
-    let skip = usize::from(header.unwrap_or(t.rows.first().is_some_and(|r| r.props.header))).min(t.rows.len());
-    let column = || t.rows.iter().skip(skip).map(|r| r.cells.get(col));
-    let lang = column().flatten().find_map(|c| cell_lang(&s.doc, c)).or_else(|| crate::cmd::default_lang(s));
-    // A total order (numbers, then text), so sorting never sees inconsistent comparisons.
-    let keys: Vec<(Option<f64>, SortKey)> = column()
-        .map(|c| {
-            let text = c.map(cell_text).unwrap_or_default();
-            let num_lang = c.and_then(|c| cell_lang(&s.doc, c)).or_else(|| lang.clone());
-            let num = parse_number(text.trim(), num_lang.as_deref()).filter(|x| x.is_finite());
-            (num, if num.is_some() { SortKey::default() } else { sort_key(text.trim(), lang.as_deref()) })
-        })
-        .collect();
-    with_table(s, move |t| {
-        if skip > t.rows.len() {
-            return;
+    let header = p::bool(v, "header").unwrap_or(t.rows.first().is_some_and(|r| r.props.header));
+    let skip = usize::from(header).min(t.rows.len());
+    let mut columns = Vec::new();
+    for (i, rule) in std::iter::once(v).chain(extra).enumerate() {
+        let col = match rule.get("column") {
+            None if i == 0 => 0,
+            value => value
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| CmdError::Params("`column` must be a non-negative JSON integer".into()))?,
+        };
+        if !t.rows.iter().any(|r| col < r.cells.len()) {
+            return Err(CmdError::Params("`column` is outside the table".into()));
         }
-        let body = t.rows.split_off(skip);
-        let mut rows: Vec<_> = keys.iter().cloned().zip(body).collect();
-        rows.sort_by(|((a, ka), _), ((b, kb), _)| {
-            let o = match (a, b) {
-                (Some(x), Some(y)) => x.total_cmp(y),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => ka.cmp(kb),
-            };
-            if desc { o.reverse() } else { o }
+        if columns.iter().any(|(c, _, _)| *c == col) {
+            return Err(CmdError::Params("Each sort column may only be used once".into()));
+        }
+        let descending = match rule.get("descending") {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            _ => return Err(CmdError::Params("descending must be a boolean".into())),
+        };
+        let kind = match rule.get("type") {
+            None => "auto",
+            Some(Value::String(kind)) if matches!(kind.as_str(), "auto" | "text" | "number" | "date") => kind.as_str(),
+            _ => return Err(CmdError::Params("Sort type must be auto, text, number or date".into())),
+        };
+        let column = || t.rows.iter().skip(skip).map(|r| r.cells.get(col));
+        let lang = column().flatten().find_map(|c| cell_lang(&s.doc, c)).or_else(|| crate::cmd::default_lang(s));
+        let keys: Vec<_> = column()
+            .map(|c| {
+                let text = c.map(cell_text).unwrap_or_default();
+                let text = text.trim();
+                if kind == "date" {
+                    return chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").map_or(CellKey::Unparsed, CellKey::Date);
+                }
+                if kind != "text" {
+                    let num_lang = c.and_then(|c| cell_lang(&s.doc, c));
+                    if let Some(number) = parse_number(text, num_lang.as_deref().or(lang.as_deref())).filter(|x| x.is_finite()) {
+                        return CellKey::Number(number);
+                    }
+                    if kind == "number" {
+                        return CellKey::Unparsed;
+                    }
+                }
+                CellKey::Text(sort_key(text, lang.as_deref()))
+            })
+            .collect();
+        columns.push((col, descending, keys));
+    }
+    with_table(s, |t| {
+        let mut rows: Vec<_> = t.rows.split_off(skip).into_iter().enumerate().collect();
+        rows.sort_by(|(a, _), (b, _)| {
+            columns
+                .iter()
+                .map(|(_, descending, keys)| keys[*a].compare(&keys[*b], *descending))
+                .find(|o| !o.is_eq())
+                .unwrap_or(std::cmp::Ordering::Equal)
         });
         t.rows.extend(rows.into_iter().map(|(_, r)| r));
     })

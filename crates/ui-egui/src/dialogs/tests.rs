@@ -3895,3 +3895,27 @@ fn special_characters_uses_the_dialog_width_for_names_and_shortcuts() {
     let right = dialog.right() - table.right();
     assert!(right <= left * 2.0, "table {table:?} leaves unused space in {dialog:?}");
 }
+
+#[test]
+fn table_sort_dialog_uses_two_keyboard_chosen_tie_breakers() {
+    use crate::test_harness::frames;
+    use egui::accesskit::Role;
+    let mut a = app_with("B\t1\tY\nA\t2\tX\nA\t1\tZ\nA\t1\tW");
+    a.run("select.all", json!({})).unwrap();
+    a.run("table.fromText", json!({"separator": "tab"})).unwrap();
+    a.run("table.sort", json!({})).unwrap();
+    let mut h = app_harness(a);
+    frames(&mut h, 4);
+    for label in ["Then by", "Then by (third column)"] {
+        h.get_by_role_and_label(Role::ComboBox, label).focus();
+        frames(&mut h, 2);
+        h.key_press(egui::Key::ArrowDown);
+        frames(&mut h, 3);
+    }
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    frames(&mut h, 3);
+    assert!(open_keys(h.state()).is_empty());
+    let t = h.state().session.doc.body.iter().find_map(|b| b.as_table()).unwrap();
+    let order: Vec<_> = t.rows.iter().map(|row| row.cells[2].blocks[0].as_para().unwrap().plain_text()).collect();
+    assert_eq!(order, ["W", "Z", "X", "Y"]);
+}
