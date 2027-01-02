@@ -1212,6 +1212,81 @@ fn paste_off(p: &Paragraph, off: usize) -> usize {
     if starts == off { 0 } else { off }
 }
 
+/// Reconcile bookmark markers in `blocks` against non-deleted markers already in the destination
+/// (`existing_starts`, `existing_ends`), recording any kept markers in those sets:
+/// - a complete pair (`BookmarkStart` before `BookmarkEnd`) keeps only the first pair when the
+///   destination has no live `BookmarkStart` of that name;
+/// - a lone `BookmarkStart` stays only when the destination has no live start but has a live end;
+/// - a lone `BookmarkEnd` stays only when the destination has a live start but no live end;
+/// - all other bookmark markers are removed.
+fn reconcile_bookmarks_in(
+    existing_starts: &mut std::collections::HashSet<String>,
+    existing_ends: &mut std::collections::HashSet<String>,
+    blocks: &mut [Block],
+) {
+    let mut by_name: BTreeMap<String, (Vec<(usize, usize)>, Vec<(usize, usize)>)> = BTreeMap::new();
+    let mut pi = 0usize;
+    for b in blocks.iter() {
+        each_para(b, 0, &mut |p| {
+            for (off, o) in p.objects_with_offsets() {
+                match o {
+                    InlineObject::BookmarkStart { name } => by_name.entry(name.clone()).or_default().0.push((pi, off)),
+                    InlineObject::BookmarkEnd { name } => by_name.entry(name.clone()).or_default().1.push((pi, off)),
+                    _ => {}
+                }
+            }
+            pi += 1;
+        });
+    }
+    if by_name.is_empty() {
+        return;
+    }
+    let mut drop = Vec::new();
+    for (name, (starts, ends)) in by_name {
+        let mut kept = [None, None];
+        let pair = starts.iter().find_map(|&s| ends.iter().find(|&&e| e > s).map(|&e| (s, e)));
+        if let Some((s, e)) = pair {
+            if !existing_starts.contains(&name) {
+                kept = [Some(s), Some(e)];
+                existing_starts.insert(name.clone());
+                existing_ends.insert(name);
+            }
+        } else if let Some(&s) = starts.first()
+            && !existing_starts.contains(&name)
+            && existing_ends.contains(&name)
+        {
+            kept[0] = Some(s);
+            existing_starts.insert(name);
+        } else if let Some(&e) = ends.first()
+            && existing_starts.contains(&name)
+            && !existing_ends.contains(&name)
+        {
+            kept[0] = Some(e);
+            existing_ends.insert(name);
+        }
+        drop.extend(starts.into_iter().chain(ends).filter(|&loc| !kept.contains(&Some(loc))));
+    }
+    if drop.is_empty() {
+        return;
+    }
+    drop.sort_unstable();
+    let mut cur = 0usize;
+    let mut di = 0usize;
+    let mark = crate::para::OBJ.len_utf8();
+    for b in blocks.iter_mut() {
+        each_para_mut(b, 0, &mut |p| {
+            let start = di;
+            while di < drop.len() && drop[di].0 == cur {
+                di += 1;
+            }
+            for &(_, off) in drop[start..di].iter().rev() {
+                let _ = p.delete(off, off + mark);
+            }
+            cur += 1;
+        });
+    }
+}
+
 impl Document {
     /// Convert notes between footnotes and endnotes: footnotes (`foot`) become endnotes and
     /// endnotes (`end`) footnotes, both at once to swap them. Each note's kind changes, as do its
@@ -1591,6 +1666,58 @@ impl Document {
             return Ok(at);
         }
         Ok(self.clamp(&at))
+    }
+
+    /// Reconcile pasted bookmark markers in `blocks` and text-box `parts` against the non-deleted
+    /// bookmark markers already present in this document.
+    fn reconcile_pasted_bookmarks(&self, dest_story: crate::StoryRef, blocks: &mut [Block], parts: &mut BTreeMap<u32, Part>) {
+        let has_bookmark = |b: &Block| {
+            let mut found = false;
+            each_para(b, 0, &mut |p| {
+                found |= p.objects.iter().any(|o| matches!(o, InlineObject::BookmarkStart { .. } | InlineObject::BookmarkEnd { .. }));
+            });
+            found
+        };
+        if !blocks.iter().any(&has_bookmark) && !parts.values().flat_map(|p| p.blocks.iter()).any(|b| has_bookmark(b)) {
+            return;
+        }
+        let mut existing_starts = std::collections::HashSet::new();
+        let mut existing_ends = std::collections::HashSet::new();
+        let mut stories = self.shown_stories();
+        if !stories.contains(&dest_story) {
+            stories.push(dest_story);
+        }
+        for story in stories {
+            let Some(story_blocks) = self.story(story) else { continue };
+            for b in story_blocks {
+                each_para(b, 0, &mut |p| {
+                    let mut runs = p.run_ranges().peekable();
+                    for (off, o) in p.objects_with_offsets() {
+                        while runs.next_if(|(r, _)| r.end <= off).is_some() {}
+                        if runs.peek().is_some_and(|(_, props)| props.del.is_some()) {
+                            continue;
+                        }
+                        match o {
+                            InlineObject::BookmarkStart { name } => {
+                                existing_starts.insert(name.clone());
+                            }
+                            InlineObject::BookmarkEnd { name } => {
+                                existing_ends.insert(name.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        }
+        reconcile_bookmarks_in(&mut existing_starts, &mut existing_ends, blocks);
+        for part in parts.values_mut() {
+            if part.blocks.iter().any(|b| has_bookmark(b)) {
+                let mut pblocks: Vec<Block> = part.blocks.iter().map(|b| (**b).clone()).collect();
+                reconcile_bookmarks_in(&mut existing_starts, &mut existing_ends, &mut pblocks);
+                part.blocks = pblocks.into_iter().map(Arc::new).collect();
+            }
+        }
     }
 
     /// Apply `f` to the character formatting of `a..b`. A collapsed range changes nothing (the
@@ -2513,6 +2640,7 @@ impl Document {
         let destination_shading = self.styles.resolve_para_in(&dest_para.props, table_para.as_ref()).shading;
         let mut parts = frag.parts.clone();
         remap_media_in(&mut blocks, &mut parts, &media_remap);
+        self.reconcile_pasted_bookmarks(pos.story, &mut blocks, &mut parts);
         // Pasted text boxes get stories of their own (never shared with the copy's source).
         let mut budget = BoxBudget::new();
         budget.alloc.merge(frag.box_alloc.take());

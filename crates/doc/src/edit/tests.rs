@@ -2415,3 +2415,151 @@ fn copied_cell_backgrounds_bring_their_pictures() {
         assert_eq!(dst.media[&props.picture.as_ref().unwrap().media].as_slice(), bytes.as_bytes(), "{bytes}");
     }
 }
+
+/// Pasting keeps bookmark names unique against non-deleted markers in the destination, preserves
+/// a half-bookmark when the destination holds its matching partner (partial cut + paste back),
+/// drops unmatched halves otherwise, and matches bookmark names with exact casing.
+#[test]
+fn insert_fragment_reconciles_bookmark_markers_against_live_destination() {
+    let live_counts = |d: &Document, name: &str| -> (usize, usize) {
+        let mut starts = 0;
+        let mut ends = 0;
+        for st in d.shown_stories() {
+            for path in d.para_paths(st) {
+                let Some(p) = d.para(st, &path) else { continue };
+                let mut runs = p.run_ranges().peekable();
+                for (off, o) in p.objects_with_offsets() {
+                    while runs.next_if(|(r, _)| r.end <= off).is_some() {}
+                    if runs.peek().is_some_and(|(_, props)| props.del.is_some()) {
+                        continue;
+                    }
+                    match o {
+                        InlineObject::BookmarkStart { name: n } if n == name => starts += 1,
+                        InlineObject::BookmarkEnd { name: n } if n == name => ends += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (starts, ends)
+    };
+    let all_counts = |d: &Document, name: &str| -> (usize, usize) {
+        let mut starts = 0;
+        let mut ends = 0;
+        for st in d.shown_stories() {
+            for path in d.para_paths(st) {
+                if let Some(p) = d.para(st, &path) {
+                    for o in &p.objects {
+                        match o {
+                            InlineObject::BookmarkStart { name: n } if n == name => starts += 1,
+                            InlineObject::BookmarkEnd { name: n } if n == name => ends += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        (starts, ends)
+    };
+    let plain = CharProps::default();
+
+    // 1) Normal copy + paste strips duplicate while keeping formatting; exact casing keeps "Intro" distinct from "intro".
+    let mut d = doc(&["Hello", "Tail"]);
+    d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(0, 5, &|c| c.bold = Some(true)).unwrap();
+    d.insert_object(&Pos::body(0, 5), InlineObject::BookmarkEnd { name: "intro".into() }, &plain).unwrap();
+    d.insert_object(&Pos::body(0, 0), InlineObject::BookmarkStart { name: "intro".into() }, &plain).unwrap();
+    let end0 = d.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    let copied = d.copy_range(&Pos::body(0, 0), &Pos::body(0, end0));
+    d.insert_fragment_linked(&Pos::body(1, 0), &copied).unwrap();
+    assert_eq!(all_counts(&d, "intro"), (1, 1));
+    let p1 = d.para(StoryRef::Body, &Path::top(1)).unwrap();
+    assert_eq!(p1.text, "HelloTail");
+    assert_eq!(p1.props_of_char(0).bold, Some(true));
+
+    let mut upper = doc(&["Cap"]);
+    upper.insert_object(&Pos::body(0, 3), InlineObject::BookmarkEnd { name: "Intro".into() }, &plain).unwrap();
+    upper.insert_object(&Pos::body(0, 0), InlineObject::BookmarkStart { name: "Intro".into() }, &plain).unwrap();
+    let upper_frag = d.adopt(upper);
+    d.insert_fragment(&Pos::body(1, 0), &upper_frag).unwrap();
+    assert_eq!(all_counts(&d, "intro"), (1, 1));
+    assert_eq!(all_counts(&d, "Intro"), (1, 1));
+
+    // 2) Cut + paste once moves the bookmark; second paste does not duplicate it.
+    let end0 = d.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    let cut = d.copy_range(&Pos::body(0, 0), &Pos::body(0, end0));
+    d.delete_range(&Pos::body(0, 0), &Pos::body(0, end0)).unwrap();
+    assert_eq!(all_counts(&d, "intro"), (0, 0));
+    let p1_len = d.para(StoryRef::Body, &Path::top(1)).unwrap().len();
+    d.insert_fragment_linked(&Pos::body(1, p1_len), &cut).unwrap();
+    assert_eq!(all_counts(&d, "intro"), (1, 1));
+    d.insert_fragment_linked(&Pos::body(0, 0), &cut).unwrap();
+    assert_eq!(all_counts(&d, "intro"), (1, 1));
+
+    // 3) Partial copy (start-only / end-only): dropped when destination already has a complete pair or another doc has no partner.
+    let mut h = doc(&["Alpha Beta Gamma", "Dest"]);
+    h.insert_object(&Pos::body(0, 10), InlineObject::BookmarkEnd { name: "half".into() }, &plain).unwrap();
+    h.insert_object(&Pos::body(0, 6), InlineObject::BookmarkStart { name: "half".into() }, &plain).unwrap();
+    let mid = h.para(StoryRef::Body, &Path::top(0)).unwrap().text.find("ta").unwrap();
+    let end_p0 = h.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    let start_half = h.copy_range(&Pos::body(0, 0), &Pos::body(0, mid));
+    let end_half = h.copy_range(&Pos::body(0, mid), &Pos::body(0, end_p0));
+    h.insert_fragment_linked(&Pos::body(1, 0), &start_half).unwrap();
+    h.insert_fragment_linked(&Pos::body(1, 0), &end_half).unwrap();
+    assert_eq!(all_counts(&h, "half"), (1, 1));
+    let mut other = doc(&["Other"]);
+    other.insert_fragment(&Pos::body(0, 0), &start_half).unwrap();
+    other.insert_fragment(&Pos::body(0, 0), &end_half).unwrap();
+    assert_eq!(all_counts(&other, "half"), (0, 0));
+
+    // 4) Partial cut + paste back restores the bookmark (both start-half and end-half).
+    h.delete_range(&Pos::body(0, 0), &Pos::body(0, mid)).unwrap();
+    assert_eq!(all_counts(&h, "half"), (0, 1));
+    h.insert_fragment_linked(&Pos::body(0, 0), &start_half).unwrap();
+    assert_eq!(all_counts(&h, "half"), (1, 1));
+    let mid2 = h.para(StoryRef::Body, &Path::top(0)).unwrap().text.find("ta").unwrap();
+    let end_p0 = h.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    let end_half2 = h.copy_range(&Pos::body(0, mid2), &Pos::body(0, end_p0));
+    h.delete_range(&Pos::body(0, mid2), &Pos::body(0, end_p0)).unwrap();
+    assert_eq!(all_counts(&h, "half"), (1, 0));
+    h.insert_fragment_linked(&Pos::body(0, mid2), &end_half2).unwrap();
+    assert_eq!(all_counts(&h, "half"), (1, 1));
+
+    // 5) Tracked-deleted bookmark in destination does not block the first pasted bookmark, but blocks a second live copy.
+    let mut tr = doc(&["Marked", "Here", "Again"]);
+    tr.insert_object(&Pos::body(0, 6), InlineObject::BookmarkEnd { name: "tr".into() }, &plain).unwrap();
+    tr.insert_object(&Pos::body(0, 0), InlineObject::BookmarkStart { name: "tr".into() }, &plain).unwrap();
+    let len0 = tr.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    let tr_copy = tr.copy_range(&Pos::body(0, 0), &Pos::body(0, len0));
+    tr.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(0, len0, &|c| c.del = Some(0)).unwrap();
+    assert_eq!(live_counts(&tr, "tr"), (0, 0));
+    tr.insert_fragment_linked(&Pos::body(1, 0), &tr_copy).unwrap();
+    assert_eq!(live_counts(&tr, "tr"), (1, 1));
+    tr.insert_fragment_linked(&Pos::body(2, 0), &tr_copy).unwrap();
+    assert_eq!(live_counts(&tr, "tr"), (1, 1));
+
+    // 6) Bookmark inside a copied text box is stripped when pasted into the same document.
+    let mut tb = doc(&["Body", "Dest"]);
+    let box_id = text_box(&mut tb, &Pos::body(0, 4), "Boxed");
+    tb.insert_object(&Pos::new(StoryRef::Part(box_id), Path::top(0), 5), InlineObject::BookmarkEnd { name: "in_box".into() }, &plain).unwrap();
+    tb.insert_object(&Pos::new(StoryRef::Part(box_id), Path::top(0), 0), InlineObject::BookmarkStart { name: "in_box".into() }, &plain).unwrap();
+    let len0 = tb.para(StoryRef::Body, &Path::top(0)).unwrap().len();
+    let tb_copy = tb.copy_range(&Pos::body(0, 0), &Pos::body(0, len0));
+    tb.insert_fragment_linked(&Pos::body(1, 4), &tb_copy).unwrap();
+    assert_eq!(all_counts(&tb, "in_box"), (1, 1));
+
+    // 7) Cross-document adopt: colliding bookmark stripped, distinct bookmark kept, internal duplicate keeps only first pair.
+    let mut dst = doc(&["Original"]);
+    dst.insert_object(&Pos::body(0, 8), InlineObject::BookmarkEnd { name: "shared".into() }, &plain).unwrap();
+    dst.insert_object(&Pos::body(0, 0), InlineObject::BookmarkStart { name: "shared".into() }, &plain).unwrap();
+    let mut src = doc(&["Imported", "Extra1", "Extra2"]);
+    src.insert_object(&Pos::body(0, 8), InlineObject::BookmarkEnd { name: "shared".into() }, &plain).unwrap();
+    src.insert_object(&Pos::body(0, 0), InlineObject::BookmarkStart { name: "shared".into() }, &plain).unwrap();
+    for i in [1, 2] {
+        src.insert_object(&Pos::body(i, 6), InlineObject::BookmarkEnd { name: "extra".into() }, &plain).unwrap();
+        src.insert_object(&Pos::body(i, 0), InlineObject::BookmarkStart { name: "extra".into() }, &plain).unwrap();
+    }
+    let adopted = dst.adopt(src);
+    dst.insert_fragment(&Pos::body(0, 0), &adopted).unwrap();
+    assert_eq!(all_counts(&dst, "shared"), (1, 1));
+    assert_eq!(all_counts(&dst, "extra"), (1, 1));
+}
