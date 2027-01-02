@@ -251,6 +251,9 @@ pub(crate) struct RunArgs {
     /// Print each command's result
     #[arg(long)]
     pub(crate) print: bool,
+    /// Write one JSON line per command (including failures) and per successful save
+    #[arg(long, conflicts_with = "print")]
+    pub(crate) json: bool,
     /// For a Word save (.docx, .docm, .dotx, .dotm): write locked radio labels instead of radio groups, which Word files cannot keep editable
     #[arg(long = "flatten-radio-controls")]
     pub(crate) flatten_radio_controls: bool,
