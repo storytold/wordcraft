@@ -424,6 +424,7 @@ fn check_formatting(s: &Session, id: &str, params: &Value) -> Result<(), CmdErro
                 | "table.cellMargins"
                 | "table.textDirection"
                 | "table.properties"
+                | "table.columnWidths"
                 | "table.rowHeight"
                 | "table.newStyle"
                 | "table.modifyStyle"

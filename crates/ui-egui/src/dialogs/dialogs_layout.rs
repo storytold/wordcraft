@@ -28,7 +28,7 @@ pub(crate) use print::envelope_label;
 #[cfg(test)]
 use print::product_label;
 pub use print::{EnvelopeForm, LabelsForm};
-pub use table::{FORMULA_FUNCTIONS, FormulaForm, SortForm, SplitCellsForm, TableToTextForm, TextToTableForm};
+pub use table::{ColumnWidthsForm, FORMULA_FUNCTIONS, FormulaForm, SortForm, SplitCellsForm, TableToTextForm, TextToTableForm};
 #[cfg(test)]
 use text::language_name;
 pub use text::{HyphenationForm, LANGUAGES, LanguageForm, LineNumbersForm, ManualForm};
@@ -56,6 +56,10 @@ pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
         "envelopes" | "labels" => return print::open(app, name, params, parent),
         "tableFormula" => {
             let form = FormulaForm::read(app)?;
+            open_form(app, parent, form)
+        }
+        "columnWidths" => {
+            let form = ColumnWidthsForm::read(app)?;
             open_form(app, parent, form)
         }
         "tableSort" => {

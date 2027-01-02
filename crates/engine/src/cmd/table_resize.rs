@@ -8,7 +8,7 @@
 //! where it starts, the column left of a border makes up the difference, and its handle is past
 //! its bottom-left corner.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use wordcraft_doc::props::{Align, HeightRule, VMerge};
 use wordcraft_doc::table::MAX_COLS;
 use wordcraft_doc::{Cell, Document, Path, StoryRef, Table};
@@ -27,7 +27,7 @@ pub const MIN_COL: f32 = 6.0;
 /// The lowest row a drag leaves (points).
 pub const MIN_ROW: f32 = 4.0;
 /// The largest column width or row height a drag sets (points; Word's 22 inches).
-const MAX_LEN: f32 = 1584.0;
+pub const MAX_LEN: f32 = 1584.0;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec::new("table.resizeDrag", "Resize Table by Dragging", "Table Layout › Cell Size", resize_drag).params(
@@ -677,6 +677,83 @@ fn resize_drag(s: &mut Session, v: &Value) -> CmdResult {
     }
     touch(s, &target)?;
     sel_result(s)
+}
+
+/// The caret's table as drawn on its page. Using the same geometry as the resize handle
+/// accounts for autofit, percentage widths, merged cells and right-to-left tables.
+fn caret_table_widths(s: &mut Session) -> Result<(ResizeTarget, Vec<f32>), CmdError> {
+    let focus = s.sel.focus.clone();
+    let (path, _, _) = focus.path.cell().ok_or_else(|| CmdError::Disabled("the cursor isn't in a table".into()))?;
+    let layout = s.layout();
+    let page = layout.caret_on(&focus, s.page_hint).ok_or_else(|| CmdError::Failed("the table is not on a page".into()))?.page;
+    let target = tables_on(&layout, &s.doc, page)
+        .into_iter()
+        .find(|table| table.story == focus.story && table.table == path)
+        .ok_or_else(|| CmdError::Failed("could not measure the table's column widths".into()))?;
+    let mut widths = target.widths();
+    if target.rtl {
+        widths.reverse();
+    }
+    if widths.is_empty() || widths.iter().any(|width| !width.is_finite() || *width <= 0.0) {
+        return Err(CmdError::Failed("could not measure every table column".into()));
+    }
+    Ok((target, widths))
+}
+
+/// Read the drawn grid without making the query an edit or a Repeat command.
+pub(super) fn column_widths_state(s: &mut Session, _: &Value) -> CmdResult {
+    let (target, widths) = caret_table_widths(s)?;
+    let total = widths.iter().map(|w| f64::from(*w)).sum::<f64>();
+    Ok(json!({"widths": widths, "total": total, "story": target.story, "table": target.table}))
+}
+
+/// Set the complete grid, in logical column order, keeping the drawn total width.
+/// The dialog adjusts adjacent columns before submitting the full list in one undoable edit.
+pub(super) fn column_widths(s: &mut Session, v: &Value) -> CmdResult {
+    let fields = v.as_object().ok_or_else(|| CmdError::Params("expected an object".into()))?;
+    if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "widths" | "story" | "table")) {
+        return Err(CmdError::Params(format!("unknown column widths parameter: {key}")));
+    }
+    let (target, current) = caret_table_widths(s)?;
+    if v.get("story").is_some_and(|story| serde_json::from_value::<StoryRef>(story.clone()).ok() != Some(target.story))
+        || v.get("table").is_some_and(|table| serde_json::from_value::<Path>(table.clone()).ok().as_ref() != Some(&target.table))
+    {
+        return Err(CmdError::Params("the selected table has changed".into()));
+    }
+    let total = current.iter().map(|w| f64::from(*w)).sum::<f64>();
+    let values = v
+        .get("widths")
+        .and_then(Value::as_array)
+        .filter(|values| values.len() == current.len())
+        .ok_or_else(|| CmdError::Params(format!("widths must contain one number for each of the {} columns", current.len())))?;
+    let widths = values
+        .iter()
+        .zip(&current)
+        .map(|(value, old)| {
+            let w = value
+                .as_f64()
+                .map(|w| w as f32)
+                .filter(|w| w.is_finite() && *w > 0.0 && (*w == *old || (MIN_COL..=MAX_LEN).contains(w)))
+                .ok_or_else(|| CmdError::Params(format!("changed column widths must be between {MIN_COL} and {MAX_LEN} points")))?;
+            Ok(w)
+        })
+        .collect::<Result<Vec<f32>, CmdError>>()?;
+    let new_total = widths.iter().map(|w| f64::from(*w)).sum::<f64>();
+    // A twip is the precision of a width when saved to DOCX.
+    if (new_total - total).abs() > 0.05 {
+        return Err(CmdError::Params("the column widths must keep the original total width".into()));
+    }
+    if widths != current {
+        let table = s.doc.table_mut(target.story, &target.table)?;
+        set_widths(table, widths.clone());
+        // These are now exact point widths, including cells that formerly preferred a percentage.
+        table.props.fixed = true;
+        for cell in table.rows.iter_mut().flat_map(|row| row.cells.iter_mut()) {
+            cell.props.width_pct = None;
+        }
+        touch(s, &target)?;
+    }
+    Ok(json!({"widths": widths, "total": new_total, "story": target.story, "table": target.table}))
 }
 
 /// Moves `t`'s start edge (left, or a right-to-left table's right) in by `by` points: its indent,
