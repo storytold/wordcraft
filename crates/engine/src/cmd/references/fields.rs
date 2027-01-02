@@ -550,11 +550,11 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
                     // it already has; when inserted with none, it shows today's date (the date
                     // a save would stamp).
                     let text = if name == "CREATEDATE"
-                        && let Some((unix, offset)) = created_at(created)
+                        && let Some((unix, offset)) = created_at(created, s.prefs.time_zone)
                     {
                         crate::cmd::insert::format_date_at_in(&pic, lang.as_deref(), unix, offset)
                     } else if name != "CREATEDATE" || result.is_empty() || (created.is_empty() && s.path.is_none()) {
-                        crate::cmd::insert::format_date_in(&pic, lang.as_deref())
+                        crate::cmd::insert::format_date_in_zone(&pic, lang.as_deref(), s.prefs.time_zone)
                     } else {
                         continue;
                     };
@@ -669,20 +669,24 @@ pub fn update_fields_in(s: &mut Session, all: bool) -> Result<(), CmdError> {
 ///
 /// Only those two. `CREATEDATE`, `SAVEDATE` and `PRINTDATE` record when something happened and
 /// are not "now"; `REF`, `PAGEREF`, `TOC` and citations are refreshed on an explicit update
-/// (`fields.updateAll`) and not on open, again as Word does. A field carrying `w:fldLock` keeps
+/// (`references.updateFields`) and not on open, again as Word does. A field carrying `w:fldLock` keeps
 /// its stored result, which is what the lock is for.
 pub fn refresh_date_fields(doc: &mut wordcraft_doc::Document) {
-    refresh_stored_fields(doc, false);
+    refresh_date_fields_in(doc, None);
+}
+
+pub(crate) fn refresh_date_fields_in(doc: &mut wordcraft_doc::Document, zone: Option<chrono_tz::Tz>) {
+    refresh_stored_fields(doc, false, zone);
 }
 
 /// A new document has no creation stamp yet. Show the date that saving it would stamp, as
 /// Update Field does. Read existing summary values without executing fields that set them.
 /// The template reader has already refreshed DATE and TIME.
-pub(crate) fn refresh_template_fields(doc: &mut wordcraft_doc::Document) {
-    refresh_stored_fields(doc, true);
+pub(crate) fn refresh_template_fields(doc: &mut wordcraft_doc::Document, zone: Option<chrono_tz::Tz>) {
+    refresh_stored_fields(doc, true, zone);
 }
 
-fn refresh_stored_fields(doc: &mut wordcraft_doc::Document, from_template: bool) {
+fn refresh_stored_fields(doc: &mut wordcraft_doc::Document, from_template: bool, zone: Option<chrono_tz::Tz>) {
     let stories: Vec<StoryRef> = std::iter::once(StoryRef::Body).chain(doc.parts.keys().copied().map(StoryRef::Part)).collect();
     for story in stories {
         for path in doc.para_paths(story) {
@@ -692,8 +696,8 @@ fn refresh_stored_fields(doc: &mut wordcraft_doc::Document, from_template: bool)
                 let InlineObject::Field { instr, locked: false, .. } = o else { continue };
                 let name = wordcraft_layout::fields::field_name(instr);
                 let text = match name.as_str() {
-                    "DATE" | "TIME" if !from_template => current_date_text(doc, p, k, instr, &name),
-                    "CREATEDATE" if from_template => current_date_text(doc, p, k, instr, &name),
+                    "DATE" | "TIME" if !from_template => current_date_text(doc, p, k, instr, &name, zone),
+                    "CREATEDATE" if from_template => current_date_text(doc, p, k, instr, &name, zone),
                     "DOCPROPERTY" if from_template => {
                         let Some(property) = doc_property_arg(instr) else { continue };
                         if !matches!(
@@ -731,10 +735,10 @@ fn refresh_stored_fields(doc: &mut wordcraft_doc::Document, from_template: bool)
     }
 }
 
-fn current_date_text(doc: &wordcraft_doc::Document, p: &Paragraph, k: usize, instr: &str, name: &str) -> String {
+fn current_date_text(doc: &wordcraft_doc::Document, p: &Paragraph, k: usize, instr: &str, name: &str, zone: Option<chrono_tz::Tz>) -> String {
     let lang = field_lang(doc, p, k);
     let pic = date_picture(instr).unwrap_or_else(|| default_picture(name, lang.as_deref()));
-    crate::cmd::insert::format_date_in(&pic, lang.as_deref())
+    crate::cmd::insert::format_date_in_zone(&pic, lang.as_deref(), zone)
 }
 
 /// Resolve a field object's language through the paragraph and document defaults.
@@ -745,9 +749,9 @@ fn field_lang(doc: &wordcraft_doc::Document, p: &wordcraft_doc::Paragraph, k: us
 
 /// A core-properties creation date as seconds since the epoch and the UTC offset to show it at:
 /// an instant (`2019-05-05T12:00:00Z`, any offset or fraction, or without the seconds,
-/// `2019-05-05T12:00Z`, as W3CDTF allows) at the local offset, or a calendar date (`2019-05-05`)
+/// `2019-05-05T12:00Z`, as W3CDTF allows) at the selected offset, or a calendar date (`2019-05-05`)
 /// at its own midnight, whatever the time zone. `None` for another form or a date before 1970.
-fn created_at(stamp: &str) -> Option<(u64, i64)> {
+fn created_at(stamp: &str, zone: Option<chrono_tz::Tz>) -> Option<(u64, i64)> {
     let instant = chrono::DateTime::parse_from_rfc3339(stamp).ok().or_else(|| {
         // `%:z` takes `+01:00` but not `Z`.
         let utc = stamp.strip_suffix(['Z', 'z']).map(|t| format!("{t}+00:00"));
@@ -755,7 +759,7 @@ fn created_at(stamp: &str) -> Option<(u64, i64)> {
     });
     if let Some(t) = instant {
         let unix = u64::try_from(t.timestamp()).ok()?;
-        return Some((unix, crate::cmd::local_offset_secs(unix)));
+        return Some((unix, crate::cmd::insert::date_offset(unix, zone)));
     }
     let day = chrono::NaiveDate::parse_from_str(stamp, "%Y-%m-%d").ok()?;
     Some((u64::try_from(day.and_hms_opt(0, 0, 0)?.and_utc().timestamp()).ok()?, 0))

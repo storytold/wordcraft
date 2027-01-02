@@ -173,9 +173,9 @@ fn open_encrypted_odt(bytes: &[u8], password: Option<&str>, page: &wordcraft_doc
 /// Finish a document just read from a file: never leave it empty, and bring its unlocked
 /// `DATE`/`TIME` fields up to now the way Word does on open (see
 /// [`crate::cmd::references::refresh_date_fields`]).
-fn opened(doc: &mut Document) {
+fn opened(doc: &mut Document, zone: Option<chrono_tz::Tz>) {
     doc.ensure_nonempty();
-    crate::cmd::references::refresh_date_fields(doc);
+    crate::cmd::references::refresh_date_fields_in(doc, zone);
 }
 
 /// Parse a document from bytes; `name` gives the format by extension.
@@ -217,8 +217,19 @@ pub fn region_page(region: &wordcraft_geom::Region) -> wordcraft_doc::SectionPro
 /// [`open_bytes_with`] in `region`: a file that gives no page size opens on the region's paper
 /// (see [`region_page`]); a document with its own page size keeps it.
 pub fn open_bytes_in(name: &str, bytes: &[u8], password: Option<&str>, region: &wordcraft_geom::Region) -> Result<(Document, bool), String> {
+    open_bytes_in_zone(name, bytes, password, region, None)
+}
+
+pub(crate) fn open_bytes_in_zone(
+    name: &str,
+    bytes: &[u8],
+    password: Option<&str>,
+    region: &wordcraft_geom::Region,
+    zone: Option<chrono_tz::Tz>,
+) -> Result<(Document, bool), String> {
     let page = region_page(region);
-    let (doc, encrypted) = read_bytes(name, bytes, password, &page)?;
+    let (mut doc, encrypted) = read_bytes(name, bytes, password, &page)?;
+    opened(&mut doc, zone);
     load_embedded_fonts(&doc);
     Ok((doc, encrypted))
 }
@@ -239,24 +250,16 @@ fn load_embedded_fonts(doc: &Document) {
 fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft_doc::SectionProps) -> Result<(Document, bool), String> {
     let ext = ext_of(name);
     if matches!(ext.as_str(), "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot") && wordcraft_docx::is_encrypted(bytes) {
-        let mut doc = read_docx(bytes, password).map_err(|e| e.to_string())?;
-        opened(&mut doc);
-        return Ok((doc, true));
+        return Ok((read_docx(bytes, password).map_err(|e| e.to_string())?, true));
     }
     if (ext == "odt" || ext == "ott") && wordcraft_formats::odt::is_encrypted(bytes) {
-        let mut doc = open_encrypted_odt(bytes, password, page)?;
-        opened(&mut doc);
-        return Ok((doc, true));
+        return Ok((open_encrypted_odt(bytes, password, page)?, true));
     }
     if ext.is_empty() || signature_contradicts(&ext, bytes) {
         return open_by_content(name, &ext, bytes, password, page);
     }
-    let mut doc = match ext.as_str() {
-        "doc" | "dot" => {
-            let (mut doc, encrypted) = open_binary_doc(bytes, password)?;
-            opened(&mut doc);
-            return Ok((doc, encrypted));
-        }
+    let doc = match ext.as_str() {
+        "doc" | "dot" => return open_binary_doc(bytes, password),
         // Plain text goes through the formats importer: BOMs, unmarked UTF-16, Windows-1252.
         "txt" | "text" => wordcraft_formats::txt::import_on(bytes, page),
         "json" => {
@@ -269,7 +272,6 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
             None => return open_by_content(name, other, bytes, password, page),
         },
     };
-    opened(&mut doc);
     Ok((doc, false))
 }
 
@@ -528,7 +530,7 @@ fn open_by_content(
     password: Option<&str>,
     page: &wordcraft_doc::SectionProps,
 ) -> Result<(Document, bool), String> {
-    let (mut doc, encrypted) = if bytes.starts_with(OLE_SIG) && wordcraft_docx::is_encrypted(bytes) {
+    let (doc, encrypted) = if bytes.starts_with(OLE_SIG) && wordcraft_docx::is_encrypted(bytes) {
         (read_docx(bytes, password).map_err(|e| e.to_string())?, true)
     } else if bytes.starts_with(ZIP_SIG) {
         (read_docx(bytes, None).map_err(|e| format!("{name}: not a document WordCraft can open ({e})"))?, false)
@@ -552,7 +554,6 @@ fn open_by_content(
     } else {
         return Err(format!("{name}: unsupported format `.{ext}` (not a document or text file)"));
     };
-    opened(&mut doc);
     Ok((doc, encrypted))
 }
 
@@ -602,6 +603,16 @@ pub fn open_path_with(path: &std::path::Path, password: Option<&str>) -> Result<
 /// [`open_path_with`] in `region` (see [`open_bytes_in`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wordcraft_geom::Region) -> Result<(Document, bool), String> {
+    open_path_in_zone(path, password, region, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_path_in_zone(
+    path: &std::path::Path,
+    password: Option<&str>,
+    region: &wordcraft_geom::Region,
+    zone: Option<chrono_tz::Tz>,
+) -> Result<(Document, bool), String> {
     let bytes = read_document(path)?;
     let name = path.to_string_lossy();
     if matches!(ext_of(&name).as_str(), "html" | "htm" | "xhtml") {
@@ -610,10 +621,10 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
         let html = wordcraft_formats::html::decode(&bytes);
         let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region))?;
         fit_pictures(&mut doc);
-        opened(&mut doc);
+        opened(&mut doc, zone);
         return Ok((doc, false));
     }
-    open_bytes_in(&name, &bytes, password, region)
+    open_bytes_in_zone(&name, &bytes, password, region, zone)
 }
 
 /// Largest document file opened by path.
@@ -1235,6 +1246,16 @@ pub fn open_path_with(path: &std::path::Path, _password: Option<&str>) -> Result
 #[cfg(target_arch = "wasm32")]
 pub fn open_path_in(path: &std::path::Path, password: Option<&str>, _region: &wordcraft_geom::Region) -> Result<(Document, bool), String> {
     open_path_with(path, password)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn open_path_in_zone(
+    path: &std::path::Path,
+    password: Option<&str>,
+    region: &wordcraft_geom::Region,
+    _zone: Option<chrono_tz::Tz>,
+) -> Result<(Document, bool), String> {
+    open_path_in(path, password, region)
 }
 
 pub fn save_path(path: &std::path::Path, doc: &Document) -> Result<(), String> {

@@ -171,7 +171,7 @@ pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
     if !valid_date_picture(fmt) {
         return Err(CmdError::Params("invalid date picture".into()));
     }
-    let text = format_date_in(fmt, effective_language.as_deref());
+    let text = format_date_in_zone(fmt, effective_language.as_deref(), s.prefs.time_zone);
     if p::bool(v, "update").unwrap_or(false) {
         insert_inline_field(
             s,
@@ -198,8 +198,24 @@ pub fn format_date(fmt: &str) -> String {
 /// Format today's date with a Word picture, month and weekday names in the language `lang` (a
 /// tag such as `pt-BR`; English when `None` or a language without names here).
 pub fn format_date_in(fmt: &str, lang: Option<&str>) -> String {
+    format_date_in_zone(fmt, lang, None)
+}
+
+/// Resolve the chosen zone at the instant being displayed, including daylight saving.
+pub(crate) fn date_offset(unix: u64, zone: Option<chrono_tz::Tz>) -> i64 {
+    use chrono::Offset;
+    if let Some(zone) = zone
+        && let Some(utc) = i64::try_from(unix).ok().and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+    {
+        return i64::from(utc.with_timezone(&zone).offset().fix().local_minus_utc());
+    }
+    crate::cmd::local_offset_secs(unix)
+}
+
+/// Today's date in the document date zone, or the system zone when unset.
+pub fn format_date_in_zone(fmt: &str, lang: Option<&str>, zone: Option<chrono_tz::Tz>) -> String {
     let now = crate::cmd::now_unix();
-    format_date_at_in(fmt, lang, now, crate::cmd::local_offset_secs(now))
+    format_date_at_in(fmt, lang, now, date_offset(now, zone))
 }
 
 /// Format the instant `unix` (seconds since the epoch, UTC) with a Word picture, in the zone
@@ -469,7 +485,7 @@ pub(super) fn cover_page(s: &mut Session, v: &Value) -> CmdResult {
     }
     blocks
         .push(Block::Para(Paragraph::with_text(&author, CharProps { bold: Some(true), color: Some(TextColor::Rgb(accent)), ..Default::default() })));
-    let mut date = Paragraph::with_text(&format_date("MMMM d, yyyy"), CharProps::default());
+    let mut date = Paragraph::with_text(&format_date_in_zone("MMMM d, yyyy", None, s.prefs.time_zone), CharProps::default());
     date.insert_text(date.len(), "\u{000C}", &CharProps::default())?;
     blocks.push(Block::Para(date));
     let frag = wordcraft_doc::edit::Fragment::new(blocks, Default::default(), Default::default());

@@ -71,6 +71,8 @@ pub struct DateTimeForm {
     pub language: String,
     /// Whether to insert a refreshable field rather than fixed text.
     pub update: bool,
+    #[serde(skip)]
+    pub(super) time_zone: Option<wordcraft_engine::cmd::insert::DateZone>,
 }
 impl DateTimeForm {
     /// Restore a saved format/language or choose a sensible default for the UI language.
@@ -84,7 +86,7 @@ impl DateTimeForm {
         };
         let mut formats = date_formats(&language);
         let format = formats.clone().find(|picture| *picture == app.ui.date_time_format).or_else(|| formats.next()).unwrap_or_default().to_string();
-        Self { format, language, update: app.ui.date_time_update }
+        Self { format, language, update: app.ui.date_time_update, time_zone: app.session.prefs.time_zone }
     }
     /// Engine command parameters corresponding to the current controls.
     pub fn params(&self) -> Value {
@@ -118,7 +120,8 @@ impl WordForm for DateTimeForm {
             Stack::new().show(ui, |ui, _| {
                 Text::new(word("Date formats:")).show(ui);
                 let mut formats = date_formats(&self.language);
-                let samples: Vec<String> = formats.clone().map(|p| wordcraft_engine::cmd::insert::format_date_in(p, Some(&self.language))).collect();
+                let samples: Vec<String> =
+                    formats.clone().map(|p| wordcraft_engine::cmd::insert::format_date_in_zone(p, Some(&self.language), self.time_zone)).collect();
                 let current = formats.clone().position(|p| p == self.format);
                 if let Some(at) = list_index(ui, &word("Date formats:"), &samples, current).selected
                     && let Some(picture) = formats.nth(at)
@@ -206,7 +209,7 @@ mod tests {
 
     #[test]
     fn custom_picture_is_sent_and_empty_picture_uses_engine_default() {
-        let mut form = DateTimeForm { format: "'Day 'dd/MM/yyyy".into(), language: "en-US".into(), update: false };
+        let mut form = DateTimeForm { format: "'Day 'dd/MM/yyyy".into(), language: "en-US".into(), update: false, time_zone: None };
         assert_eq!(form.params(), json!({"format": "'Day 'dd/MM/yyyy", "language": "en-US", "update": false}));
         assert_eq!(
             wordcraft_engine::cmd::insert::format_date_parts("'Day 'dddd, dd/MM/yyyy", 2026, 3, 4, (0, 0, 0), 20_516),
@@ -220,7 +223,7 @@ mod tests {
     fn set_as_default_saves_only_valid_pictures() {
         let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
         app.ui.date_time_format = "M/d/yyyy".into();
-        let mut form = DateTimeForm { format: "bad\\picture".into(), language: "en-US".into(), update: false };
+        let mut form = DateTimeForm { format: "bad\\picture".into(), language: "en-US".into(), update: false, time_zone: None };
         form.applied(&mut app, Filed::Extra(0), Ok(&[]));
         assert_eq!(app.ui.date_time_format, "M/d/yyyy");
         assert_eq!(app.status.as_ref().map(|s| s.text.as_str()), Some(tl!("Invalid date format. Default was not changed.")));

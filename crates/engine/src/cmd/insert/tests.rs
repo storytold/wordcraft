@@ -999,3 +999,58 @@ fn a_heading_keeps_its_style_when_paragraphs_are_pasted_in_front_of_it() {
     s.run("edit.paste", &json!({})).unwrap();
     assert_eq!(bullets(&s), [true, true, true, false]);
 }
+
+#[test]
+fn document_time_zone_follows_the_instant_on_insert_refresh_and_reopen() {
+    use crate::cmd::{TEST_NOW, TEST_ZONE};
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NOW.with(|c| c.set(None));
+            TEST_ZONE.with(|z| z.set(None));
+        }
+    }
+    let _reset = Reset;
+    let at = |stamp| TEST_NOW.with(|c| c.set(Some(chrono::DateTime::parse_from_rfc3339(stamp).unwrap().timestamp() as u64)));
+    TEST_ZONE.with(|z| z.set(Some(|_| 0)));
+    at("2026-01-02T03:30:00Z");
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("file.options", &json!({"timeZone":"America/Chicago"})).unwrap();
+    s.run("insert.dateTime", &json!({"format":"yyyy-MM-dd HH:mm"})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "2026-01-01 21:30");
+    s.run("insert.dateTime", &json!({"format":"yyyy-MM-dd", "update":true})).unwrap();
+    s.run("insert.field", &json!({"instr":r#"TIME \@ "HH:mm""#})).unwrap();
+    let results = |s: &Session| {
+        s.doc
+            .body
+            .iter()
+            .filter_map(|b| b.as_para())
+            .flat_map(|p| &p.objects)
+            .filter_map(|obj| match obj {
+                InlineObject::Field { result, .. } => Some(result.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(results(&s), ["2026-01-01", "21:30"]);
+    let data = base64_encode(&wordcraft_docx::write(&s.doc).unwrap());
+    at("2026-07-02T03:30:00Z");
+    let mut reopened = Session::new(wordcraft_doc::Document::new());
+    reopened.prefs = serde_json::from_value(serde_json::to_value(&s.prefs).unwrap()).unwrap();
+    reopened.run("file.open", &json!({"path":"dates.docx", "data":data})).unwrap();
+    assert_eq!(results(&reopened), ["2026-07-01", "22:30"]);
+    reopened.run("file.options", &json!({"timeZone":"auto"})).unwrap();
+    reopened.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(results(&reopened), ["2026-07-02", "03:30"]);
+    assert!(reopened.doc.plain_text(StoryRef::Body).starts_with("2026-01-01 21:30"));
+}
+
+#[test]
+fn invalid_document_time_zone_rejects_the_whole_option_change() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    let before = s.prefs.clone();
+    for bad in [json!("America/Unknown"), json!(42)] {
+        assert!(s.run("file.options", &json!({"timeZone":bad,"overtype":!before.overtype})).is_err());
+        assert_eq!(s.prefs, before);
+    }
+}

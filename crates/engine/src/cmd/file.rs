@@ -325,12 +325,12 @@ fn read_document(s: &mut Session, path: &str, v: &Value) -> Result<(Document, bo
         if bytes.is_empty() {
             (s.normal_document(), false)
         } else {
-            crate::io::open_bytes_in(path, &bytes, password, &s.region()).map_err(CmdError::Failed)?
+            crate::io::open_bytes_in_zone(path, &bytes, password, &s.region(), s.prefs.time_zone).map_err(CmdError::Failed)?
         }
     } else if crate::io::is_empty_file(std::path::Path::new(path)) {
         (s.normal_document(), false)
     } else {
-        crate::io::open_path_in(std::path::Path::new(path), password, &s.region()).map_err(CmdError::Failed)?
+        crate::io::open_path_in_zone(std::path::Path::new(path), password, &s.region(), s.prefs.time_zone).map_err(CmdError::Failed)?
     };
     let ext = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
     // They also take the Normal template's formatting (#4237).
@@ -352,7 +352,7 @@ pub(crate) fn new_from_template(s: &mut Session, v: &Value) -> CmdResult {
     doc.settings.attached_template = Some(path.to_string());
     // A new document: not created when the template was. Saving stamps its creation date.
     doc.core.created.clear();
-    super::references::refresh_template_fields(&mut doc);
+    super::references::refresh_template_fields(&mut doc, s.prefs.time_zone);
     if p::bool(v, "replaceBlank") == Some(true) && s.used_because().is_none() {
         s.set_document(doc);
     } else {

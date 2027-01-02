@@ -1082,3 +1082,18 @@ fn interface_size_steps_from_auto_percent() {
     let stepped = h.state().ui.interface_size.percent().expect("stepping from Auto should set a manual percent");
     assert!(stepped > 51, "stepping up from Auto should start from Auto size, got {stepped}%");
 }
+
+#[test]
+fn document_time_zone_persists_and_general_reset_restores_system_time() {
+    let mut a = app();
+    with_model(&mut a, true, |m| {
+        assert!(row_enabled(m, "general.timeZone"));
+        m.set("general.timeZone", PrefValue::Choice("Asia/Kathmandu".into()));
+    });
+    let saved = serde_json::to_vec(&a.prefs()).unwrap();
+    let mut b = app();
+    b.apply_prefs(serde_json::from_slice::<Prefs>(&saved).unwrap());
+    assert_eq!(wordcraft_engine::cmd::options::current(&b.session)["timeZone"], "Asia/Kathmandu");
+    with_model(&mut b, true, |m| m.reset_page("general"));
+    assert_eq!(wordcraft_engine::cmd::options::current(&b.session)["timeZone"], "auto");
+}

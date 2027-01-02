@@ -8,6 +8,8 @@ use wordcraft_doc::{Block, Paragraph, PartKind, Path, Pos, StoryRef, Table, para
 use super::{canvas::check_member_replacement, delete_selection, sel_result, text::page_break, type_text, type_text_with_lang};
 use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 
+pub use chrono_tz::Tz as DateZone;
+
 mod header_footer;
 mod items;
 mod links;
@@ -15,9 +17,10 @@ mod objects;
 
 use header_footer::{create_hf, edit_hf, header_footer, new_empty_headers, remove_first_hf, strip_headers};
 pub(crate) use header_footer::{remove_all_headers_footers, saved_copy};
+pub(crate) use items::date_offset;
 pub use items::{
     DropCapState, default_date_picture, default_time_picture, drop_cap_state, format_date, format_date_at, format_date_at_in, format_date_in,
-    format_date_parts, format_date_parts_in, valid_date_picture,
+    format_date_in_zone, format_date_parts, format_date_parts_in, valid_date_picture,
 };
 use items::{cover_page, date_time, drop_cap, drop_cap_off, field, page_number, symbol};
 pub(crate) use links::bookmark_end_in_paragraph;
