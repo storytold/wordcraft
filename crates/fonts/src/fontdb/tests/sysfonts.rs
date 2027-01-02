@@ -124,6 +124,29 @@ fn concurrent_first_lookups_all_find_the_installed_font() {
 }
 
 #[test]
+fn repeated_run_fonts_share_hits_and_misses_until_the_faces_change() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.load_system_fonts();
+    let searches = || db.family_searches.load(Ordering::Relaxed);
+    let probe = || {
+        assert!(db.has_family("Source Sans 3"));
+        assert!(!db.has_family(FAMILY));
+    };
+    probe();
+    let cold = searches();
+    probe();
+    assert_eq!(searches(), cold, "repeated pieces should not search the faces or catalog again");
+
+    let generation = db.generation();
+    assert!(db.add_font(renamed("SourceSans3-Regular.ttf")) > 0);
+    assert_eq!(db.generation(), generation);
+    assert!(db.has_family(FAMILY), "loading a face invalidates an earlier miss");
+    db.remove_document_fonts(&[FAMILY]);
+    assert!(db.add_font(renamed_to("SourceSans3-Regular.ttf", "Another Sans3")) > 0);
+    assert!(!db.has_family(FAMILY), "a new family can replace an old one at the same face count");
+}
+
+#[test]
 fn rescanning_finds_fonts_installed_since() {
     let dir = font_dir("rescan");
     let later = dir.join("Later");
