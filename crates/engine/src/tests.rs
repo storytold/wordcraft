@@ -16194,6 +16194,271 @@ fn outline_collapse_hides_descendants_and_expand_restores() {
     assert_eq!(s.selected_text(), "One\na\nTwo\nb");
 }
 
+/// #12906: content before the first heading (text, pictures, tables) hidden by Show Level stays
+/// hidden when headings are expanded or collapsed, returns on Show All Levels, and never hides a
+/// document that has no headings at all.
+#[test]
+fn outline_leading_content_stays_hidden_across_expand_and_collapse() {
+    let mut d = wordcraft_doc::Document::from_text("Cover caption\nHeading One\na\nHeading Two\nb");
+    // Block 0: paragraph with an inline picture; Block 1: table; Block 2: caption;
+    // Block 3: Heading 1 "Heading One"; Block 4: "a"; Block 5: Heading 1 "Heading Two"; Block 6: "b".
+    let media_id = d.add_media(vec![0u8; 16], "png");
+    let mut img_para = wordcraft_doc::Paragraph::new();
+    img_para
+        .insert_object(
+            0,
+            wordcraft_doc::InlineObject::Image {
+                media: media_id,
+                w: 40.0,
+                h: 40.0,
+                alt: "Cover".into(),
+                float: Default::default(),
+                crop: [0.0; 4],
+                fx: Default::default(),
+                ole: None,
+            },
+            &Default::default(),
+        )
+        .unwrap();
+    d.body.insert(0, std::sync::Arc::new(wordcraft_doc::Block::Table(wordcraft_doc::Table::new(1, 1, 100.0))));
+    d.body.insert(0, wordcraft_doc::para_block(img_para));
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(3)).unwrap().props.style = Some("Heading1".into());
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(5)).unwrap().props.style = Some("Heading1".into());
+
+    let mut s = Session::new(d);
+    run(&mut s, "view.outline", json!({}));
+    run(&mut s, "outline.showLevel", json!({"level": 1}));
+    assert_eq!(outline_shown(&mut s), vec![3, 5]);
+    assert_eq!(laid_out_blocks(&mut s), vec![3, 5]);
+
+    // Expanding, collapsing and toggling a heading must not reveal the leading image, table or caption.
+    s.sel = crate::Selection::caret(Pos::body(3, 0));
+    run(&mut s, "outline.expand", json!({}));
+    assert_eq!(run(&mut s, "outline.state", json!({}))["hideLeading"], json!(true));
+    assert_eq!(outline_shown(&mut s), vec![3, 4, 5]);
+    assert_eq!(laid_out_blocks(&mut s), vec![3, 4, 5]);
+    run(&mut s, "outline.collapse", json!({}));
+    assert_eq!(outline_shown(&mut s), vec![3, 5]);
+    assert_eq!(laid_out_blocks(&mut s), vec![3, 5]);
+    run(&mut s, "outline.toggle", json!({"block": 3}));
+    assert_eq!(outline_shown(&mut s), vec![3, 4, 5]);
+    run(&mut s, "outline.toggle", json!({"block": 3}));
+    assert_eq!(outline_shown(&mut s), vec![3, 5]);
+
+    // Moving the first visible heading up is refused; moving it down and undoing keeps leading content hidden.
+    s.sel = crate::Selection::caret(Pos::body(3, 0));
+    assert!(s.run("outline.moveUp", &json!({})).is_err());
+    run(&mut s, "outline.moveDown", json!({}));
+    assert_eq!(s.doc.body[3].as_para().map(|p| p.text.as_str()), Some("Heading Two"));
+    assert_eq!(outline_shown(&mut s), vec![3, 5]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.body[3].as_para().map(|p| p.text.as_str()), Some("Heading One"));
+    assert_eq!(outline_shown(&mut s), vec![3, 5]);
+
+    // Moving the caret into hidden leading content jumps back to the first shown heading.
+    s.sel = crate::Selection::caret(Pos::body(3, 0));
+    run(&mut s, "caret.left", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(3, 0));
+    run(&mut s, "caret.docStart", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(3, 0));
+
+    // Show All Levels brings the leading image, table and caption back.
+    run(&mut s, "outline.showAll", json!({}));
+    assert_eq!(outline_shown(&mut s), vec![0, 1, 2, 3, 4, 5, 6]);
+    assert!(laid_out_blocks(&mut s).contains(&0));
+    assert!(laid_out_blocks(&mut s).contains(&1));
+    assert!(laid_out_blocks(&mut s).contains(&2));
+
+    // A document with no headings at all stays visible under Show Level and Expand/Collapse.
+    let mut no_headings = Session::new(wordcraft_doc::Document::from_text("First\nSecond"));
+    run(&mut no_headings, "view.outline", json!({}));
+    run(&mut no_headings, "outline.showLevel", json!({"level": 1}));
+    assert_eq!(outline_shown(&mut no_headings), vec![0, 1]);
+    run(&mut no_headings, "outline.collapse", json!({}));
+    assert_eq!(outline_shown(&mut no_headings), vec![0, 1]);
+    run(&mut no_headings, "outline.expand", json!({}));
+    assert_eq!(outline_shown(&mut no_headings), vec![0, 1]);
+
+    // Demoting the last heading while leading content is hidden reveals the document; Undo hides leading content again.
+    let mut one_h = wordcraft_doc::Document::from_text("Lead\nOnly\nBody");
+    one_h.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.style = Some("Heading1".into());
+    let mut one_h = Session::new(one_h);
+    run(&mut one_h, "view.outline", json!({}));
+    run(&mut one_h, "outline.showLevel", json!({"level": 1}));
+    one_h.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut one_h, "outline.collapse", json!({}));
+    assert_eq!(outline_shown(&mut one_h), vec![1]);
+    run(&mut one_h, "outline.demoteToBody", json!({}));
+    assert_eq!(outline_shown(&mut one_h), vec![0, 1, 2]);
+    run(&mut one_h, "edit.undo", json!({}));
+    assert_eq!(outline_shown(&mut one_h), vec![1, 2]);
+
+    // Opening a new document does not inherit hide_leading from the previous one.
+    run(&mut one_h, "file.new", json!({}));
+    assert!(!one_h.view.outline.hide_leading);
+}
+
+/// #12906 follow-up: while leading content before the first heading is hidden (`hide_leading`),
+/// Move Up / Move Down refuses moves that would push visible body paragraphs before the first
+/// heading (where they would vanish), without touching the document, selection or undo stack.
+#[test]
+fn outline_move_refuses_hiding_visible_text_before_first_heading() {
+    let make_doc = |with_lead: bool| {
+        let mut d = if with_lead {
+            wordcraft_doc::Document::from_text("Lead\nOne\na\nb\nTwo\nc")
+        } else {
+            wordcraft_doc::Document::from_text("One\na\nb\nTwo\nc")
+        };
+        let off = usize::from(with_lead);
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(off)).unwrap().props.style = Some("Heading1".into());
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(off + 3)).unwrap().props.style = Some("Heading1".into());
+        let mut s = Session::new(d);
+        run(&mut s, "view.outline", json!({}));
+        run(&mut s, "outline.showLevel", json!({"level": 1}));
+        s.sel = crate::Selection::caret(Pos::body(off, 0));
+        run(&mut s, "outline.expand", json!({}));
+        s
+    };
+
+    let mut s = make_doc(true);
+    assert!(s.view.outline.hide_leading);
+    assert_eq!(outline_shown(&mut s), vec![1, 2, 3, 4]);
+    let expected_err = "show all levels first: the text before the first heading is hidden";
+
+    // (a) Move Up on the first visible body paragraph under the first heading is refused.
+    for (sel, cmd) in [
+        (crate::Selection::caret(Pos::body(2, 0)), "outline.moveUp"),
+        // (b) Move Down on the expanded first heading is refused.
+        (crate::Selection::caret(Pos::body(1, 0)), "outline.moveDown"),
+        // Multiple selected body paragraphs moving up past the first heading are refused.
+        (crate::Selection { anchor: Pos::body(2, 0), focus: Pos::body(3, 1) }, "outline.moveUp"),
+        // First heading + first body paragraph moving down past the second body paragraph is refused.
+        (crate::Selection { anchor: Pos::body(1, 0), focus: Pos::body(2, 1) }, "outline.moveDown"),
+    ] {
+        s.sel = sel.clone();
+        let before_text = text(&s);
+        let before_undo = s.undo_labels();
+        let before_shown = outline_shown(&mut s);
+        let err = s.run(cmd, &json!({})).unwrap_err().to_string();
+        assert!(err.contains(expected_err), "{cmd} on {sel:?}: {err}");
+        assert_eq!(text(&s), before_text);
+        assert_eq!(s.sel, sel);
+        assert_eq!(s.undo_labels(), before_undo);
+        assert_eq!(outline_shown(&mut s), before_shown);
+        assert!(s.view.outline.hide_leading);
+    }
+
+    // Moving a second heading (even expanded with its body) above the first heading still works
+    // when no visible body paragraph ends up before the first heading.
+    let mut s2 = make_doc(true);
+    s2.sel = crate::Selection::caret(Pos::body(4, 0));
+    run(&mut s2, "outline.expand", json!({}));
+    assert_eq!(outline_shown(&mut s2), vec![1, 2, 3, 4, 5]);
+    s2.sel = crate::Selection { anchor: Pos::body(4, 0), focus: Pos::body(5, 1) };
+    run(&mut s2, "outline.moveUp", json!({}));
+    run(&mut s2, "outline.moveUp", json!({}));
+    run(&mut s2, "outline.moveUp", json!({}));
+    assert_eq!(text(&s2), "Lead\nTwo\nc\nOne\na\nb");
+    assert_eq!(outline_shown(&mut s2), vec![1, 2, 3, 4, 5]);
+    assert!(s2.view.outline.hide_leading);
+
+    // Moving a whole collapsed first heading down past the second heading still works.
+    let mut s3 = make_doc(true);
+    s3.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut s3, "outline.collapse", json!({}));
+    assert_eq!(outline_shown(&mut s3), vec![1, 4]);
+    run(&mut s3, "outline.moveDown", json!({}));
+    assert_eq!(text(&s3), "Lead\nTwo\nc\nOne\na\nb");
+    assert_eq!(outline_shown(&mut s3), vec![1, 3]);
+    assert!(s3.view.outline.hide_leading);
+
+    // Counter-check: after Show All Levels (`hide_leading` off), both moves work as before.
+    run(&mut s, "outline.showAll", json!({}));
+    assert!(!s.view.outline.hide_leading);
+    s.sel = crate::Selection::caret(Pos::body(2, 0));
+    run(&mut s, "outline.moveUp", json!({}));
+    assert_eq!(text(&s), "Lead\na\nOne\nb\nTwo\nc");
+    s.sel = crate::Selection::caret(Pos::body(2, 0));
+    run(&mut s, "outline.moveDown", json!({}));
+    assert_eq!(text(&s), "Lead\na\nb\nOne\nTwo\nc");
+
+    // Counter-check: without leading content before the first heading (`hide_leading` stays false),
+    // both moves work as before.
+    let mut no_lead = make_doc(false);
+    assert!(!no_lead.view.outline.hide_leading);
+    no_lead.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut no_lead, "outline.moveUp", json!({}));
+    assert_eq!(text(&no_lead), "a\nOne\nb\nTwo\nc");
+    no_lead.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut no_lead, "outline.moveDown", json!({}));
+    assert_eq!(text(&no_lead), "a\nb\nOne\nTwo\nc");
+}
+
+/// #12906 follow-up (CodeRabbit 5120997173): when changing a paragraph's outline level hides it
+/// (either under `hide_leading` or under a collapsed parent heading without `hide_leading`),
+/// `set_levels` returns the recovered visible caret matching `s.sel`, leaves `goal_x` and the
+/// single undo step intact, and a subsequent `after_command` is a no-op.
+#[test]
+fn outline_set_levels_returns_recovered_caret_selection() {
+    // Case 1: Lead / H1 / body / H2 / body, Show Level 1, expand H1, demoteToBody on H1.
+    let mut d = wordcraft_doc::Document::from_text("Lead\nH1\nbody1\nH2\nbody2");
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(1)).unwrap().props.style = Some("Heading1".into());
+    d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(3)).unwrap().props.style = Some("Heading1".into());
+    let mut s = Session::new(d);
+    run(&mut s, "view.outline", json!({}));
+    run(&mut s, "outline.showLevel", json!({"level": 1}));
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    run(&mut s, "outline.expand", json!({}));
+    assert!(s.view.outline.hide_leading);
+    assert_eq!(outline_shown(&mut s), vec![1, 2, 3]);
+
+    s.sel = crate::Selection::caret(Pos::body(1, 0));
+    s.goal_x = Some(42.0);
+    let sel_before = s.sel.clone();
+    let depth_before = s.undo_depth();
+    let res = run(&mut s, "outline.demoteToBody", json!({}));
+    let expected = crate::Selection::caret(Pos::body(3, 0));
+    assert_eq!(s.sel, expected, "caret should recover to H2");
+    assert_eq!(res, serde_json::to_value(&s.sel).unwrap(), "returned selection must match recovered s.sel");
+    assert_eq!(s.undo_depth(), depth_before + 1, "exactly one undo step");
+    assert_eq!(s.goal_x, Some(42.0), "goal_x unchanged");
+    assert_eq!(outline_shown(&mut s), vec![3]);
+
+    // A follow-up after_command must be a no-op.
+    crate::cmd::outline::after_command(&mut s, &sel_before, true);
+    assert_eq!(s.sel, expected);
+    assert_eq!(s.goal_x, Some(42.0));
+    assert_eq!(s.undo_depth(), depth_before + 1);
+
+    // Undo restores H1 and the caret on H1.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.sel, sel_before);
+    assert_eq!(outline_shown(&mut s), vec![1, 2, 3]);
+
+    // Case 2 (without hide_leading, also present on main): demoting a heading under a collapsed
+    // preceding heading hides it immediately; outline.level must also return the recovered caret.
+    let mut d2 = wordcraft_doc::Document::from_text("H1\nbody1\nH2\nbody2\nH3");
+    d2.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().props.style = Some("Heading1".into());
+    d2.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(2)).unwrap().props.style = Some("Heading1".into());
+    d2.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(4)).unwrap().props.style = Some("Heading1".into());
+    let mut s2 = Session::new(d2);
+    run(&mut s2, "view.outline", json!({}));
+    s2.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s2, "outline.collapse", json!({}));
+    assert!(!s2.view.outline.hide_leading);
+    assert_eq!(outline_shown(&mut s2), vec![0, 2, 3, 4]);
+
+    s2.sel = crate::Selection::caret(Pos::body(2, 0));
+    s2.goal_x = Some(19.0);
+    let depth2 = s2.undo_depth();
+    let res2 = run(&mut s2, "outline.level", json!({"level": 2}));
+    let expected2 = crate::Selection::caret(Pos::body(4, 0));
+    assert_eq!(s2.sel, expected2, "caret should recover to H3");
+    assert_eq!(res2, serde_json::to_value(&s2.sel).unwrap(), "returned selection must match recovered s.sel without hide_leading");
+    assert_eq!(s2.undo_depth(), depth2 + 1);
+    assert_eq!(s2.goal_x, Some(19.0));
+}
+
 /// #3621: with thousands of collapsed headings, an Enter above them (which shifts every index)
 /// finds them again without scanning the document once per heading, and a caret move doesn't
 /// redo the matching.

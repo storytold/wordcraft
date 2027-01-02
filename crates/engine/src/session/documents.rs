@@ -523,6 +523,7 @@ impl Session {
         crate::cmd::md_source::apply(self);
         doc.ensure_nonempty();
         let mut view = self.view.clone();
+        view.outline.hide_leading = false;
         view.outline.collapsed.clear();
         view.follow_prefs(&self.prefs);
         let mut d = DocState::new(doc, untitled, view);
@@ -602,6 +603,7 @@ impl Session {
                 doc.ensure_nonempty();
                 self.untitled_count = self.untitled_count.saturating_add(1);
                 let mut view = self.view.clone();
+                view.outline.hide_leading = false;
                 view.outline.collapsed.clear();
                 let mut fresh = DocState::new(doc, self.untitled_count, view);
                 self.order = vec![fresh.document_id];

@@ -37,6 +37,7 @@ impl Session {
         self.hf_return = None;
         self.hf_section = None;
         self.go_back_step = 0;
+        self.view.outline.hide_leading = false;
         self.view.outline.collapsed.clear();
         self.view.follow_prefs(&self.prefs);
         // A copy the replaced document kept stays in the recovery list.

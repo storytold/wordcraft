@@ -3477,3 +3477,61 @@ fn showing_a_ribbon_tab_leaves_values_outside_a_fields_range_alone() {
     assert_eq!(widths(h.state()), before, "the column keeps its width");
     assert_eq!((h.state().session.undo_depth(), h.state().session.rev()), (undo, rev), "no edit, no undo step");
 }
+
+/// #12906 follow-up: after choosing Show Level 1 and expanding a heading while content before the
+/// first heading is hidden (`hide_leading`), picking "All Levels" in the ribbon reveals that
+/// content again, the dropdown does not falsely read "All Levels", and picking "Level 1" also works.
+#[test]
+fn outlining_show_level_reselects_all_levels_and_level_1_while_leading_hidden() {
+    use egui::accesskit::Role;
+    use wordcraft_doc::{Document, Path, Pos, StoryRef};
+
+    let mut d = Document::from_text("Cover\nHeading One\nBody one\nHeading Two\nBody two");
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Heading1".into());
+    d.para_mut(StoryRef::Body, &Path::top(3)).unwrap().props.style = Some("Heading1".into());
+    let mut app = WordApp::new(Session::new(d), Default::default());
+    app.run("view.outline", json!({})).unwrap();
+    let mut h = tab_harness(app, "Outlining");
+
+    let pick_show_level = |h: &mut Harness, option: &str| {
+        h.get(By::new().role(Role::ComboBox).label("Show Level")).click();
+        crate::test_harness::frames(h, 3);
+        h.get(By::new().role(Role::ListBoxOption).label(option)).click();
+        crate::test_harness::frames(h, 4);
+    };
+    let shown = |h: &mut Harness| -> Vec<u64> {
+        h.state_mut().session.run("outline.state", &json!({})).unwrap()["shown"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect()
+    };
+
+    // Choose Level 1 in the ribbon: Cover (block 0) and body paragraphs hide.
+    pick_show_level(&mut h, "Level 1");
+    assert_eq!(shown(&mut h), vec![1, 3]);
+
+    // Expand Heading One: leading content stays hidden (`hide_leading == true`).
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::body(1, 0)));
+    click_button(&mut h, "Expand");
+    crate::test_harness::frames(&mut h, 4);
+    assert!(h.state().session.view.outline.hide_leading);
+    assert_eq!(shown(&mut h), vec![1, 2, 3]);
+
+    // Picking "All Levels" in the ribbon reveals the hidden content before the first heading.
+    pick_show_level(&mut h, "All Levels");
+    assert!(!h.state().session.view.outline.hide_leading, "All Levels in the ribbon clears hide_leading");
+    assert_eq!(shown(&mut h), vec![0, 1, 2, 3, 4], "Cover reappears after picking All Levels");
+
+    // Repeat and verify the closed face does not read "All Levels" and picking "Level 1" works.
+    pick_show_level(&mut h, "Level 1");
+    h.state_mut().session.set_selection(wordcraft_engine::Selection::caret(Pos::body(1, 0)));
+    click_button(&mut h, "Expand");
+    crate::test_harness::frames(&mut h, 4);
+    assert!(h.state().session.view.outline.hide_leading);
+    assert_eq!(shown(&mut h), vec![1, 2, 3]);
+
+    let face = h.get(By::new().role(Role::ComboBox).label("Show Level")).accesskit_node().value();
+    assert_eq!(face.as_deref(), Some("Show Level"), "closed Show Level shows placeholder, not All Levels or empty");
+
+    pick_show_level(&mut h, "Level 1");
+    assert_eq!(h.state().session.view.outline.show_level, 1);
+    assert!(!h.state().session.view.outline.hide_leading);
+    assert_eq!(shown(&mut h), vec![1, 3]);
+}

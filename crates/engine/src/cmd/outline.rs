@@ -28,6 +28,9 @@ pub struct OutlineState {
     pub first_line_only: bool,
     /// Show Text Formatting turned off.
     pub hide_formatting: bool,
+    /// Hide body content before the first heading (preserved when Show Level settles into
+    /// collapsed headings).
+    pub hide_leading: bool,
 }
 
 impl OutlineState {
@@ -38,6 +41,7 @@ impl OutlineState {
             show_level: self.show_level,
             first_line_only: self.first_line_only,
             plain: self.hide_formatting,
+            hide_leading: self.hide_leading,
         }
     }
 }
@@ -183,6 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "showLevel": s.view.outline.show_level,
                 "firstLineOnly": s.view.outline.first_line_only,
                 "showFormatting": !s.view.outline.hide_formatting,
+                "hideLeading": s.view.outline.hide_leading,
             }))
         })
         .pure(),
@@ -249,6 +254,9 @@ fn settle_show_level(s: &mut Session) -> BTreeSet<usize> {
                     set.insert(i);
                 }
             }
+        }
+        if levels.iter().position(|l| *l < BODY).is_some_and(|first| (0..first).any(|i| hidden.get(i).copied().unwrap_or(false))) {
+            s.view.outline.hide_leading = true;
         }
         s.view.outline.show_level = 0;
     }
@@ -327,6 +335,7 @@ fn collapse(s: &mut Session, v: &Value, all: bool) -> CmdResult {
 fn show_level(s: &mut Session, level: u8) -> CmdResult {
     s.view.outline.show_level = level;
     s.view.outline.collapsed.clear();
+    s.view.outline.hide_leading = false;
     Ok(json!({"showLevel": level}))
 }
 
@@ -358,14 +367,24 @@ fn select_subtree(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Apply Heading `level` (or body text, `None`) to the selected paragraphs.
 fn set_levels(s: &mut Session, level: Option<u8>) -> CmdResult {
+    let before = s.sel.clone();
     let (a, b) = s.sel.ordered();
     let paths = s.doc.paths_between(&a, &b);
     if paths.is_empty() {
         return Err(CmdError::Failed("select paragraphs to change their level".into()));
     }
+    let mut changed = false;
     for path in paths {
+        let prev = s.doc.para(a.story, &path).map(|p| (p.props.style.clone(), p.props.outline_level));
         super::para::set_heading(s, a.story, &path, level)?;
+        if s.doc.para(a.story, &path).map(|p| (p.props.style.clone(), p.props.outline_level)) != prev {
+            changed = true;
+        }
     }
+    if changed {
+        s.touch();
+    }
+    after_command(s, &before, changed);
     sel_result(s)
 }
 
@@ -429,6 +448,9 @@ pub(crate) fn move_shown(s: &mut Session, up: bool) -> Option<CmdResult> {
         }
         (i0, e, (e - r1) as isize)
     };
+    if s.view.outline.hide_leading && moves_shown_before_first_heading(&levels, &hidden, lo, hi, i0, r1, up) {
+        return Some(Err(CmdError::Failed("show all levels first: the text before the first heading is hidden".into())));
+    }
     let blocks = match s.doc.container_mut(StoryRef::Body, &a.path) {
         Ok(b) => b,
         Err(e) => return Some(Err(e.into())),
@@ -458,6 +480,22 @@ pub(crate) fn move_shown(s: &mut Session, up: bool) -> Option<CmdResult> {
     s.sel = Selection { anchor: s.doc.clamp(&anchor), focus: s.doc.clamp(&focus) };
     s.goal_x = None;
     Some(sel_result(s))
+}
+
+/// Whether rotating `lo..=hi` (moving `i0..=r1` up or down) would place any currently visible
+/// block before the first heading, where `hide_leading` would immediately hide it.
+fn moves_shown_before_first_heading(levels: &[u8], hidden: &[bool], lo: usize, hi: usize, i0: usize, r1: usize, up: bool) -> bool {
+    let (first, second) = if up { (i0..=hi, lo..i0) } else { (r1 + 1..=hi, lo..r1 + 1) };
+    let mut seen_shown = false;
+    for idx in (0..lo).chain(first).chain(second).chain(hi + 1..levels.len()) {
+        if levels.get(idx).is_some_and(|l| *l < BODY) {
+            return seen_shown;
+        }
+        if !hidden.get(idx).copied().unwrap_or(false) {
+            seen_shown = true;
+        }
+    }
+    false
 }
 
 /// Keeps collapsed headings collapsed after an edit: each one moves to the nearest heading with the

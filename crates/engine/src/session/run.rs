@@ -387,6 +387,7 @@ impl Session {
         self.page_hint = before.page_hint;
         self.also_selected = before.also_selected;
         self.member = before.member;
+        self.view.outline.hide_leading = before.hide_leading;
         self.view.outline.collapsed = before.collapsed;
         self.view.draw.lasso = before.lasso;
         self.typing = before.typing;
@@ -797,6 +798,7 @@ struct Before {
     pending_move: Option<crate::cmd::moves::PendingMove>,
     painter: Painter,
     review_target: Option<crate::cmd::review::ReviewTarget>,
+    hide_leading: bool,
     collapsed: Vec<(usize, u64)>,
     lasso: Option<crate::cmd::draw::LassoSelection>,
     typing: Option<TypedWord>,
@@ -862,6 +864,7 @@ impl Before {
             pending_move: s.pending_move.clone(),
             painter: s.painter.clone(),
             review_target: None,
+            hide_leading: s.view.outline.hide_leading,
             collapsed: s.view.outline.collapsed.clone(),
             lasso: s.view.draw.lasso.clone(),
             typing: s.typing.clone(),
