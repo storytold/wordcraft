@@ -9103,6 +9103,45 @@ fn caught_panic_flags_a_command_that_panics() {
 }
 
 #[test]
+fn inspection_guard_rejects_reused_positions_before_moving_the_selection() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("old\ntarget"));
+    let stamp = run(&mut s, "document.inspect", json!({"text":false, "withRevision":true}))["positionRevision"].clone();
+    assert!(stamp.is_object());
+    let pos = Pos::body(1, 0);
+    let range = json!({"anchor":pos, "focus":Pos::body(1,6), "ifRevision":stamp});
+    let caret = json!({"pos":pos, "ifRevision":stamp});
+    let paragraph = json!({"path":[1], "ifRevision":stamp});
+    run(&mut s, "caret.set", caret.clone());
+    run(&mut s, "select.range", range.clone());
+    assert_eq!(s.selected_text(), "target");
+    run(&mut s, "document.paragraph", paragraph.clone());
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "text.insert", json!({"text":"prefix"}));
+    run(&mut s, "text.newParagraph", json!({}));
+    // The old path still resolves, but now addresses "old".
+    let before = s.sel.clone();
+    for (id, params) in [("select.range", range), ("caret.set", caret), ("document.paragraph", paragraph)] {
+        let err = s.run(id, &params).unwrap_err();
+        assert!(err.to_string().contains("stale"), "{id}: {err}");
+        assert_eq!(s.sel, before);
+    }
+    let fresh = run(&mut s, "document.inspect", json!({"withRevision":true}))["positionRevision"].clone();
+    run(&mut s, "caret.set", json!({"pos":pos,"ifRevision":fresh}));
+    assert_eq!(s.sel.focus, pos);
+    assert!(s.run("caret.set", &json!({"pos":pos,"ifRevision":null})).is_err());
+    run(&mut s, "caret.set", json!({"pos":pos}));
+}
+
+#[test]
+fn inspection_guard_distinguishes_documents_at_the_same_revision() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("first"));
+    let stamp = run(&mut s, "document.inspect", json!({"withRevision":true}))["positionRevision"].clone();
+    s.add_document(wordcraft_doc::Document::from_text("second"));
+    assert!(s.run("select.range", &json!({"anchor":Pos::body(0,0),"focus":Pos::body(0,5),"ifRevision":stamp})).is_err());
+    assert!(s.sel.is_collapsed());
+}
+
+#[test]
 fn inspect_reports_structure() {
     let mut s = Session::new(crate::sample::sample_document());
     let r = run(&mut s, "document.inspect", json!({}));
