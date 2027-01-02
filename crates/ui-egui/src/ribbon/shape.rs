@@ -106,6 +106,11 @@ pub(super) fn shape_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             menu_button(ui, face, tl!("Drawing Canvas"), None, |ui, _| {
                 MenuItem::command(CommandRef::new("canvas.fit")).label(tl!("Fit")).show(ui);
                 MenuItem::command(CommandRef::new("canvas.expand")).label(tl!("Expand")).show(ui);
+                let checked = app.session.prefs.constrain_canvas_moves;
+                MenuItem::command(CommandRef::with_params("file.options", json!({"constrainCanvasMoves": !checked})))
+                    .label(tl!("Keep moved objects inside canvas").to_string())
+                    .check(checked)
+                    .show(ui);
                 Menu::submenu_row(ui, tl!("Scale Drawing"), |ui, _| {
                     for pct in [50, 75, 125, 150, 200] {
                         let label = format!("{pct}%");

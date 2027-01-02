@@ -242,6 +242,20 @@ fn scale(s: &mut Session, v: &Value) -> CmdResult {
     result(&o)
 }
 
+/// Clamp the rotated frame about its centre. For a member larger than the canvas the
+/// two stops reverse, allowing panning between the edges without shrinking the drawing.
+fn constrain_member(c: &mut GroupChild, width: f32, height: f32) {
+    let Some((w, h, float)) = c.obj.frame() else { return };
+    let (rw, rh) = float.spin().extent(w, h);
+    let limit = |offset: f32, side: f32, rotated: f32, canvas: f32| {
+        let start = (rotated - clean(side)) / 2.0;
+        let end = clean(canvas) - clean(side) - start;
+        clean(offset).clamp(start.min(end), start.max(end))
+    };
+    c.x = limit(c.x, w, rw, width);
+    c.y = limit(c.y, h, rh, height);
+}
+
 /// `canvas.member`: move, resize or remove one member; without index, list the members.
 fn member(s: &mut Session, v: &Value) -> CmdResult {
     let pos = canvas_pos(s)?;
@@ -268,7 +282,8 @@ fn member(s: &mut Session, v: &Value) -> CmdResult {
     }
     let (x, y, nw, nh) = (p::f32(v, "x"), p::f32(v, "y"), p::f32(v, "width"), p::f32(v, "height"));
     let delete = p::bool(v, "delete").unwrap_or(false);
-    let o = edit_canvas(s, &pos, |_, _, children| {
+    let constrain = s.prefs.constrain_canvas_moves && (x.is_some() || y.is_some());
+    let o = edit_canvas(s, &pos, |w, h, children| {
         if delete {
             if i < children.len() {
                 children.remove(i);
@@ -284,6 +299,9 @@ fn member(s: &mut Session, v: &Value) -> CmdResult {
         }
         if let Some((w0, h0, _)) = c.obj.frame() {
             c.obj.set_size(nw.unwrap_or(w0).clamp(1.0, MAX_SIDE), nh.unwrap_or(h0).clamp(1.0, MAX_SIDE));
+        }
+        if constrain {
+            constrain_member(c, *w, *h);
         }
     })?;
     // The indices after a removed member shift down, so a picked member would name another one.
@@ -405,7 +423,7 @@ pub(crate) fn member_bounds(s: &mut Session, v: &Value) -> Option<CmdResult> {
         return Some(Err(CmdError::Disabled("a shape can't leave its drawing canvas".into())));
     }
     let (nw, nh) = (p::f32(v, "width"), p::f32(v, "height"));
-    Some(edit_member(s, &pos, index, |frame, (sx, sy), c| {
+    Some(edit_member(s, &pos, index, to.is_some(), |frame, (sx, sy), c| {
         if let Some((x, y)) = to {
             c.x = ((x - frame.x) / sx).clamp(-MAX_SIDE, MAX_SIDE);
             c.y = ((y - frame.y) / sy).clamp(-MAX_SIDE, MAX_SIDE);
@@ -421,7 +439,7 @@ pub(crate) fn member_bounds(s: &mut Session, v: &Value) -> Option<CmdResult> {
 /// Nudge with a member picked: it moves inside the canvas. `None`: no member.
 pub(crate) fn member_nudge(s: &mut Session, dx: f32, dy: f32) -> Option<CmdResult> {
     let (pos, index, _) = active_member(s)?;
-    Some(edit_member(s, &pos, index, |_, (sx, sy), c| {
+    Some(edit_member(s, &pos, index, true, |_, (sx, sy), c| {
         c.x = (c.x + dx / sx).clamp(-MAX_SIDE, MAX_SIDE);
         c.y = (c.y + dy / sy).clamp(-MAX_SIDE, MAX_SIDE);
     }))
@@ -429,15 +447,25 @@ pub(crate) fn member_nudge(s: &mut Session, dx: f32, dy: f32) -> Option<CmdResul
 
 /// Change member `index` of the canvas at `pos`: `f` gets the canvas's frame on the page, the
 /// scale of its members' space and the member.
-fn edit_member(s: &mut Session, pos: &Pos, index: usize, f: impl FnOnce(wordcraft_geom::Rect, (f32, f32), &mut GroupChild)) -> CmdResult {
+fn edit_member(
+    s: &mut Session,
+    pos: &Pos,
+    index: usize,
+    moving: bool,
+    f: impl FnOnce(wordcraft_geom::Rect, (f32, f32), &mut GroupChild),
+) -> CmdResult {
     let frame = s.layout().object(pos, s.page_hint).ok_or_else(|| CmdError::Failed("the drawing canvas isn't laid out".into()))?.rect;
     let canvas =
         s.doc.para_at(pos).and_then(|p| p.object_at(pos.off)).cloned().ok_or_else(|| CmdError::Failed("the drawing canvas vanished".into()))?;
     let scale = canvas.group_scale(frame.w, frame.h);
     let mut f = Some(f);
-    let canvas = edit_canvas(s, pos, |_, _, children| {
+    let constrain = moving && s.prefs.constrain_canvas_moves;
+    let canvas = edit_canvas(s, pos, |w, h, children| {
         if let (Some(c), Some(f)) = (children.get_mut(index), f.take()) {
             f(frame, scale, c);
+            if constrain {
+                constrain_member(c, *w, *h);
+            }
         }
     })?;
     let InlineObject::Group { children, .. } = &canvas else { return result(&canvas) };
@@ -483,6 +511,39 @@ mod tests {
                 (c.x, c.y, w, h)
             })
             .collect()
+    }
+
+    #[test]
+    fn constrained_moves_stop_at_rotated_edges_and_allow_panning_oversized_members() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.canvas", &json!({"width":400,"height":300})).unwrap();
+        s.run("insert.shape", &json!({"kind":"rectangle","width":100,"height":40})).unwrap();
+        s.run("canvas.member", &json!({"index":0,"x":-60})).unwrap();
+        assert!(members(&canvas(&s))[0].0 < 0.0, "clipping is allowed by default");
+        s.run("file.options", &json!({"constrainCanvasMoves":true})).unwrap();
+        s.run("select.member", &json!({"index":0})).unwrap();
+        s.run("shape.rotation", &json!({"degrees":45})).unwrap();
+        let bounds = |s: &Session| {
+            let InlineObject::Group { children, .. } = canvas(s) else { panic!("expected a drawing canvas") };
+            let c = &children[0];
+            let (w, h, f) = c.obj.frame().unwrap();
+            f.spin().bounds(wordcraft_geom::Rect::new(c.x, c.y, w, h))
+        };
+        let frame = s.layout().object(&selected_canvas(&s).unwrap().0, 0).unwrap().rect;
+        s.run("arrange.bounds", &json!({"page":0,"x":frame.x-150.0,"y":frame.y-150.0})).unwrap();
+        let edge = bounds(&s);
+        assert!(edge.x.abs() < 0.01 && edge.y.abs() < 0.01, "{edge:?}");
+        s.run("arrange.nudge", &json!({"dx":500,"dy":500})).unwrap();
+        let end = bounds(&s);
+        assert!((end.x + end.w - frame.w).abs() < 0.01 && (end.y + end.h - frame.h).abs() < 0.01, "{end:?}");
+        s.run("shape.rotation", &json!({"degrees":0})).unwrap();
+        s.run("canvas.member", &json!({"index":0,"width":500,"x":-800})).unwrap();
+        let far = bounds(&s);
+        assert!(far.x < 0.0 && (far.x + far.w - frame.w).abs() < 0.01);
+        s.run("canvas.member", &json!({"index":0,"x":800})).unwrap();
+        assert!(bounds(&s).x.abs() < 0.01);
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(members(&canvas_in_text(&s))[0].0, far.x);
     }
 
     /// Insert › Drawing Canvas, then Shapes and Text Box: the new objects go inside the

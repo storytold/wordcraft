@@ -37,6 +37,8 @@ pub struct Prefs {
     pub insert_key_overtype: bool,
     /// Home › Paragraph › Numbering and Bullets leave blank paragraphs unnumbered when applying a list.
     pub skip_blank_list_paragraphs: bool,
+    /// Limit moves of individual drawing canvas members to the frame.
+    pub constrain_canvas_moves: bool,
     /// Overtype: typed characters replace the ones after the caret.
     pub overtype: bool,
     /// Preferred zoom for new/opened documents; absent keeps the existing view behavior.
@@ -98,6 +100,7 @@ impl Default for Prefs {
             paste_adjusts_spacing: true,
             insert_key_overtype: false,
             skip_blank_list_paragraphs: true,
+            constrain_canvas_moves: false,
             overtype: false,
             default_zoom: None,
             override_document_zoom: false,
