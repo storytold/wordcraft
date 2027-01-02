@@ -491,6 +491,18 @@ impl Lp {
                 let base = self.arg();
                 one(MNode::Lim { upper: false, e: base, lim: under })
             }
+            "xrightarrow" => {
+                let under = self.opt().unwrap_or_default();
+                let over = self.arg();
+                let mut e = vec![run("→")];
+                if !under.is_empty() {
+                    e = vec![MNode::Lim { upper: false, e, lim: under }];
+                }
+                if !over.is_empty() {
+                    e = vec![MNode::Lim { upper: true, e, lim: over }];
+                }
+                e
+            }
             "hat" | "widehat" | "tilde" | "widetilde" | "dot" | "ddot" | "dddot" | "check" | "breve" | "acute" | "grave" | "vec" | "bar"
             | "overrightarrow" | "overleftarrow" | "overleftrightarrow" | "mathring" => {
                 let chr = match c {
@@ -1171,6 +1183,23 @@ mod tests {
             let back = parse_latex(&tex);
             assert_eq!(crate::math::to_linear(&back), crate::math::to_linear(&n), "{lin} → {tex}");
         }
+    }
+
+    #[test]
+    fn logic_aliases_and_extensible_arrows() {
+        // #11720: \land and \lor were left as literal text.
+        assert_eq!(parse_latex(r"p\land q\lor r"), parse_latex(r"p\wedge q\vee r"));
+        assert_eq!(to_latex(&parse_latex(r"p\land q\lor r")), r"p\wedge q\vee r");
+
+        let arrow = |t: &str| vec![run(t)];
+        let n = parse_latex(r"\xrightarrow{f}");
+        assert_eq!(n, vec![MNode::Lim { upper: true, e: arrow("→"), lim: parse_latex("f") }]);
+        let n = parse_latex(r"\xrightarrow[g]{f}");
+        let below = MNode::Lim { upper: false, e: arrow("→"), lim: parse_latex("g") };
+        assert_eq!(n, vec![MNode::Lim { upper: true, e: vec![below], lim: parse_latex("f") }]);
+        assert_eq!(parse_latex(r"\xrightarrow{}"), arrow("→"));
+        let n = parse_latex(r"A\xrightarrow[g]{f}B");
+        assert_eq!(parse_latex(&to_latex(&n)), n);
     }
 
     #[test]
