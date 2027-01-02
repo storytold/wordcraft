@@ -197,22 +197,78 @@ pub(super) fn break_lines(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, l
     let mirrored = pl.rp.bidi.then(|| mirrored_exclusions(env.exclusions, width));
     let exclusions = mirrored.as_deref().unwrap_or(env.exclusions);
     let mut bk = Breaker::new(pl, (env, exclusions), mark_style, level, text);
-    loop {
-        let mut sc = bk.begin_line(pl);
-        sc.scan(&mut bk, pl);
-        if sc.skip {
-            bk.skip_row(&sc);
-            continue;
-        }
-        let end = bk.close_line(pl, sc);
-        if bk.next_line(pl, end) {
-            break;
-        }
-    }
+    bk.run(pl);
     bk.finish(pl);
 }
 
+/// Break the remaining clusters afresh rather than cutting the tail off a line whose head
+/// has already been placed in another column. The usual breaker supplies alignment, tabs,
+/// justification, bidi ordering and the destination's float spans for every new line.
+pub(super) fn break_lines_from(pl: &mut ParaLayout, env: &ParaEnv, mark_style: u32, level: Option<&Level>, text: &str, (resume, top): (usize, f32)) {
+    let width = env.width.max(MIN_LINE_WIDTH);
+    let mirrored = pl.rp.bidi.then(|| mirrored_exclusions(env.exclusions, width));
+    let exclusions = mirrored.as_deref().unwrap_or(env.exclusions);
+    let mut prefix = Breaker::new(pl, (env, exclusions), mark_style, level, text);
+    prefix.run(pl);
+    let cluster = pl.clusters.iter().position(|c| c.start == resume);
+    let line = prefix.lines.iter().position(|l| l.start <= resume && resume < l.stop);
+    if let (Some(jc), Some(k)) = (cluster, line) {
+        let mut lines = prefix.lines;
+        let keep = if lines.get(k).is_some_and(|l| l.start == resume) { k } else { k + 1 };
+        lines.truncate(keep);
+        if let Some(head) = lines.last_mut().filter(|l| l.stop > resume) {
+            head.stop = resume;
+            head.c1 = jc;
+            head.xs.truncate(jc.saturating_sub(head.c0) + 1);
+            head.leaders.retain(|(i, _)| *i < jc);
+            head.vis.clear();
+            head.hyphen = None;
+            head.end = LineEnd::Wrap;
+        }
+        let mut bk = Breaker::new(pl, (env, exclusions), mark_style, level, text);
+        // A dropped initial hangs from where the paragraph's own first line starts.
+        bk.first_x0 = prefix.first_x0;
+        bk.i = jc;
+        bk.top = top;
+        bk.first = false;
+        bk.row_first = lines.len();
+        // A tab the last line had no room for goes on as one that wrapped, unless a break ended it.
+        let before = jc.checked_sub(1).and_then(|k| pl.clusters.get(k)).map(|c| c.kind);
+        bk.wrapped_tab = (pl.clusters.get(jc).is_some_and(|c| c.kind == ClKind::Tab)
+            && !matches!(before, None | Some(ClKind::LineBreak | ClKind::PageBreak | ClKind::ColumnBreak)))
+        .then_some(jc);
+        bk.lines = lines;
+        bk.run(pl);
+        bk.finish(pl);
+    } else {
+        // Only the empty line after a closing line break is left: it starts at `top`, however
+        // many lines the text before it takes at this width.
+        if let Some(last) = prefix.lines.last_mut().filter(|l| l.start == resume && l.stop == resume) {
+            let by = top - last.top;
+            last.top += by;
+            last.baseline += by;
+            prefix.top += by;
+        }
+        prefix.finish(pl);
+    }
+}
+
 impl<'e> Breaker<'e> {
+    fn run(&mut self, pl: &mut ParaLayout) {
+        loop {
+            let mut sc = self.begin_line(pl);
+            sc.scan(self, pl);
+            if sc.skip {
+                self.skip_row(&sc);
+                continue;
+            }
+            let end = self.close_line(pl, sc);
+            if self.next_line(pl, end) {
+                break;
+            }
+        }
+    }
+
     /// A breaker for `pl` in `env`: the paragraph's resolved properties, widths and the
     /// document settings that change how its lines break (space shrinking, far tabs, hyphenation).
     fn new(
