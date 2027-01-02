@@ -431,11 +431,13 @@ impl Component for TableMouse<'_> {
         self.insert = None;
         if let Some(d) = cx.press_slot::<TableDrag>() {
             let key = key_of(d.target.spot);
+            // The held part covers the page, so its hover cursor must match the drag too.
+            let cursor = drag_cursor_of(d.target.spot);
             cx.part(key.at(d.index), rect)
                 .sense(Sense::DRAG)
                 .priority(HitPriority::new(HitLevel::Handle, 0))
-                .cursor(cursor_of(d.target.spot))
-                .drag_cursor(CursorIcon::Move)
+                .cursor(cursor)
+                .drag_cursor(cursor)
                 .pointer_only("the table.selectAt and table.moveDrag commands do the same");
             self.declared.push(Declared { key, index: d.index, page: d.page, target: d.target });
             return;

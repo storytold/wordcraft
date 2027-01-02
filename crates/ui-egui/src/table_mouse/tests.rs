@@ -56,6 +56,7 @@ fn dragging_down_the_row_areas_selects_rows() {
     h.event(egui::Event::PointerMoved(end));
     h.app_frame();
     assert_eq!(h.state().session.cell_range().map(|r| r.rows), Some((0, 1)), "the selection follows the pointer");
+    assert_eq!(craft::ui::runtime::cursor::current(&h.ctx), Some(Cursor::System(CursorIcon::Default)), "selecting rows keeps the arrow");
     button(&h, end, false);
     steps(&mut h, 2);
     assert!(!dragging(h.state()));
@@ -290,6 +291,7 @@ fn dragging_the_move_handle_moves_the_table() {
         h.app_frame();
     }
     assert!(dragging(h.state()), "a move is in progress");
+    assert_eq!(craft::ui::runtime::cursor::current(&h.ctx), Some(Cursor::System(CursorIcon::Move)), "the handle keeps the move arrows");
     assert_eq!(cell(&mut h, 0, 0), a, "the table waits for the release");
     button(&h, end, false);
     steps(&mut h, 3);
