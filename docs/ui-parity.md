@@ -10,7 +10,17 @@
 
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
+> **Text Highlight Color** · 2026-12-30 · More Colors… accepts RGB and hex colours for selected text (#12654).
+
 > **Pointer update:** 2026-12-11 · Off the paper, a held Format Painter drag keeps the copy pointer and a selection-bar drag keeps the arrow (#8434).
+
+## Custom text backgrounds (#12654)
+
+Select text, then open Text Highlight Color on Home or the mini toolbar. More Colors…
+opens the Custom tab. Picking a colour replaces any highlight on the selection with
+character shading, which preserves the exact colour in DOCX. Clear Character Shading
+removes that fill, including shading set elsewhere. No Color still removes only a named
+highlight. The pen keeps its standard palette.
 
 ## Select Similar safety (#4834)
 
@@ -188,6 +198,8 @@ View › Macros and the tools.macros command report the failing step by its posi
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).
 
 > 2026-12-24 · Text from File keeps the source pictures behind table cells when the destination already uses their media keys (#11861, #11862).
+
+> 2026-12-30 · Added the custom colour and removal actions in Text Highlight Color (#12654).
 
 > 2026-12-24 · A failed macro reports the step that stopped it and how many commands completed (#11777).
 

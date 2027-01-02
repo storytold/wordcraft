@@ -16,6 +16,8 @@
 
 > **Comments pane** · 2026-12-18 · Text in a read-only comment card can be copied. Margin balloons retain their existing selection behavior (#11351).
 
+> **Highlight colours** · 2026-12-30 · [Custom text backgrounds](ui-parity.md#custom-text-backgrounds-12654) round-trip as character shading. The highlighter pen still uses named colours (#12654).
+
 > **View windows update** · 2026-12-11 · Gap 27 now distinguishes monitor-edge wrapping from fitting above the taskbar (#8943).
 
 > **Table typing update** · 2026-12-19 · Newly inserted tables retain explicit font and size settings when typing in any cell (#11536).
@@ -294,6 +296,7 @@ Options > Advanced > Display offers a default document zoom (#2080): 10–500%, 
 > 2026-12-25 · Updating a contents table or page cross-reference uses page numbers with hidden text and field codes out of view (#9899).
 > 2026-12-25 · Track Changes records inserted inline fields, including page numbers at the caret and updating dates (#11824).
 > 2026-12-24 · Text from File keeps the source pictures behind table cells when the destination already uses their media keys (#11861, #11862).
+> 2026-12-30 · Documented custom colours for text selections (#12654).
 > 2026-12-24 · A failed macro reports the step that stopped it and how many commands completed (#11777).
 
 > 2026-12-20 · Empty unnumbered cell indents no longer compete for AutoFit content width (part of #11535).

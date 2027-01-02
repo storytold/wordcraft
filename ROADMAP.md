@@ -15,6 +15,8 @@
 
 **Stage: alpha** · next: beta, ~12 points (~63% → 75% ready for real work, 2026-11-28 re-measure) and ~175–275 h away (incl. #8994/#10029 port follow-ups)
 
+> **Highlight colours** · 2026-12-30 · More Colors… applies an RGB or hex background to selected text (#12654).
+
 > **CLI path update:** 2026-11-04 · Options before a non-Unicode input filename no longer make the CLI reject that filename; text option values still require Unicode; `run --file` and `run --script` retain native paths. No ranked gap or readiness estimate changes.
 
 >
@@ -165,6 +167,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 - 2026-12-25: Updating a contents table or page cross-reference uses page numbers with hidden text and field codes out of view (#9899).
 - 2026-12-25: Track Changes records inserted inline fields, including page numbers at the caret and updating dates (#11824).
 - 2026-12-24: Text from File keeps the source pictures behind table cells when the destination already uses their media keys (#11861, #11862).
+- 2026-12-30 · Text Highlight Color now offers custom colours and Clear Character Shading on the ribbon and mini toolbar (#12654).
 - 2026-12-24: A failed macro reports the step that stopped it and how many commands completed (#11777).
 - 2026-12-21: Layout: text in Apple's Helvetica takes 1.2 em lines, as in Word for Mac, instead of its own one em: a form whose empty paragraphs are set in Helvetica no longer starts its pages higher than Word does (#9320).
 - 2026-11-22: On desktop, Ctrl/⌘+click on a hyperlink opens only web links with a host and email links that parse as URLs, and hands the parsed URL to the system, with any `|` percent-encoded. A link such as `https://example.com:99999/` used to pass the scheme check, and the desktop opener then read it as a local file path. The web build checks only the scheme; the browser's `window.open` never opens a local file. (#3732)
@@ -1083,6 +1086,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 > 2026-12-25 · Updating a contents table or page cross-reference uses page numbers with hidden text and field codes out of view (#9899).
 > 2026-12-25 · Track Changes records inserted inline fields, including page numbers at the caret and updating dates (#11824).
 > 2026-12-24 · Text from File keeps the source pictures behind table cells when the destination already uses their media keys (#11861, #11862).
+> 2026-12-30 · Documented custom colours for text selections (#12654).
 > 2026-12-24 · A failed macro reports the step that stopped it and how many commands completed (#11777).
 
 > 2026-12-21 · Helvetica lines are 1.2 em, as in Word for Mac (#9320); readiness estimates unchanged.
