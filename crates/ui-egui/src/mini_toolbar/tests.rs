@@ -247,6 +247,10 @@ fn every_control_fits_inside_the_bar() {
         let r = member(&h, label).unwrap_or_else(|| panic!("the bar has {label}"));
         rects.push((label.to_string(), r));
     }
+    // #7828: the two rows should end together, within the rounding of the font field.
+    let top = member(&h, "Decrease Font Size").unwrap();
+    let bottom = member(&h, "Justify").unwrap();
+    assert!((top.right() - bottom.right()).abs() < 1.0, "row ends differ: {top:?} vs {bottom:?}, font {:?}", font_box(&h));
     rects.push(("font box".into(), font_box(&h)));
     rects.push(("size box".into(), size_box(&h)));
     // The framework's selection task bar is a group named by the label `mini_toolbar::show` gives it.

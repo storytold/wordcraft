@@ -2,14 +2,15 @@
 //! formatting controls. The framework's selection task bar places it (above the selection, flipped
 //! and clamped inside the document area); this module decides when it shows and what it holds.
 
-use craft::behavior::{EditEvent, EditPolicy, Preview};
+use craft::behavior::{ColumnWidth, EditEvent, EditPolicy, Preview};
 use craft::keymap::CommandRef;
 use craft::pages::ui::PageBody;
 use craft::ui::buttons::{Button, ControlPlace, GroupLevel, ToggleButton};
 use craft::ui::canvas_controls::TaskBar;
 use craft::ui::contract::{Bind, Entry, Gap, Hover, Props, Show as _, ShowContainer as _};
 use craft::ui::display::Divider;
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::layout::RowAlign;
+use craft::ui::layout_components::{Grid, Row};
 use craft::ui::pickers::ComboBox;
 use craft::ui::runtime::env::{Label, with_env};
 use egui::{Rect, Ui, pos2};
@@ -196,11 +197,14 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
             overrides.values.set(ControlPlace::Ribbon);
         },
         |ui| {
-            Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
-                Row::new().gap(Gap::Tight).show(ui, |ui, _| {
+            // Give the font picker the extra room above the formatting buttons. Share any
+            // difference in the two rows' widths as the type size and density change.
+            let row = || Row::new().fill_width().gap(Gap::Tight).align(RowAlign::SpaceBetween);
+            Grid::new(&[ColumnWidth::Content]).gap(Gap::Tight).show(ui, |ui, _| {
+                row().show(ui, |ui, _| {
                     let family = st.get("font").and_then(Value::as_str).unwrap_or("").to_string();
                     // The picker keeps its wheel proposal until Commit; the document still supplies the last committed font.
-                    let picked = crate::widgets::font_box(ui, app, tl!("Font").to_string(), Bind::given(family));
+                    let picked = crate::widgets::font_box::font_box_width(ui, app, tl!("Font").to_string(), Bind::given(family), 25);
                     follow_list(app, preview, &picked.preview, |f| Some(("format.font".to_string(), json!({"name": f}))));
                     if let Some(f) = &picked.picked {
                         let _ = app.run("format.font", json!({"name": f}));
@@ -248,7 +252,7 @@ pub(crate) fn members(app: &mut WordApp, ui: &mut Ui, preview: bool) {
                     }
                 });
 
-                Row::new().gap(Gap::Tight).show(ui, |ui, _| {
+                row().show(ui, |ui, _| {
                     for (id, key, icon) in [
                         ("format.bold", "bold", "bold"),
                         ("format.italic", "italic", "italic"),
