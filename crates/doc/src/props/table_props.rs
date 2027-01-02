@@ -28,6 +28,41 @@ pub enum TextDirection {
     Up,
 }
 
+/// The width and measurement type of a table's cell spacing (`w:tblCellSpacing`), as in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CellSpacing {
+    /// Twips for `Dxa`.
+    pub width: u32,
+    pub kind: CellSpacingKind,
+}
+
+/// `w:tblCellSpacing/@w:type` (`ST_TblWidth`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CellSpacingKind {
+    Dxa,
+    Pct,
+    Auto,
+    Nil,
+}
+
+impl CellSpacing {
+    /// The widest spacing laid out, points: hostile files may ask for more.
+    pub const MAX_PT: f32 = 792.0;
+
+    /// Spacing of `pt` points, to the twip.
+    pub fn points(pt: f32) -> CellSpacing {
+        let pt = if pt.is_finite() { pt.clamp(0.0, CellSpacing::MAX_PT) } else { 0.0 };
+        CellSpacing { width: (pt * 20.0).round() as u32, kind: CellSpacingKind::Dxa }
+    }
+
+    /// The spacing in points: only `Dxa` has a width of its own.
+    pub fn pt(self) -> f32 {
+        if self.kind == CellSpacingKind::Dxa { (self.width as f32 / 20.0).min(CellSpacing::MAX_PT) } else { 0.0 }
+    }
+}
+
 impl TextDirection {
     /// The direction an OOXML `ST_TextDirection` value names (transitional and strict names).
     /// The East Asian vertical layouts turn like `Down`; unknown values are horizontal.
@@ -142,6 +177,10 @@ pub struct TableProps {
     pub borders: Option<Borders>,
     /// Default cell margins (top, left, bottom, right), points.
     pub cell_margins: Option<[f32; 4]>,
+    /// Space around each cell (`w:tblCellSpacing`). With it, even of zero width, every cell has its
+    /// own borders and the table's outer borders stand around them all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell_spacing: Option<CellSpacing>,
     /// Fixed column widths (no auto-fit).
     pub fixed: bool,
     /// Table style options ("look"): header row, total row, banded rows, first column, last

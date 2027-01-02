@@ -204,6 +204,90 @@ fn merged_min_height(t: &Table, ri: usize, g: usize) -> Option<f32> {
     (k > ri + 1).then_some(total)
 }
 
+/// A table whose cells have space around them (`w:tblCellSpacing`). Word, measured in the PDFs Word
+/// for Mac made of public documents with 0.35, 0.7, 1.4 and 2.5 pt spacing: each cell is a box with
+/// borders of its own, one spacing in from the grid lines around it and two from the table's edge;
+/// the table's outer borders are centred on its left and right edges and stand inside its height.
+struct Spaced {
+    gap: f32,
+    /// The table's outer borders (its inside ones are its cells').
+    outer: Borders,
+    nrows: usize,
+}
+
+impl Spaced {
+    fn of(t: &Table, tborders: &Borders) -> Option<Spaced> {
+        Some(Spaced { gap: t.props.cell_spacing?.pt(), outer: Borders { between: None, inside_v: None, ..*tborders }, nrows: t.rows.len() })
+    }
+
+    /// From row `ri`'s top to its cells' boxes, and from those to its bottom.
+    fn above_below(&self, ri: usize) -> (f32, f32) {
+        let edge = |at_edge: bool, b: Option<Border>| if at_edge { 2.0 * self.gap + band(b) } else { self.gap };
+        (edge(ri == 0, self.outer.top), edge(ri + 1 == self.nrows, self.outer.bottom))
+    }
+
+    /// From the grid lines `x0` and `x1` of a table `width` wide in to the box of the cell between them.
+    fn beside(&self, (x0, x1): (f32, f32), width: f32) -> (f32, f32) {
+        let side = |at_edge: bool| if at_edge { 2.0 * self.gap } else { self.gap };
+        (side(x0 <= 0.01), side(x1 >= width - 0.01))
+    }
+
+    /// The [`CellBox::inset`] of `c` in row `ri`, or where it is merged with cells below it (`cont`
+    /// as in [`cont_height`]), from the bottom of the last of their rows.
+    fn cell_inset(&self, cont: &[Vec<usize>], ri: usize, c: &CellBox) -> (f32, f32) {
+        let (top, bottom) = c.inset;
+        if c.vmerge != VMerge::Restart {
+            return (top, bottom);
+        }
+        let end = (ri + 1..cont.len()).take_while(|&k| cont.get(k).is_some_and(|v| v.contains(&c.g))).last().unwrap_or(ri);
+        (top, bottom + self.above_below(end).1 - self.above_below(ri).1)
+    }
+
+    /// `bounds` widened to the reach of the outer borders of a table `width` wide.
+    fn bounds(&self, bounds: (f32, f32), width: f32) -> (f32, f32) {
+        (bounds.0.min(-border_outset(self.outer.left)), bounds.1.max(width + border_outset(self.outer.right)))
+    }
+
+    /// The table's outer borders beside row `ri`, `h` high, and above and below the first and last
+    /// rows, and its shading `fill` behind the row.
+    fn push_outline(&self, items: &mut Vec<Placed>, ri: usize, (width, h): (f32, f32), fill: Option<Rgb>) {
+        if let Some(color) = fill {
+            items.push(Placed::Fill { rect: Rect::new(0.0, 0.0, width, h), color });
+        }
+        let (top, bottom) = (ri == 0, ri + 1 == self.nrows);
+        let half = |b: Option<Border>| band(b) / 2.0;
+        let (y0, y1) = (if top { half(self.outer.top) } else { 0.0 }, if bottom { h - half(self.outer.bottom) } else { h });
+        let (x0, x1) = (-half(self.outer.left), width + half(self.outer.right));
+        let mut rule = |on: bool, b: Option<Border>, (x0, y0, x1, y1): (f32, f32, f32, f32)| {
+            if let Some(border) = b.filter(|b| on && b.is_visible()) {
+                items.push(Placed::Rule { x0, y0, x1, y1, border });
+            }
+        };
+        rule(top, self.outer.top, (x0, y0, x1, y0));
+        rule(bottom, self.outer.bottom, (x0, y1, x1, y1));
+        rule(true, self.outer.left, (0.0, y0, 0.0, y1));
+        rule(true, self.outer.right, (width, y0, width, y1));
+    }
+}
+
+/// The room a border takes in a row.
+fn band(b: Option<Border>) -> f32 {
+    b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0))
+}
+
+/// How much wider than the cells in them `span` columns from `g` on are, of `ncols`: the cell spacing
+/// at either side.
+fn spacing_beside(t: &Table, g: usize, span: usize, ncols: usize) -> f32 {
+    let gap = t.props.cell_spacing.map_or(0.0, |s| s.pt());
+    gap * (2 + usize::from(g == 0) + usize::from(g.saturating_add(span) >= ncols)) as f32
+}
+
+/// The width cell `cell` at grid column `g` asks of its columns: its own (`w:tcW`), which leaves the
+/// cell spacing beside it out.
+fn asked_width(t: &Table, cell: &wordcraft_doc::table::Cell, g: usize, ncols: usize) -> Option<f32> {
+    cell.props.width.map(|w| w + spacing_beside(t, g, cell.span(), ncols))
+}
+
 /// The number of grid columns of `t` ([`Table::cols`]), which walks every row (each row counted
 /// as a step of [`crate::work`]).
 fn grid_cols(t: &Table) -> usize {
@@ -333,12 +417,13 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
     // Cells spanning several columns: (first column, span, min, max), applied after the others.
     let mut spanned: Vec<(usize, usize, f32, f32)> = Vec::new();
     let mut budget = MEASURE_BUDGET;
+    let cell_borders = t.props.cell_spacing.map(|_| CellBorders::new(doc, t));
     'rows: for (ri, row) in t.rows.iter().enumerate() {
         let mut g = row.first_grid();
-        for cell in &row.cells {
+        for (ci, cell) in row.cells.iter().enumerate() {
             let span = cell.span();
             let margins = cell.props.resolved_margins(margins_def);
-            let side = margins[1].max(0.0) + margins[3].max(0.0);
+            let side = margins[1].max(0.0) + margins[3].max(0.0) + spacing_beside(t, g, span, ncols) + spaced_borders(&cell_borders, ri, ci);
             let text = style.as_ref().map(|st| region_text(st, region_of(t, style.as_ref(), ri, g, span, ncols)));
             let env = crate::para::ParaEnv {
                 doc,
@@ -651,6 +736,15 @@ impl<'a> CellBorders<'a> {
     }
 }
 
+/// The width of the left and right borders of a cell in a table with cell spacing, where they stand
+/// inside it (`borders` is `None` in any other).
+fn spaced_borders(borders: &Option<CellBorders>, ri: usize, ci: usize) -> f32 {
+    borders.as_ref().map_or(0.0, |b| {
+        let b = b.of(ri, ci);
+        band(b.left) + band(b.right)
+    })
+}
+
 /// [`cell_borders`] for cell `ci` of row `ri`, which starts at grid column `g` and is `span`
 /// columns wide in a table of `ncols`, given its style `parts` and the table borders `tb`.
 fn resolved_cell_borders(
@@ -672,6 +766,19 @@ fn resolved_cell_borders(
     // first and last cell.
     let (first_g, last_g) = (g == row.first_grid(), g + span >= ncols.saturating_sub(row.grid_after()));
     let rb = parts.map(|p| region_borders(p, (ri, nrows), (first_g, last_g))).unwrap_or_default();
+    if t.props.cell_spacing.is_some() {
+        // Cells with space around them don't touch the table's outer borders: each takes its inside
+        // ones on every side.
+        let side = |own: Option<Border>, row: Option<Border>, part: Option<Border>, table: Option<Border>| own.or(row).or(part).or(table);
+        return Borders {
+            top: side(cb.top, row_borders.between, rb.top, tb.between),
+            bottom: side(cb.bottom, row_borders.between, rb.bottom, tb.between),
+            left: side(cb.left, row_borders.inside_v, if first_g { rb.left } else { rb.inside_v }, tb.inside_v),
+            right: side(cb.right, row_borders.inside_v, if last_g { rb.right } else { rb.inside_v }, tb.inside_v),
+            between: None,
+            inside_v: None,
+        };
+    }
     Borders {
         top: edge(cb.top.or(if ri == 0 { row_borders.top } else { row_borders.between }).or(rb.top), ri == 0, tb.top, tb.between),
         bottom: edge(
@@ -700,6 +807,9 @@ fn resolved_cell_borders(
 struct CellBox {
     items: Vec<Placed>,
     h: f32,
+    /// From the row's top and bottom to the middle of the cell's own borders: 0 but with cell spacing
+    /// ([`Spaced`]).
+    inset: (f32, f32),
     x: f32,
     w: f32,
     valign: VAlign,
@@ -738,7 +848,7 @@ fn wider_cells(t: &Table, ncols: usize, tw: f32) -> Option<Vec<f32>> {
             if cell.props.width_pct.is_some() {
                 return None;
             }
-            let w = cell.props.width.filter(|w| w.is_finite()).unwrap_or(0.0).clamp(0.0, UNBOUNDED);
+            let w = asked_width(t, cell, g, ncols).filter(|w| w.is_finite()).unwrap_or(0.0).clamp(0.0, UNBOUNDED);
             if cell.span() == 1 {
                 let col = cols.get_mut(g)?;
                 *col = col.max(w);
@@ -1091,6 +1201,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
     let TableFrame { ncols, colx, acc, total, margins_def, tborders, rtl, x } =
         table_frame(ctx, t, avail, depth, in_cell, style.as_ref(), (story == StoryRef::Body).then_some(path));
     let nrows = t.rows.len();
+    let spaced = Spaced::of(t, &tborders);
     let layout_count = match scope {
         RowScope::Prefix(n) => n.min(nrows),
         RowScope::All { .. } => nrows,
@@ -1129,8 +1240,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             // cell's `w:left` border on its right.
             let (x0, x1) = if rtl { ((acc - x1).max(0.0), (acc - x0).max(0.0)) } else { (x0, x1) };
             let m = cell.props.resolved_margins(margins_def);
-            let margins = [row_top, m[1], row_bottom, m[3]];
-            let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
+            let mut margins = [row_top, m[1], row_bottom, m[3]];
             let region = region_of(t, style.as_ref(), ri, g, span, ncols);
             // Conditional formatting, later parts winning (ECMA-376 §17.7.6): whole table, column
             // bands, row bands, first/last column, header/total row, corner cells.
@@ -1154,13 +1264,25 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             }
             // Word keeps the cell's text clear of its top border (and the last row's of its bottom
             // border): the border's width sits on top of the cell margin.
-            let band = |b: Option<Border>| b.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
             let (band_t, band_b) = (band(borders.top), if ri + 1 == nrows { band(borders.bottom) } else { 0.0 });
+            let (mut x0, mut x1, mut inset) = (x0, x1, (0.0, 0.0));
             // A shared edge painted by the row above still clears this cell's text and minimum.
-            let band_t = if band_t > 0.0 || cell.props.vmerge == VMerge::Continue {
-                band_t
+            let (band_t, band_b) = if let Some(sp) = &spaced {
+                // Its box from the middle of its left border to that of its right one.
+                let (bl, br) = (band(borders.left), band(borders.right));
+                let (left, right) = sp.beside((x0, x1), acc);
+                (x0, x1) = (x0 + left + bl / 2.0, x1 - right - br / 2.0);
+                x1 = x1.max(x0);
+                (margins[1], margins[3]) = (margins[1] + bl / 2.0, margins[3] + br / 2.0);
+                let (above, below) = sp.above_below(ri);
+                let (bt, bb) = (band(borders.top), band(borders.bottom));
+                inset = (above + bt / 2.0, below + bb / 2.0);
+                (above + bt, below + bb)
+            } else if band_t > 0.0 || cell.props.vmerge == VMerge::Continue {
+                (band_t, band_b)
             } else {
-                rows.last()
+                let above = rows
+                    .last()
                     .into_iter()
                     .flatten()
                     .filter(|above| above.g < g + span && g < above.g + above.span)
@@ -1171,8 +1293,10 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                             })
                     })
                     .map(|above| band(above.borders.bottom))
-                    .fold(0.0, f32::max)
+                    .fold(0.0, f32::max);
+                (above, band_b)
             };
+            let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
             let insets = margins[0] + margins[2] + band_t + band_b;
             let turn = cell.props.text_direction;
             let mut turned = None;
@@ -1257,12 +1381,13 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             }
             row_insets = row_insets.max(insets);
             row_below = row_below.max(margins[2] + band_b);
-            if ri + 1 < nrows {
+            if ri + 1 < nrows && spaced.is_none() {
                 row_edge = row_edge.max(band(borders.bottom));
             }
             cells.push(CellBox {
                 items,
                 h,
+                inset,
                 x: x0,
                 w: x1 - x0,
                 // The style's vertical alignment unless the cell has its own.
@@ -1283,8 +1408,12 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
         // a 30pt row with 5pt margins and 0.5pt borders is 40.5pt tall even when its text needs less.
         // An exact height gains only the bottom margin: it runs from the top border to the bottom
         // of the text area (a 35pt row with 4pt margins steps 39pt).
+        let gaps = spaced.as_ref().map_or(0.0, |sp| {
+            let (above, below) = sp.above_below(ri);
+            above + below
+        });
         let rh = match (row.props.height, row.props.height_rule) {
-            (Some(h), HeightRule::Exact) if h > 0.0 => h + row_bottom,
+            (Some(h), HeightRule::Exact) if h > 0.0 => h + row_bottom + gaps,
             (Some(h), _) if h > 0.0 => rh.max(h + row_insets),
             _ => rh,
         };
@@ -1300,7 +1429,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
         rows.push(cells);
     }
     grow_vertical_merges(t, &rows, &mut heights);
-    finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total })
+    finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, spaced })
 }
 
 /// Where a cell's end mark stands: its path depth, its top and the areas of the cell's
@@ -1400,6 +1529,7 @@ struct TableRows<'a> {
     edges: Vec<f32>,
     x: f32,
     total: f32,
+    spaced: Option<Spaced>,
 }
 
 /// Total height of a vertical merge from row `ri` (starting at `rh`) through its continuing rows.
@@ -1436,11 +1566,28 @@ fn border_cap_radius(border: &Border) -> f32 {
     if border.style == BorderStyle::Wave { 0.4 * crate::display::rule_width(border) } else { 0.0 }
 }
 
+/// Set `map`'s value for `key`, or remove it.
+fn set_or_remove<T>(map: &mut std::collections::HashMap<usize, T>, key: usize, value: Option<T>) {
+    match value {
+        Some(v) => map.insert(key, v),
+        None => map.remove(&key),
+    };
+}
+
+/// A cell's left and right borders, at `x0` and `x1` from `y0` to `y1`.
+fn push_sides(items: &mut Vec<Placed>, b: &Borders, (x0, x1): (f32, f32), (y0, y1): (f32, f32)) {
+    for (x, border) in [(x0, b.left), (x1, b.right)] {
+        if let Some(border) = border.filter(Border::is_visible) {
+            items.push(Placed::Rule { x0: x, y0, x1: x, y1, border });
+        }
+    }
+}
+
 /// Place the laid-out cells of every row: vertical alignment, turned text, borders and the cell
 /// rectangles, clipped where the row's exact height or a fixed table's column is too small for
 /// the cell's text.
 fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
-    let TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total } = input;
+    let TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, spaced } = input;
     // Only top-level body tables paginate across pages and re-align crossing vertical merges.
     let record_merges = story == StoryRef::Body && depth == 1;
     // Grid columns holding a vertical-merge continuation, per row.
@@ -1485,7 +1632,12 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             } else {
                 rh
             };
-            let rect = Rect::new(c.x, 0.0, c.w, span_h);
+            if let Some(sp) = spaced.as_ref().filter(|_| ci == 0) {
+                sp.push_outline(&mut items, ri, (total, rh), t.props.shading);
+                border_bounds = sp.bounds(border_bounds, total);
+            }
+            let (inset_t, inset_b) = spaced.as_ref().map_or(c.inset, |sp| sp.cell_inset(&cont, ri, &c));
+            let rect = Rect::new(c.x, inset_t, c.w, (span_h - inset_t - inset_b).max(0.0));
             if c.vmerge != VMerge::Continue
                 && let Some(f) = c.fill
             {
@@ -1568,7 +1720,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             let align = (dy > 0.0).then_some(CellAlign { valign: c.valign, dy, height: align_h });
             let content = content_range.clone();
             let b = c.borders;
-            let (x0, x1, y0, y1) = (c.x, c.x + c.w, 0.0, rh);
+            let (x0, x1, y0, y1) = (c.x, c.x + c.w, inset_t, (rh - inset_b).max(inset_t));
             // Horizontal edges run on over half of each visible vertical edge, so the corners
             // close the way Word draws them instead of leaving a notch at thick borders.
             let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |e| crate::display::rule_width(&e) / 2.0);
@@ -1585,14 +1737,9 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             }
             let last_of_merge = c.vmerge == VMerge::None || !cont.get(ri + 1).is_some_and(|v| v.contains(&c.g));
             if c.vmerge == VMerge::Restart {
-                match c.fill {
-                    Some(f) => merge_fill.insert(c.g, f),
-                    None => merge_fill.remove(&c.g),
-                };
-                match t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref()) {
-                    Some(pic) => merge_picture.insert(c.g, pic),
-                    None => merge_picture.remove(&c.g),
-                };
+                let pic = t.rows.get(ri).and_then(|r| r.cells.get(ci)).and_then(|cell| cell.props.picture.as_deref());
+                set_or_remove(&mut merge_fill, c.g, c.fill);
+                set_or_remove(&mut merge_picture, c.g, pic);
             }
             if !last_of_merge {
                 merge.spans.push((c.x, c.w));
@@ -1618,14 +1765,10 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                     merge.top.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
                 }
             }
-            if let Some(e) = b.left.filter(Border::is_visible) {
-                items.push(Placed::Rule { x0, y0, x1: x0, y1, border: e });
-            }
-            if let Some(e) = b.right.filter(Border::is_visible) {
-                items.push(Placed::Rule { x0: x1, y0, x1, y1, border: e });
-            }
+            // A merged cell's sides run on through the cell spacing between its rows.
+            push_sides(&mut items, &b, (x0, x1), (if c.vmerge == VMerge::Continue { 0.0 } else { y0 }, if last_of_merge { y1 } else { rh }));
             items.push(Placed::Cell {
-                rect: Rect::new(c.x, 0.0, c.w, if c.vmerge == VMerge::Continue { rh } else { span_h }),
+                rect: if c.vmerge == VMerge::Continue { Rect::new(c.x, 0.0, c.w, rh) } else { rect },
                 covered: c.vmerge == VMerge::Continue,
                 table: wordcraft_doc::Path(path.to_vec()),
                 row: ri,
@@ -1635,7 +1778,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
                 // clips them, as Word does, rather than letting them run past its edges.
                 clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
             });
-            let top = c.margins[0] + top.map_or(0.0, |b| b.width.clamp(0.0, 12.0));
+            let top = c.margins[0] + if spaced.is_some() { inset_t + band(top) / 2.0 } else { band(top) };
             parts.push(CellPart { top, items: first..items.len(), content, end, align });
         }
         if row_has_merge && !row_merges.is_empty() {
@@ -2295,6 +2438,7 @@ fn column_content(
     let mut cols = vec![(0.0f32, 0.0f32); ncols.max(1)];
     let mut spanning = Vec::new();
     let mut any = false;
+    let cell_borders = t.props.cell_spacing.map(|_| CellBorders::new(ctx.doc, t));
     for (ri, row) in t.rows.iter().enumerate() {
         let mut g = row.first_grid();
         for (ci, cell) in row.cells.iter().enumerate() {
@@ -2305,7 +2449,8 @@ fn column_content(
                 let (lo, hi) = blocks_content(ctx, &cell.blocks, text.as_ref(), depth, cell_at.as_deref());
                 any |= hi > 0.0;
                 let m = cell.props.resolved_margins(margins_def);
-                let need = (lo + m[1] + m[3], hi + m[1] + m[3]);
+                let side = m[1] + m[3] + spacing_beside(t, g, span, ncols) + spaced_borders(&cell_borders, ri, ci);
+                let need = (lo + side, hi + side);
                 match cols.get_mut(g) {
                     Some(col) if span == 1 => *col = (col.0.max(need.0), col.1.max(need.1)),
                     _ => spanning.push((g, span, need)),
@@ -2473,7 +2618,7 @@ fn apply_cell_widths(t: &Table, grid: &mut [f32]) {
         let Some(pct_total) = rounded_pct_total(row, grid.len()) else { return };
         let (mut g, mut x) = (0usize, 0.0f32);
         for cell in &row.cells {
-            let width = match (cell.props.width_pct, cell.props.width) {
+            let width = match (cell.props.width_pct, asked_width(t, cell, g, grid.len())) {
                 (Some(pct), _) => total * pct / pct_total,
                 (_, Some(width)) => width,
                 _ => return,
@@ -2551,7 +2696,7 @@ fn stale_grid_widths(t: &Table, grid: &[f32]) -> Option<Vec<f32>> {
         }
         let (mut g, mut x) = (0usize, 0.0f32);
         for cell in &row.cells {
-            x += cell.props.width.filter(|w| w.is_finite() && *w > 0.0 && cell.props.width_pct.is_none())?;
+            x += asked_width(t, cell, g, grid.len()).filter(|w| w.is_finite() && *w > 0.0 && cell.props.width_pct.is_none())?;
             g = g.saturating_add(cell.span());
             let edge = edges.get_mut(g)?;
             if edge.is_some_and(|previous: f32| (previous - x).abs() > EDGE_EPSILON) {

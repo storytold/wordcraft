@@ -10,6 +10,7 @@ mod bidi;
 mod budget;
 mod cell_floats;
 mod cell_para_shading;
+mod cell_spacing;
 mod check_box_line;
 mod column_widths;
 mod combining_marks;
