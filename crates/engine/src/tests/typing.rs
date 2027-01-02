@@ -1762,6 +1762,77 @@ fn a_link_covers_only_its_own_text() {
     assert_eq!(links(&s), [unlinked.clone(), unlinked.clone(), ("Hello".into(), false), unlinked]);
 }
 
+/// The address of each linked run of the body, in order.
+fn link_addresses(doc: &wordcraft_doc::Document) -> Vec<String> {
+    let paras = doc.body.iter().filter_map(|b| b.as_para());
+    paras.flat_map(|p| p.run_ranges().filter_map(|(_, c)| c.link.clone()).collect::<Vec<_>>()).collect()
+}
+
+#[test]
+fn a_www_address_given_to_a_link_gets_a_scheme() {
+    // Insert › Link with the address `www.example.com` stored it as typed: a relative target,
+    // which Ctrl/⌘+click refused to follow and DOCX and HTML wrote as a file beside the document.
+    // The same address typed in the text becomes a link with a scheme; the command now agrees.
+    let typed_link = link_addresses(&typed("see www.example.com ").doc);
+    assert_eq!(typed_link.len(), 1);
+    // On a caret (the address is the text), on a selection, and on a selection it retypes.
+    let mut at_caret = typed("see ");
+    run(&mut at_caret, "insert.link", json!({"url": "www.example.com"}));
+    assert_eq!(texts(&at_caret), ["see www.example.com"], "the text shown stays as typed");
+    let mut on_selection = typed("our site");
+    run(&mut on_selection, "select.text", json!({"text": "site"}));
+    run(&mut on_selection, "insert.link", json!({"url": "www.example.com"}));
+    let mut retyped = typed("our site");
+    run(&mut retyped, "select.text", json!({"text": "site"}));
+    run(&mut retyped, "insert.link", json!({"url": "www.example.com", "text": "page"}));
+    for s in [&at_caret, &on_selection, &retyped] {
+        assert_eq!(link_addresses(&s.doc), typed_link, "as AutoFormat stores the typed address");
+        let stored = &link_addresses(&s.doc)[0];
+        assert!(wordcraft_doc::link::followable_url(stored).is_some(), "{stored} can be followed");
+        let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        assert_eq!(link_addresses(&reopened), typed_link, "and DOCX keeps it");
+    }
+}
+
+#[test]
+fn a_link_address_that_is_not_www_is_stored_as_given() {
+    // Only `www.` says "web address" without a scheme. A scheme, a place in the document and a
+    // file path (which a bare domain can't be told from) are the caller's own and stay.
+    for address in [
+        "https://www.example.com/a",
+        "HTTP://www.example.com",
+        "mailto:a@example.com",
+        "ftp://www.example.com",
+        "#www.place",
+        "example.com/path",
+        "a@example.com",
+        "report.docx",
+        "docs/www.example.com",
+        "..\\x",
+        "C:\\Users\\a\\www.docx",
+        "/Users/a/report.docx",
+        "\\\\server\\share",
+        "www.",
+    ] {
+        let mut s = typed("see ");
+        run(&mut s, "insert.link", json!({"url": address, "text": "it"}));
+        assert_eq!(link_addresses(&s.doc), [address], "{address}");
+    }
+    assert!(typed("see ").run("insert.link", &json!({"url": ""})).is_err(), "an empty address is refused");
+}
+
+#[test]
+fn a_document_keeps_a_www_target_it_came_with() {
+    // The scheme is added when a link is made, never when a document is read: a file that holds
+    // a scheme-less target is not rewritten by opening and saving it.
+    let mut s = typed("see it");
+    s.doc.format_range(&Pos::body(0, 4), &Pos::body(0, 6), &|c| c.link = Some("www.example.com".into())).unwrap();
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert_eq!(link_addresses(&reopened), ["www.example.com"]);
+    let again = wordcraft_docx::read(&wordcraft_docx::write(&reopened).unwrap()).unwrap();
+    assert_eq!(link_addresses(&again), ["www.example.com"]);
+}
+
 #[test]
 fn typing_at_either_end_of_a_link_is_not_linked() {
     // As in Word: a link typed in with Ctrl+K, then text typed after it, at its end later on,
