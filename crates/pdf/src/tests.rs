@@ -1211,6 +1211,35 @@ fn tate_chu_yoko_cluster_extracts_once() {
 }
 
 #[test]
+fn tate_chu_yoko_in_vertical_section_omits_partial_pdf_link() {
+    use hayro_syntax::object::Array;
+
+    // A vertical section strips text links from turned lines (unlike turned table cells).
+    // 縦中横 wraps its glyphs in Draw::Rotated inside lines(), which previously escaped that
+    // shallow strip and emitted a partial PDF link covering only the vert digits.
+    let text = "日本語12テスト";
+    let start = text.find('1').expect("a digit");
+    let mut d = Document::from_text(text);
+    d.last_section.text_direction = wordcraft_doc::props::TextDirection::Down;
+    let p = d.para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    p.format(0, text.len(), &|c: &mut CharProps| {
+        c.link = Some("https://example.invalid/vert".into());
+    })
+    .unwrap();
+    p.format(start, start + 2, &|c: &mut CharProps| {
+        c.east_asian_layout = Some(wordcraft_doc::props::EastAsianLayout { vert: Some(true), ..Default::default() });
+    })
+    .unwrap();
+    let bytes = export(&d, &PdfOptions::default()).unwrap();
+    let pdf = hayro_syntax::Pdf::new(bytes).unwrap();
+    let annots = pdf.pages()[0].raw().get::<Array>(b"Annots");
+    assert!(
+        annots.is_none_or(|a| a.iter::<hayro_syntax::object::Dict>().count() == 0),
+        "vertical section must not emit a partial link for the vert run"
+    );
+}
+
+#[test]
 fn pdf_links_follow_both_turns_of_table_cell_text() {
     use hayro_syntax::object::{Array, Dict, Name, Object, String as PdfString};
     use wordcraft_doc::props::{HeightRule, TextDirection};

@@ -580,11 +580,7 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
                 .and_then(|(table, row, cell)| doc.table(*story, &table)?.rows.get(row)?.cells.get(cell))
                 .is_some_and(|cell| cell.props.text_direction.is_turned());
             if !turned_cell {
-                for d in &mut items {
-                    if let Draw::Glyphs { link, .. } = d {
-                        *link = None;
-                    }
-                }
+                strip_glyph_links(&mut items);
             }
             if *turn == TextDirection::Down {
                 items = upright_east_asian(items);
@@ -593,6 +589,18 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
         }
         Placed::Lines { story, path, para, l0, l1, x, y, .. } => {
             lines(LineRender { doc, story: *story, path, pl: para, range: *l0..*l1, origin: (*x, *y), opts, authors, alpha, down: false }, out)
+        }
+    }
+}
+
+/// Remove hyperlink targets from glyphs inside non-table-cell turned lines, including those
+/// wrapped in nested `Draw::Rotated`, `Draw::Turned`, or `Draw::Clip` (such as tate-chu-yoko).
+fn strip_glyph_links(items: &mut [Draw]) {
+    for d in items {
+        match d {
+            Draw::Glyphs { link, .. } => *link = None,
+            Draw::Rotated { items, .. } | Draw::Turned { items, .. } | Draw::Clip { items, .. } => strip_glyph_links(items),
+            _ => {}
         }
     }
 }
