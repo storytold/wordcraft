@@ -16,13 +16,13 @@ mod numbers;
 mod properties;
 mod toc;
 
-use fields::caption;
 #[cfg(test)]
 use fields::output_fields_with;
 pub use fields::{
     CHAPTER_SEPARATORS, REFERENCE_NOT_FOUND, caption_preview, output_fields, refresh_date_fields, seq_format, update_fields, update_fields_in,
     update_seq,
 };
+use fields::{caption, update_fields_with};
 pub(crate) use fields::{page_at, page_formats, page_label, page_text, refresh_template_fields};
 pub(super) use notes::note_options;
 use notes::{note, note_refs};
@@ -107,7 +107,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"label"?: "Figure|Table|Equation|any label", "text"?: string, "position"?: "below|above", "excludeLabel"?: bool, "format"?: "ARABIC|alphabetic|ALPHABETIC|roman|ROMAN", "chapter"?: heading level 1-9, "separator"?: "-|.|:|—|–"}"#),
         // F9: update fields; the selected ones that showed their code show their result again.
         CommandSpec::new("references.updateFields", "Update Field", "References", |s, v| {
-            update_fields_in(s, v.get("all").and_then(Value::as_bool).unwrap_or(false))?;
+            update_fields_with(s, v.get("all").and_then(Value::as_bool).unwrap_or(false), true)?;
             super::fields::show_results(s)?;
             sel_result(s)
         })

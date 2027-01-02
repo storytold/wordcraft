@@ -2210,3 +2210,294 @@ fn rejecting_one_reference_keeps_the_caret_in_a_still_referenced_note() {
     assert!(s.doc.shown_stories().contains(&caret.story));
     assert_eq!(s.sel.focus, caret);
 }
+
+#[test]
+fn update_fields_reports_missing_bookmarks_for_ref_and_pageref_with_undo_switches_and_docx() {
+    use wordcraft_layout::fields::BOOKMARK_NOT_DEFINED;
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Chapter Two\nRefs "));
+    s.run("select.text", &json!({"text": "Chapter Two"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "Target"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+
+    let specs = [
+        (r"REF Target \h \* Upper \* MERGEFORMAT", "old ref", false),
+        (r"PAGEREF Target \* ROMAN \h", "old page", false),
+        (r"REF Target \h", "locked ref", true),
+        (r"PAGEREF Target \h", "locked page", true),
+        (r"REF Target \p", "above", false),
+        (r"PAGEREF Target \p", "above", false),
+    ];
+    for (instr, initial, locked) in specs {
+        let end = s.doc.end_of(StoryRef::Body);
+        s.doc
+            .insert_object(
+                &end,
+                InlineObject::Field { instr: instr.into(), result: initial.into(), locked, dirty: true, code: false, form: String::new() },
+                &CharProps::default(),
+            )
+            .unwrap();
+    }
+    s.run("references.updateFields", &json!({})).unwrap();
+    let last = Path::top(1);
+    assert_eq!(results_in(&s.doc, &last), ["CHAPTER TWO", "I", "locked ref", "locked page", "above", "above"]);
+
+    // Delete the bookmark and update fields (F9).
+    s.run("insert.deleteBookmark", &json!({"name": "Target"})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+    let after_missing = [REFERENCE_NOT_FOUND, BOOKMARK_NOT_DEFINED, "locked ref", "locked page", "above", "above"];
+    assert_eq!(results_in(&s.doc, &last), after_missing);
+
+    // Format switches stay intact and dirty is cleared on updated fields.
+    let field_meta: Vec<(String, String, bool)> = s
+        .doc
+        .para(StoryRef::Body, &last)
+        .unwrap()
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::Field { instr, result, dirty, .. } => Some((instr.clone(), result.clone(), *dirty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(field_meta[0], (r"REF Target \h \* Upper \* MERGEFORMAT".into(), REFERENCE_NOT_FOUND.into(), false));
+    assert_eq!(field_meta[1], (r"PAGEREF Target \* ROMAN \h".into(), BOOKMARK_NOT_DEFINED.into(), false));
+
+    // DOCX round-trip preserves both error results and the original field instructions with switches.
+    let reopened = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+    assert_eq!(results_in(&reopened, &last), after_missing);
+    let reopened_instrs: Vec<String> = reopened
+        .para(StoryRef::Body, &last)
+        .unwrap()
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            InlineObject::Field { instr, .. } => Some(instr.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reopened_instrs[0], r"REF Target \h \* Upper \* MERGEFORMAT");
+    assert_eq!(reopened_instrs[1], r"PAGEREF Target \* ROMAN \h");
+
+    // One undo step reverts both updated fields together.
+    assert!(s.undo());
+    assert_eq!(results_in(&s.doc, &last), ["CHAPTER TWO", "I", "locked ref", "locked page", "above", "above"]);
+
+    // Redo back to errors, restore the bookmark, and verify format switches still work on F9.
+    assert!(s.redo());
+    assert_eq!(results_in(&s.doc, &last), after_missing);
+    s.run("select.text", &json!({"text": "Chapter Two"})).unwrap();
+    s.run("insert.bookmark", &json!({"name": "Target"})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(results_in(&s.doc, &last), ["CHAPTER TWO", "I", "locked ref", "locked page", "above", "above"]);
+}
+
+#[test]
+fn update_fields_preserves_fields_whose_bookmarks_exist_outside_body_or_hidden_or_ask() {
+    use wordcraft_doc::PartKind;
+    use wordcraft_doc::para::{Float, ShapeKind, Wrap};
+    use wordcraft_layout::fields::BOOKMARK_NOT_DEFINED;
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("MixedBody\nTocHeading\nDeleteMe\nRefs "));
+    // Body bookmarks: MixedCase (for case-variant probe), _TocBody (hidden), _RefGone (to delete).
+    for (text, name) in [("MixedBody", "MixedCase"), ("TocHeading", "_TocBody"), ("DeleteMe", "_RefGone")] {
+        s.run("select.text", &json!({"text": text})).unwrap();
+        s.run("insert.bookmark", &json!({"name": name})).unwrap();
+    }
+    // ASK and SET fields in body.
+    let end = s.doc.end_of(StoryRef::Body);
+    for instr in [r#"ASK PromptVal "Prompt""#, r#"SET BodyVar "FromBody""#] {
+        s.doc
+            .insert_object(
+                &end,
+                InlineObject::Field { instr: instr.into(), result: String::new(), locked: false, dirty: false, code: false, form: String::new() },
+                &CharProps::default(),
+            )
+            .unwrap();
+    }
+
+    // Part bookmarks: header, footer, footnote, text box (normal + hidden _Ref).
+    let make_marked_para = |text: &str, name: &str| {
+        let mut p = Paragraph::with_text(text, CharProps::default());
+        p.insert_object(0, InlineObject::BookmarkStart { name: name.into() }, &CharProps::default()).unwrap();
+        let len = p.len();
+        p.insert_object(len, InlineObject::BookmarkEnd { name: name.into() }, &CharProps::default()).unwrap();
+        p
+    };
+    let hdr_id = s.doc.add_part(PartKind::Header, vec![wordcraft_doc::para_block(make_marked_para("HdrText", "HeaderMark"))]);
+    s.doc.last_section.headers.default = Some(hdr_id);
+    // Put a REF to the body's SET variable inside the header to verify header-only F9 preserves it.
+    let hdr_end = s.doc.end_of(StoryRef::Part(hdr_id));
+    s.doc
+        .insert_object(
+            &hdr_end,
+            InlineObject::Field {
+                instr: "REF BodyVar".into(),
+                result: "cached body var".into(),
+                locked: false,
+                dirty: false,
+                code: false,
+                form: String::new(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+
+    let ftr_id = s.doc.add_part(PartKind::Footer, vec![wordcraft_doc::para_block(make_marked_para("FtrText", "FooterMark"))]);
+    s.doc.last_section.footers.default = Some(ftr_id);
+    let fn_id = s.doc.add_part(PartKind::Footnote, vec![wordcraft_doc::para_block(make_marked_para("NoteText", "FootMark"))]);
+    let fn_at = s.doc.end_of(StoryRef::Body);
+    s.doc
+        .insert_object(
+            &fn_at,
+            InlineObject::NoteRef { kind: wordcraft_doc::para::NoteKind::Footnote, id: fn_id, custom: String::new() },
+            &CharProps::default(),
+        )
+        .unwrap();
+    let box_id = s.doc.add_part(
+        PartKind::TextBox,
+        vec![wordcraft_doc::para_block(make_marked_para("BoxText", "BoxMark")), wordcraft_doc::para_block(make_marked_para("BoxRef", "_RefBox"))],
+    );
+    let box_at = s.doc.end_of(StoryRef::Body);
+    s.doc
+        .insert_object(
+            &box_at,
+            InlineObject::Shape {
+                kind: ShapeKind::TextBox,
+                w: 100.0,
+                h: 40.0,
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+                float: Float { wrap: Wrap::Inline, ..Default::default() },
+                story: Some(box_id),
+                freeform: None,
+                effects: Default::default(),
+                extra: Default::default(),
+            },
+            &CharProps::default(),
+        )
+        .unwrap();
+
+    // Insert body REF and PAGEREF fields targeting each case.
+    let body_fields = [
+        ("REF HeaderMark \\h", "keep hdr ref"),
+        ("PAGEREF HeaderMark \\h", "keep hdr page"),
+        ("REF FooterMark \\h", "keep ftr ref"),
+        ("PAGEREF FooterMark \\h", "keep ftr page"),
+        ("REF FootMark \\h", "keep fn ref"),
+        ("PAGEREF FootMark \\h", "keep fn page"),
+        ("REF BoxMark \\h", "keep box ref"),
+        ("PAGEREF BoxMark \\h", "keep box page"),
+        ("REF _RefBox \\h", "keep hidden box"),
+        ("REF _TocBody \\h", "stale toc"),
+        ("REF mixedcase \\h", "keep case variant"),
+        ("REF PromptVal", "keep ask"),
+        ("REF _RefGone \\h", "stale deleted ref"),
+        ("PAGEREF _RefGone \\h", "stale deleted page"),
+    ];
+    for (instr, initial) in body_fields {
+        let end = s.doc.end_of(StoryRef::Body);
+        s.doc
+            .insert_object(
+                &end,
+                InlineObject::Field { instr: instr.into(), result: initial.into(), locked: false, dirty: false, code: false, form: String::new() },
+                &CharProps::default(),
+            )
+            .unwrap();
+    }
+
+    // Delete the hidden _RefGone bookmark before running F9.
+    s.run("insert.deleteBookmark", &json!({"name": "_RefGone"})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+
+    let last = Path::top(3);
+    let got: Vec<String> = results_in(&s.doc, &last).into_iter().skip(2).collect(); // skip ASK and SET
+    assert_eq!(
+        got,
+        [
+            "keep hdr ref",
+            "keep hdr page",
+            "keep ftr ref",
+            "keep ftr page",
+            "keep fn ref",
+            "keep fn page",
+            "keep box ref",
+            "keep box page",
+            "keep hidden box",
+            "TocHeading",
+            "keep case variant",
+            "keep ask",
+            REFERENCE_NOT_FOUND,
+            BOOKMARK_NOT_DEFINED,
+        ]
+    );
+
+    // Updating fields inside the header story alone must not clobber REF to a body SET variable.
+    s.set_selection(Selection::caret(Pos { story: StoryRef::Part(hdr_id), path: Path::top(0), off: 0 }));
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(story_fields(&s, StoryRef::Part(hdr_id)), [("REF BodyVar".into(), "cached body var".into())]);
+}
+
+#[test]
+fn incidental_field_updates_keep_missing_bookmarks_until_explicit_update_fields() {
+    use wordcraft_doc::PartKind;
+    use wordcraft_layout::fields::BOOKMARK_NOT_DEFINED;
+
+    let mut s = Session::new(wordcraft_doc::Document::from_text("See "));
+    s.doc.core.creator = "Ada".into();
+    s.doc.core.title = "Report".into();
+    s.doc.core.subject = "Budget".into();
+
+    for (instr, initial) in [("REF Missing \\h", "cached ref"), ("PAGEREF Missing \\h", "7"), ("TITLE", "old title")] {
+        let end = s.doc.end_of(StoryRef::Body);
+        s.doc
+            .insert_object(
+                &end,
+                InlineObject::Field { instr: instr.into(), result: initial.into(), locked: false, dirty: false, code: false, form: String::new() },
+                &CharProps::default(),
+            )
+            .unwrap();
+    }
+
+    // Header with its own broken REF/PAGEREF to verify all=true (printing) updates part stories too.
+    let mut hdr_para = Paragraph::with_text("Hdr ", CharProps::default());
+    for (instr, initial) in [("REF MissingHdr \\h", "hdr ref"), ("PAGEREF MissingHdr \\h", "4")] {
+        let len = hdr_para.len();
+        hdr_para
+            .insert_object(
+                len,
+                InlineObject::Field { instr: instr.into(), result: initial.into(), locked: false, dirty: false, code: false, form: String::new() },
+                &CharProps::default(),
+            )
+            .unwrap();
+    }
+    let hdr_id = s.doc.add_part(PartKind::Header, vec![wordcraft_doc::para_block(hdr_para)]);
+    s.doc.last_section.headers.default = Some(hdr_id);
+
+    // 1) Inserting an AUTHOR field runs update_fields incidentally: AUTHOR updates, broken REF/PAGEREF stay untouched.
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.field", &json!({"instr": "AUTHOR"})).unwrap();
+    assert_eq!(results_in(&s.doc, &Path::top(0)), ["cached ref", "7", "Report", "Ada"]);
+
+    // 2) Editing a field code (fields.setCode) also runs update_fields incidentally: SUBJECT updates, broken REF/PAGEREF stay untouched.
+    let title_off = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap().object_offsets()[2];
+    s.set_selection(Selection { anchor: Pos::body(0, title_off), focus: Pos::body(0, title_off + OBJ.len_utf8()) });
+    s.run("fields.setCode", &json!({"code": "SUBJECT"})).unwrap();
+    assert_eq!(results_in(&s.doc, &Path::top(0)), ["cached ref", "7", "Budget", "Ada"]);
+
+    // 3) Explicit references.updateFields (F9) in the body writes the missing-bookmark errors there, leaving the header alone.
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(results_in(&s.doc, &Path::top(0)), [REFERENCE_NOT_FOUND, BOOKMARK_NOT_DEFINED, "Budget", "Ada"]);
+    assert_eq!(
+        story_fields(&s, StoryRef::Part(hdr_id)),
+        [("REF MissingHdr \\h".into(), "hdr ref".into()), ("PAGEREF MissingHdr \\h".into(), "4".into())]
+    );
+
+    // 4) Explicit references.updateFields with all=true (printing) updates the header's missing references too.
+    s.run("references.updateFields", &json!({"all": true})).unwrap();
+    assert_eq!(
+        story_fields(&s, StoryRef::Part(hdr_id)),
+        [("REF MissingHdr \\h".into(), REFERENCE_NOT_FOUND.into()), ("PAGEREF MissingHdr \\h".into(), BOOKMARK_NOT_DEFINED.into())]
+    );
+}
