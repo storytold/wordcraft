@@ -38,6 +38,7 @@ mod replace_all_caret;
 mod revision_checks;
 mod run_guard;
 mod similar;
+mod style_keys;
 mod table_sort;
 mod typing;
 mod unbold_pasted;

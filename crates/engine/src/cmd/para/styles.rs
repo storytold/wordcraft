@@ -16,6 +16,11 @@ pub(super) fn apply_styles(s: &mut Session, v: &Value) -> CmdResult {
             s.view.styles_pane = true;
             Ok(json!({"pane": true}))
         }
+        // A style's shortcut key runs this, and keys are kept per user: where the document has a table or list style
+        // under that name or id, it must not become the paragraph's style.
+        Some(Value::String(name)) if s.doc.styles.find(name).is_some_and(|style| !crate::keymap::takes_key(style)) => {
+            Err(CmdError::Params(format!("`{name}` is not a paragraph or character style")))
+        }
         Some(Value::String(name)) if !name.trim().is_empty() => s.run("para.style", &json!({"style": name})),
         Some(Value::String(_)) => Err(CmdError::Params("`style` must not be empty".into())),
         Some(_) => Err(CmdError::Params("`style` must be a string (name or id)".into())),
