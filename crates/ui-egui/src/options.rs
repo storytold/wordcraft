@@ -881,6 +881,8 @@ struct NewWord(String);
 
 #[derive(Clone, Default)]
 struct DefaultFileLocation {
+    #[cfg(not(target_arch = "wasm32"))]
+    browse: Option<(String, crate::file_dialogs::FolderReply)>,
     saved: String,
     draft: String,
     /// The rejected draft and its validation message, shown while that draft is unchanged.
@@ -898,6 +900,31 @@ impl OptionsModel<'_> {
                 location.draft.clone_from(&saved);
                 location.saved = saved;
                 location.rejected = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    location.browse = None;
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some((draft, reply)) = &location.browse
+                && let Some(result) = reply.get()
+            {
+                if *draft == location.draft {
+                    match result {
+                        Ok(path) => {
+                            location.draft.clone_from(path);
+                            location.rejected = None;
+                            let message = if location.draft == location.saved {
+                                tl!("The selected folder is already the default.")
+                            } else {
+                                tl!("Folder selected. Choose Apply to save it.")
+                            };
+                            crate::announce::say(self.app, message.to_string());
+                        }
+                        Err(error) => location.rejected = Some((draft.clone(), error.clone())),
+                    }
+                }
+                location.browse = None;
             }
             Row::new().show(ui, |ui, _| {
                 let field = TextField::new(tl!("Default local file location:"), Bind::bound(&mut location.draft))
@@ -907,6 +934,14 @@ impl OptionsModel<'_> {
                     .show(ui);
                 if location.rejected.as_ref().is_some_and(|(draft, _)| *draft != location.draft) {
                     location.rejected = None;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if Button::new(tl!("Browse…")).enabled(!self.app.file_dialog_open()).show(ui).clicked() {
+                    let reply = crate::file_dialogs::FolderReply::default();
+                    location.browse = Some((location.draft.clone(), reply.clone()));
+                    let _ = self
+                        .app
+                        .ask_file(craft::host::PickRequest::folder("defaultFileLocation"), crate::file_dialogs::AfterPick::DefaultFolder(reply));
                 }
                 let changed = location.draft.trim() != location.saved;
                 let apply = Button::new(tl!("Apply")).enabled(changed).show(ui).clicked();

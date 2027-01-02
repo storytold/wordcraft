@@ -1082,3 +1082,60 @@ fn interface_size_steps_from_auto_percent() {
     let stepped = h.state().ui.interface_size.percent().expect("stepping from Auto should set a manual percent");
     assert!(stepped > 51, "stepping up from Auto should start from Auto size, got {stepped}%");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn browse_default_folder_waits_for_apply_and_cancel_keeps_the_draft() {
+    use craft::host::{PickKind, Picked, ScriptedFiles};
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use std::sync::Arc;
+
+    let files = Arc::new(ScriptedFiles::held());
+    let host = craft::host::Host::builder(crate::APP).files(files.clone()).build();
+    let mut a = app().with_host(Arc::new(host));
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "save"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    options_frames(&mut h, 4);
+    let browse = "Browse…";
+    h.get_by_role_and_label(Role::Button, browse).focus();
+    options_frames(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    options_frames(&mut h, 3);
+    assert_eq!(files.requests().last().unwrap().kind, PickKind::Folder);
+    let dir = std::env::temp_dir();
+    files.answer(Picked::Paths(vec![dir.clone()]));
+    options_frames(&mut h, 4);
+    assert!(h.state().session.prefs.default_file_location.is_none());
+    let field = "Default local file location:";
+    assert_eq!(h.get_by_role_and_label(Role::TextInput, field).value().as_deref(), dir.to_str());
+    h.get_by_role_and_label(Role::Button, browse).click();
+    options_frames(&mut h, 3);
+    files.answer(Picked::Cancelled);
+    options_frames(&mut h, 4);
+    h.get_by_label("Apply").click();
+    options_frames(&mut h, 4);
+    assert_eq!(h.state().session.prefs.default_file_location.as_deref(), dir.to_str());
+
+    h.get_by_role_and_label(Role::Button, browse).click();
+    options_frames(&mut h, 3);
+    files.answer(Picked::Failed("folder picker failed".into()));
+    options_frames(&mut h, 4);
+    assert!(h.query_by_label_contains("folder picker failed").is_some());
+    assert_eq!(h.state().session.prefs.default_file_location.as_deref(), dir.to_str());
+
+    // A reply to an older draft must not replace a setting changed by another command.
+    h.get_by_role_and_label(Role::Button, browse).click();
+    options_frames(&mut h, 3);
+    h.state_mut().run("file.options", json!({"defaultFileLocation": "auto"})).unwrap();
+    files.answer(Picked::Paths(vec![dir]));
+    options_frames(&mut h, 4);
+    assert!(h.get_by_role_and_label(Role::TextInput, field).value().unwrap_or_default().is_empty());
+}
