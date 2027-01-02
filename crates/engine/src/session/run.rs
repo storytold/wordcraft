@@ -244,6 +244,9 @@ impl Session {
             self.pending_move = None;
         }
         let sel_before = self.sel.clone();
+        // A one-shot Format Painter brush that Paste Formatting used up comes back with the
+        // document when the command is refused or rolled back, so the next release can retry.
+        let painter_before = spec.mutates.then(|| self.painter.clone());
         let edit_after_before = self.edit_after.take();
         let results_selection_before = spec.mutates.then(|| self.find.results_selection.clone()).flatten();
         // A rejected command must not persist a new proofing default or auto-detect preference,
@@ -393,6 +396,9 @@ impl Session {
                 }
                 if spec.mutates {
                     self.find.results_selection = results_selection_before;
+                }
+                if let Some(painter) = painter_before {
+                    self.painter = painter;
                 }
                 if let Some(b) = blocks_before {
                     self.building_blocks = b;

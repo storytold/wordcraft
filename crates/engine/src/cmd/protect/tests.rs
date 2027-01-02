@@ -32,6 +32,28 @@ fn read_only_with_an_exception_allows_edits_only_inside_it() {
     assert_eq!(s.doc.settings.protection.as_deref(), Some("readOnly"));
 }
 
+/// Paste Formatting over text that reaches outside the exception is refused after it ran, and the
+/// one-shot brush it used up is back with the restored document, so the paint can be retried.
+#[test]
+fn a_refused_paste_formatting_gives_the_one_shot_brush_back() {
+    let mut s = Session::new(Document::from_text("Locked intro.\nFill in here.\nLocked end."));
+    select(&mut s, "Locked");
+    s.run("format.bold", &json!({"value": true})).unwrap();
+    s.run("edit.formatPainter", &json!({})).unwrap();
+    select(&mut s, "Fill in here.");
+    s.run("review.restrict", &json!({"exception": "add"})).unwrap();
+    s.run("review.restrict", &json!({"mode": "readOnly"})).unwrap();
+    s.run("select.all", &json!({})).unwrap();
+    let before = s.doc.clone();
+    let e = s.run("edit.pasteFormat", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("only the editable regions"), "{e}");
+    assert_eq!(s.doc, before);
+    assert!(s.painter.is_some(), "the refused paint keeps the brush");
+    select(&mut s, "here");
+    s.run("edit.pasteFormat", &json!({})).unwrap();
+    assert!(s.painter.is_none(), "a paint that went through uses it up");
+}
+
 /// Replace All covers every story, but in a protected document only the editable regions change:
 /// the same placeholder in a header, a footnote or the locked body text is left as it is, and
 /// the replacement in the editable region still goes through.

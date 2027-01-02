@@ -353,3 +353,29 @@ fn format_painter_on_a_cell_edge_paints_the_whole_cell_on_release() {
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(h.state().session.doc, before);
 }
+
+#[test]
+fn a_selection_replaced_while_the_press_is_held_is_not_painted_on_release() {
+    let mut h = table_window();
+    let app = h.state_mut();
+    app.run("select.text", json!({"text":"Product"})).unwrap();
+    app.run("format.bold", json!({"value":true})).unwrap();
+    app.run("edit.formatPainter", json!({})).unwrap();
+    let before = app.session.doc.clone();
+    steps(&mut h, 3);
+
+    let c = cell(&mut h, 0, 1);
+    let at = screen(&mut h, c.x + 4.5, c.y + c.h / 2.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.app_frame();
+    button(&h, at, true);
+    h.app_frame();
+    h.state_mut().run("table.selectColumn", json!({})).unwrap();
+    let replaced = h.state().session.sel.clone();
+    button(&h, at, false);
+    steps(&mut h, 2);
+    let s = &h.state().session;
+    assert_eq!(s.sel, replaced, "release leaves the replacement alone");
+    assert_eq!(s.doc, before, "the replacement isn't painted");
+    assert!(s.painter.is_some(), "the brush is still armed");
+}

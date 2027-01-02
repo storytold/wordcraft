@@ -48,6 +48,9 @@ struct TableDrag {
     to: (f32, f32),
     /// Where the selection was last made to (a drag from a selection area selects as it goes).
     sent: (f32, f32),
+    /// The selection that last selecting made, so the release paints only while it is still the
+    /// one the gesture made (a command may have replaced it while the button was down).
+    selected: Option<wordcraft_engine::Selection>,
     /// The resize reach at the press (page points).
     reach: f32,
     target: Target,
@@ -82,6 +85,7 @@ impl Default for TableDrag {
             from: (0.0, 0.0),
             to: (0.0, 0.0),
             sent: (0.0, 0.0),
+            selected: None,
             reach: REACH_PX,
             target: Target { spot: Spot::Handle, geom },
             extend: false,
@@ -255,6 +259,7 @@ impl<'a> TableMouse<'a> {
                 from: (x, y),
                 to: (x, y),
                 sent: (x, y),
+                selected: None,
                 reach,
                 target,
                 extend: false,
@@ -289,6 +294,7 @@ impl<'a> TableMouse<'a> {
                     from: (x, y),
                     to: (x, y),
                     sent: (x, y),
+                    selected: (spot != Spot::Handle).then(|| self.app.session.sel.clone()),
                     reach,
                     target,
                     extend,
@@ -321,6 +327,7 @@ impl<'a> TableMouse<'a> {
         }
         if d.target.spot != Spot::Handle && d.to != d.sent && self.app.run_keep_view("table.selectAt", Self::drag_params(&d)).is_ok() {
             d.sent = d.to;
+            d.selected = Some(self.app.session.sel.clone());
         }
         *cx.press_slot::<TableDrag>() = Some(d);
     }
@@ -355,15 +362,18 @@ impl<'a> TableMouse<'a> {
                 self.app.status(e);
                 return;
             }
-        } else if matches!(d.target.spot, Spot::Cell(..))
-            && clicks == 2
-            && let Err(e) = self.app.run("table.selectRow", json!({}))
-        {
-            self.app.status(e);
-            return;
+            d.selected = Some(self.app.session.sel.clone());
+        } else if matches!(d.target.spot, Spot::Cell(..)) && clicks == 2 {
+            if let Err(e) = self.app.run("table.selectRow", json!({})) {
+                self.app.status(e);
+                return;
+            }
+            d.selected = Some(self.app.session.sel.clone());
         }
-        // The table owns this gesture, so the canvas's text release won't paint it.
+        // The table owns this gesture, so the canvas's text release won't paint it. Only the
+        // selection the gesture made is painted: one a command put in its place meanwhile is not.
         if self.app.session.painter.is_some()
+            && d.selected.as_ref() == Some(&self.app.session.sel)
             && self.app.session.cell_range().is_some_and(|r| r.table == d.target.geom.table && r.story == d.target.geom.story)
             && let Err(e) = self.app.run_keep_view("edit.pasteFormat", json!({}))
         {

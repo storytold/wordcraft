@@ -128,7 +128,9 @@ fn format_painter_keeps_the_column_and_paints_only_its_cells() {
             let Some((_, _, col)) = path.cell() else { continue };
             let p = s.doc.para(StoryRef::Body, &path).unwrap();
             if col == 1 {
-                assert_eq!(p.props_of_char(0).bold, Some(true), "{pick}: {}", p.text);
+                for i in 0..p.text.chars().count() {
+                    assert_eq!(p.props_of_char(i).bold, Some(true), "{pick}: {} char {i}", p.text);
+                }
                 assert_eq!(p.props.align, Some(Align::Center), "{pick}: {}", p.text);
             } else {
                 assert_eq!(Some(p), before.para(StoryRef::Body, &path), "neighbour {}", p.text);
@@ -137,4 +139,23 @@ fn format_painter_keeps_the_column_and_paints_only_its_cells() {
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc, before, "{pick} is one edit");
     }
+}
+
+/// Painting one whole cell reaches its final empty paragraph too, as Word formats the entire cell.
+#[test]
+fn format_painter_on_a_whole_cell_paints_its_final_empty_paragraph() {
+    use wordcraft_doc::props::Align;
+    let mut s = table3_doc();
+    run(&mut s, "text.newParagraph", json!({}));
+    let empty = s.sel.focus.clone();
+    assert!(s.doc.para_at(&empty).unwrap().text.is_empty());
+    run(&mut s, "select.text", json!({"text":"A1"}));
+    run(&mut s, "para.alignCenter", json!({}));
+    run(&mut s, "edit.formatPainter", json!({}));
+    run(&mut s, "select.text", json!({"text":"C3"}));
+    run(&mut s, "table.selectCell", json!({}));
+    run(&mut s, "edit.pasteFormat", json!({}));
+    assert_eq!(s.doc.para_at(&empty).unwrap().props.align, Some(Align::Center), "the empty paragraph is painted");
+    run(&mut s, "edit.undo", json!({}));
+    assert_ne!(s.doc.para_at(&empty).unwrap().props.align, Some(Align::Center), "one undo step");
 }

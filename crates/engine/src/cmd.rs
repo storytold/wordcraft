@@ -145,13 +145,14 @@ pub fn sel_result(s: &Session) -> CmdResult {
 }
 
 /// The paragraphs the selection covers: those between its ends (not the next one when it ends at
-/// that one's start, #418) or, for whole table cells that aren't one run of the text (part of a
-/// column), just the cells' own.
+/// that one's start, #418) or, for whole table cells, every paragraph of the cells themselves,
+/// a final empty one included (for cells that aren't one run of the text, part of a column,
+/// that leaves out the cells between the corners).
 pub fn selected_paths(s: &Session) -> Vec<wordcraft_doc::Path> {
     if s.cell_range().is_some()
-        && let Some(segs) = s.column_segments()
+        && let Some(block) = &s.column
     {
-        return segs.iter().map(|(a, _)| a.path.clone()).collect();
+        return block.segments.iter().map(|(a, _)| a.path.clone()).collect();
     }
     let (a, b) = s.sel.ordered();
     s.doc.para_paths_in(&a, &b)
