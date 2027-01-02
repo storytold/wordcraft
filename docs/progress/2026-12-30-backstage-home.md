@@ -1,0 +1,1 @@
+- 2026-12-30 · File › Home: the greeting is the same size as other File page titles, and the More templates link sits in a box only in light high contrast, where it would not read on the page. The File tab opens Home instead of the page of the last visit; Print, Options and other direct entries still open their page. Readiness estimates unchanged.

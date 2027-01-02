@@ -746,11 +746,13 @@ fn accepted_printer_properties_do_not_survive_reopening_print() {
     assert!(jobs[0].driver_settings.is_none(), "settings accepted before leaving Print don't reach a new draft");
 }
 
-/// Entering Print again through File › Print or the File tab starts a new draft too: settings accepted on the
-/// earlier visit don't reach a submission made before the page draws.
+/// Entering Print again through File › Print, or through the File tab (which opens Home) and then Print, starts a
+/// new draft too: settings accepted on the earlier visit don't reach a submission made before the page draws.
 #[test]
 fn accepted_printer_properties_do_not_survive_other_ways_into_print() {
-    for (entry, params) in [("file.print", json!({})), ("ui.tab", json!({"tab": "File"}))] {
+    let command: &[(&str, serde_json::Value)] = &[("file.print", json!({}))];
+    let tab: &[(&str, serde_json::Value)] = &[("ui.tab", json!({"tab": "File"})), ("ui.backstage", json!({"value": true, "page": "print"}))];
+    for entry in [command, tab] {
         let rec = Recorder::new(Reply::Sent).with_printers(["Test queue"]);
         let mut h = print_page_harness(None, &rec);
         h.state_mut().services.print_properties = Some(Box::new(|job, _, _| {
@@ -763,12 +765,14 @@ fn accepted_printer_properties_do_not_survive_other_ways_into_print() {
         crate::printing::request_properties(h.state_mut(), &ctx);
         h.state_mut().show_print_properties(&ctx);
         h.state_mut().run("ui.backstage", json!({"value": false})).unwrap();
-        h.state_mut().run(entry, params).unwrap();
+        for (id, params) in entry {
+            h.state_mut().run(id, params.clone()).unwrap();
+        }
         h.state_mut().run("ui.printSubmit", json!({})).unwrap();
         h.state_mut().poll_printing(&ctx);
         let jobs = rec.job_options.lock().unwrap();
-        assert_eq!(jobs.len(), 1, "{entry}");
-        assert!(jobs[0].driver_settings.is_none(), "{entry}: settings accepted before leaving Print don't reach a new draft");
+        assert_eq!(jobs.len(), 1, "{entry:?}");
+        assert!(jobs[0].driver_settings.is_none(), "{entry:?}: settings accepted before leaving Print don't reach a new draft");
     }
 }
 

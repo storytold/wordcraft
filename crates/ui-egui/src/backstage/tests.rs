@@ -1333,11 +1333,102 @@ fn home_sections_align_with_the_first_template_even_when_cards_wrap() {
         let card = h.get_by_label("Blank document").rect().min.x;
         let greeting = h.query_all_by_label_contains("Good ").next().expect("time-of-day greeting").rect().min.x;
         let recent = h.get_by_role_and_label(Role::Label, "Recent").rect().min.x;
-        // The link's accessible bounds start inside its panel's control padding.
-        let inset = craft::ui::runtime::env::Env::of_root(&h.ctx).tokens.space.pad.control;
-        let panel = h.get_by_label("More templates →").rect().min.x - inset;
-        for (part, x) in [("greeting", greeting), ("templates link panel", panel), ("Recent", recent)] {
+        let link = h.get_by_label("More templates →").rect().min.x;
+        for (part, x) in [("greeting", greeting), ("templates link", link), ("Recent", recent)] {
             assert!((x - card).abs() <= h.ctx.pixels_per_point().recip(), "{width}: {part} at {x}, first template at {card}");
+        }
+    }
+}
+
+/// Home's greeting is that page's title, as tall as another File page's title.
+#[test]
+fn home_greeting_is_as_tall_as_another_pages_title() {
+    use egui::accesskit::Role;
+
+    let home = file_page(new_app(), "home");
+    let greeting = home.query_all_by_label_contains("Good ").next().expect("time-of-day greeting").rect().height();
+    let open = file_page(new_app(), "open");
+    let title = open.get_by_role_and_label(Role::Label, "Open").rect().height();
+    assert!((greeting - title).abs() < 0.5, "greeting {greeting}, Open title {title}");
+}
+
+/// The File tab opens Home even after a visit to another page; it keeps the page while File is showing, and
+/// Ctrl+P still opens Print.
+#[test]
+fn file_tab_opens_home_after_leaving_another_page() {
+    let mut h = file_page(new_app(), "options");
+    h.state_mut().run("ui.tab", json!({"tab": "File"})).unwrap();
+    assert_eq!(h.state().ui.backstage_page, "options", "File is already showing");
+    h.state_mut().run("ui.backstage", json!({"value": false})).unwrap();
+    h.run_steps(4);
+    h.get_by_label("File").click();
+    h.run_steps(4);
+    assert!(h.state().ui.backstage);
+    assert_eq!(h.state().ui.backstage_page, "home");
+
+    h.state_mut().run("ui.backstage", json!({"value": false})).unwrap();
+    h.run_steps(4);
+    h.event(egui::Event::Key { key: egui::Key::P, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+    h.run_steps(4);
+    assert!(h.state().ui.backstage);
+    assert_eq!(h.state().ui.backstage_page, "print");
+}
+
+/// The app in a fixed mode and contrast. The harness calls the raw-input hook before every pass, so the override is
+/// made there, on the input each pass really draws with.
+struct ThemedApp {
+    app: WordApp,
+    mode: craft::theme::Mode,
+    contrast: craft::theme::Contrast,
+}
+
+impl eframe::App for ThemedApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, _raw: &mut egui::RawInput) {
+        craft::ui::shell::embed::before_input(ctx, |out| {
+            let mut input = self.app.frame_input(out);
+            input.root = input.root.mode(self.mode).contrast(self.contrast).density(craft::theme::Size::Compact);
+            input
+        });
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        crate::test_harness::logic(ctx, &mut self.app);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.app.ui(ui);
+    }
+}
+
+/// Home's link to New reads on what is behind it: the page's surround (`surface.canvas`) with no box around it,
+/// or a panel only in light high contrast, where the accent text falls short of the surround.
+#[test]
+fn home_link_reads_on_what_is_behind_it() {
+    use craft::theme::{Contrast, Mode, contrast_ratio, text_contrast_min};
+
+    for mode in [Mode::Light, Mode::Dark] {
+        for contrast in [Contrast::Standard, Contrast::High] {
+            let mut app = new_app();
+            app.run("ui.backstage", json!({"value": true, "page": "home"})).unwrap();
+            let themed = ThemedApp { app, mode, contrast };
+            let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(move |_| themed);
+            h.run_steps(4);
+            let ctx = h.ctx.clone();
+            let env = craft::ui::runtime::env::Env::of_root(&ctx);
+            // The frames really drew in the mode and contrast asked for.
+            let drawn = craft::ui::style::StyleCx::of_env(&ctx, &env).contrast();
+            assert_eq!((env.view().mode(), drawn), (mode, contrast));
+            let color = &env.tokens.color;
+            let boxed = super::home::link_needs_panel(color.accent.text, color.surface.canvas, drawn);
+            assert_eq!(boxed, mode == Mode::Light && contrast == Contrast::High, "{mode:?} {contrast:?}");
+            let behind = if boxed { color.surface.panel } else { color.surface.canvas };
+            let ratio = contrast_ratio(color.accent.text, behind);
+            assert!(ratio >= text_contrast_min(drawn), "{mode:?} {contrast:?}: {ratio}");
+            // The panel's padding moves the link in from the first template; without it they line up.
+            let inset = if boxed { env.tokens.space.pad.control } else { 0.0 };
+            let card = h.get_by_label("Blank document").rect().min.x;
+            let link = h.get_by_label("More templates →").rect().min.x;
+            assert!((link - inset - card).abs() <= ctx.pixels_per_point().recip(), "{mode:?} {contrast:?}: {link} {card}");
         }
     }
 }
