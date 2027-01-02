@@ -1,0 +1,1 @@
+- 2026-12-12 · Line breaking: a line breaks after a hyphen before an opening guillemet, as in Word ("«North Ural»-" / "«Branch»"). Readiness estimates unchanged.

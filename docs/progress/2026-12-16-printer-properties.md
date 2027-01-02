@@ -1,0 +1,1 @@
+- 2026-12-16 · On Windows, Printer Properties in File › Print opens the selected printer’s driver dialog for one print job. If the driver fails or returns settings for another printer, Print and automation refuse to submit until valid settings are accepted or another printer is chosen; PDF export stays available (#8438).

@@ -37,22 +37,7 @@ fn auto_tag_base(src: &Source) -> String {
 /// document's sources. `import` reads a Word bibliography file (`b:Sources`, #2640).
 pub(super) fn sources(s: &mut Session, v: &Value) -> CmdResult {
     if let Some(a) = v.get("add") {
-        let mut src: Source = serde_json::from_value(a.clone()).map_err(|e| CmdError::Params(e.to_string()))?;
-        // A new source's tag is made from its author and year; an edit keeps the tag it has.
-        if src.tag.is_empty() {
-            src.tag = auto_tag(&s.doc, &src);
-        }
-        // Edit Source keeps the source's place in the list and refreshes its citations.
-        match s.doc.sources.iter().position(|x| x.tag == src.tag) {
-            Some(i) => {
-                if let Some(x) = s.doc.sources.get_mut(i) {
-                    *x = src;
-                }
-                update_citations(s)?;
-            }
-            None => s.doc.sources.push(src),
-        }
-        s.touch();
+        add_source(s, a)?;
     }
     if let Some(t) = p::str(v, "remove") {
         s.doc.sources.retain(|x| x.tag != t);
@@ -61,6 +46,28 @@ pub(super) fn sources(s: &mut Session, v: &Value) -> CmdResult {
         import_sources(s, path)?;
     }
     Ok(serde_json::to_value(&s.doc.sources).unwrap_or(Value::Null))
+}
+
+/// Adds a source, or edits the one with its tag, and returns that tag (#7443).
+fn add_source(s: &mut Session, a: &Value) -> Result<String, CmdError> {
+    let mut src: Source = serde_json::from_value(a.clone()).map_err(|e| CmdError::Params(e.to_string()))?;
+    // A new source's tag is made from its author and year; an edit keeps the tag it has.
+    if src.tag.is_empty() {
+        src.tag = auto_tag(&s.doc, &src);
+    }
+    let tag = src.tag.clone();
+    // Edit Source keeps the source's place in the list and refreshes its citations.
+    match s.doc.sources.iter().position(|x| x.tag == src.tag) {
+        Some(i) => {
+            if let Some(x) = s.doc.sources.get_mut(i) {
+                *x = src;
+            }
+            update_citations(s)?;
+        }
+        None => s.doc.sources.push(src),
+    }
+    s.touch();
+    Ok(tag)
 }
 
 /// The largest bibliography sources file imported from disk.
@@ -126,15 +133,16 @@ fn import_sources(s: &mut Session, path: &str) -> Result<(), CmdError> {
 }
 
 pub(super) fn citation(s: &mut Session, v: &Value) -> CmdResult {
-    if v.get("source").is_some() {
-        sources(s, &json!({"add": v.get("source")}))?;
-    }
-    let tag = match p::str(v, "tag") {
-        Some(t) => t.to_string(),
-        None => match v.get("source") {
-            Some(_) => s.doc.sources.last().map(|x| x.tag.clone()).unwrap_or_default(),
-            None => return Err(CmdError::Params("give `tag` or `source`".into())),
-        },
+    // The source just added or edited is the one cited when no `tag` is given, wherever it sits
+    // in the list (#7443).
+    let added = match v.get("source") {
+        Some(a) => Some(add_source(s, a)?),
+        None => None,
+    };
+    let tag = match (p::str(v, "tag"), added) {
+        (Some(t), _) => t.to_string(),
+        (None, Some(t)) => t,
+        (None, None) => return Err(CmdError::Params("give `tag` or `source`".into())),
     };
     let src = s.doc.sources.iter().find(|x| x.tag == tag).cloned().ok_or_else(|| CmdError::Params(format!("no source `{tag}`")))?;
     let pages = p::str(v, "pages").unwrap_or("").to_string();
@@ -201,7 +209,11 @@ pub(super) fn bib_order(doc: &Document, st: &CiteStyle, lang: Option<String>) ->
     let mut idx: Vec<usize> = if cited.is_empty() {
         (0..doc.sources.len()).collect()
     } else if st.order == Order::Cited {
-        cited.iter().filter_map(|t| doc.sources.iter().position(|x| &x.tag == t)).collect()
+        let mut by_tag = std::collections::HashMap::new();
+        for (i, source) in doc.sources.iter().enumerate() {
+            by_tag.entry(source.tag.as_str()).or_insert(i);
+        }
+        cited.iter().filter_map(|t| by_tag.get(t.as_str()).copied()).collect()
     } else {
         let cited: std::collections::HashSet<&str> = cited.iter().map(String::as_str).collect();
         doc.sources.iter().enumerate().filter(|(_, x)| cited.contains(x.tag.as_str())).map(|(i, _)| i).collect()
@@ -233,6 +245,21 @@ pub fn update_citations(s: &mut Session) -> Result<(), CmdError> {
 fn refresh_citations(s: &mut Session) -> Result<(), CmdError> {
     let st = style(&s.bib_style);
     let order = bib_order(&s.doc, st, crate::cmd::default_lang(s));
+    // Native data can repeat tags: keep the first source record and, independently, the first
+    // bibliography position with that tag. Own the keys so paragraph writes don't borrow sources.
+    let fallback = order.len().saturating_add(1);
+    let mut by_tag = std::collections::HashMap::new();
+    for (i, source) in s.doc.sources.iter().enumerate() {
+        by_tag.entry(source.tag.clone()).or_insert((i, fallback));
+    }
+    for (n, &i) in order.iter().enumerate() {
+        if let Some(source) = s.doc.sources.get(i)
+            && let Some((_, number)) = by_tag.get_mut(&source.tag)
+            && *number == fallback
+        {
+            *number = n.saturating_add(1);
+        }
+    }
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
         let updates: Vec<(usize, String)> = p
@@ -242,8 +269,9 @@ fn refresh_citations(s: &mut Session) -> Result<(), CmdError> {
             .filter_map(|(k, o)| match o {
                 InlineObject::Field { instr, .. } => {
                     let (tag, pages) = citation_field(instr)?;
-                    let src = s.doc.sources.iter().find(|x| x.tag == tag)?;
-                    Some((k, cite(src, st.name, number_of(&s.doc, &order, tag), pages)))
+                    let &(i, number) = by_tag.get(tag)?;
+                    let src = s.doc.sources.get(i)?;
+                    Some((k, cite(src, st.name, number, pages)))
                 }
                 _ => None,
             })
