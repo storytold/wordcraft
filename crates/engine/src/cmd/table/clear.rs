@@ -19,6 +19,7 @@ pub(crate) fn backspace_cells(s: &mut Session) -> Option<CmdResult> {
         return None;
     }
     let (last_row, last_col) = (t.rows.len().saturating_sub(1), t.cols().saturating_sub(1));
+    let before = super::super::anchored_text_boxes_before_delete(s);
     let r = if cr.cols == (0, last_col) {
         del_row(s, &Value::Null)
     } else if cr.rows == (0, last_row) {
@@ -26,6 +27,11 @@ pub(crate) fn backspace_cells(s: &mut Session) -> Option<CmdResult> {
     } else {
         return None;
     };
+    if r.is_ok()
+        && let Some(before) = before
+    {
+        super::super::repair_deleted_text_boxes(s, &before);
+    }
     s.column = None;
     Some(r)
 }
@@ -66,7 +72,14 @@ pub(crate) fn clear_cells(s: &mut Session) -> Option<CmdResult> {
     let t = s.doc.table(cr.story, &cr.table)?;
     let prefixes: Vec<Vec<u32>> = cr.cells(t).into_iter().map(|(r, c)| cell_prefix(&cr.table, r, c)).collect();
     let spans = text_spans(s, cr.story, &prefixes);
-    Some(clear_spans(s, cr.table.0.len().saturating_add(2), &spans))
+    let before = super::super::anchored_text_boxes_before_delete(s);
+    let result = clear_spans(s, cr.table.0.len().saturating_add(2), &spans);
+    if result.is_ok()
+        && let Some(before) = before
+    {
+        super::super::repair_deleted_text_boxes(s, &before);
+    }
+    Some(result)
 }
 
 /// Empty each span (one cell's text, from its first paragraph to its last; the cell's path is the

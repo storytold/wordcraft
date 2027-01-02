@@ -1,22 +1,10 @@
 //! Build-time channel is distinct from a launch selector. A runtime environment cannot promote a stable build.
-use crate::launch_profile::Profile;
+
 use std::ffi::OsString;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuildFlavor {
-    Stable,
-    NightlyV1,
-}
+pub use craft_nightly::BuildFlavor;
 
 pub const COMPILED: BuildFlavor = if cfg!(wordcraft_nightly_v1) { BuildFlavor::NightlyV1 } else { BuildFlavor::Stable };
-
-pub fn require_profile(flavor: BuildFlavor, profile: &Profile) -> Result<(), String> {
-    match (flavor, profile.is_nightly()) {
-        (BuildFlavor::NightlyV1, false) => Err("Open WordCraft Nightly from ArtCraft Launcher".into()),
-        (BuildFlavor::Stable, true) => Err("This is a stable WordCraft build; nightly-v1 requires the nightly build".into()),
-        _ => Ok(()),
-    }
-}
 
 pub fn needs_native_error(flavor: BuildFlavor, desktop_session: bool) -> bool {
     desktop_session && flavor == BuildFlavor::NightlyV1
@@ -37,7 +25,10 @@ pub fn version_query(args: &[OsString]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{BuildFlavor, needs_native_error, version, version_query};
+    use craft_nightly::{Profile, ProfileError, StartupOptions, canonical_profile_root, parse_startup};
+    use std::ffi::OsString;
+
     #[test]
     fn only_a_nightly_desktop_refusal_requests_a_native_dialog() {
         assert!(needs_native_error(BuildFlavor::NightlyV1, true));
@@ -47,19 +38,22 @@ mod tests {
     }
 
     #[test]
-    fn nightly_build_without_a_profile_is_refused_before_startup() {
-        let started = std::cell::Cell::new(false);
-        let result = require_profile(BuildFlavor::NightlyV1, &Profile::Stable).map(|()| started.set(true));
-        assert!(result.unwrap_err().contains("ArtCraft Launcher"));
-        assert!(!started.get());
+    fn direct_nightly_launch_self_isolates_into_canonical_profile_root() {
+        let spec = crate::profile_root::spec();
+        let expected_root = canonical_profile_root(spec.app_id).unwrap();
+        let launch = parse_startup(BuildFlavor::NightlyV1, &spec, [OsString::from("letter.docx")], &StartupOptions::new()).unwrap();
+        assert_eq!(launch.profile, Profile::NightlyV1(expected_root));
+        assert_eq!(launch.passthrough_args, vec![OsString::from("letter.docx")]);
     }
+
     #[test]
-    fn stable_and_nightly_flavors_accept_only_their_own_profile() {
-        let nightly = Profile::NightlyV1(std::path::PathBuf::from("already validated root"));
-        assert!(require_profile(BuildFlavor::Stable, &Profile::Stable).is_ok());
-        assert!(require_profile(BuildFlavor::Stable, &nightly).is_err());
-        assert!(require_profile(BuildFlavor::NightlyV1, &nightly).is_ok());
+    fn stable_build_refuses_nightly_launch_flags() {
+        let spec = crate::profile_root::spec();
+        let args = craft_nightly::launch_arguments(std::path::Path::new(crate::launch_profile::launcher_root()), &[]);
+        let err = parse_startup(BuildFlavor::Stable, &spec, args, &StartupOptions::new()).unwrap_err();
+        assert!(matches!(err, ProfileError::NightlyFlagsInStableBuild));
     }
+
     #[test]
     fn nightly_version_query_is_unambiguous_and_never_reinterprets_file_arguments() {
         assert_eq!(version(BuildFlavor::Stable, "0.18.1"), "0.18.1");

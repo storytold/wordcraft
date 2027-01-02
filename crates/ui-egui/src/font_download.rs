@@ -20,6 +20,7 @@ use craft::ui::display::{Badge, Elide, Icon, Shade, Text};
 use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::{Row as Line, Stack};
 use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::style::{SurfaceKind, TypeRole};
 use egui::Ui;
@@ -147,14 +148,21 @@ pub(crate) enum FontBoxResult {
 }
 
 /// Applies what the box asked since the last pass and runs Add Font… when the box ended with it.
-fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
+fn settle(app: &mut WordApp, ctx: &egui::Context, id: DialogId) -> Settle {
     let taken = app.dialog_host.take_by_id::<FontBox>(id);
     let finished = taken.is_some();
     let added = matches!(taken, Some(DialogResult::Ok(FontBoxResult::AddFont)));
     let asks = app.dialog_host.get_mut_by_id::<FontBox>(id).map(|b| std::mem::take(&mut b.asks)).unwrap_or_default();
     for ask in asks {
         match ask {
-            Ask::Download(url) => app.canvas.open_url = Some(url),
+            Ask::Download(url) => {
+                app.canvas.open_url = Some(url);
+                if let Some(dialog) = app.dialog_host.get_mut_by_id::<FontBox>(id) {
+                    dialog.download_requested = true;
+                }
+                announce(ctx, download_notice(), Politeness::Polite);
+                ctx.request_repaint();
+            }
             Ask::OptOut(dont_show) => app.ui.font_download_notice = !dont_show,
         }
     }
@@ -162,6 +170,10 @@ fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
         let _ = app.run("font.add", serde_json::json!({}));
     }
     if finished { Settle::Done } else { Settle::Keep }
+}
+
+fn download_notice() -> &'static str {
+    tl!("Check your browser for the font download page.")
 }
 
 /// How to install a downloaded font on this system, after the files are unpacked.
@@ -223,12 +235,13 @@ pub(crate) struct FontBox {
     pub(crate) dont_show: bool,
     /// What the clicks of this pass ask of the app.
     asks: Vec<Ask>,
+    download_requested: bool,
 }
 
 impl FontBox {
     /// A box listing `fonts`, with the opt-out as `dont_show`.
     pub(crate) fn new(fonts: Vec<Row>, dont_show: bool) -> Self {
-        FontBox { fonts, dont_show, asks: Vec::new() }
+        FontBox { fonts, dont_show, asks: Vec::new(), download_requested: false }
     }
 }
 
@@ -244,7 +257,7 @@ impl StackDialog for FontBox {
     }
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<FontBoxResult>> {
-        let FontBox { fonts, dont_show, asks } = self;
+        let FontBox { fonts, dont_show, asks, download_requested } = self;
         let opted = Cell::new(None::<bool>);
         let add = Cell::new(false);
         let current = *dont_show;
@@ -295,6 +308,9 @@ impl StackDialog for FontBox {
                             }
                         });
                     });
+                }
+                if *download_requested {
+                    Text::new(download_notice()).role(TypeRole::BodyStrong).show(ui);
                 }
                 // Whose part the licence is: WordCraft only points at the publisher's page.
                 Text::new(tl!("Fonts come with licence terms. Read the publisher's terms on the download page: following them is up to you."))

@@ -1,17 +1,22 @@
 //! WordCraft's MCP server (Model Context Protocol, JSON-RPC 2.0 over stdio).
 //!
-//! Two backends: [`Headless`] runs an in-process editing session (no window); [`backend::Remote`]
-//! talks to a running WordCraft app through its control channel (`wordcraft --control PORT`), so
-//! agents can also click, type and screenshot the real UI.
+//! Two backends: [`Headless`] runs an in-process editing session (no window); [`Live`] sends each
+//! tool call to the open WordCraft window while the ArtCraft Launcher's switch lets agents use it
+//! (through [`backend::Remote`], the app's control channel), so agents can also click, type and
+//! screenshot the real UI, and otherwise to a headless session.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod backend;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod live;
 pub mod server;
 pub mod tools;
 
 pub use backend::Backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::Remote;
+#[cfg(not(target_arch = "wasm32"))]
+pub use live::{Live, LiveConfig};
 pub use server::Server;
 
 use std::sync::Arc;
@@ -21,8 +26,7 @@ use wordcraft_engine::Session;
 use wordcraft_engine::file_access::{self, AutomationRoots};
 
 /// Methods that need the desktop app.
-pub const NEEDS_APP: &str =
-    "needs the desktop app; `wordcraft-cli mcp --connect` is refused until the app confines its control channel to automation roots (#3695)";
+pub const NEEDS_APP: &str = "needs the open WordCraft window: turn on AI agents in ArtCraft Launcher › Settings › AI agents, open WordCraft, and use plain `wordcraft-cli mcp` (without --headless)";
 
 /// An in-process session.
 pub struct Headless {
@@ -36,6 +40,11 @@ impl Headless {
     pub fn with_automation_roots(mut self, roots: Option<Arc<AutomationRoots>>) -> Self {
         self.roots = roots;
         self
+    }
+
+    /// The folders the session's commands are confined to, if any.
+    pub fn automation_roots(&self) -> Option<&Arc<AutomationRoots>> {
+        self.roots.as_ref()
     }
 
     /// Answer `method`; a document method addressed to another open document (`doc`) runs on
@@ -110,6 +119,13 @@ impl Backend for Headless {
     }
     fn describe(&self) -> String {
         "headless session (no window)".into()
+    }
+    fn agent_folders(&mut self) -> Result<Value, String> {
+        let shown = |p: Option<&std::path::Path>| p.map(|p| p.to_string_lossy().into_owned());
+        let roots = self.roots.as_deref();
+        Ok(
+            json!({"read_folder": shown(roots.and_then(AutomationRoots::read_root)), "write_folder": shown(roots.and_then(AutomationRoots::write_root))}),
+        )
     }
 }
 

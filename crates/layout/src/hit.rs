@@ -141,7 +141,9 @@ fn all_objects(page: &Page, index: usize) -> impl Iterator<Item = ObjectHit> + '
 }
 
 fn objects_in(items: &[Placed], index: usize) -> impl Iterator<Item = ObjectHit> + '_ {
-    items.iter().rev().filter_map(move |it| match it {
+    // Use the document counter so engine tests can see these inspections. Count every item,
+    // including non-objects and items on pages where the lookup misses.
+    items.iter().rev().inspect(|_| wordcraft_doc::work::steps(1)).filter_map(move |it| match it {
         Placed::Object { rect, spin, story, path, off, text_box, wrap, origin, .. } => Some(ObjectHit {
             page: index,
             rect: *rect,
@@ -624,10 +626,16 @@ impl DocLayout {
         })
     }
 
+    /// The first matching object on this page, including its header and footer.
+    /// A pointer miss here cannot be a hit on any other page (#7960).
+    pub fn find_object_on_page(&self, page: usize, f: impl Fn(&ObjectHit) -> bool) -> Option<ObjectHit> {
+        all_objects(self.pages.get(page)?, page).find(f)
+    }
+
     /// The first object matching `f`, looking on `page_hint` first (where the caret is: one page
     /// to scan, not the whole document).
     pub fn find_object(&self, page_hint: usize, f: impl Fn(&ObjectHit) -> bool) -> Option<ObjectHit> {
-        let on = |i: usize| self.pages.get(i).and_then(|p| all_objects(p, i).find(|o| f(o)));
+        let on = |i: usize| self.find_object_on_page(i, &f);
         on(page_hint).or_else(|| (0..self.pages.len()).filter(|i| *i != page_hint).find_map(on))
     }
 
@@ -734,13 +742,37 @@ impl DocLayout {
         items_of(p, story).filter(|it| matches!(it, Placed::Lines { story: s, path: q, .. } if *s == story && q == path)).map(|it| (pi, it)).collect()
     }
 
+    /// The formatting the paragraph at `pos` is laid out with. Unlike the styles' own answer it has the list
+    /// level's indents, indents given in characters as points and, in an ODF document, the padding beside the text.
+    pub fn para_props_at(&self, pos: &Pos, page_hint: usize) -> Option<&wordcraft_doc::resolve::ResolvedPara> {
+        self.pieces(pos.story, &pos.path, page_hint).into_iter().find_map(|(_, it)| match it {
+            Placed::Lines { para, .. } => Some(&para.rp),
+            _ => None,
+        })
+    }
+
     /// Caret geometry for a position.
     pub fn caret(&self, pos: &Pos) -> Option<Caret> {
         self.caret_on(pos, 0)
     }
 
+    /// Repeated table headings share a body path and line numbers. Look on the page
+    /// that was clicked or paged to first. Keep the other pieces for split paragraphs
+    /// and stale hints, and leave the document order used by range selections alone.
+    fn caret_pieces(&self, pos: &Pos, page_hint: usize) -> Vec<(usize, &Placed)> {
+        let mut pieces = self.pieces(pos.story, &pos.path, page_hint);
+        if pos.story == StoryRef::Body
+            && pos.path.depth() > 0
+            && pieces.len() > 1
+            && let Some(i) = pieces.iter().position(|(page, _)| *page == page_hint)
+        {
+            pieces.rotate_left(i);
+        }
+        pieces
+    }
+
     pub fn caret_on(&self, pos: &Pos, page_hint: usize) -> Option<Caret> {
-        for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (pi, it) in self.caret_pieces(pos, page_hint) {
             let Placed::Lines { para, l0, l1, x, y, turn, .. } = it else { continue };
             let li = para.line_of(pos.off);
             if li < *l0 || li >= *l1 {
@@ -768,7 +800,7 @@ impl DocLayout {
     /// composition is drawn with them, as Word draws it in the text's own font and size. `None` in
     /// turned text, whose lines aren't horizontal.
     pub fn typing_style(&self, pos: &Pos, page_hint: usize) -> Option<(StyleRun, f32)> {
-        for (_, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (_, it) in self.caret_pieces(pos, page_hint) {
             let Placed::Lines { para, l0, l1, y, turn, .. } = it else { continue };
             let li = para.line_of(pos.off);
             if li < *l0 || li >= *l1 {
@@ -786,8 +818,69 @@ impl DocLayout {
         None
     }
 
-    /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x).
-    pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32)> {
+    /// The text direction of the lines holding `pos`; `None` for upright (horizontal) text.
+    pub fn turn_at(&self, pos: &Pos, page_hint: usize) -> Option<TextDirection> {
+        self.pieces(pos.story, &pos.path, page_hint).into_iter().find_map(|(_, it)| match it {
+            Placed::Lines { para, l0, l1, turn, .. } if turn.is_turned() && (*l0..*l1).contains(&para.line_of(pos.off)) => Some(*turn),
+            _ => None,
+        })
+    }
+
+    /// In turned text, the position on the next (`next`) or previous line in reading order, at
+    /// `goal` along the line (its own frame; `None` keeps the caret's). Returns it with that
+    /// along-line coordinate. Only lines of the same flow count (the paragraphs of one story
+    /// level or of one table cell, not another cell's). In the body the step crosses page
+    /// boundaries, so `None` only at the first/last line of the flow; in any other story (laid
+    /// out again on every page) it stops at the first/last line on the page.
+    pub fn turned_line(&self, pos: &Pos, goal: Option<f32>, next: bool, page_hint: usize) -> Option<(Pos, f32)> {
+        // Only the body flows from page to page: a header, a footer or a text box in one is laid
+        // out again on every page, so the adjacent page holds the caret's own lines again.
+        let crosses_pages = pos.story == StoryRef::Body;
+        let page_lines = |page_idx: usize| -> Vec<(&Path, &std::sync::Arc<ParaLayout>, usize)> {
+            let Some(page) = self.pages.get(page_idx) else { return Vec::new() };
+            items_of(page, pos.story)
+                .filter_map(|it| match it {
+                    Placed::Lines { story, path, para, l0, l1, turn, .. }
+                        if *story == pos.story && turn.is_turned() && path.parent() == pos.path.parent() =>
+                    {
+                        Some((path, para, *l0, *l1))
+                    }
+                    _ => None,
+                })
+                .flat_map(|(path, para, l0, l1)| (l0..l1).map(move |li| (path, para, li)))
+                .collect()
+        };
+        let c = self.caret_on(pos, page_hint)?;
+        let lines = page_lines(c.page);
+        let here = lines.iter().position(|(path, para, li)| *path == &pos.path && *li == para.line_of(pos.off))?;
+        let adjacent;
+        let current = (&pos.path, lines[here].2);
+        // A repeated table heading lays out the same paths and line indexes on the adjacent page.
+        // Look for a line past the current one in reading order, including another line of this paragraph.
+        let (path, para, li) = if next {
+            if let Some(t) = lines.get(here + 1) {
+                t
+            } else {
+                adjacent = if crosses_pages { page_lines(c.page + 1) } else { Vec::new() };
+                adjacent.iter().find(|(path, _, li)| (*path, *li) > current)?
+            }
+        } else if let Some(prev) = here.checked_sub(1).and_then(|i| lines.get(i)) {
+            prev
+        } else {
+            adjacent = if crosses_pages { page_lines(c.page.checked_sub(1)?) } else { Vec::new() };
+            adjacent.iter().rfind(|(path, _, li)| (*path, *li) < current)?
+        };
+        let gx = match goal {
+            Some(g) => g,
+            None => lines[here].1.x_of(lines[here].2, pos.off)?,
+        };
+        let off = para.off_at_x(*li, gx);
+        Some((Pos { story: pos.story, path: (*path).clone(), off }, gx))
+    }
+
+    /// The position one line up (`dir < 0`) or down from `pos`, keeping `goal_x` (page x),
+    /// together with that `goal_x` and the page the line was taken from.
+    pub fn vertical(&self, pos: &Pos, goal_x: Option<f32>, dir: i32, page_hint: usize) -> Option<(Pos, f32, usize)> {
         let c = self.caret_on(pos, page_hint)?;
         let gx = goal_x.unwrap_or(c.x);
         let page = self.pages.get(c.page)?;
@@ -811,7 +904,7 @@ impl DocLayout {
         };
         if let Some(l) = target {
             let off = l.para.off_at_x(l.li, gx - l.x);
-            return Some((Pos { story: l.story, path: l.path.clone(), off }, gx));
+            return Some((Pos { story: l.story, path: l.path.clone(), off }, gx, c.page));
         }
         // Next/previous page.
         let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
@@ -819,7 +912,7 @@ impl DocLayout {
         let lines = page_lines(p, pos.story);
         let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
         let off = l.para.off_at_x(l.li, gx - l.x);
-        Some((Pos { story: l.story, path: l.path.clone(), off }, gx))
+        Some((Pos { story: l.story, path: l.path.clone(), off }, gx, np))
     }
 
     /// Page Up (`dir < 0`) or Page Down within the caret's page: of the lines above (or below)
@@ -988,15 +1081,19 @@ impl DocLayout {
                         }
                         continue;
                     }
-                    let x0 = para.x_of(li, from).unwrap_or(l.left);
-                    let mut x1 = para.x_of(li, to).unwrap_or(x0);
+                    // Spaces hanging past the right margin are highlighted only up to where the
+                    // caret stops (#6434).
+                    let limit = para.caret_limit(li);
+                    let clamp = |x: f32| limit.map_or(x, |m| x.min(m));
+                    let x0 = clamp(para.x_of(li, from).unwrap_or(l.left));
+                    let mut x1 = clamp(para.x_of(li, to).unwrap_or(x0));
                     // Selection continuing past the paragraph end shows the paragraph mark.
                     let last_line = li + 1 == para.lines.len();
                     if last_line && path != b.path {
                         x1 += PARA_MARK_WIDTH;
                     }
                     if path == b.path && to >= l.stop && li + 1 < para.lines.len() && b.off > l.stop {
-                        x1 = para.x_of(li, l.stop).unwrap_or(x1);
+                        x1 = clamp(para.x_of(li, l.stop).unwrap_or(x1));
                     }
                     if x1 <= x0 && !(last_line && path != b.path) {
                         continue;
@@ -1021,6 +1118,12 @@ impl DocLayout {
             let here = para.x_of(li, pos.off)?;
             let mut best: Option<(usize, f32)> = None;
             for (off, x) in para.line_carets(li) {
+                // Omitted runs retain byte offsets as zero-width markers. Keep their
+                // visible edges as candidates without placing the caret inside a run.
+                let span = para.left_out.partition_point(|range| range.end <= off);
+                if para.left_out.get(span).is_some_and(|range| range.start < off) {
+                    continue;
+                }
                 let Some(x) = x else { continue };
                 let ahead = if left { x < here - 0.01 } else { x > here + 0.01 };
                 let d = (x - here).abs();
@@ -1045,7 +1148,7 @@ impl DocLayout {
     /// The box around the equation at `pos` (its U+FFFC): its own width, and the height of its
     /// line (Word frames the equation the caret is in this way), in page coordinates.
     pub fn equation_box(&self, pos: &Pos, page_hint: usize) -> Option<EquationBox> {
-        for (pi, it) in self.pieces(pos.story, &pos.path, page_hint) {
+        for (pi, it) in self.caret_pieces(pos, page_hint) {
             // Equations in turned text aren't edited in place.
             let Placed::Lines { para, l0, l1, x, y, turn: TextDirection::Horizontal, .. } = it else { continue };
             let li = para.line_of(pos.off);
@@ -1135,13 +1238,8 @@ fn score(l: &LineHit, x: f32, y: f32) -> f32 {
 mod object_index_tests {
     use super::*;
 
-    /// Compare with the ordinary lookup, including repeated rows/parts and within-page ties.
-    #[test]
-    fn indexed_objects_keep_page_hints_and_first_match_order() {
-        let body = Pos::body(0, 3);
-        let header = Pos::new(StoryRef::Part(7), Path(vec![0, 0, 0, 1]), 6);
-        let footer = Pos::new(StoryRef::Part(8), Path(vec![0]), 0);
-        let object = |pos: &Pos, x| Placed::Object {
+    fn object(pos: &Pos, x: f32) -> Placed {
+        Placed::Object {
             rect: Rect::new(x, 20.0, 40.0, 30.0),
             spin: wordcraft_geom::Spin::default(),
             story: pos.story,
@@ -1151,7 +1249,39 @@ mod object_index_tests {
             wrap: Wrap::InFrontOfText,
             origin: Point::new(5.0, 6.0),
             group_boxes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn object_lookup_counts_inspected_items_in_document_work() {
+        let pos = Pos::body(0, 3);
+        let non_object = || Placed::Fill { rect: Rect::new(0.0, 0.0, 1.0, 1.0), color: wordcraft_doc::props::Rgb(0, 0, 0) };
+        let layout = DocLayout {
+            pages: vec![
+                Page { items: vec![object(&pos, 10.0), non_object()], ..Default::default() },
+                Page { items: vec![non_object()], ..Default::default() },
+            ],
+            ..Default::default()
         };
+        for (target, expected_page, expected_steps) in [(pos, Some(0), 2), (Pos::body(99, 3), None, 3)] {
+            let mut document_steps = 0;
+            let layout_steps = crate::work::count(|| {
+                document_steps = wordcraft_doc::work::count(|| {
+                    assert_eq!(layout.object(&target, 0).map(|hit| hit.page), expected_page);
+                });
+            });
+            assert_eq!(document_steps, expected_steps);
+            assert_eq!(layout_steps, 0);
+        }
+    }
+
+    /// Compare with the ordinary lookup, including repeated rows/parts and within-page ties.
+    #[test]
+    fn indexed_objects_keep_page_hints_and_first_match_order() {
+        let body = Pos::body(0, 3);
+        let header = Pos::new(StoryRef::Part(7), Path(vec![0, 0, 0, 1]), 6);
+        let footer = Pos::new(StoryRef::Part(8), Path(vec![0]), 0);
+
         let layout = DocLayout {
             pages: vec![
                 Page { items: vec![object(&body, 10.0), object(&body, 11.0)], header: vec![object(&header, 12.0)], ..Default::default() },

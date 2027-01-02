@@ -43,6 +43,8 @@ pub const CT_GLOSSARY: &str = "application/vnd.openxmlformats-officedocument.wor
 pub const CT_STYLES: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
 pub const CT_FONT_TABLE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml";
 pub const CT_CUSTOM_PROPS: &str = "application/vnd.openxmlformats-officedocument.custom-properties+xml";
+pub const CT_CORE_PROPS: &str = "application/vnd.openxmlformats-package.core-properties+xml";
+pub const REL_CORE_PROPS: &str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
 pub const CT_MAIN: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 pub const CT_TEMPLATE_MAIN: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml";
 pub const CT_MACRO_MAIN: &str = "application/vnd.ms-word.document.macroEnabled.main+xml";
@@ -226,6 +228,47 @@ impl Doc {
         }
     }
 
+    /// Relate `target` (relative to `word/`, or package-absolute with a leading `/`) to the main
+    /// document with a relationship of `kind`, so the part is reachable from the package root.
+    pub fn link_main(&mut self, kind: &str, target: &str) {
+        let rels = String::from_utf8(self.get("word/_rels/document.xml.rels").to_vec()).expect("utf-8");
+        let id: String = target.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        let insert = format!(
+            r#"<Relationship Id="rLink_{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#
+        );
+        let rels = rels.replace("</Relationships>", &format!("{insert}</Relationships>"));
+        self.set("word/_rels/document.xml.rels", rels);
+    }
+
+    /// Relate `target` (package-absolute with a leading `/`, or relative to the package root) to the
+    /// package root with a relationship of `kind`.
+    pub fn link_package(&mut self, kind: &str, target: &str) {
+        let rels = String::from_utf8(self.get("_rels/.rels").to_vec()).expect("utf-8");
+        let id: String = target.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+        let insert = format!(
+            r#"<Relationship Id="rPkg_{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"/>"#
+        );
+        self.set("_rels/.rels", rels.replace("</Relationships>", &format!("{insert}</Relationships>")));
+    }
+
+    /// Add a part with its content type override and relate it to the main document by the
+    /// relationship kind that names its story role, so the part is reachable and keeps that role.
+    pub fn add_linked(&mut self, name: &str, content_type: &str, bytes: impl Into<Vec<u8>>) {
+        self.add_with_override(name, content_type, bytes);
+        let kind = match content_type {
+            CT_COMMENTS => "comments",
+            CT_FOOTNOTES => "footnotes",
+            CT_ENDNOTES => "endnotes",
+            CT_HEADER => "header",
+            CT_FOOTER => "footer",
+            CT_GLOSSARY => "glossaryDocument",
+            CT_SETTINGS => "settings",
+            other => panic!("no story relationship kind for {other}"),
+        };
+        let target = name.strip_prefix("word/").map_or_else(|| format!("/{name}"), str::to_string);
+        self.link_main(kind, &target);
+    }
+
     /// The raw bytes of a part (panics when absent).
     pub fn get(&self, name: &str) -> &[u8] {
         &self.entries.iter().find(|(n, _)| n == name).expect("part exists").1
@@ -253,6 +296,19 @@ pub fn utf16_le_with_bom(text: &str) -> Vec<u8> {
     let mut out = vec![0xFF, 0xFE];
     for unit in text.encode_utf16() {
         out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+/// SHA-256 hex digest for verifying archived fixture bytes in tests.
+pub fn sha256_hex(data: &[u8]) -> String {
+    use std::fmt::Write;
+
+    use sha2::{Digest, Sha256};
+
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(data) {
+        let _ = write!(&mut out, "{byte:02x}");
     }
     out
 }

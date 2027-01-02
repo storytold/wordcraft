@@ -63,20 +63,41 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
         });
     });
     row.group(RibbonGroup::new("Tables", crate::tl!("Tables"), IconId::new("table").into()), |ui| {
+        // The picker's rectangle and the size it last showed.
+        let last_hover = ui.scope_id().with("table-preview-size");
         let closed = menu_button(
             ui,
             Button::new(crate::tl!("Table")).icon(IconId::new("table")).tooltip(crate::tl!("Add a Table")).arrangement(Arrangement::Stacked),
             crate::tl!("Add a Table"),
             Some("insert.table"),
             |ui, cx| {
-                let out = TableSizePicker::new(crate::tl!("Insert Table")).show(ui);
+                // The picker finds no square in the gaps between them. While the pointer stays inside it, hand it
+                // the last size, so the grid, its label and the page keep showing that one.
+                let held = ui
+                    .data(|data| data.get_temp::<(egui::Rect, (usize, usize))>(last_hover))
+                    .filter(|(rect, _)| ui.input(|i| i.pointer.hover_pos().is_some_and(|point| rect.contains(point))));
+                let mut picker = TableSizePicker::new(crate::tl!("Insert Table"));
+                if let Some((_, size)) = held {
+                    picker = picker.hovered(size);
+                }
+                let out = picker.show(ui);
                 if let Some((rows, cols)) = out.picked {
-                    let _ = app.run("insert.table", json!({"rows": rows, "cols": cols}));
+                    // The new table's first cell has the caret: the page takes the keyboard so typing goes into it,
+                    // as after a WordArt style pick. The closing menu would hand focus back to the Table button.
+                    if app.run("insert.table", json!({"rows": rows, "cols": cols})).is_ok() {
+                        app.canvas.focus_page(ui.ctx());
+                    }
                     app.canvas.table_preview = None;
                     cx.request_close();
-                } else {
-                    // The page shows the hovered table until a square is picked.
+                } else if !ui.is_sizing_pass() {
+                    // The page consumes its preview every frame.
                     app.canvas.table_preview = out.hovered;
+                    ui.data_mut(|data| match out.hovered {
+                        Some(size) => {
+                            data.insert_temp(last_hover, (out.response.rect, size));
+                        }
+                        None => data.remove::<(egui::Rect, (usize, usize))>(last_hover),
+                    });
                 }
                 Divider::horizontal().show(ui);
                 MenuItem::command(CommandRef::with_params("ui.dialog", json!({"name": "insertTable"}))).label(crate::tl!("Insert Table…")).show(ui);
@@ -90,9 +111,10 @@ pub(super) fn insert(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 });
             },
         )
-        .closed;
+        .and_then(|menu| menu.closed);
         // A closed menu leaves no preview behind: its body no longer runs to clear it.
         if closed.is_some() {
+            ui.data_mut(|data| data.remove::<(egui::Rect, (usize, usize))>(last_hover));
             app.canvas.table_preview = None;
         }
     });
@@ -323,7 +345,7 @@ const DEFAULT_SYMBOLS: &[(char, &str)] = &[
 
 /// A symbol's hover text: its Unicode name and code point (the code point alone, with its block, for a character
 /// not named above), then its font when it has one.
-pub(super) fn symbol_tip(glyph: &str, font: &str) -> String {
+pub(crate) fn symbol_tip(glyph: &str, font: &str) -> String {
     let mut chars = glyph.chars();
     let tip = match (chars.next(), chars.next()) {
         (Some(c), None) => {
@@ -378,6 +400,8 @@ fn symbol_grid(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
             let params = if font.is_empty() { json!({"char": c}) } else { json!({"char": c, "font": font}) };
             if app.run("insert.symbol", params).is_ok() {
                 crate::dialogs_insert::remember_symbol(app, c, font);
+                // The page takes the keyboard so typing goes on after the symbol, as after a pick on the Table grid.
+                app.canvas.focus_page(ui.ctx());
                 cx.request_close();
             }
         }
