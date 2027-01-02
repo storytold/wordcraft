@@ -67,7 +67,7 @@ impl FontDb {
     /// database doesn't keep (see [`FontDb::preview_face`]).
     #[cfg(not(target_arch = "wasm32"))]
     fn unshared_face(&self, family: &str) -> Option<Arc<FontFace>> {
-        let (path, fam, style) = {
+        let (path, cache, fam, style) = {
             let cat = self.read_catalog();
             let mut cands: Vec<&CatalogEntry> = cat.iter().filter(|c| c.family.eq_ignore_ascii_case(family)).collect();
             if cands.is_empty() {
@@ -81,9 +81,9 @@ impl FontDb {
                 }
             };
             let best = cands.into_iter().min_by(|a, b| score(a).total_cmp(&score(b)))?;
-            (best.path.clone(), best.family.clone(), best.style.clone())
+            (best.path.clone(), best.cache.clone(), best.family.clone(), best.style.clone())
         };
-        let data = Arc::new(read_fallback_file(&path)?);
+        let data = Arc::new(read_fallback_file(&path, cache.as_deref())?);
         let found = enumerate_faces(&data, MAX_FILE_FACES)
             .into_iter()
             .find(|f| f.family.eq_ignore_ascii_case(&fam) && f.style.eq_ignore_ascii_case(&style))?;

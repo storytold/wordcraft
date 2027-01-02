@@ -2,7 +2,7 @@
 use super::MetadataProvider;
 use super::face::{FALLBACK_FAMILY, FontFace};
 #[cfg(not(target_arch = "wasm32"))]
-use super::names::{TableReader, mini_font};
+use super::names::{TableReader, mini_font, open_font_file};
 use super::{Arc, HashMap};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -57,6 +57,8 @@ impl CoverageIndex {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct IndexedFile {
     pub(super) path: std::path::PathBuf,
+    /// The font cache the file is in, as its catalog entries have it (`CatalogEntry::cache`).
+    pub(super) cache: Option<Arc<std::path::Path>>,
     /// The code points the file's faces map, as sorted, disjoint inclusive ranges (`None` until
     /// its character maps are read; empty when they can't be).
     pub(super) ranges: Option<Box<[(u32, u32)]>>,
@@ -72,11 +74,11 @@ impl IndexedFile {
     /// The code points the file maps. Its character maps are read the first time (counted in
     /// `reads`), and its stamp kept with them, so a rescan keeps them unless the file is replaced.
     pub(super) fn ranges(&mut self, reads: &mut usize) -> &[(u32, u32)] {
-        let (path, stamp) = (&self.path, &mut self.stamp);
+        let (path, cache, stamp) = (&self.path, self.cache.as_deref(), &mut self.stamp);
         self.ranges.get_or_insert_with(|| {
             *reads += 1;
             *stamp = file_stamp(path);
-            file_coverage(path)
+            file_coverage(path, cache)
         })
     }
 }
@@ -161,11 +163,11 @@ impl Coverage {
 /// ranges, read from their character maps (`cmap`) alone: Apple Color Emoji's 180 MB cost a few
 /// kilobytes. Empty when the file can't be read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn file_coverage(path: &std::path::Path) -> Box<[(u32, u32)]> {
+pub(super) fn file_coverage(path: &std::path::Path, cache: Option<&std::path::Path>) -> Box<[(u32, u32)]> {
     /// The longest character map read (a format 12 map of every code point is 13 MB).
     const MAX_CMAP: u32 = 16 << 20;
     let mut coverage = Coverage::default();
-    let Some(mut file) = TableReader::open(path) else { return coverage.finish() };
+    let Some(mut file) = TableReader::open(path, cache) else { return coverage.finish() };
     // The faces of a collection often share one map: each is read once.
     let mut read: Vec<(u32, u32)> = Vec::new();
     for face in 0..file.faces.len() {
@@ -185,12 +187,12 @@ pub(super) fn file_coverage(path: &std::path::Path) -> Box<[(u32, u32)]> {
     coverage.finish()
 }
 
-/// An installed font file's bytes, `None` when it can't be read or is larger than
-/// [`SYS_FALLBACK_MAX_FILE`] (also when it grew past that since it was cataloged).
+/// A cataloged font file's bytes ([`open_font_file`]), `None` when it can't be read or is larger
+/// than [`SYS_FALLBACK_MAX_FILE`] (also when it grew past that since it was cataloged).
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn read_fallback_file(path: &std::path::Path) -> Option<Vec<u8>> {
+pub(super) fn read_fallback_file(path: &std::path::Path, cache: Option<&std::path::Path>) -> Option<Vec<u8>> {
     use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
+    let file = open_font_file(path, cache)?;
     if file.metadata().ok()?.len() > SYS_FALLBACK_MAX_FILE {
         return None;
     }
