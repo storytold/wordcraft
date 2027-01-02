@@ -233,6 +233,148 @@ fn user_assignments_become_overrides() {
     }
 }
 
+/// #11910: a page key with Ctrl (⌘ on macOS) is the key of a command, by default Find Next or Find Previous. The page view moved
+/// the caret by a page on the same press, so the search went on from there. Without a search there is no match to go to, and the
+/// key moves by a page.
+#[test]
+fn a_page_key_with_ctrl_is_its_commands_alone() {
+    use craft::keymap::{Binding, CommandRef, Policy};
+    use wordcraft_doc::{Document, Pos};
+    let lines: Vec<String> = (0..200).map(|n| format!("Line {n} here")).collect();
+    let mut h = app_harness(WordApp::new(wordcraft_engine::Session::new(Document::from_text(&lines.join("\n"))), Default::default()));
+    // The selection after `times` presses from the start of line 150.
+    let press = |h: &mut H, modifiers: Modifiers, key: Key, times: usize| {
+        run(h, "caret.set", json!({"pos": Pos::body(150, 0)}));
+        for _ in 0..times {
+            mods_frame(h, modifiers, vec![key_event(key, true, modifiers), key_event(key, false, modifiers)]);
+        }
+        mods_frame(h, Modifiers::NONE, Vec::new());
+        (h.state().session.sel.anchor.clone(), h.state().session.sel.focus.clone())
+    };
+    let page = [Key::PageDown, Key::PageUp].map(|key| press(&mut h, Modifiers::NONE, key, 1));
+    assert_eq!([Key::PageDown, Key::PageUp].map(|key| press(&mut h, mod_held(), key, 1)), page, "without a search: a page");
+
+    // A key of the user's own.
+    let keys = h.state_mut().session.keymap_mut().clone();
+    let mut keymap = craft::ui::runtime::commands::keymap(&h.ctx).map(|board| (*board).clone()).expect("the board has a keymap");
+    keymap.assign(&CommandRef::new("caret.end"), Binding::parse("Mod+PageDown").unwrap(), Policy::Steal).unwrap();
+    *h.state_mut().session.keymap_mut() = keymap.overrides().clone();
+    crate::test_harness::frame(&mut h);
+    let end = Pos::body(150, lines[150].len());
+    assert_eq!(press(&mut h, mod_held(), Key::PageDown, 1), (end.clone(), end), "the user's own command alone");
+    *h.state_mut().session.keymap_mut() = keys;
+
+    run(&mut h, "edit.findNext", json!({"text": "here"}));
+    let found = |line: usize| (Pos::body(line, 9), Pos::body(line, 13));
+    assert_eq!(press(&mut h, mod_held(), Key::PageDown, 2), found(151), "the second match from the caret on");
+    assert_eq!(press(&mut h, mod_held(), Key::PageUp, 2), found(148), "the second match before the caret");
+    let [(_, page_down), _] = page;
+    let with_shift = press(&mut h, mod_held() | Modifiers::SHIFT, Key::PageDown, 1);
+    assert_eq!(with_shift, (Pos::body(150, 0), page_down.clone()), "no command has the key with Shift: a page is selected");
+    assert_eq!(press(&mut h, Modifiers::NONE, Key::PageDown, 1).1, page_down, "Page Down alone moves by a page after a search too");
+
+    h.state_mut().run("edit.findNext", json!({"text": "nowhere"})).expect_err("no match");
+    let start = Pos::body(150, 0);
+    assert_eq!(press(&mut h, mod_held(), Key::PageDown, 1), (start.clone(), start), "after a search without a match the caret stays");
+}
+
+/// An app whose canvas holds focus, over 200 lines of "Line n here".
+fn app_with_two_hundred_lines() -> H {
+    let lines: Vec<String> = (0..200).map(|n| format!("Line {n} here")).collect();
+    app_harness(WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text(&lines.join("\n"))), Default::default()))
+}
+
+/// A press of Page Down with Ctrl (⌘ on macOS) on the canvas from the start of line 150, and where the caret is after it.
+fn mod_page_down_from_line_150(h: &mut H) -> (wordcraft_doc::Pos, wordcraft_doc::Pos) {
+    run(h, "caret.set", json!({"pos": wordcraft_doc::Pos::body(150, 0)}));
+    mods_frame(h, mod_held(), vec![key_event(Key::PageDown, true, mod_held()), key_event(Key::PageDown, false, mod_held())]);
+    mods_frame(h, Modifiers::NONE, Vec::new());
+    (h.state().session.sel.anchor.clone(), h.state().session.sel.focus.clone())
+}
+
+/// A page key with Ctrl (⌘ on macOS) that the user gives to a command which cannot run from the canvas does nothing: the
+/// page view has left the press to that command, and the command does not run from there. Before the change for #11910
+/// the key moved by a page and the command did not run either. Here the command of a panel, the page preview's Next Page.
+/// The key is taken off Find Next first: an application-scope binding and a panel-scope binding do not clash, so Assign
+/// alone leaves Find Next its key, and the canvas keeps its page.
+#[test]
+fn a_page_key_with_ctrl_of_a_panel_command_does_nothing() {
+    use craft::keymap::{Binding, CommandRef, Policy};
+    use wordcraft_doc::Pos;
+    let mut h = app_with_two_hundred_lines();
+    let by_page = mod_page_down_from_line_150(&mut h);
+    assert_ne!(by_page.0, Pos::body(150, 0), "without a search the key moves by a page");
+
+    // The way Customize Keyboard does it: Remove, then Assign.
+    let mut keymap = craft::ui::runtime::commands::keymap(&h.ctx).map(|board| (*board).clone()).expect("the board has a keymap");
+    let key = Binding::parse("Mod+PageDown").unwrap();
+    assert!(keymap.remove(&CommandRef::new("edit.findNext"), &key), "Remove takes the key off Find Next");
+    keymap.assign(&CommandRef::new("pagePreview.next"), key, Policy::Steal).expect("Next Page is a command of the keymap");
+    *h.state_mut().session.keymap_mut() = keymap.overrides().clone();
+    crate::test_harness::frame(&mut h);
+    assert_eq!(holder_of(&h, "Mod+PageDown"), Some(CommandRef::new("pagePreview.next")), "the command of the panel holds the key");
+
+    let after = mod_page_down_from_line_150(&mut h);
+    assert_eq!(
+        after,
+        (Pos::body(150, 0), Pos::body(150, 0)),
+        "the command cannot run from the canvas: the key does nothing, not a page to {by_page:?}"
+    );
+}
+
+/// The same for a command that is disabled at that moment, here Insert Spike with nothing in the Spike. Assign takes the
+/// key from Find Next by itself.
+#[test]
+fn a_page_key_with_ctrl_of_a_disabled_command_does_nothing() {
+    use craft::keymap::{Binding, CommandRef, Policy};
+    use wordcraft_doc::Pos;
+    let mut h = app_with_two_hundred_lines();
+    let by_page = mod_page_down_from_line_150(&mut h);
+    assert_ne!(by_page.0, Pos::body(150, 0), "without a search the key moves by a page");
+
+    assert!(!h.state().command_enabled("edit.insertSpike"), "Insert Spike cannot run while the Spike is empty");
+    let mut keymap = craft::ui::runtime::commands::keymap(&h.ctx).map(|board| (*board).clone()).expect("the board has a keymap");
+    keymap
+        .assign(&CommandRef::new("edit.insertSpike"), Binding::parse("Mod+PageDown").unwrap(), Policy::Steal)
+        .expect("Insert Spike is a command of the keymap");
+    *h.state_mut().session.keymap_mut() = keymap.overrides().clone();
+    crate::test_harness::frame(&mut h);
+    assert_eq!(holder_of(&h, "Mod+PageDown"), Some(CommandRef::new("edit.insertSpike")), "Insert Spike holds the key");
+
+    let after = mod_page_down_from_line_150(&mut h);
+    assert_eq!(after, (Pos::body(150, 0), Pos::body(150, 0)), "the command is disabled: the key does nothing, not a page to {by_page:?}");
+}
+
+/// A held key goes on through the matches, as it goes on by pages without a search. The commands of other keys run once a press.
+#[test]
+fn a_held_page_key_with_ctrl_goes_from_match_to_match() {
+    use wordcraft_doc::{Document, Pos};
+    let lines: Vec<String> = (0..200).map(|n| format!("Line {n} here")).collect();
+    let mut h = app_harness(WordApp::new(wordcraft_engine::Session::new(Document::from_text(&lines.join("\n"))), Default::default()));
+    // The key held for four presses' time from the start of line 150.
+    let hold = |h: &mut H, key: Key| {
+        run(h, "caret.set", json!({"pos": Pos::body(150, 0)}));
+        for n in 0..4 {
+            let pressed = egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: n > 0, modifiers: mod_held() };
+            mods_frame(h, mod_held(), vec![pressed]);
+        }
+        mods_frame(h, mod_held(), vec![key_event(key, false, mod_held())]);
+        mods_frame(h, Modifiers::NONE, Vec::new());
+        (h.state().session.sel.anchor.clone(), h.state().session.sel.focus.clone())
+    };
+    let (_, by_pages) = hold(&mut h, Key::PageUp);
+    assert!(by_pages.path.0[0] < 100, "without a search four pages up, at {by_pages:?}");
+
+    run(&mut h, "edit.findNext", json!({"text": "here"}));
+    let found = |line: usize| (Pos::body(line, 9), Pos::body(line, 13));
+    assert_eq!(hold(&mut h, Key::PageDown), found(153), "the fourth match from the caret on");
+    assert_eq!(hold(&mut h, Key::PageUp), found(146), "the fourth match before the caret");
+
+    let steps = h.state().session.undo_depth();
+    hold(&mut h, Key::Enter);
+    assert_eq!(h.state().session.undo_depth(), steps + 1, "a page break is inserted once a press");
+}
+
 /// #5616: Mod+Shift+V pastes once, as text only (the word is not bold) though the clipboard holds
 /// bold HTML, whichever of Shift and V is released first.
 #[test]

@@ -13,6 +13,16 @@ use craft::ui::runtime::frame::FrameOutput;
 
 use super::{Value, WordApp, json};
 
+/// The commands that go to the next or the previous match of a search.
+pub(crate) const FIND_COMMANDS: [&str; 2] = ["edit.findNext", "edit.findPrevious"];
+
+/// The commands that run again for as long as their key is held; every other one runs once a press. The page keys are the default
+/// keys of these two with Ctrl (⌘ on macOS), and held they go on through the document without a search as well.
+pub(super) fn repeated_while_held() -> Arc<[String]> {
+    static IDS: std::sync::LazyLock<Arc<[String]>> = std::sync::LazyLock::new(|| FIND_COMMANDS.map(String::from).into());
+    Arc::clone(&IDS)
+}
+
 /// A pointer release on the ribbon's Format Painter button, noted by the ribbon pass that drew it.
 /// The button's command stays constant, so the originating window travels here, in release order,
 /// and the app queue pairs each pointer-fired Format Painter command with the next one.
