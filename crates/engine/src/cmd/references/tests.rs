@@ -67,9 +67,11 @@ fn tracking_refreshes_an_imported_range_toc_but_refuses_replacing_it() {
     assert!(matches!(error, CmdError::Disabled(_)), "{error}");
     assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
     assert_eq!(s.doc.field_ranges(StoryRef::Body).len(), 1, "the range is not converted");
-    // A refresh converts the range and rebuilds the entries as the one table of contents.
+    // A refresh rebuilds the entries as the one table of contents. Under a paragraph that is no
+    // TOC heading it stays the range it was read as (#11706), with no engine TOC beside it.
     s.run("references.toc", &json!({})).unwrap();
-    assert!(s.doc.field_ranges(StoryRef::Body).is_empty(), "now the engine's TOC");
+    assert_eq!(s.doc.field_ranges(StoryRef::Body).iter().filter(|r| r.instr.starts_with("TOC")).count(), 1, "still the one range");
+    assert!(toc_range(&s).is_none(), "no engine TOC beside the range");
     assert_eq!(toc1(&s).iter().filter(|entry| entry.starts_with("Alpha")).count(), 1);
     assert!(!s.doc.body.iter().filter_map(|b| b.as_para()).any(|p| p.plain_text().contains("Old entry")));
     let refreshed = serde_json::to_value(&s.doc).unwrap();
