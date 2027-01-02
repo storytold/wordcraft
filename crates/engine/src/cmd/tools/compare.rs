@@ -3801,7 +3801,7 @@ fn emit_same_multi(
         let src_a = advance_run(runs_a, &mut idx_a, &mut acc_a, a0, fallback);
         let old_props = strip_char_props(src_a);
         let props = if plain_revised {
-            old_props
+            CharProps { del: src_a.del.filter(|_| ctx.preserve_del.is_some()), ..old_props }
         } else {
             let src = advance_run(runs_b, &mut idx_b, &mut acc_b, b0, fallback_b);
             let mut p_b = strip_char_props(src);
@@ -3975,7 +3975,8 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
     // is cleared, except under Combine where a revised pending deletion is remapped onto
     // `revised_preserve_del`.
     p.mark = if plain_revised {
-        CharProps { ins: None, del: None, fmt_change: None, ..a.mark.clone() }
+        let del = a.mark.del.filter(|_| ctx.preserve_del.is_some());
+        CharProps { ins: None, del, fmt_change: None, ..a.mark.clone() }
     } else {
         CharProps {
             ins: None,
@@ -4027,7 +4028,7 @@ fn word_diff(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx
                 let old_props = tok_props(ta.get(i), &fallback);
                 let base_del = tok_source_props(ta.get(i)).and_then(|c| c.del);
                 let props = if plain_revised {
-                    old_props
+                    CharProps { del: base_del.filter(|_| ctx.preserve_del.is_some()), ..old_props }
                 } else {
                     let mut p_b = tok_props(tb.get(j), &fallback_b);
                     p_b.fmt_change = fmt_prop_change(doc, ctx, old_props.formatting(), &p_b.formatting());

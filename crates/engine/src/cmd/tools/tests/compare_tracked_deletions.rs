@@ -252,6 +252,23 @@ fn combine_preserves_preexisting_pending_deletions_in_base() {
 }
 
 #[test]
+fn combine_with_plain_text_keeps_preexisting_pending_deletion_in_edited_paragraph() {
+    let mut base = Document::from_text("draft letter");
+    base.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    let p = base.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    p.format(0, 6, &|c| c.del = Some(0)).unwrap();
+
+    let mut combined = Session::new(base);
+    let res = combined.run("review.combine", &json!({"text": "draft note", "author": "Combine Study", "showIn": "new"})).unwrap();
+    assert_all_revision_indices_valid(&combined.doc);
+    let out = combined.doc.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    let at = out.text.find("draft").unwrap();
+    assert_eq!(out.props_of_char(at).del, Some(0), "the prior author's pending deletion stays: {res}");
+    assert_eq!(accept_all_text(&combined.doc, StoryRef::Body), "note");
+    assert_eq!(reject_all_text(&combined.doc, StoryRef::Body), "draft letter");
+}
+
+#[test]
 fn combine_preserves_preexisting_deletion_author_in_deleted_footnote() {
     let mut base = session_with_note("Keep", "Old Keep.", false).doc;
     let fn_id = base.parts.iter().find(|(_, p)| p.kind == wordcraft_doc::PartKind::Footnote).map(|(&id, _)| id).unwrap();
