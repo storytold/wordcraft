@@ -4,7 +4,7 @@
 //! reach the session's keymap in `settle`, and the hub saves the preferences. Every change a script makes goes
 //! through `tools.customizeKeyboard`, so agents get the same result without the dialog.
 
-use craft::keymap::{Binding, CommandDef, Keymap, Overrides};
+use craft::keymap::{Binding, CommandDef, CommandRef, Keymap, Overrides, Scope, reserved};
 use craft::menu::shortcuts::{Area, DialogState, Layout, Options, Outcome, ShortcutsDialog};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use egui::{Context, Ui};
@@ -29,12 +29,15 @@ pub(crate) struct CustomizeKeyboardDialog {
     sets: Vec<(String, Value)>,
     /// The overrides after the last edit, until `settle` has copied them to the session.
     pending: Option<Overrides>,
+    /// The document's styles (id, name) when the dialog opened: each is listed under Styles, so it can take a key
+    /// (#3910), as in Word's Customize Keyboard.
+    styles: Vec<(String, String)>,
 }
 
 impl CustomizeKeyboardDialog {
     /// A dialog that has not shown yet.
     pub(crate) fn new() -> Self {
-        CustomizeKeyboardDialog { keymap: None, state: DialogState::new(), sets: Vec::new(), pending: None }
+        CustomizeKeyboardDialog { keymap: None, state: DialogState::new(), sets: Vec::new(), pending: None, styles: Vec::new() }
     }
 
     /// The overrides to hand to `settle` now, once.
@@ -70,8 +73,9 @@ fn in_context_tab(def: &CommandDef) -> bool {
     CONTEXTUAL_TABS.contains(&tab(def)) || EXTRA_CONTEXT_TABS.contains(&tab(def))
 }
 
+/// Style keys have no tab; they are listed under Styles, not Other.
 fn in_no_tab(def: &CommandDef) -> bool {
-    !TABS.contains(&tab(def)) && !in_context_tab(def)
+    !TABS.contains(&tab(def)) && !in_context_tab(def) && !is_style(def)
 }
 
 /// One filter per entry of `TABS` (the array's length makes the compiler check it).
@@ -102,7 +106,41 @@ fn areas() -> Vec<Area> {
     areas
 }
 
-/// The framework dialog's options: the command-list layout, sorted by label, with the assign rule above.
+/// The board's keymap with an entry for each style in `styles` that has none yet (the board lists only the styles
+/// that have keys), so the Styles category lists every style of the document.
+fn with_styles(board: &Keymap, styles: &[(String, String)]) -> Keymap {
+    let mut catalog = board.catalog().to_vec();
+    let before = catalog.len();
+    for (id, name) in styles {
+        let command = wordcraft_engine::keymap::style_command(id);
+        if board.bindable(&command).is_none() {
+            catalog.push(CommandDef::new(command, name.clone(), Scope::app()));
+        }
+    }
+    if catalog.len() == before {
+        return board.clone();
+    }
+    // The rest as the board builds its own keymap: the system's chords (Alt+F4, Alt+Tab) can't be assigned.
+    let mut keymap = Keymap::new(catalog, board.scopes().clone(), board.platform())
+        .with_typing_rule(board.typing_rule())
+        .with_delete_keys(board.delete_keys())
+        .with_reserved(reserved::system(board.platform()));
+    keymap.set_holds(board.holds());
+    keymap.with_overrides(board.overrides().clone())
+}
+
+/// The keys each style has now.
+fn style_keys(keymap: &Keymap) -> Vec<(CommandRef, Vec<Binding>)> {
+    wordcraft_engine::keymap::style_defs(keymap.overrides()).map(|def| (def.command.clone(), keymap.bindings(&def.command))).collect()
+}
+
+/// Whether a catalog entry is a style's key (`styles.apply` with the style).
+fn is_style(def: &CommandDef) -> bool {
+    wordcraft_engine::keymap::style_of(&def.command).is_some()
+}
+
+/// The framework dialog's options: the command-list layout, sorted by label, with the assign rule above, and a
+/// Styles category.
 fn options() -> Options {
     Options::default().with(|o| {
         o.layout = Layout::CommandLists;
@@ -110,6 +148,8 @@ fn options() -> Options {
         o.own_areas = true;
         o.size = Some(egui::vec2(720.0, 700.0));
         o.areas = areas();
+        // Styles after All Commands, as in Word's Categories list.
+        o.areas.push(Area::new("styles", tl!("Styles"), is_style));
         o.title = Some(tl!("Customize Keyboard").to_string());
         o.accept = Some(Box::new(|_: &CommandDef, binding: &Binding| {
             if assignable(binding) { Ok(()) } else { Err(tl!("Use a key combination with Ctrl, Alt or a function key.").to_string()) }
@@ -132,19 +172,28 @@ impl StackDialog for CustomizeKeyboardDialog {
     fn show(&mut self, ui: &mut Ui, _stack: &DialogStack) -> Option<DialogResult<Option<Overrides>>> {
         if self.keymap.is_none() {
             // PLAN: assumed `craft::ui::runtime::commands::keymap(&Context) -> Option<Arc<Keymap>>` (chrome-w6, ch.C22)
-            self.keymap = craft::ui::runtime::commands::keymap(ui.ctx()).map(|board| (*board).clone());
+            self.keymap = craft::ui::runtime::commands::keymap(ui.ctx()).map(|board| with_styles(&board, &self.styles));
         }
         let Some(keymap) = self.keymap.as_mut() else {
             // Without the command board there is no catalog to list.
             return Some(DialogResult::Cancel);
         };
         let options = options();
+        let before = style_keys(keymap);
         // A frame can run two passes: the queue is taken once, so a second pass applies nothing twice.
         for (field, value) in std::mem::take(&mut self.sets) {
             // PLAN: a refused value is dropped; `StackDialog::set_json_field` has no `Ui` to answer with, so it validates the name only.
             let _ = ShortcutsDialog::new(keymap).options(&options).set_json_field(ui, &mut self.state, &field, &value);
         }
         let shown = ShortcutsDialog::new(keymap).options(&options).show(ui, &mut self.state);
+        // A key taken from a style goes back to the command that has it built in, unless something else holds it now
+        // (Ctrl+B is Bold again), as `tools.customizeKeyboard` does.
+        for (style, keys) in before {
+            let now = keymap.bindings(&style);
+            for key in keys.iter().filter(|key| !now.contains(key)) {
+                wordcraft_engine::keymap::give_back_built_in(keymap, key);
+            }
+        }
         match shown.outcome {
             Some(Outcome::Changed) => {
                 self.pending = Some(keymap.overrides().clone());
@@ -196,9 +245,18 @@ fn settle(app: &mut WordApp, _ctx: &Context, id: DialogId) -> Settle {
     }
 }
 
-/// Opens the dialog (`customizeKeyboard`, dg.A2). It takes no parameters; a second open replaces the first.
-pub(crate) fn open(app: &mut WordApp, _name: &str, _params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
-    Some(open_with(app, parent, CustomizeKeyboardDialog::new(), DialogHooks { prepare: None, settle }))
+/// Opens the dialog (`customizeKeyboard`, dg.A2); a second open replaces the first. `params["style"]` (a style's
+/// name or id, from Modify Style's Shortcut Key…) opens it on that style in the Styles category.
+pub(crate) fn open(app: &mut WordApp, _name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
+    let mut dialog = CustomizeKeyboardDialog::new();
+    // Only what a key can apply to text: a table or list style isn't a paragraph's or its characters' style.
+    let keyed = |style: &&wordcraft_doc::styles::Style| wordcraft_engine::keymap::takes_key(style);
+    dialog.styles = app.session.doc.styles.styles.iter().filter(keyed).map(|style| (style.id.clone(), style.name.clone())).collect();
+    if let Some(style) = params.get("style").and_then(Value::as_str).and_then(|name| app.session.doc.styles.find(name)).filter(keyed) {
+        dialog.sets.push(("area".to_owned(), json!("styles")));
+        dialog.sets.push(("command".to_owned(), json!(wordcraft_engine::keymap::style_command(&style.id).key().to_string())));
+    }
+    Some(open_with(app, parent, dialog, DialogHooks { prepare: None, settle }))
 }
 
 #[cfg(test)]
@@ -506,5 +564,118 @@ mod tests {
         assert_eq!(copies(&h), 1, "Home shows exactly one Copy row in the dialog");
         set(&mut h, "area", "Other");
         assert_eq!(copies(&h), 0, "Other does not show Copy");
+    }
+
+    /// The selected row and Show area of the open dialog.
+    fn selected(h: &egui_kittest::Harness<'_, WordApp>) -> (Option<String>, Option<String>) {
+        let fields = h.state().dialog_host.open_dialogs().into_iter().find(|d| d.id == dialog_id(KEY)).and_then(|d| d.fields).unwrap_or_default();
+        let text = |name: &str| fields.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+        (text("command"), text("area"))
+    }
+
+    /// #3910: Modify Style's Shortcut Key… opens the dialog on that style in the Styles category, which lists every
+    /// paragraph and character style of the document, also one with no key yet; a key given to a style is saved with the preferences.
+    #[test]
+    fn styles_category_lists_every_style_and_style_keys_persist() {
+        let mut a = app();
+        let heading2 = wordcraft_engine::keymap::style_command("Heading2").key().to_string();
+        super::open(&mut a, KEY, &json!({"style": "Heading 2"}), None).expect("dialog opens");
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+        h.run_steps(3);
+        assert_eq!(selected(&h), (Some(heading2.clone()), Some("styles".to_owned())));
+        let styles = h.state().dialog_host.get_by_id::<super::CustomizeKeyboardDialog>(dialog_id(KEY)).map(|d| d.styles.clone()).unwrap_or_default();
+        let listed = |id: &str| styles.iter().any(|(style, _)| style == id);
+        assert!(listed("Heading2") && listed("Strong"), "paragraph and character styles are listed");
+        assert!(!listed("TableGrid"), "a table style is not");
+
+        let mut a = app();
+        a.run("tools.customizeKeyboard", json!({"assign": {"style": "Heading 2", "key": "Mod+Alt+Shift+H"}})).unwrap();
+        let saved = serde_json::to_string(&a.prefs()).unwrap();
+        let mut b = app();
+        b.apply_prefs(serde_json::from_str(&saved).unwrap());
+        let keys = b.run("tools.customizeKeyboard", json!({"style": "Heading 2"})).unwrap();
+        assert_eq!(keys["keys"].as_array().map(Vec::len), Some(1), "{keys}");
+        assert_eq!(b.session.keymap().get(&heading2).map(|keys| keys.len()), Some(1));
+    }
+
+    /// #3910: a style given a key the window itself uses (F6 moves between panes, Ctrl+Shift+0 resets the interface
+    /// size) gets that key: pressing it in the document applies the style.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_style_key_wins_over_the_windows_own_keys() {
+        for (name, key, modifiers) in [
+            ("F6", egui::Key::F6, egui::Modifiers::NONE),
+            ("Mod+Shift+0", egui::Key::Num0, egui::Modifiers::CTRL | egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+        ] {
+            let mut a = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Some text")), Services::default());
+            a.run("tools.customizeKeyboard", json!({"assign": {"style": "Heading 2", "key": name}})).unwrap();
+            let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+            h.run_steps(5);
+            press_key(&mut h, key, modifiers);
+            let para = h.state().session.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+            assert_eq!(para.props.style.as_deref(), Some("Heading2"), "{name}");
+        }
+    }
+    /// Presses `key` with `modifiers` in the window.
+    #[cfg(not(target_os = "macos"))]
+    fn press_key(h: &mut egui_kittest::Harness<'_, WordApp>, key: egui::Key, modifiers: egui::Modifiers) {
+        for pressed in [true, false] {
+            h.event(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+            h.run_steps(2);
+        }
+    }
+
+    /// #3910 review: Remove in the dialog gives a style's built-in key back to its command, as Word's does: Ctrl+B is
+    /// Bold again and no customization is left. A chord the system takes (Alt+F4) can't be given to a style.
+    #[test]
+    fn removing_a_style_key_in_the_dialog_gives_the_built_in_back() {
+        let mut a = app();
+        a.run("tools.customizeKeyboard", json!({"assign": {"style": "Heading 2", "key": "Mod+B"}})).unwrap();
+        assert_eq!(chords(&a, "format.bold"), Some(Vec::new()), "setup: Bold lost Ctrl+B");
+        super::open(&mut a, KEY, &json!({"style": "Heading 2"}), None).expect("dialog opens");
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+        h.run_steps(3);
+        let ctx = h.ctx.clone();
+        let set = |h: &mut egui_kittest::Harness<'_, WordApp>, field: &str, value: serde_json::Value| {
+            h.state_mut().dialog_host.set_json_field(&ctx, dialog_id(KEY), field, value).expect("dialog field");
+            h.run_steps(3);
+        };
+        set(&mut h, "remove", json!("Mod+B"));
+        assert!(h.state().session.keymap().is_empty(), "nothing is customized: {:?}", h.state().session.keymap());
+        let keys = h.state_mut().run("tools.customizeKeyboard", json!({"key": "Mod+B"})).unwrap();
+        assert_eq!(keys["assignedTo"], json!("format.bold"));
+
+        if !cfg!(target_os = "macos") {
+            set(&mut h, "pressed", json!("Alt+F4"));
+            set(&mut h, "assign", json!(true));
+            assert!(h.state().session.keymap().is_empty(), "Alt+F4 stays the system's: {:?}", h.state().session.keymap());
+            set(&mut h, "pressed", json!("Mod+Alt+Shift+H"));
+            set(&mut h, "assign", json!(true));
+            assert!(!h.state().session.keymap().is_empty(), "a free key is assigned the same way");
+        }
+    }
+
+    /// A style key is saved per user: in a document where its style id is a table style, pressing it leaves the
+    /// paragraph alone.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_style_key_does_nothing_where_its_id_is_a_table_style() {
+        for (id, styled) in [("TableGrid", false), ("Heading2", true)] {
+            let mut a = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Some text")), Services::default());
+            assert!(a.session.doc.styles.get(id).is_some(), "setup: the document has {id}");
+            let key = wordcraft_engine::keymap::style_command(id).key().to_string();
+            *a.session.keymap_mut() = serde_json::from_value(json!({key: ["F6"]})).unwrap();
+            let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).build_eframe(|_| a);
+            h.run_steps(5);
+            press_key(&mut h, egui::Key::F6, egui::Modifiers::NONE);
+            let para = h.state().session.doc.para(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+            assert_eq!(para.props.style.as_deref() == Some(id), styled, "{id}");
+            // The saved key still counts as held there, so giving F6 to another style takes it away.
+            h.state_mut().run("tools.customizeKeyboard", json!({"assign": {"style": "Heading 3", "key": "F6"}})).unwrap();
+            let keymap = craft::ui::runtime::commands::keymap(&h.ctx).expect("command board");
+            assert!(keymap.bindable(&wordcraft_engine::keymap::style_command(id)).is_some(), "{id} is in the catalog");
+            let held = wordcraft_engine::keymap::style_command(id).key().to_string();
+            assert!(h.state().session.keymap().get(&held).is_none_or(<[String]>::is_empty), "{id} lost F6");
+        }
     }
 }
