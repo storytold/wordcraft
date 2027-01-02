@@ -62,9 +62,13 @@ pub(in crate::cmd) fn in_one_table(s: &Session) -> bool {
     matches!((s.sel.anchor.path.cell(), s.sel.focus.path.cell()), (Some((a, ..)), Some((b, ..))) if a == b) && s.sel.anchor.story == s.sel.focus.story
 }
 
-/// Shade the selected cells, or with `None` take their shading off.
+/// Shade the selected cells, or with `None` take their shading off. No Color is a state of its own:
+/// written as `w:fill="auto"`, it also covers the table style's colour, as in Word.
 pub(in crate::cmd) fn shade_cells(s: &mut Session, color: Option<wordcraft_doc::props::Rgb>) -> CmdResult {
-    with_cells(s, |cl| cl.props.shading = color)
+    with_cells(s, |cl| {
+        cl.props.shading = color;
+        cl.props.shading_auto = color.is_none();
+    })
 }
 
 pub(crate) fn cell_text(c: &wordcraft_doc::Cell) -> String {
