@@ -1,5 +1,4 @@
-//! Speech Dispatcher through its own protocol (SSIP) on the user's socket, for systems that have
-//! Speech Dispatcher but not the `espeak-ng` command.
+//! Speech Dispatcher through its own protocol (SSIP) on the user's socket.
 //!
 //! Talking SSIP directly, instead of starting `spd-say`, keeps two promises `spd-say` can't: the
 //! sentence is always data (pipe mode runs a line starting with `!-!` as an SSIP command, and a
@@ -193,13 +192,30 @@ pub(super) enum Connection {
     Interrupted,
 }
 
+/// The server address and whether the user supplied one explicitly.
+fn configured_address() -> (Option<Address>, bool) {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let spec = std::env::var("SPEECHD_ADDRESS").ok().filter(|s| !s.trim().is_empty());
+    (address(spec.as_deref(), env("XDG_RUNTIME_DIR"), env("XDG_CACHE_HOME"), env("HOME")), spec.is_some())
+}
+
+/// Prefer the desktop's running service on Linux. Only probe a local socket:
+/// starting a server or using TCP stays behind the command-line voices.
+#[cfg(target_os = "linux")]
+pub(super) fn running_local() -> Option<Stream> {
+    let (Some(Address::Unix(path)), _) = configured_address() else { return None };
+    if !path.is_absolute() {
+        return None;
+    }
+    UnixStream::connect(path).ok().map(Stream::Unix)
+}
+
 /// Connect to the user's Speech Dispatcher, starting it once if it isn't running (as `spd-say`
 /// does), unless the address is another machine's.
 pub(super) fn connect(changed: &dyn Fn() -> bool) -> Connection {
-    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let spec = std::env::var("SPEECHD_ADDRESS").ok().filter(|s| !s.trim().is_empty());
-    let Some(address) = address(spec.as_deref(), env("XDG_RUNTIME_DIR"), env("XDG_CACHE_HOME"), env("HOME")) else {
-        return if spec.is_some() { Connection::Unreachable("SPEECHD_ADDRESS isn't an address it understands".into()) } else { Connection::Missing };
+    let (address, explicit) = configured_address();
+    let Some(address) = address else {
+        return if explicit { Connection::Unreachable("SPEECHD_ADDRESS isn't an address it understands".into()) } else { Connection::Missing };
     };
     match open(&address, changed) {
         Ok(s) => return Connection::Open(s),
@@ -209,7 +225,7 @@ pub(super) fn connect(changed: &dyn Fn() -> bool) -> Connection {
     let mut start = std::process::Command::new("speech-dispatcher");
     start.arg("--spawn");
     // A server started for an address of its own must open it there.
-    match (&address, spec.is_some()) {
+    match (&address, explicit) {
         (_, false) => {}
         (Address::Unix(path), true) => {
             start.args(["--communication-method", "unix_socket", "--socket-path"]).arg(path);
@@ -681,6 +697,42 @@ mod tests {
 
     fn speaks(got: &[String]) -> usize {
         got.iter().filter(|l| *l == "SPEAK").count()
+    }
+
+    /// #12507: both backends are available. Run the real selection in a child
+    /// so the test's silent espeak and private socket never affect other tests.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reads_through_the_running_dispatcher_even_with_espeak() {
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        if std::env::var_os("WORDCRAFT_TEST_LOCAL_SPEECH").is_some() {
+            let result = crate::speech::speak("A short sentence.", Some("en-GB"), 1.0, &|| false);
+            assert!(matches!(result, crate::speech::Spoken::Done));
+            return;
+        }
+
+        let dir = craft_testkit::TempDir::new("speech").unwrap();
+        std::os::unix::fs::symlink("/bin/true", dir.file("espeak-ng").unwrap()).unwrap();
+        let socket = dir.file("speechd.sock").unwrap();
+        let mut reader = Command::new(std::env::current_exe().unwrap());
+        reader
+            .arg("linux_reads_through_the_running_dispatcher_even_with_espeak")
+            .env("WORDCRAFT_TEST_LOCAL_SPEECH", "1")
+            .env("PATH", dir.path())
+            .env("SPEECHD_ADDRESS", format!("unix_socket:{}", socket.display()));
+        // Without a server, the silent espeak command must still work.
+        assert!(reader.output().unwrap().status.success());
+        let listener = UnixListener::bind(&socket).unwrap();
+        let replies = std::thread::spawn(move || server(listener.accept().unwrap().0, Ending::End).join().unwrap());
+        let child = reader.output().unwrap();
+        // Let the server finish even if the child chose espeak and never connected.
+        drop(UnixStream::connect(&socket));
+        let got = replies.join().unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(got.contains(&"A short sentence.".to_owned()), "{got:?}");
+        assert!(got.contains(&"SET SELF LANGUAGE en-GB".to_owned()), "{got:?}");
     }
 
     #[test]

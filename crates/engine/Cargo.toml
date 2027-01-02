@@ -72,6 +72,9 @@ winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"]
 # Already in Cargo.lock on Windows (craft-atomic), so this adds no new crate.
 winapi-util = "0.1.11"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+craft-testkit = { workspace = true }
+
 [dev-dependencies]
 wordcraft-doc = { workspace = true, features = ["test-support"] }
 wordcraft-formats = { workspace = true, features = ["test-support"] }
