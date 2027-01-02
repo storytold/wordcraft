@@ -496,3 +496,11 @@ fn missing_calibri_without_carlito_reports_the_drawn_fallback() {
     assert!(!crate::word::metric_compatible(word, &resolved.face.family));
     assert!(db.has_family(&resolved.face.family), "the notice names the face actually drawn");
 }
+
+#[test]
+fn hebrew_serif_document_families_prefer_serif_fallback() {
+    for fam in ["Hadassah Friedlaender", "Guttman Drogolin", "Taamey Frank CLM", "Times New Roman (Hebrew)"] {
+        assert!(super::fallback_data::is_serif_family(fam), "{fam} should be treated as serif");
+    }
+    assert!(super::fallback_data::rtl_fallback_rank("Frank Ruhl Libre", true) < super::fallback_data::rtl_fallback_rank("Noto Sans Hebrew", true));
+}
