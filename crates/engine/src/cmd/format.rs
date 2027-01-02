@@ -146,7 +146,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("format.shadow", "Shadow", "Home › Font › Text Effects", |s, v| toggle(s, v, |r| r.shadow, |c, on| c.shadow = Some(on))),
         CommandSpec::new("format.emboss", "Emboss", "Home › Font › Font", |s, v| toggle(s, v, |r| r.emboss, |c, on| c.emboss = Some(on))),
         CommandSpec::new("format.engrave", "Engrave", "Home › Font › Font", |s, v| toggle(s, v, |r| r.engrave, |c, on| c.engrave = Some(on))),
-        CommandSpec::new("format.font", "Font", "Home › Font", font).key("Mod+Shift+F").params(r#"{"name"?: string, "eastAsia"?: string}"#),
+        CommandSpec::new("format.font", "Font", "Home › Font", font)
+            .key("Mod+Shift+F")
+            .params(r#"{"name"?: string, "eastAsia"?: string, "bold"?: bool, "italic"?: bool} (include the face's emphasis with the font in one edit)"#),
         CommandSpec::new("format.size", "Font Size", "Home › Font", size).key("Mod+Shift+P").params(r#"{"size": number}"#),
         CommandSpec::new("format.growFont", "Increase Font Size", "Home › Font", |s, _| step_size(s, 1)).key("Mod+Shift+. / Mod+Shift+>"),
         CommandSpec::new("format.shrinkFont", "Decrease Font Size", "Home › Font", |s, _| step_size(s, -1)).key("Mod+Shift+, / Mod+Shift+<"),
@@ -432,6 +434,9 @@ fn font(s: &mut Session, v: &Value) -> CmdResult {
     if name.is_none() && east_asia.is_none() {
         return Err(CmdError::Params("`name` or `eastAsia` (string) is required".into()));
     }
+    let emphasis =
+        |key: &str| v.get(key).map(|value| value.as_bool().ok_or_else(|| CmdError::Params(format!("`{key}` must be a boolean")))).transpose();
+    let (bold, italic) = (emphasis("bold")?, emphasis("italic")?);
     // The font applies to Persian/Arabic text in the selection too (its complex-script font). A
     // Chinese, Japanese or Korean font is the East Asian text's font as well (`w:eastAsia`), as in
     // Word; choosing a Latin font leaves that text's font as it was.
@@ -449,6 +454,14 @@ fn font(s: &mut Session, v: &Value) -> CmdResult {
         if let Some(n) = &ea {
             c.font_ea = Some(n.clone());
             c.font_ea_theme = None;
+        }
+        if let Some(on) = bold {
+            c.bold = Some(on);
+            c.bold_cs = Some(on);
+        }
+        if let Some(on) = italic {
+            c.italic = Some(on);
+            c.italic_cs = Some(on);
         }
     })
 }
