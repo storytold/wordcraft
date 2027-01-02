@@ -144,6 +144,40 @@ fn is_markdown_path(s: &Session) -> bool {
     s.path.as_deref().is_some_and(is_markdown_file)
 }
 
+/// Follow a Markdown fragment when there is no explicit bookmark. Use the same headings as
+/// Insert Link, so renaming a heading changes its target without adding marks to the document.
+pub(super) fn heading_target(s: &Session, fragment: &str) -> Option<Pos> {
+    if fragment.is_empty() || !is_markdown_path(s) {
+        return None;
+    }
+    let target = String::from_utf8(wordcraft_formats::model::percent_decode(fragment)).ok()?;
+    let mut used = std::collections::HashMap::<String, usize>::new();
+    for (block, _, title, lead) in super::references::headings(s) {
+        let base: String = title
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+            .map(|c| if c == ' ' { '-' } else { c })
+            .flat_map(char::to_lowercase)
+            .collect();
+        if base.is_empty() {
+            continue;
+        }
+        // A repeated heading gets -1, -2, … skipping names already used by other headings.
+        // Remember the last suffix tried so a long list of equal headings stays linear.
+        let mut id = base.clone();
+        while used.contains_key(&id) {
+            let suffix = used.get_mut(&base)?;
+            *suffix += 1;
+            id = format!("{base}-{suffix}");
+        }
+        if id == target {
+            return Some(Pos::body(block, lead));
+        }
+        used.insert(id, 0);
+    }
+    None
+}
+
 /// Checks whether the Markdown Source view can currently be toggled in `s`.
 fn can_toggle(s: &Session) -> Option<&'static str> {
     if s.md_source.is_some() {
@@ -418,6 +452,39 @@ mod tests {
         s.path = Some(PathBuf::from("/tmp/wordcraft-md-source-test.md"));
         s.dirty = false;
         s
+    }
+
+    #[test]
+    fn markdown_link_follows_the_named_heading_without_editing_the_document() {
+        let mut s = session("[Next](#caf%C3%A9-notes-1)\n\n## Café **notes!**\n\n### Café Notes\n");
+        let before = s.doc.clone();
+        let link = s.doc.para_at(&s.sel.focus).unwrap().props_of_char(0).link.clone().unwrap();
+        s.run("edit.goto", &json!({"bookmark": link.strip_prefix('#').unwrap()})).unwrap();
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text.as_str(), "Café Notes");
+        assert_eq!(s.sel, Selection::caret(Pos::body(2, 0)));
+        s.run("edit.goto", &json!({"bookmark":"café-notes"})).unwrap();
+        assert_eq!(s.doc.para_at(&s.sel.focus).unwrap().text.as_str(), "Café notes!");
+        assert!(s.doc.same_content(&before));
+        assert!(!s.dirty);
+    }
+
+    #[test]
+    fn markdown_heading_fallback_is_local_to_markdown_and_respects_bookmarks() {
+        let mut s = session("Intro\n\n# Setup\n");
+        let target = json!({"bookmark":"setup"});
+        s.path = Some(PathBuf::from("a.docx"));
+        assert!(s.run("edit.goto", &target).is_err());
+        s.path = Some(PathBuf::from("a.MARKDOWN"));
+        s.run("edit.goto", &target).unwrap();
+        assert_eq!(s.sel, Selection::caret(Pos::body(1, 0)));
+        s.run("select.text", &json!({"text":"Intro"})).unwrap();
+        s.run("insert.bookmark", &json!({"name":"setup"})).unwrap();
+        s.run("edit.goto", &target).unwrap();
+        assert_eq!(s.sel.focus.path, Pos::body(0, 0).path);
+        assert_ne!(s.sel.anchor, s.sel.focus);
+        let before = s.sel.clone();
+        assert!(s.run("edit.goto", &json!({"bookmark":"unknown"})).is_err());
+        assert_eq!(s.sel, before);
     }
 
     /// Runs the Markdown Source text command with `text`.
