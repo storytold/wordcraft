@@ -2,6 +2,8 @@
 //! the framework's `BalloonItem`s, shows `CommentBalloons` and applies the edits its cards report. The selected card
 //! and its drafts are `CanvasState::comments`, the one copy the Comments pane shares.
 
+use std::collections::BTreeMap;
+
 use craft::behavior::{Input, Metrics, Sense};
 use craft::pages::ui::PlacedPage;
 use craft::review::ui::{BalloonItem, BalloonPlace, CommentBalloons, CommentEdit};
@@ -15,7 +17,7 @@ use egui::{CornerRadius, Rect, Response};
 use super::geometry::{FLOAT_WIDTH, floating_comments, markup_width, shown_comment};
 use super::{Color32, CommentDisplay, DocLayout, Env, Pos, Pos2, StoryRef, Ui, WordApp, json};
 
-/// The most revision cards of each kind shown.
+/// The most cards per revision kind, or per visible page for comment threads.
 const MAX_REVISIONS: usize = 500;
 
 /// What a card shows.
@@ -61,7 +63,7 @@ pub(crate) fn balloons(app: &mut WordApp, ui: &mut Ui, out: &craft::pages::ui::P
     let rgb = |c: craft::theme::Rgba| Color32::from_rgb(c.0[0], c.0[1], c.0[2]);
     let mut palette: Vec<Color32> = vec![rgb(color_tokens.accent.solid)];
     palette.extend(color_tokens.data.series.iter().copied().map(rgb));
-    let BalloonItems { cards } = collect_items(app, layout, only_shown, shown, &palette);
+    let BalloonItems { cards } = collect_items(app, layout, only_shown, shown, &palette, out.pages.iter().map(|p| p.page));
     let items: Vec<BalloonItem<'_>> = cards
         .iter()
         .map(|c| match &c.what {
@@ -308,10 +310,10 @@ fn unix_seconds(date: &str) -> i64 {
 }
 
 /// The thread of comment `id`: the comment and its replies.
-fn thread_of(app: &WordApp, id: u32, page: usize, anchor: Pos2, color: Color32) -> Option<CommentThread> {
+fn thread_of(app: &WordApp, id: u32, replies: &[u32], page: usize, anchor: Pos2, color: Color32) -> Option<CommentThread> {
     let root = app.session.doc.comments.get(&id)?;
-    let messages = message_ids(app, id)
-        .into_iter()
+    let messages = std::iter::once(id)
+        .chain(replies.iter().copied())
         .filter_map(|cid| {
             let c = app.session.doc.comments.get(&cid)?;
             let created = c.date_utc.as_deref().map(unix_seconds).filter(|t| *t > 0).unwrap_or_else(|| unix_seconds(&c.date));
@@ -336,19 +338,20 @@ fn thread_of(app: &WordApp, id: u32, page: usize, anchor: Pos2, color: Color32) 
 
 /// The cards of the comments and tracked changes the markup preferences show: replies hang under their parent,
 /// `Selected` shows only the shown comment, and formatting, moves and deletions follow the markup preferences.
-fn collect_items(app: &WordApp, layout: &DocLayout, only_shown: bool, shown: Option<u32>, palette: &[Color32]) -> BalloonItems {
+fn collect_items(
+    app: &WordApp,
+    layout: &DocLayout,
+    only_shown: bool,
+    shown: Option<u32>,
+    palette: &[Color32],
+    visible: impl Iterator<Item = usize>,
+) -> BalloonItems {
     let comments_by_id = &app.session.doc.comments;
     // Replies hang under the comment they answer rather than getting balloons of their own.
     let is_reply = |comment: &wordcraft_doc::Comment| comment.parent.is_some_and(|parent| comments_by_id.contains_key(&parent));
     let mut cards: Vec<Card> = Vec::new();
-    let mut authors: Vec<String> = Vec::new();
-    let mut color_of = |author: &str| {
-        let ai = authors.iter().position(|a| a == author).unwrap_or_else(|| {
-            authors.push(author.to_string());
-            authors.len() - 1
-        });
-        palette.get(ai % palette.len().max(1)).copied().unwrap_or(Color32::GRAY)
-    };
+    let mut authors = BTreeMap::new();
+    let mut pages: BTreeMap<_, Vec<_>> = visible.map(|page| (page, Vec::new())).collect();
     let markup = &app.session.prefs.markup;
     let comments = if markup.comments { wordcraft_engine::cmd::review::comment_list(&app.session) } else { Vec::new() };
     for (id, pos) in comments {
@@ -357,10 +360,36 @@ fn collect_items(app: &WordApp, layout: &DocLayout, only_shown: bool, shown: Opt
         if is_reply(comment) || (only_shown && shown != Some(id)) {
             continue;
         }
-        let Some(anchor) = anchor_of(layout, app.session.page_hint, &pos) else { continue };
-        let color = color_of(&author_name(&comment.author));
-        if let Some(thread) = thread_of(app, id, anchor.0, anchor.1, color) {
-            cards.push(Card { page: anchor.0, anchor: anchor.1, pos, what: What::Thread(thread) });
+        let Some((page, anchor)) = anchor_of(layout, app.session.page_hint, &pos) else { continue };
+        // Assign colours in document order so scrolling never changes a visible author's colour.
+        let next = authors.len();
+        let ai = *authors.entry(author_name(&comment.author)).or_insert(next);
+        let Some(threads) = pages.get_mut(&page) else { continue };
+        if threads.len() == MAX_REVISIONS {
+            // A comment reached by navigation or the Comments pane must still have its card.
+            if shown != Some(id) {
+                continue;
+            }
+            threads.pop();
+        }
+        let color = palette.get(ai % palette.len().max(1)).copied().unwrap_or(Color32::GRAY);
+        threads.push((id, anchor, pos, color));
+    }
+    // Index replies once in message_ids order (the document stores comments by id).
+    let mut replies: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    if pages.values().any(|threads| !threads.is_empty()) {
+        for (&id, comment) in comments_by_id {
+            if let Some(parent) = comment.parent {
+                replies.entry(parent).or_default().push(id);
+            }
+        }
+    }
+    for (page, threads) in pages {
+        for (id, anchor, pos, color) in threads {
+            let replies = replies.get(&id).map(Vec::as_slice).unwrap_or_default();
+            if let Some(thread) = thread_of(app, id, replies, page, anchor, color) {
+                cards.push(Card { page, anchor, pos, what: What::Thread(thread) });
+            }
         }
     }
     let revision = |cards: &mut Vec<Card>, pos: Pos, kind: RevisionKind, author: String, text: String| {
@@ -445,6 +474,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn comment_balloons_are_bounded_per_visible_page_and_keep_the_selection() {
+        use wordcraft_doc::{Comment, Document, InlineObject, Paragraph, PartKind, para_block};
+
+        let mut doc = Document::from_text("First\n\u{c}Second");
+        let last = MAX_REVISIONS as u32 + 2;
+        for id in 0..=last {
+            let part = doc.add_part(PartKind::Comment, vec![para_block(Paragraph::new())]);
+            doc.comments.insert(id, Comment { part, ..Default::default() });
+            let pos = if id == last { Pos::body(1, 1) } else { Pos::body(0, 0) };
+            doc.insert_object(&pos, InlineObject::CommentEnd { id }, &Default::default()).unwrap();
+            doc.insert_object(&pos, InlineObject::CommentStart { id }, &Default::default()).unwrap();
+        }
+        let mut app = WordApp::new(wordcraft_engine::Session::new(doc), Default::default());
+        let layout = app.session.layout();
+        let cards = |pages: std::ops::Range<usize>| {
+            collect_items(&app, &layout, false, Some(0), &[], pages)
+                .cards
+                .into_iter()
+                .filter_map(|card| match card.what {
+                    What::Thread(t) => Some((card.page, t.id)),
+                    What::Revision(_) => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let both = cards(0..2);
+        assert!(both.iter().filter(|(page, _)| *page == 0).count() <= MAX_REVISIONS);
+        assert!(both.contains(&(0, thread_id(0))), "the selected thread is last in anchor order");
+        assert!(both.contains(&(1, thread_id(last))), "a crowded first page must not exhaust the second page's budget");
+        assert_eq!(cards(1..2), [(1, thread_id(last))], "scrolling past page one drops its threads");
+    }
+
+    #[test]
     fn tracked_formatting_balloon_uses_readable_script_labels() {
         for (props, expected) in [
             (
@@ -476,7 +537,7 @@ mod tests {
             let start = Pos::body(0, "Before. ".len());
             assert_eq!(changes[0].0, start);
             let layout = app.session.layout();
-            let items = collect_items(&app, &layout, false, None, &[]);
+            let items = collect_items(&app, &layout, false, None, &[], 0..layout.pages.len());
             assert_eq!(items.cards.len(), 1, "the selected text should produce one formatting balloon");
             let card = &items.cards[0];
             assert_eq!(card.pos, start, "the balloon is anchored at the start of the formatted text");
@@ -503,7 +564,7 @@ mod tests {
         assert_eq!(changes[0].3.as_deref(), Some("Normal"));
 
         let layout = app.session.layout();
-        let items = collect_items(&app, &layout, false, None, &[]);
+        let items = collect_items(&app, &layout, false, None, &[], 0..layout.pages.len());
         assert_eq!(items.cards.len(), 1, "one style formatting revision produces one balloon");
         let What::Revision(revision) = &items.cards[0].what else { panic!("expected a revision card") };
         assert_eq!(revision.details, ["Formatted: Normal — Paragraph: Alignment: Centered, Normal — Character: Font: Georgia"]);
