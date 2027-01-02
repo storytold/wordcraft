@@ -12,6 +12,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 mod changes;
 mod comments;
 mod proofing;
+mod repetitions;
 pub use proofing::thesaurus_word;
 
 pub(crate) use changes::ReviewTarget;
@@ -85,6 +86,9 @@ pub fn specs() -> Vec<CommandSpec> {
             .params(r#"{"wrap"?: bool (default true; false stops at the end of the current story)}"#)
             .pure(),
         CommandSpec::new("review.issues", "Proofing Issues", "Review › Proofing", all_issues).pure(),
+        CommandSpec::new("review.repetitions", "Find Nearby Repeated Words", "Review › Proofing", repetitions::find)
+            .params(r#"{"distance"?: 1..1000 (default 50, measured in words), "selectionOnly"?: bool (default false), "ignore"?: {languageTag: [string]} (overrides the ignored words for that proofing language)}"#)
+            .pure(),
         CommandSpec::new("review.suggestions", "Spelling Suggestions", "Review › Proofing", suggestions).params(r#"{"pos"?: Pos}"#).pure(),
         CommandSpec::new("review.addToDictionary", "Add to Dictionary", "Review › Proofing", |s, v| {
             let w = match p::str(v, "word") {
