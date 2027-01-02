@@ -46,4 +46,14 @@ pub struct Services {
     pub intake: Option<craft::platform::open::FileIntake>,
     /// Desktop (Linux/BSD): publish `text` to the X11/Wayland primary selection (#6473).
     pub set_primary_text: Option<Box<dyn Fn(&str) -> bool>>,
+    /// Families offered by an embedding page in the Home and mini toolbar font boxes.
+    /// Empty keeps the ordinary installed font list.
+    pub font_box_families: Vec<craft::font_manager::picker::HostFontRow>,
+}
+
+impl Services {
+    /// Keep the host's order and the actual family name as the key the picker returns.
+    pub fn set_font_box_families(&mut self, names: impl IntoIterator<Item = String>) {
+        self.font_box_families = names.into_iter().map(|name| craft::font_manager::picker::HostFontRow::face(name.clone(), name, None)).collect();
+    }
 }

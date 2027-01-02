@@ -155,6 +155,16 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
+                    if app_bridge.is_some()
+                        && let Some(value) = query_param("fonts")
+                    {
+                        if let Some(names) = crate::page_params::font_families(&value) {
+                            app.services.set_font_box_families(names);
+                        } else {
+                            let message = wordcraft_ui_egui::i18n::t("The host's font list is invalid. Using the usual font list.");
+                            messages.borrow_mut().push(message.to_string());
+                        }
+                    }
                     Ok(Box::new(WebShell { app, sender, messages, settings, author }))
                 }),
             )
