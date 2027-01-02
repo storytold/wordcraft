@@ -385,6 +385,46 @@ fn the_wheel_in_the_floating_font_box_steps_the_font_and_keeps_focus() {
     assert!(box_focused(&h), "the floating Font box keeps the keyboard after the second notch");
 }
 
+/// #11735: with the floating Font Size or Font box focused, the wheel over the page scrolls it and changes nothing.
+#[test]
+fn the_wheel_over_the_page_scrolls_it_while_a_floating_box_has_focus() {
+    for label in ["Font Size", "Font"] {
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        let text = format!("{}The quick brown fox\n{}", "x\n".repeat(12), "x\n".repeat(150));
+        a.run("text.insert", json!({"text": text})).unwrap();
+        a.run("select.text", json!({"text": "brown fox"})).unwrap();
+        a.run("format.font", json!({"name": "Inter"})).unwrap();
+        let mut h = bar_over_app(a);
+        h.state_mut().run("caret.docStart", json!({})).unwrap();
+        steps(&mut h);
+        h.state_mut().run("select.text", json!({"text": "brown fox"})).unwrap();
+        steps(&mut h);
+        let viewport = canvas(&h);
+        let boxed = |h: &H| {
+            let node = h
+                .query_all_by_role(Role::ComboBox)
+                .find(|n| viewport.contains_rect(n.rect()) && n.accesskit_node().label().as_deref() == Some(label))
+                .expect("the floating toolbar has the box");
+            node.is_focused()
+        };
+        h.query_all_by_role(Role::ComboBox)
+            .find(|n| viewport.contains_rect(n.rect()) && n.accesskit_node().label().as_deref() == Some(label))
+            .expect("the floating toolbar has the box")
+            .focus();
+        steps(&mut h);
+        assert!(boxed(&h), "the {label} box has the keyboard before the wheel");
+        let before = format_state(&mut h);
+        for turn in 1..=3 {
+            let offset = h.state().canvas.view.offset.1;
+            wheel_over_page(&mut h, -20.0);
+            assert!(h.state().canvas.view.offset.1 > offset, "{label}: turn {turn} scrolls the page");
+            let after = format_state(&mut h);
+            assert_eq!((&after["size"], &after["font"]), (&before["size"], &before["font"]), "{label}: turn {turn} changes no format");
+            assert!(boxed(&h), "the {label} box keeps the keyboard after turn {turn}");
+        }
+    }
+}
+
 /// #7482: Hovering the split buttons for highlight and font colour previews their command.
 #[test]
 fn hovering_the_colour_buttons_previews_their_colour() {
