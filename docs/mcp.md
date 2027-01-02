@@ -344,7 +344,8 @@ window, so they work on the document on screen.
 inside a box without stretching it. For example, `{"path":"map.png","width":240,"height":120}`
 fits the map within 240 by 120 points. Each supplied bound is limited to 4–1584 points.
 The picture also fits the available column or cell width. Omit both for the natural size,
-subject to that width limit.
+subject to that width limit. With a Drawing Canvas selected, a request whose proportions would
+leave the picture under 1 point wide or high is refused instead of stretching the picture.
 
 `insert.picture` and `insert.icon` leave the caret after the new picture, so typing next doesn't
 replace it. Picture Format commands (`picture.*`, `arrange.*`) still act on it.

@@ -209,7 +209,6 @@ fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, height: Op
     };
     // Fitted to the room where it goes: the table cell, the column, its own section (#5428).
     let max_w = s.room_at(&s.sel.ordered().0);
-    let key = s.doc.add_media(bytes, ext);
     // Limit the request before scaling (#3619). The tighter side wins when both
     // are supplied. A single pixel is 0.75 pt, including a one-pixel-high rule.
     let by_width = width.map(|w| w.clamp(4.0, 1584.0) / natural_w.max(1.0));
@@ -220,6 +219,12 @@ fn place_picture(s: &mut Session, bytes: Vec<u8>, width: Option<f32>, height: Op
         h *= max_w / w;
         w = max_w;
     }
+    // A Drawing Canvas keeps each side at 1 pt or more. A requested size whose proportions need
+    // a thinner side is refused there, not stretched or enlarged past the request.
+    if (width.is_some() || height.is_some()) && w.min(h) < 1.0 && crate::cmd::canvas::selected_canvas(s).is_some() {
+        return Err(CmdError::Failed("the requested size leaves the picture under 1 pt wide or high, too narrow for a drawing canvas".into()));
+    }
+    let key = s.doc.add_media(bytes, ext);
     let obj = InlineObject::Image {
         media: key.clone(),
         w,

@@ -67,6 +67,26 @@ fn insert_picture_fits_the_requested_height_and_the_available_width() {
     assert!(cell_h < h && (cell_w - f64::from(room)).abs() < 0.01);
 }
 
+/// #10866: a height request can't stretch a picture inside a Drawing Canvas, whose members keep
+/// each side at 1 pt or more: the request is refused and the canvas is left as it was.
+#[test]
+fn insert_picture_height_is_refused_not_stretched_inside_a_canvas() {
+    let img = image::RgbaImage::from_pixel(8, 200, image::Rgba([30, 90, 200, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png).unwrap();
+    let data = base64_encode(&png);
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("insert.canvas", &json!({})).unwrap();
+    let media = s.doc.media.len();
+    assert!(s.run("insert.picture", &json!({"data":data, "height":4})).is_err());
+    assert_eq!(s.doc.media.len(), media);
+    let r = s.run("insert.picture", &json!({"data":data})).unwrap();
+    assert_eq!(r["canvasMember"], 0);
+    let InlineObject::Group { children, .. } = &s.doc.body[0].as_para().unwrap().objects[0] else { panic!("canvas lost") };
+    assert_eq!(children.len(), 1);
+    let (w, h, _) = children[0].obj.frame().unwrap();
+    assert!((w / h - 8.0 / 200.0).abs() < 0.001, "{w} x {h}");
+}
+
 /// #3619: a huge finite width can't make a tall picture's height infinite, which a `.json` save
 /// writes as `null` and can't read back.
 #[test]
