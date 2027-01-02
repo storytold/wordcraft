@@ -494,18 +494,74 @@ pub fn restore_placeholder(s: &mut Session) -> Result<(), CmdError> {
     if !r.is_empty() || r.control.showing_placeholder {
         return Ok(());
     }
-    let text = r.control.placeholder_shown().to_string();
-    if text.is_empty() {
-        return Ok(());
+    if show_placeholder(s, &r)? > 0 {
+        s.sel = Selection::caret(r.content_start());
     }
-    let base = content_base(s, &r);
-    let props = placeholder_props(s, &base);
-    s.doc.insert_text(&r.content_start(), &text, &props)?;
-    if let Some(c) = s.doc.control_mut(&r.start) {
-        c.showing_placeholder = true;
-    }
-    s.sel = Selection::caret(r.content_start());
     Ok(())
+}
+
+/// Put the placeholder into the empty control `r`, which shows it from then on. A control that has
+/// none to show isn't showing one. Returns the length of the text that went in.
+fn show_placeholder(s: &mut Session, r: &ControlRange) -> Result<usize, CmdError> {
+    let text = r.control.placeholder_shown().to_string();
+    if !text.is_empty() {
+        let base = content_base(s, r);
+        let props = placeholder_props(s, &base);
+        s.doc.insert_text(&r.content_start(), &text, &props)?;
+    }
+    if let Some(c) = s.doc.control_mut(&r.start) {
+        c.showing_placeholder = !text.is_empty();
+    }
+    Ok(text.len())
+}
+
+/// Where the text from `a` up to `b` begins that is more than a control's marker: a deletion can
+/// leave a marker where it is, and takes no word with it. A paragraph mark is text.
+pub fn first_text(doc: &wordcraft_doc::Document, a: &Pos, b: &Pos) -> Option<Pos> {
+    let para = doc.para_at(a)?;
+    let to = if a.path == b.path { b.off } else { para.len() };
+    let mut off = a.off;
+    for c in para.text.get(a.off..to)?.chars() {
+        if !matches!(para.object_at(off), Some(InlineObject::ControlStart { .. } | InlineObject::ControlEnd)) {
+            break;
+        }
+        off += c.len_utf8();
+    }
+    (off < to || a.path != b.path).then(|| Pos { off, ..a.clone() })
+}
+
+/// After Replace All put its text in from `a` to `at` (#12658): a control that the text reaches into
+/// holds content now, not its placeholder, so typing there adds to it. What is left of the
+/// placeholder's words is content too, in the formatting typed text would get; its revision marks
+/// and links are not formatting and stay. A control left empty shows its placeholder: also one
+/// whose marker the match took in from outside, which stays behind the new text with the other
+/// `kept` markers. `changed` has the start markers of the controls that lost text to the match or
+/// got the new text: one that the match took only markers of keeps its placeholder. Returns `at`,
+/// moved along with a placeholder that went in before it.
+pub fn after_replacement(s: &mut Session, a: &Pos, mut at: Pos, kept: usize, changed: &[&Pos]) -> Result<Pos, CmdError> {
+    let behind = Pos { off: at.off + kept * OBJ.len_utf8(), ..at.clone() };
+    let mut reached: Vec<ControlRange> = s.doc.control_ranges(a.story).into_iter().filter(|r| r.content_start() <= behind && *a <= r.end).collect();
+    // A control inside another one is formatted after it, so that its own formatting is what its
+    // content ends with. Each is formatted as typing there would have it before any of them changes.
+    reached.sort_by(|x, y| x.start.cmp(&y.start));
+    let showing = |r: &&ControlRange| r.control.showing_placeholder && !r.is_empty() && changed.contains(&&r.start);
+    let formats: Vec<CharProps> = reached.iter().filter(showing).map(|r| replacement_props(s, r)).collect();
+    for (r, props) in reached.iter().filter(showing).zip(formats) {
+        s.doc.format_range(&r.content_start(), &r.end, &|p| {
+            *p = CharProps { link: p.link.take(), ins: p.ins, del: p.del, fmt_change: p.fmt_change.take(), ..props.clone() };
+        })?;
+        if let Some(c) = s.doc.control_mut(&r.start) {
+            c.showing_placeholder = false;
+        }
+    }
+    // The last one first: a placeholder that goes in moves what is behind it in its paragraph.
+    for r in reached.iter().rev().filter(|r| r.is_empty()) {
+        let len = show_placeholder(s, r)?;
+        if r.end.path == at.path && r.end < at {
+            at.off += len;
+        }
+    }
+    Ok(at)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1716,5 +1772,245 @@ mod editing_tests {
             assert!(kinds.contains(&k), "{k:?} in {kinds:?}");
         }
         assert_eq!(doc.plain_text(StoryRef::Body), s.doc.plain_text(StoryRef::Body));
+    }
+
+    /// `Name: ` and a plain text control that shows its placeholder; returns the placeholder too.
+    fn name_field() -> (Session, String) {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        run(&mut s, "text.insert", json!({"text": "Name: "}));
+        run(&mut s, "developer.plainText", json!({"tag": "name"}));
+        let placeholder = info(&mut s)["placeholder"].as_str().unwrap().to_string();
+        (s, placeholder)
+    }
+
+    /// Type `!` at the end of the only control.
+    fn type_at_its_end(s: &mut Session) {
+        let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+        s.sel = crate::Selection::caret(r.end);
+        run(s, "text.insert", json!({"text": "!"}));
+    }
+
+    /// Replace All in a placeholder leaves content (#12658): typing adds to it, where it took the
+    /// placeholder's place before. That holds for all of the placeholder and for a part of it.
+    #[test]
+    fn text_that_replace_all_puts_in_a_placeholder_is_content() {
+        let placeholder = name_field().1;
+        let word = placeholder.split(' ').next_back().unwrap();
+        for (find, left) in [(placeholder.as_str(), "NEW".to_string()), (word, placeholder.replace(word, "NEW"))] {
+            let (mut s, _) = name_field();
+            let before = s.doc.clone();
+            assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": find, "with": "NEW"}))["replaced"], 1, "{find}");
+            let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+            assert!(!r.control.showing_placeholder, "{find}");
+            let para = s.doc.para_at(&r.start).unwrap();
+            let styles =
+                |para: &wordcraft_doc::Paragraph| (r.content_start().off..r.end.off).filter_map(|off| para.props_of_char(off).style.clone()).count();
+            assert_eq!(styles(para), 0, "{find}: none of it looks like a placeholder");
+            type_at_its_end(&mut s);
+            assert_eq!(text(&s), format!("Name: {left}!"), "{find}");
+            // Undo brings the placeholder back as one.
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc, before, "{find}");
+        }
+    }
+
+    /// Replace All with nothing is deleting: the control it empties shows its placeholder, whether
+    /// it was the placeholder or content that went.
+    #[test]
+    fn a_control_that_replace_all_empties_shows_its_placeholder() {
+        let placeholder = name_field().1;
+        for content in [None, Some("cat")] {
+            let (mut s, _) = name_field();
+            if content.is_some() {
+                run(&mut s, "text.insert", json!({"text": "cat"}));
+            }
+            let find = content.unwrap_or(&placeholder);
+            run(&mut s, "edit.replaceAll", json!({"text": find, "with": ""}));
+            let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+            assert!(r.control.showing_placeholder, "{find}");
+            assert_eq!(text(&s), format!("Name: {placeholder}"), "{find}");
+            type_at_its_end(&mut s);
+            assert_eq!(text(&s), "Name: !", "{find}");
+        }
+    }
+
+    /// Replace, one match at a time, comes to an end when it replaces a word of a placeholder with
+    /// nothing: the placeholder must not come back to be found again.
+    #[test]
+    fn replace_with_nothing_in_a_placeholder_runs_out_of_matches() {
+        let (mut s, placeholder) = name_field();
+        let word = placeholder.split(' ').next_back().unwrap();
+        run(&mut s, "caret.set", json!({"pos": Pos::body(0, 0)}));
+        let mut remaining = serde_json::Value::Null;
+        for _ in 0..3 {
+            remaining = run(&mut s, "edit.replace", json!({"text": word, "with": ""}))["remaining"].clone();
+        }
+        assert_eq!(remaining, 0);
+    }
+
+    /// What Replace All leaves in place of a placeholder is formatted as text typed there is: in the
+    /// control's own run properties, else without the placeholder's style, also one that a producer
+    /// gave its own id and name.
+    #[test]
+    fn replace_all_over_a_localized_placeholder_takes_the_controls_formatting() {
+        use wordcraft_doc::props::CharProps;
+        use wordcraft_doc::styles::{Style, StyleKind};
+        let eingabe = CharProps { style: Some("Eingabe".into()), ..Default::default() };
+        for run_props in [None, Some(eingabe)] {
+            let (mut s, placeholder) = name_field();
+            for id in ["Platzhaltertext", "Eingabe"] {
+                let style = Style { id: id.into(), name: id.into(), kind: StyleKind::Character, ..Default::default() };
+                Arc::make_mut(&mut s.doc.styles).styles.push(style);
+            }
+            let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+            s.doc.format_range(&r.content_start(), &r.end, &|c| c.style = Some("Platzhaltertext".into())).unwrap();
+            s.doc.control_mut(&r.start).unwrap().run_props = run_props.clone();
+            run(&mut s, "edit.replaceAll", json!({"text": placeholder, "with": "NEW"}));
+            let style = s.doc.para_at(&r.start).unwrap().props_of_char(r.content_start().off).style.clone();
+            assert_eq!(style, run_props.and_then(|p| p.style));
+        }
+    }
+
+    /// What Replace All leaves of a placeholder becomes content in new formatting, and no more than
+    /// its formatting changes: a word that is marked as deleted stays so, and a link stays a link.
+    #[test]
+    fn replace_all_in_a_placeholder_keeps_revision_marks_and_links() {
+        let (mut s, placeholder) = name_field();
+        let (first, last) = (placeholder.split(' ').next().unwrap(), placeholder.split(' ').next_back().unwrap());
+        let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+        let cs = r.content_start();
+        let word = Pos { off: cs.off + first.len(), ..cs.clone() };
+        s.doc.settings.track_changes = true;
+        s.sel = crate::Selection { anchor: cs.clone(), focus: word.clone() };
+        run(&mut s, "text.delete", json!({}));
+        s.doc.settings.track_changes = false;
+        s.doc.format_range(&word, &Pos { off: word.off + 1, ..word.clone() }, &|c| c.link = Some("https://example.org".into())).unwrap();
+        let marks = |s: &Session| {
+            let para = s.doc.para_at(&cs).unwrap();
+            (para.props_of_char(cs.off).del.is_some(), para.props_of_char(word.off).link.is_some())
+        };
+        assert_eq!(marks(&s), (true, true), "deleted and linked to begin with");
+        run(&mut s, "edit.replaceAll", json!({"text": last, "with": "NEW"}));
+        assert!(!s.doc.control_ranges(StoryRef::Body)[0].control.showing_placeholder);
+        assert_eq!(marks(&s), (true, true));
+    }
+
+    /// A match that begins or ends outside a control can take all that is in it and leave the
+    /// control: it shows its placeholder then, as does every control that one match empties.
+    #[test]
+    fn every_control_that_a_match_from_outside_empties_shows_its_placeholder() {
+        let placeholder = name_field().1;
+        let shown = |s: &Session| {
+            let all = s.doc.control_ranges(StoryRef::Body);
+            all.iter().filter(|r| r.control.showing_placeholder && s.doc.control_text(r) == placeholder).count()
+        };
+        for content in [placeholder.as_str(), "cat"] {
+            let (mut s, _) = name_field();
+            if content == "cat" {
+                run(&mut s, "text.insert", json!({"text": "cat"}));
+            }
+            run(&mut s, "caret.docEnd", json!({}));
+            run(&mut s, "text.insert", json!({"text": " end"}));
+            let found = run(&mut s, "edit.replaceAll", json!({"text": format!(": ?{content}"), "with": "X", "wildcards": true}));
+            assert_eq!(found["replaced"], 1, "{content}");
+            assert_eq!(text(&s), format!("NameX{placeholder} end"), "{content}");
+            assert_eq!(shown(&s), 1, "{content}");
+        }
+        // Two controls side by side, and a match from the first one's content to the second one's.
+        let (mut s, _) = name_field();
+        run(&mut s, "text.insert", json!({"text": "cat"}));
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "developer.plainText", json!({"tag": "pet"}));
+        run(&mut s, "text.insert", json!({"text": "dog"}));
+        assert_eq!(text(&s), "Name: catdog");
+        assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "cat??dog", "with": "", "wildcards": true}))["replaced"], 1);
+        assert_eq!(text(&s), format!("Name: {placeholder}{placeholder}"));
+        assert_eq!(shown(&s), 2);
+    }
+
+    /// A match that takes a control's marker and none of its words leaves the marker and the
+    /// placeholder as they are: the next text typed there still takes the placeholder's place.
+    #[test]
+    fn a_match_of_a_controls_marker_alone_leaves_its_placeholder() {
+        for (find, replaced) in [("^g", 2), ("^g end", 1)] {
+            let (mut s, placeholder) = name_field();
+            run(&mut s, "caret.docEnd", json!({}));
+            run(&mut s, "text.insert", json!({"text": " end"}));
+            assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": find, "with": ""}))["replaced"], replaced, "{find}");
+            let r = s.doc.control_ranges(StoryRef::Body).remove(0);
+            assert!(r.control.showing_placeholder, "{find}");
+            assert_eq!(s.doc.control_text(&r), placeholder, "{find}");
+            type_at_its_end(&mut s);
+            assert_eq!(s.doc.control_text(&s.doc.control_ranges(StoryRef::Body)[0]), "!", "{find}");
+        }
+    }
+
+    /// A control in the placeholder of another one: a match of nothing but their markers takes no
+    /// word of either, so both go on showing their placeholders.
+    #[test]
+    fn a_match_of_a_nested_controls_marker_leaves_both_placeholders() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        run(&mut s, "developer.richText", json!({"tag": "outer"}));
+        run(&mut s, "developer.plainText", json!({"tag": "inner"}));
+        let showing = |s: &Session| s.doc.control_ranges(StoryRef::Body).iter().filter(|r| r.control.showing_placeholder).count();
+        assert_eq!(showing(&s), 2, "one placeholder in the other");
+        let before = text(&s);
+        assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "^g", "with": ""}))["replaced"], 4);
+        assert_eq!((text(&s), showing(&s)), (before, 2));
+    }
+
+    /// The end of a control that begins at a table is kept as any marker whose partner a match
+    /// leaves: the control behind it, emptied by the same match, shows its placeholder.
+    #[test]
+    fn a_control_emptied_along_with_the_end_of_one_around_a_table_shows_its_placeholder() {
+        use wordcraft_doc::{Block, InlineObject, Table};
+        let mut doc = wordcraft_doc::Document::from_text("x\n");
+        doc.insert_object(&Pos::body(0, 1), InlineObject::ControlEnd, &Default::default()).unwrap();
+        let mut table = Table::new(1, 1, 100.0);
+        table.controls.open = vec![Default::default()];
+        doc.body.insert(0, Arc::new(Block::Table(table)));
+        let mut s = Session::new(doc);
+        run(&mut s, "caret.docEnd", json!({}));
+        run(&mut s, "developer.plainText", json!({"tag": "name"}));
+        let placeholder = info(&mut s)["placeholder"].as_str().unwrap().to_string();
+        run(&mut s, "text.insert", json!({"text": "cat"}));
+        assert_eq!(run(&mut s, "edit.replaceAll", json!({"text": "^g^p^gcat", "with": ""}))["replaced"], 1);
+        let r = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == "name").unwrap();
+        assert_eq!((r.control.showing_placeholder, s.doc.control_text(&r)), (true, placeholder));
+        assert!(!s.doc.has_unbalanced_controls(), "the control around the table still ends");
+    }
+
+    /// New text in the placeholder of a control inside another one is formatted for the inner
+    /// control, whether it is typed there or Replace All puts it there.
+    #[test]
+    fn replace_all_in_a_nested_placeholder_formats_as_typing_there_does() {
+        use wordcraft_doc::props::CharProps;
+        let bold = CharProps { bold: Some(true), ..Default::default() };
+        let italic = CharProps { italic: Some(true), ..Default::default() };
+        for inner in [Some(italic), None] {
+            let new_text = |replace: bool| {
+                let mut s = Session::new(wordcraft_doc::Document::new());
+                run(&mut s, "developer.richText", json!({"tag": "outer"}));
+                run(&mut s, "developer.plainText", json!({"tag": "inner"}));
+                run(&mut s, "developer.properties", json!({"control": "inner", "placeholder": "Inner words"}));
+                for r in s.doc.control_ranges(StoryRef::Body) {
+                    let own = if r.control.tag == "inner" { inner.clone() } else { Some(bold.clone()) };
+                    s.doc.control_mut(&r.start).unwrap().run_props = own;
+                }
+                let r = s.doc.control_ranges(StoryRef::Body).into_iter().find(|r| r.control.tag == "inner").unwrap();
+                assert!(r.control.showing_placeholder);
+                if replace {
+                    run(&mut s, "edit.replaceAll", json!({"text": "Inner words", "with": "NEW"}));
+                } else {
+                    s.sel = crate::Selection::caret(r.content_start());
+                    run(&mut s, "text.insert", json!({"text": "NEW"}));
+                }
+                assert!(text(&s).contains("NEW") && !text(&s).contains("Inner"));
+                let props = s.doc.para_at(&r.start).unwrap().props_of_char(r.content_start().off).clone();
+                (props.bold, props.italic, props.style)
+            };
+            assert_eq!(new_text(true), new_text(false), "inner run properties: {}", inner.is_some());
+        }
     }
 }
