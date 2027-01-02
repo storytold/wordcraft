@@ -60,6 +60,42 @@ fn freeform_fill_has_own_alpha() {
     assert!(matches!(out.as_slice(), [Draw::Ink { alpha, .. }] if *alpha == 0.5));
 }
 
+/// #6548: pen strokes, and open freeform lines ending in an arrowhead, are marked `pen` (a dark
+/// page may keep their own colour), and so is the arrowhead, so that the two match. An open
+/// freeform line without one is mapped like every outline.
+#[test]
+fn a_line_and_its_arrowhead_are_marked_alike() {
+    let rect = Rect::new(4.0, 4.0, 24.0, 24.0);
+    let ink = Freeform::ink(InkTool::Pen, 24.0, 24.0, vec![[0.0, 0.0], [24.0, 24.0]]);
+    let line = Freeform { w: 24.0, h: 24.0, paths: vec![FreePath { pts: vec![[0.0, 0.0], [24.0, 24.0]], closed: false }], ..Default::default() };
+    let red = wordcraft_doc::fill::Fill::solid(Rgb(255, 0, 0));
+    for (freeform, fill, arrow_end, want) in [
+        (&ink, None, false, vec![true]),
+        (&ink, None, true, vec![true, true]),
+        (&line, None, false, vec![false]),
+        (&line, None, true, vec![true, true]),
+        (&line, Some(&red), false, vec![false]),
+        (&line, Some(&red), true, vec![true, true]),
+    ] {
+        let extra = ShapeExtra { arrow_end, ..Default::default() };
+        let what = format!("ink {}, filled {}, arrow {arrow_end}", freeform.is_ink(), fill.is_some());
+        let look = ShapeLook {
+            kind: ShapeKind::Freeform,
+            fill,
+            stroke: Some(Rgb::WHITE),
+            stroke_width: 2.0,
+            effects: Default::default(),
+            freeform: Some(freeform),
+            extra: &extra,
+        };
+        let mut out = Vec::new();
+        shape_draws(rect, &look, &DisplayOptions::default(), &mut out);
+        let marks: Vec<bool> =
+            out.iter().filter_map(|d| if let Draw::Ink { pen, .. } | Draw::Path { pen, .. } = d { Some(*pen) } else { None }).collect();
+        assert_eq!(marks, want, "{what}");
+    }
+}
+
 #[test]
 fn other_path_alpha_defaults() {
     let rect = Rect::new(4.0, 4.0, 24.0, 24.0);

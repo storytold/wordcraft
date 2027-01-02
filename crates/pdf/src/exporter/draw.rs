@@ -172,7 +172,7 @@ impl Exporter<'_> {
                 }
                 self.picture(s, rect, media, crop, *alpha, *fx);
             }
-            Draw::Path { segs, fill: f, stroke, stroke_width, dash, cap } => {
+            Draw::Path { segs, fill: f, stroke, stroke_width, dash, cap, .. } => {
                 let mut pb = PathBuilder::new();
                 append_path(&mut pb, &wordcraft_layout::display::seg_path(segs));
                 let Some(p) = pb.finish() else { return };
@@ -191,7 +191,7 @@ impl Exporter<'_> {
                 s.set_fill(None);
                 s.set_stroke(None);
             }
-            Draw::Ink { pts, color, width, alpha } => {
+            Draw::Ink { pts, color, width, alpha, .. } => {
                 let mut pb = PathBuilder::new();
                 let mut used = 0usize;
                 let mut last = (0.0, 0.0);
