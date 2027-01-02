@@ -2454,6 +2454,7 @@ fn bookmark_destination_is_the_page_of_its_start() {
         at: (0, 0),
         links: Vec::new(),
         last_link: None,
+        link_ids: None,
         picture_link_at: HashMap::new(),
         figure_links: Vec::new(),
         bookmarks: std::cell::OnceCell::new(),

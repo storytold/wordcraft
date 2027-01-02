@@ -75,6 +75,10 @@ pub(crate) struct Exporter<'a> {
     pub(crate) links: Vec<LinkRect>,
     /// Index in `links` touched by the most recent `Draw::Glyphs` item, if any.
     pub(crate) last_link: Option<usize>,
+    /// While a linked text run of a tagged export is drawn, the marked-content ids of the
+    /// `/ActualText` segments it wrote (`Some`), for the caller to attach to the run's link
+    /// group; `None` for every other draw.
+    pub(crate) link_ids: Option<Vec<Identifier>>,
     /// The linked pictures of the item being drawn: each `Draw::Image`'s address to its index
     /// in `links`.
     pub(crate) picture_link_at: HashMap<usize, usize>,
@@ -242,27 +246,34 @@ impl Exporter<'_> {
         }
     }
 
-    /// Attach a paragraph's marked-content `id` to its `Tag::Link` group when `draw` recorded a
-    /// link rectangle, or directly to the paragraph entry otherwise.
-    fn attach_para_link(&mut self, idx: usize, id: Identifier) {
+    /// Attach a paragraph's marked-content `ids` (one per `/ActualText` segment of a linked run)
+    /// to its `Tag::Link` group when `draw` recorded a link rectangle, or directly to the
+    /// paragraph entry otherwise. No ids (nothing was drawn) attach nothing.
+    fn attach_para_link(&mut self, idx: usize, ids: Vec<Identifier>) {
+        if ids.is_empty() {
+            self.last_link = None;
+            return;
+        }
         if let Some(li) = self.last_link.take()
             && let Some(link) = self.links.get_mut(li)
         {
             if let Some((p_idx, c_idx)) = link.tag
                 && let Some(Node::Group(g)) = self.tags.get_mut(p_idx).and_then(|e| e.children.get_mut(c_idx))
             {
-                g.push(Node::Leaf(id));
+                for id in ids {
+                    g.push(Node::Leaf(id));
+                }
                 return;
             }
             if let Some(e) = self.tags.get_mut(idx) {
                 let c_idx = e.children.len();
-                e.children.push(Node::Group(TagGroup::with_children(Tag::Link, vec![Node::Leaf(id)])));
+                e.children.push(Node::Group(TagGroup::with_children(Tag::Link, ids.into_iter().map(Node::Leaf).collect())));
                 link.tag = Some((idx, c_idx));
                 return;
             }
         }
         if let Some(e) = self.tags.get_mut(idx) {
-            e.children.push(Node::Leaf(id));
+            e.children.extend(ids.into_iter().map(Node::Leaf));
         }
     }
 

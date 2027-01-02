@@ -138,7 +138,11 @@ impl Exporter<'_> {
         // Shared ranges also come from precomposed letters shaped as base + combining marks
         // (#7473): those need the split too, or the mark glyphs get no ToUnicode entry.
         let has_shared_clusters = ranges.windows(2).any(|w| w[0] == w[1]);
-        let can_write_actual = para_tag.is_some() && self.opts.tagged;
+        // A linked run of a tagged export has no paragraph tag of its own: it collects its
+        // segments' ids in `link_ids` for the link group instead.
+        let tagged_para = para_tag.filter(|_| self.opts.tagged);
+        let linked = tagged_para.is_none() && self.opts.tagged && self.link_ids.is_some();
+        let can_write_actual = tagged_para.is_some() || linked;
         let (order, ranges, txt, actual_spans) = if !needs_reorder && !has_thai_or_lao_clusters && !has_shared_clusters {
             ((0..glyphs.len()).collect(), ranges, txt, Vec::new())
         } else {
@@ -188,29 +192,44 @@ impl Exporter<'_> {
             s.draw_glyphs(Point::from_xy(sx0, sy0), &kg, font.clone(), &txt, size, false);
         };
         match font {
-            Some(font) => match para_tag.filter(|_| self.opts.tagged) {
-                Some(idx) => {
-                    for (seg_range, actual) in glyph_segments(&placed, &actual_spans) {
-                        if let Some(seg) = placed.get(seg_range) {
-                            let id = s.start_tagged(ContentTag::Span(SpanTag::empty().with_actual_text(actual)));
-                            draw_segment(s, &font, seg);
-                            s.end_tagged();
-                            if let Some(e) = self.tags.get_mut(idx) {
-                                e.children.push(Node::Leaf(id));
+            Some(font) if can_write_actual => {
+                for (seg_range, actual) in glyph_segments(&placed, &actual_spans) {
+                    if let Some(seg) = placed.get(seg_range) {
+                        let id = s.start_tagged(ContentTag::Span(SpanTag::empty().with_actual_text(actual)));
+                        draw_segment(s, &font, seg);
+                        s.end_tagged();
+                        match tagged_para {
+                            Some(idx) => {
+                                if let Some(e) = self.tags.get_mut(idx) {
+                                    e.children.push(Node::Leaf(id));
+                                }
+                            }
+                            None => {
+                                if let Some(ids) = self.link_ids.as_mut() {
+                                    ids.push(id);
+                                }
                             }
                         }
                     }
                 }
-                None => draw_segment(s, &font, &placed),
-            },
+            }
+            Some(font) => draw_segment(s, &font, &placed),
             None => {
                 let draw_outlines = |s: &mut Surface| {
                     if let Some(path) = glyph_outlines(face, size, glyphs) {
                         s.draw_path(&path);
                     }
                 };
-                match para_tag.filter(|_| self.opts.tagged) {
+                match tagged_para {
                     Some(idx) => self.tagged(s, Role::Para(idx), None, |_, s| draw_outlines(s)),
+                    None if linked => {
+                        let id = s.start_tagged(ContentTag::Span(SpanTag::empty()));
+                        draw_outlines(s);
+                        s.end_tagged();
+                        if let Some(ids) = self.link_ids.as_mut() {
+                            ids.push(id);
+                        }
+                    }
                     None => draw_outlines(s),
                 }
             }
@@ -434,10 +453,10 @@ mod tests {
 
     use super::*;
 
-    /// #7473: the exporter gate reaches the decomposed split for a precomposed cluster:
-    /// both glyphs of á (base + combining acute sharing one range) carry ToUnicode entries.
-    #[test]
-    fn precomposed_cluster_glyphs_each_carry_a_codepoint() {
+    /// Draws á as Inter's base + combining acute glyphs sharing one range, as a tagged export draws
+    /// a linked run (`linked`: the caller collects the segment ids) or a plain one. Returns the
+    /// text of every decoded stream and the ids collected for the link.
+    fn draw_precomposed_cluster(linked: bool) -> (String, Vec<crate::Identifier>) {
         use crate::{Document, LayoutCache, PdfOptions, Writer, layout};
         use wordcraft_layout::LayoutOptions;
 
@@ -467,15 +486,17 @@ mod tests {
             at: (0, 0),
             links: Vec::new(),
             last_link: None,
+            link_ids: None,
             picture_link_at: HashMap::new(),
             figure_links: Vec::new(),
             bookmarks: std::cell::OnceCell::new(),
         };
-        let settings = crate::krilla::SerializeSettings { compress_content_streams: false, enable_tagging: false, ..Default::default() };
+        let settings = crate::krilla::SerializeSettings { compress_content_streams: false, enable_tagging: linked, ..Default::default() };
         let mut writer = Writer::new_with_language(settings, crate::metadata::metadata(&doc, &opts), None);
         let pdf = writer.document_mut();
         let mut page = pdf.start_page_with(crate::PageSettings::new(crate::Size::from_wh(200.0, 200.0).unwrap()));
         let mut surface = page.surface();
+        ex.link_ids = linked.then(Vec::new);
         ex.glyphs(
             &mut surface,
             (&face, 18.0),
@@ -486,18 +507,39 @@ mod tests {
         );
         surface.finish();
         page.finish();
+        let ids = ex.link_ids.take().unwrap_or_default();
         let bytes = writer.finish().expect("serialize");
-        // The subset's ToUnicode maps both glyphs: base 'a' and combining acute U+0301.
         let pdf = hayro_syntax::Pdf::new(bytes).expect("parse");
-        let mut cmap_text = String::new();
+        let mut streams = String::new();
         for o in pdf.objects() {
             if let hayro_syntax::object::Object::Stream(st) = o
                 && let Ok(data) = st.decoded()
             {
-                cmap_text.push_str(&String::from_utf8_lossy(&data));
+                streams.push_str(&String::from_utf8_lossy(&data));
             }
         }
+        (streams, ids)
+    }
+
+    /// #7473: the exporter gate reaches the decomposed split for a precomposed cluster:
+    /// both glyphs of á (base + combining acute sharing one range) carry ToUnicode entries.
+    #[test]
+    fn precomposed_cluster_glyphs_each_carry_a_codepoint() {
+        let (cmap_text, ids) = draw_precomposed_cluster(false);
+        // The subset's ToUnicode maps both glyphs: base 'a' and combining acute U+0301.
         assert!(cmap_text.contains("<0061>"), "base glyph mapped: {cmap_text}");
         assert!(cmap_text.contains("<0301>"), "combining mark glyph mapped: {cmap_text}");
+        assert!(ids.is_empty(), "a plain run collects no link ids");
+    }
+
+    /// A linked run of a tagged export keeps the original spelling: its segment is wrapped in
+    /// `/ActualText` (so the decomposed ToUnicode text doesn't leak into copy and search) and its
+    /// marked-content id is handed to the link.
+    #[test]
+    fn linked_precomposed_cluster_keeps_its_actual_text_and_returns_its_id() {
+        let (streams, ids) = draw_precomposed_cluster(true);
+        assert!(streams.contains("<0061>") && streams.contains("<0301>"), "both glyphs mapped: {streams}");
+        assert!(streams.contains("/ActualText"), "the linked cluster carries /ActualText: {streams}");
+        assert_eq!(ids.len(), 1, "one segment, one id for the link group");
     }
 }
