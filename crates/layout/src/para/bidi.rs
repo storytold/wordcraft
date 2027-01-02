@@ -26,6 +26,26 @@ pub(super) fn strong_rtl(c: char) -> Option<bool> {
     }
 }
 
+/// How a field result's characters are drawn, one `(reads right to left, place)` per character in
+/// logical order; the place counts the characters from the left edge of the result. The result is
+/// laid out on its own, as `shape_atomic` does: its base direction is its first strong letter's,
+/// else that of the text `around` it (`true`: right to left), and each character takes its bidi
+/// level within it. So digits read left to right even in a right-to-left paragraph, a bracketed
+/// number keeps its digits in order between the brackets, and Hebrew inside a left-to-right result
+/// reads right to left while the text around it does not.
+pub fn result_places(text: &str, around: bool) -> Vec<(bool, usize)> {
+    let base = text.chars().find_map(strong_rtl).unwrap_or(around);
+    let levels = bidi_levels(text, base);
+    let per_char: Vec<u8> = text.char_indices().map(|(i, _)| levels.get(i).copied().unwrap_or(u8::from(base))).collect();
+    let mut places = vec![0usize; per_char.len()];
+    for (slot, logical) in visual_order(&per_char).into_iter().enumerate() {
+        if let Some(p) = places.get_mut(logical) {
+            *p = slot;
+        }
+    }
+    per_char.iter().zip(places).map(|(l, slot)| (l % 2 == 1, slot)).collect()
+}
+
 /// Bidi embedding levels per byte of `text` (UAX #9 rules up to I2), or empty when the
 /// paragraph is left to right and has no right-to-left characters.
 pub fn bidi_levels(text: &str, rtl_para: bool) -> Vec<u8> {

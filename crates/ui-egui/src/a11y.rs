@@ -3,7 +3,7 @@
 //! document model onto the page view's access description:
 //!
 //! - each body paragraph is a paragraph, a heading (with its outline level) or a list item (with
-//!   its list level and marker), holding one text run per laid-out line with its characters'
+//!   its list level and marker), holding text runs for each laid-out line with their characters'
 //!   screen positions, so a reader can follow the caret by character, word and line and point at
 //!   text, and a magnifier can keep the caret in view;
 //! - tables are table → row → cell, pictures and charts images named by their alt text,
@@ -21,7 +21,7 @@ use egui::Rect;
 use wordcraft_doc::para::InlineObject;
 use wordcraft_doc::props::TextDirection;
 use wordcraft_doc::{Document, Path, Pos, StoryRef};
-use wordcraft_layout::para::ClKind;
+use wordcraft_layout::para::{ClKind, result_places};
 use wordcraft_layout::{DocLayout, LineEnd, ParaLayout, Placed};
 
 use craft::pages::ui::PlacedPage;
@@ -114,6 +114,7 @@ struct Seg {
     /// Paragraph x of each character's left edge and its width (points).
     chars: Vec<(f32, f32)>,
     link: Option<String>,
+    rtl: bool,
 }
 
 /// What a line holds, in reading order.
@@ -215,7 +216,7 @@ impl<'a, 'o> Walk<'a, 'o> {
         Some(node)
     }
 
-    /// Lines `lines` of the paragraph at `path`: text runs (split at links, pictures and the run length
+    /// Lines `lines` of the paragraph at `path`: text runs (split at direction changes, links, pictures and the run length
     /// limit), links and pictures. False when the tree is full and the walk should stop.
     fn paragraph(&mut self, path: &Path, para: &ParaLayout, lines: Range<usize>, at: &LinePlace, pictures: &Pictures) -> bool {
         let Some(pid) = self.para_node(path, para) else { return true };
@@ -268,13 +269,25 @@ impl<'a, 'o> Walk<'a, 'o> {
                 }
                 // Every run has a node of its own, so `position` can name any character in it: the limit
                 // splits runs here rather than leaving it to the builder.
-                let text: String = text.chars().take(MAX_RUN).collect();
-                let count = text.chars().count();
+                // Where each character sits is worked out from the whole text, so a letter past the limit still
+                // sets a field result's direction and the boxes keep their scale; only the first characters are kept.
+                let total = text.chars().count();
+                let count = total.min(MAX_RUN);
                 let link = links.iter().find(|(r, _)| r.contains(&cl.start)).map(|(_, u)| u.clone());
-                if (link != cur.link || cur.chars.len() + count > MAX_RUN) && !cur.chars.is_empty() {
+                // A field result is drawn on its own: each of its characters reads in its own bidi level's
+                // direction and sits where the result draws it, whatever the placeholder cluster's level is
+                // ("12" reads left to right in a right-to-left paragraph, and so do its digits in "(12)").
+                let places: Vec<(bool, usize)> = match (cl.kind, shown) {
+                    (ClKind::LineBreak, _) => in_direction(line.rtl, total),
+                    (_, Some(_)) => result_places(text, line.cl_rtl(k)),
+                    (_, None) => in_direction(line.cl_rtl(k), total),
+                };
+                let rtl = places.first().map_or(line.cl_rtl(k), |p| p.0);
+                if (rtl != cur.rtl || link != cur.link || cur.chars.len() + count > MAX_RUN) && !cur.chars.is_empty() {
                     flush(&mut cur, &mut pieces, &mut runs, false);
                 }
-                cur.link = link;
+                cur.link = link.clone();
+                cur.rtl = rtl;
                 map.push((cl.start, runs, cur.chars.len()));
                 // A line break ends its line as the paragraph mark does, and takes the same room.
                 let (x, w) = if cl.kind == ClKind::LineBreak {
@@ -283,30 +296,45 @@ impl<'a, 'o> Walk<'a, 'o> {
                     let (x0, x1) = (line.cl_left(k).unwrap_or(0.0), line.cl_right(k).unwrap_or(0.0));
                     (x0.min(x1), (x1 - x0).abs())
                 };
-                push_chars(&mut cur, &text, x, w);
+                let (x, w) = (if x.is_finite() { x } else { 0.0 }, if w.is_finite() { w } else { 0.0 });
+                let each = w / total as f32;
+                for (c, (rtl, slot)) in text.chars().zip(places).take(MAX_RUN) {
+                    // A change of direction inside the cluster (a mixed field result) starts a new run.
+                    if rtl != cur.rtl && !cur.chars.is_empty() {
+                        flush(&mut cur, &mut pieces, &mut runs, false);
+                        cur.link = link.clone();
+                    }
+                    cur.rtl = rtl;
+                    cur.text.push(c);
+                    cur.chars.push((x + each * slot as f32, each));
+                }
             }
             if line.end == LineEnd::Para {
                 // The paragraph mark ends the run, as AccessKit expects of a paragraph's end. It takes the
                 // room a selection shows it with: magnifiers keep the caret in view by the box of the
                 // character after it, which on an empty line is this mark (#1119).
-                if (cur.link.is_some() || cur.chars.len() >= MAX_RUN) && !cur.chars.is_empty() {
+                if (cur.rtl != line.rtl || cur.link.is_some() || cur.chars.len() >= MAX_RUN) && !cur.chars.is_empty() {
                     flush(&mut cur, &mut pieces, &mut runs, false);
                 }
                 cur.link = None;
+                cur.rtl = line.rtl;
                 map.push((para.text_len, runs, cur.chars.len()));
                 let (x, w) = line.mark_box();
-                push_chars(&mut cur, "\n", x, w);
+                let (x, w) = (if x.is_finite() { x } else { 0.0 }, if w.is_finite() { w } else { 0.0 });
+                cur.text.push('\n');
+                cur.chars.push((x, w));
             }
             // An empty line still has one (empty) run for the caret to sit in.
             let first_run = runs == 0;
             flush(&mut cur, &mut pieces, &mut runs, first_run);
 
-            let horizontal = at.turn == TextDirection::Horizontal && !(line.rtl || !line.vis.is_empty());
-            let line_rect = at.rect(wordcraft_geom::Rect::new(line.left, top, 0.0, line.height));
+            // A change of reading direction within a hyperlink still describes one link.
+            let mut link_parent: Option<(String, AccessNode)> = None;
             let mut nodes: Vec<(AccessNode, usize)> = Vec::new();
             for piece in pieces {
                 match piece {
                     Piece::Image(alt, rect) => {
+                        link_parent = None;
                         // PLAN: assumed `AccessBuilder::image(&mut self, parent: Option<AccessNode>, alt: impl Into<String>, bounds: Rect) -> Option<AccessNode>` (chrome-w7)
                         let made = match rect {
                             Some(r) => self.out.image(Some(pid), alt, r),
@@ -317,26 +345,38 @@ impl<'a, 'o> Walk<'a, 'o> {
                         }
                     }
                     Piece::Run(seg) => {
-                        let parent = match &seg.link {
-                            Some(url) => match self.out.block(Some(pid), BlockRole::Link(url.clone())) {
-                                Some(l) => l,
-                                None => return false,
+                        let parent = match seg.link {
+                            Some(url) => match &link_parent {
+                                Some((last, node)) if *last == url => *node,
+                                _ => {
+                                    let Some(node) = self.out.block(Some(pid), BlockRole::Link(url.clone())) else { return false };
+                                    link_parent = Some((url, node));
+                                    node
+                                }
                             },
-                            None => pid,
+                            None => {
+                                link_parent = None;
+                                pid
+                            }
                         };
-                        // Turned and bidirectional text keeps no per-character boxes.
-                        let chars: Vec<(f32, f32)> = if horizontal {
-                            seg.chars
-                                .iter()
-                                .map(|&(x, w)| {
-                                    let r = at.rect(wordcraft_geom::Rect::new(x, top, w, line.height));
-                                    (r.min.x, r.width())
-                                })
-                                .collect()
-                        } else {
-                            Vec::new()
+                        // Turn the character boxes with their cell. The builder measures their
+                        // positions from the leading edge of the resulting run on screen.
+                        let direction = match (at.turn, seg.rtl) {
+                            (TextDirection::Horizontal, rtl) => RunDirection::horizontal(rtl),
+                            (TextDirection::Down, false) | (TextDirection::Up, true) => RunDirection::TopToBottom,
+                            (TextDirection::Up, false) | (TextDirection::Down, true) => RunDirection::BottomToTop,
                         };
-                        let Some(node) = self.out.line(parent, &seg.text, &chars, line_rect, RunDirection::LeftToRight) else { return false };
+                        let mut bounds = Rect::NOTHING;
+                        let mut chars = Vec::with_capacity(seg.chars.len());
+                        for &(x, w) in &seg.chars {
+                            let r = at.rect(wordcraft_geom::Rect::new(x, top, w, line.height));
+                            bounds = bounds.union(r);
+                            chars.push(if at.turn == TextDirection::Horizontal { (r.left(), r.width()) } else { (r.top(), r.height()) });
+                        }
+                        if chars.is_empty() {
+                            bounds = at.rect(wordcraft_geom::Rect::new(line.left, top, 0.0, line.height));
+                        }
+                        let Some(node) = self.out.line(parent, &seg.text, &chars, bounds, direction) else { return false };
                         nodes.push((node, seg.chars.len()));
                     }
                 }
@@ -361,18 +401,9 @@ impl<'a, 'o> Walk<'a, 'o> {
     }
 }
 
-/// Adds `text`'s characters to the run, the cluster's box shared between them.
-fn push_chars(run: &mut Seg, text: &str, x: f32, w: f32) {
-    let n = text.chars().count();
-    if n == 0 {
-        return;
-    }
-    let (x, w) = (if x.is_finite() { x } else { 0.0 }, if w.is_finite() { w } else { 0.0 });
-    let each = w / n as f32;
-    for (i, c) in text.chars().enumerate() {
-        run.text.push(c);
-        run.chars.push((x + each * i as f32, each));
-    }
+/// `n` characters reading one way: their places from the left edge, the last first when they read right to left.
+fn in_direction(rtl: bool, n: usize) -> Vec<(bool, usize)> {
+    (0..n).map(|i| (rtl, if rtl { n - 1 - i } else { i })).collect()
 }
 
 /// The paragraph's hyperlinked byte ranges and their targets.
@@ -557,6 +588,123 @@ mod tests {
         for run in tree.with_role(role(accesskit::Role::TextRun)) {
             assert!(tree.bounds_of(run).is_some(), "{:?}", tree.value_of(run));
         }
+    }
+
+    #[test]
+    fn screen_reader_positions_follow_mixed_text_and_turned_cells() {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+        for (cmd, p) in [
+            ("insert.link", json!({"url": "https://example.com", "text": "Start אבג end"})),
+            ("text.newParagraph", json!({})),
+            ("insert.table", json!({"rows": 1, "cols": 2})),
+            ("table.textDirection", json!({"value": "down"})),
+            ("text.insert", json!({"text": "ABC"})),
+            ("text.tab", json!({})),
+            ("table.textDirection", json!({"value": "up"})),
+            ("text.insert", json!({"text": "XYZ"})),
+        ] {
+            app.run(cmd, p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let f = shown(&Rc::new(RefCell::new(app)), None);
+        let tree = f.tree();
+        assert_eq!(texts(tree, accesskit::Role::Link), ["Start אבג end"]);
+        let runs = tree.with_role(role(accesskit::Role::TextRun));
+        for (text, expected) in [
+            ("אבג", RunDirection::RightToLeft),
+            ("Start", RunDirection::LeftToRight),
+            ("ABC", RunDirection::TopToBottom),
+            ("XYZ", RunDirection::BottomToTop),
+        ] {
+            let key = runs.iter().copied().find(|k| tree.value_of(*k).is_some_and(|s| s.contains(text))).unwrap_or_else(|| panic!("missing {text}"));
+            let (direction, positions, widths) = tree.run_of(key).expect("run with character spans");
+            assert_eq!(direction, expected, "{text}");
+            let bounds = tree.bounds_of(key).unwrap();
+            let extent = if matches!(expected, RunDirection::TopToBottom | RunDirection::BottomToTop) { bounds.height() } else { bounds.width() };
+            assert!(
+                positions.len() >= text.chars().count() && positions.windows(2).all(|p| p[0] < p[1]),
+                "{text} measured from the leading edge: {positions:?}"
+            );
+            assert_eq!(widths.len(), positions.len());
+            assert!(positions.iter().zip(&widths).all(|(p, w)| *w > 0.0 && *p >= 0.0 && p + w <= extent + 0.01), "{text} inside {bounds:?}");
+        }
+    }
+
+    /// A field result is drawn in the direction of its own text: digits read left to right in a right-to-left
+    /// paragraph, so the first digit's box is on the left of the second's.
+    #[test]
+    fn a_numeric_field_result_in_a_right_to_left_paragraph_reads_left_to_right() {
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+        for (cmd, p) in
+            [("para.rtl", json!({})), ("text.insert", json!({"text": "אבג "})), ("insert.field", json!({"instr": "MERGEFIELD Name", "result": "34"}))]
+        {
+            app.run(cmd, p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let f = shown(&Rc::new(RefCell::new(app)), None);
+        let tree = f.tree();
+        let runs = tree.with_role(role(accesskit::Role::TextRun));
+        let key = runs.iter().copied().find(|k| tree.value_of(*k).is_some_and(|s| s.contains("34"))).expect("the field result");
+        let (direction, positions, widths) = tree.run_of(key).expect("run with character spans");
+        assert_eq!(direction, RunDirection::LeftToRight, "{:?}", tree.value_of(key));
+        assert!(positions.len() >= 2 && positions.windows(2).all(|p| p[0] < p[1]), "{positions:?}");
+        assert!(widths.iter().all(|w| *w > 0.0), "{widths:?}");
+        let hebrew = runs.iter().copied().find(|k| tree.value_of(*k).is_some_and(|s| s.contains("אבג"))).expect("the Hebrew text");
+        assert_eq!(tree.run_of(hebrew).map(|r| r.0), Some(RunDirection::RightToLeft));
+    }
+
+    /// A field result with brackets or Hebrew text in it is drawn in pieces: its digits still read left to right,
+    /// the first digit's box on the left of the second's, and its Hebrew letters right to left.
+    #[test]
+    fn a_mixed_field_result_is_described_in_the_directions_it_is_drawn() {
+        for (result, hebrew) in [("(34)", false), ("34 אבג", true)] {
+            let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+            for (cmd, p) in [
+                ("para.rtl", json!({})),
+                ("text.insert", json!({"text": "אבג "})),
+                ("insert.field", json!({"instr": "MERGEFIELD Name", "result": result})),
+            ] {
+                app.run(cmd, p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            }
+            let f = shown(&Rc::new(RefCell::new(app)), None);
+            let tree = f.tree();
+            let runs = tree.with_role(role(accesskit::Role::TextRun));
+            let run = |text: &str| runs.iter().copied().find(|k| tree.value_of(*k).is_some_and(|s| s.contains(text)));
+            let key = run("34").unwrap_or_else(|| panic!("the digits of {result:?} in a run"));
+            assert_eq!(tree.value_of(key), Some("34"), "the digits read on their own: {result:?}");
+            let (direction, positions, widths) = tree.run_of(key).expect("run with character spans");
+            assert_eq!(direction, RunDirection::LeftToRight, "{result:?}");
+            assert!(positions.len() == 2 && positions[0] < positions[1], "{result:?}: {positions:?}");
+            assert!(widths.iter().all(|w| *w > 0.0), "{widths:?}");
+            if hebrew {
+                // The result's own Hebrew letters come after the digits in reading order, in their own run.
+                let key = runs
+                    .iter()
+                    .copied()
+                    .find(|k| tree.value_of(*k).is_some_and(|s| s.contains("אבג") && s.ends_with("אבג\n")))
+                    .expect("the Hebrew of the result");
+                assert_eq!(tree.run_of(key).map(|r| r.0), Some(RunDirection::RightToLeft), "{result:?}");
+            }
+        }
+    }
+
+    /// A field result longer than a run is cut for the description, but its direction comes from the whole result:
+    /// a Hebrew letter after the limit still makes the bracket before the digits read right to left.
+    #[test]
+    fn a_long_field_result_takes_its_direction_from_all_of_its_text() {
+        let digits = "1".repeat(MAX_RUN - 1);
+        let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::new()), Default::default());
+        app.run("insert.field", json!({"instr": "MERGEFIELD Name", "result": format!("({digits}) אבג")})).unwrap();
+        let f = shown(&Rc::new(RefCell::new(app)), None);
+        let tree = f.tree();
+        let runs = tree.with_role(role(accesskit::Role::TextRun));
+        // The digits share their run with the paragraph mark that follows them.
+        let run = |text: &str| {
+            runs.iter()
+                .copied()
+                .find(|k| tree.value_of(*k).is_some_and(|s| s.starts_with(text) && s.len() <= text.len() + 1))
+                .unwrap_or_else(|| panic!("a run of {text:?}"))
+        };
+        assert_eq!(tree.run_of(run("(")).map(|r| r.0), Some(RunDirection::RightToLeft), "the bracket reads with the Hebrew text");
+        assert_eq!(tree.run_of(run(&digits)).map(|r| r.0), Some(RunDirection::LeftToRight));
     }
 
     /// #1119: a magnifier keeps the caret in view by the box of the character after it. On an empty line
