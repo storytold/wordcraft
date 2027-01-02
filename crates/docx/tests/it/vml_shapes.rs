@@ -119,6 +119,30 @@ fn nested_vml_groups_are_flattened_into_the_outer_one() {
 }
 
 #[test]
+fn a_linked_nested_group_mirrors_its_member_and_reverses_its_turn() {
+    // Hand-written VML. The half-scale inner group mirrors a rectangle across x = 650.
+    let doc = read_body(&pict(concat!(
+        r#"<v:group style="width:100pt;height:100pt" coordsize="1000,1000">"#,
+        r#"<v:oval style="left:20;top:30;width:80;height:80"/>"#,
+        r#"<v:group href="https://example.org/" style="left:400;top:400;width:500;height:500;flip:x" coordsize="1000,1000">"#,
+        r#"<v:rect style="left:200;top:600;width:200;height:100;rotation:30"/>"#,
+        r#"</v:group></v:group>"#,
+    )));
+    let back = wordcraft_docx::read(&wordcraft_docx::write(&doc).unwrap()).unwrap();
+    for d in [&doc, &back] {
+        let InlineObject::Group { children, .. } = &objects(d)[0] else { panic!("missing group") };
+        let [oval, rect] = children.as_slice() else { panic!("expected both members") };
+        assert_eq!((oval.x, oval.y), (20.0, 30.0));
+        assert!(oval.obj.frame().unwrap().2.spin().is_identity());
+        let (w, h, placement) = rect.obj.frame().unwrap();
+        assert_eq!((rect.x, rect.y, w, h), (700.0, 700.0, 100.0, 50.0));
+        let spin = placement.spin();
+        assert!(spin.flip_h && !spin.flip_v);
+        assert_eq!(spin.deg, 330.0);
+    }
+}
+
+#[test]
 fn a_vml_group_with_no_member_we_can_show_is_left_out() {
     // Only a shape definition, and a shape we draw nothing for (no stroke, no fill).
     let d = read_body(&pict(concat!(

@@ -270,7 +270,7 @@ fn story_shared_by_many_shapes_is_written_once() {
 fn text_box_in_a_linked_nested_group_survives_pruning() {
     // The shared reader keeps a hyperlinked nested group whole; the box inside must still be
     // reachable (`text_boxes` looks one level deep), or the first edit's prune deletes its story.
-    let inner = r#"<wpg:grpSp><wpg:cNvPr id="3" name="Inner"><a:hlinkClick r:id="rId9"/></wpg:cNvPr><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="635000" y="0"/><a:ext cx="635000" cy="635000"/><a:chOff x="0" y="0"/><a:chExt cx="635000" cy="635000"/></a:xfrm></wpg:grpSpPr><wps:wsp><wps:cNvPr id="4" name="Box"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="635000" cy="635000"/></a:xfrm><a:prstGeom prst="rect"/></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>Inside</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></wpg:grpSp>"#;
+    let inner = r#"<wpg:grpSp><wpg:cNvPr id="3" name="Inner"><a:hlinkClick r:id="rId9"/></wpg:cNvPr><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm rot="5400000"><a:off x="635000" y="0"/><a:ext cx="635000" cy="635000"/><a:chOff x="0" y="0"/><a:chExt cx="635000" cy="635000"/></a:xfrm></wpg:grpSpPr><wps:wsp><wps:cNvPr id="4" name="Box"/><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="254000" cy="127000"/></a:xfrm><a:prstGeom prst="rect"/></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>Inside</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></wpg:grpSp>"#;
     let doc = format!(
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"><w:body><w:p><w:r><w:drawing><wp:inline><wp:extent cx="1270000" cy="635000"/><wp:docPr id="1" name="Outer"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"><wpg:wgp><wpg:cNvGrpSpPr/><wpg:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="635000"/><a:chOff x="0" y="0"/><a:chExt cx="1270000" cy="635000"/></a:xfrm></wpg:grpSpPr>{inner}</wpg:wgp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body></w:document>"#
     );
@@ -282,7 +282,19 @@ fn text_box_in_a_linked_nested_group_survives_pruning() {
     // What every mutating command does after it runs.
     d.prune_text_boxes();
     assert_eq!(boxes(&d).len(), 1, "the nested box lost its story");
-    let xml = document_xml(&wordcraft_docx::write(&d).unwrap());
+    let saved = wordcraft_docx::write(&d).unwrap();
+    let back = wordcraft_docx::read(&saved).unwrap();
+    for doc in [&d, &back] {
+        let InlineObject::Group { children, .. } = &doc.body[0].as_para().unwrap().objects[0] else { panic!("missing group") };
+        // A quarter turn in the 50 pt square takes the box centre from (10, 5) to
+        // (45, 10), then the inner group's origin puts it 50 pt farther right.
+        let member = &children[0];
+        let (w, h, placement) = member.obj.frame().unwrap();
+        assert!((member.x + w / 2.0 - 95.0).abs() < 0.001);
+        assert!((member.y + h / 2.0 - 10.0).abs() < 0.001);
+        assert_eq!(placement.spin().deg, 90.0);
+    }
+    let xml = document_xml(&saved);
     assert!(xml.contains("Inside"), "{xml}");
 }
 
