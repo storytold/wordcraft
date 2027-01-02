@@ -362,7 +362,7 @@ fn draw_glyph_run(ctx: &LineContext<'_, '_, '_>, mut run: GlyphRun, st: &crate::
         if ctx.down && rc.vert {
             // 縦中横: the run across the line, upright (see [`tate_chu_yoko`]).
             let at = placement(ctx, start, end);
-            out.extend(tate_chu_yoko(&paint, run, at));
+            out.extend(tate_chu_yoko(&paint, run, at, marks.del_mark == Some(DeleteMark::Hash)));
         } else {
             out.push(paint.glyphs(run.glyphs, run.text, run.ranges));
         }
@@ -1147,7 +1147,7 @@ fn enclosures(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
 /// is the run's extent along the line (page coordinates of the unturned frame) and its baseline;
 /// `run` holds the glyphs, text and ranges [`lines`] built for it, its cluster indices unread;
 /// `paint` the face, colours and character scale (`w:w`) applied to each glyph as elsewhere.
-fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
+fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement, hashed: bool) -> Vec<Draw> {
     let GlyphRun { glyphs, text, ranges, .. } = run;
     let (face, size, x_scale) = (paint.face, paint.size, paint.x_scale);
     let Placement { start, end, base } = at;
@@ -1173,11 +1173,12 @@ fn tate_chu_yoko(paint: &RunPaint, run: GlyphRun, at: Placement) -> Vec<Draw> {
     for (k, slot) in slots.iter().enumerate() {
         let Some(&first) = glyphs.get(slot.start) else { continue };
         // The cluster's advance along the line, which centres its ink in its em square: up to the
-        // next cluster's first glyph, else the cluster's own width from the face (a lone half-width
-        // digit is narrower than a whole em), so the glyph does not shift along the line.
+        // next cluster's first glyph, else (or when `DeleteMark::Hash` replaced every glyph with
+        // `'#'` while keeping original positions) the cluster's own width from the face (a lone
+        // half-width digit is narrower than a whole em), so the glyph does not shift along the line.
         let advance = match glyphs.get(slot.end) {
-            Some(next) => (first.1 - next.1).abs(),
-            None => slot
+            Some(next) if !hashed => (first.1 - next.1).abs(),
+            _ => slot
                 .clone()
                 .filter_map(|i| {
                     glyphs.get(i).map(|&(gid, gx, _)| gx + face.advance(gid) as f32 * size / face.upem.max(1.0) as f32 * x_scale - first.1)
