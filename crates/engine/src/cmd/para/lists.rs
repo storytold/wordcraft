@@ -148,7 +148,8 @@ fn preserve_style_indents_over_list(styles: &wordcraft_doc::StyleSheet, props: &
     let (effective, _) = styles.para_style_props(style);
     if style_left && !own_left {
         if props.indent_left.is_none() {
-            props.indent_left = effective.indent_left.or_else(|| (props.indent_left_chars == Some(0.0)).then_some(0.0));
+            props.indent_left =
+                effective.indent_left.or_else(|| (props.indent_left_chars.or(effective.indent_left_chars) == Some(0.0)).then_some(0.0));
         }
         if props.indent_left_chars.is_none() {
             props.indent_left_chars = effective.indent_left_chars;
@@ -156,7 +157,8 @@ fn preserve_style_indents_over_list(styles: &wordcraft_doc::StyleSheet, props: &
     }
     if style_first && !own_first {
         if props.indent_first.is_none() {
-            props.indent_first = effective.indent_first.or_else(|| (props.indent_first_chars == Some(0.0)).then_some(0.0));
+            props.indent_first =
+                effective.indent_first.or_else(|| (props.indent_first_chars.or(effective.indent_first_chars) == Some(0.0)).then_some(0.0));
         }
         if props.indent_first_chars.is_none() {
             props.indent_first_chars = effective.indent_first_chars;

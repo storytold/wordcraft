@@ -912,4 +912,45 @@ fn restart_numbering_preserves_style_indents_and_leaves_plain_styles_clean() {
         (after_p.0 - before_p.0).abs() < 0.01 && (after_p.1 - before_p.1).abs() < 0.01 && (after_p.2 - before_p.2).abs() < 0.01,
         "before={before_p:?}, after={after_p:?}"
     );
+
+    // 4) Derived style cancelling inherited character indents (left + first line) with Some(0.0), no point indents.
+    let mut sz = Session::new(wordcraft_doc::Document::from_text(&format!("{long}\n{long}")));
+    let znum = std::sync::Arc::make_mut(&mut sz.doc.numbering).add_list(wordcraft_doc::ListKind::Numbered);
+    std::sync::Arc::make_mut(&mut sz.doc.styles).upsert(wordcraft_doc::Style {
+        id: "CharBase".into(),
+        name: "Char Base".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        para: wordcraft_doc::ParaProps {
+            numbering: Some(wordcraft_doc::props::NumRef { num: znum, level: 0 }),
+            indent_left_chars: Some(4.0),
+            indent_first_chars: Some(-1.5),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    std::sync::Arc::make_mut(&mut sz.doc.styles).upsert(wordcraft_doc::Style {
+        id: "CharZero".into(),
+        name: "Char Zero".into(),
+        kind: wordcraft_doc::StyleKind::Paragraph,
+        based_on: Some("CharBase".into()),
+        para: wordcraft_doc::ParaProps { indent_left_chars: Some(0.0), indent_first_chars: Some(0.0), ..Default::default() },
+        ..Default::default()
+    });
+    for idx in 0..2 {
+        sz.doc.para_mut(StoryRef::Body, &Path::top(idx)).unwrap().props.style = Some("CharZero".into());
+    }
+    let before_z = para_positions(&sz.doc, 1);
+    run(&mut sz, "caret.set", json!({"pos": Pos::body(1, 0)}));
+    run(&mut sz, "para.restartNumbering", json!({}));
+    let after_z = para_positions(&sz.doc, 1);
+    assert!(
+        (after_z.0 - before_z.0).abs() < 0.01 && (after_z.1 - before_z.1).abs() < 0.01 && (after_z.2 - before_z.2).abs() < 0.01,
+        "before={before_z:?}, after={after_z:?}"
+    );
+    let reopened_z = wordcraft_docx::read(&wordcraft_docx::write(&sz.doc).unwrap()).unwrap();
+    let rt_z = para_positions(&reopened_z, 1);
+    assert!(
+        (rt_z.0 - before_z.0).abs() < 0.1 && (rt_z.1 - before_z.1).abs() < 0.1 && (rt_z.2 - before_z.2).abs() < 0.1,
+        "before={before_z:?}, roundtrip={rt_z:?}"
+    );
 }
