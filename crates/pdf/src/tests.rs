@@ -427,6 +427,82 @@ fn tracked_deletions_are_left_out_without_markup() {
     assert_eq!(text, "Keep DELETEDTEXT INSERTED");
 }
 
+/// #12476: separate paragraph tags must not break a change bar at paragraph spacing.
+#[test]
+fn change_bars_span_neighbouring_revisions_in_the_margin() {
+    use wordcraft_doc::{Revision, RevisionKind};
+    let mut d = Document::new();
+    d.last_section.margin_left = 72.0;
+    d.last_section.margin_right = 48.0;
+    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    let paragraph = |ins| {
+        let mut p = Paragraph::with_text("Line", CharProps { ins, ..Default::default() });
+        p.props.space_after = Some(12.0);
+        para_block(p)
+    };
+    let bars = |doc: &Document, tagged, include_markup| {
+        let bytes = export(doc, &PdfOptions { tagged, include_markup, compress: false, ..Default::default() }).unwrap();
+        stroked_segments(&bytes).into_iter().filter(|(a, b, _)| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() > 1.0).collect::<Vec<_>>()
+    };
+    d.body = vec![paragraph(Some(0)), paragraph(Some(0)), paragraph(Some(0))];
+    let joined = bars(&d, true, true);
+    let [(a, b, _)] = joined.as_slice() else { panic!("expected one continuous bar: {joined:?}") };
+    assert!((a.x - f64::from(d.last_section.margin_left) / 2.0).abs() < 0.01);
+    assert!(bars(&d, true, false).is_empty());
+    let untagged = bars(&d, false, true);
+    assert_eq!(untagged, joined);
+    d.last_section.line_numbers = Some(Default::default());
+    assert_eq!(bars(&d, true, true), joined, "line numbers leave the continuous bar intact");
+
+    d.last_section.line_numbers = None;
+    d.body = vec![paragraph(Some(0)), paragraph(None), paragraph(Some(0))];
+    let split = bars(&d, true, true);
+    d.last_section.line_numbers = Some(Default::default());
+    assert_eq!(bars(&d, true, true), split, "line numbers leave the unchanged line clear");
+    let [(first, end, _), (start, last, _)] = split.as_slice() else { panic!("an unchanged line separates the bars: {split:?}") };
+    assert!((first.y - a.y).abs() < 0.01 && (last.y - b.y).abs() < 0.01, "the joined bar spans the full run");
+    assert!((start.y - end.y).abs() > 1.0, "leave the unchanged line clear");
+}
+
+#[test]
+fn pdf_change_bars_join_insertions_within_each_header_and_footer() {
+    use wordcraft_doc::{PartKind, Path, Revision, RevisionKind, StoryRef};
+
+    let mut d = Document::new();
+    d.revisions.push(Revision { kind: RevisionKind::Insert, author: "Ada".into(), date: String::new(), move_name: None, date_utc: None });
+    let inserted = |text| {
+        let mut p = Paragraph::with_text(text, CharProps { ins: Some(0), ..Default::default() });
+        p.props.space_after = Some(12.0);
+        para_block(p)
+    };
+    let header = d.add_part(PartKind::Header, vec![inserted("First header insertion"), inserted("Second header insertion")]);
+    let footer = d.add_part(PartKind::Footer, vec![inserted("First footer insertion"), inserted("Second footer insertion")]);
+    d.last_section.headers.default = Some(header);
+    d.last_section.footers.default = Some(footer);
+    d.body = vec![para_block(Paragraph::with_text("Unchanged body", CharProps::default()))];
+
+    let bars = |doc: &Document, tagged, include_markup| {
+        let bytes = export(doc, &PdfOptions { tagged, include_markup, compress: false, ..Default::default() }).unwrap();
+        stroked_segments(&bytes)
+            .into_iter()
+            .filter(|(a, b, width)| (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() > 1.0 && (width - 0.75).abs() < 0.01)
+            .collect::<Vec<_>>()
+    };
+    let joined = bars(&d, true, true);
+    let [(head_start, head_end, _), (foot_start, foot_end, _)] = joined.as_slice() else {
+        panic!("expected one continuous bar per story: {joined:?}");
+    };
+    assert!((head_start.y - foot_start.y).abs() > (head_end.y - head_start.y).abs().max((foot_end.y - foot_start.y).abs()));
+    assert_eq!(bars(&d, false, true), joined);
+    assert!(bars(&d, true, false).is_empty());
+
+    let plain = Block::Para(Paragraph::with_text("Unchanged header paragraph", CharProps::default()));
+    d.insert_block(StoryRef::Part(header), &Path::top(1), plain).unwrap();
+    let split = bars(&d, true, true);
+    assert_eq!(split.len(), 3, "unchanged header text splits only the header bar: {split:?}");
+    assert_eq!(split.last(), joined.last(), "the continuous footer bar stays intact");
+}
+
 /// #5232: the Track Changes Options colours (blue insertions, red deletions) reach the PDF instead
 /// of every revision taking its author's colour.
 #[test]

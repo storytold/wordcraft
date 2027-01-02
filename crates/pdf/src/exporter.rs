@@ -345,9 +345,12 @@ impl Exporter<'_> {
             let area = page.body;
             self.tagged(s, Role::Artifact(ArtifactType::Watermark), None, |me, s| me.watermark(s, &wm, w, h, area));
         }
-        let dopts = self.opts.display_options();
+        let mut dopts = self.opts.display_options();
         // What the items share (the authors' colours, the clipped cells) is worked out once per page.
         let shown = ItemDisplay::new(self.doc, page);
+        // A bar can span several separately tagged paragraphs. Paint it once as page decoration.
+        let bars = shown.change_bars(&dopts);
+        dopts.revisions.changed_lines = wordcraft_layout::display::ChangeBar::None;
         let page_bounds = kurbo::Rect::new(0.0, 0.0, f64::from(page.w), f64::from(page.h));
         self.at.1 = 0;
         for it in &page.header {
@@ -424,6 +427,13 @@ impl Exporter<'_> {
                     }
                 }),
             }
+        }
+        if !bars.is_empty() {
+            self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| {
+                for d in &bars {
+                    me.draw(s, d);
+                }
+            });
         }
     }
 
