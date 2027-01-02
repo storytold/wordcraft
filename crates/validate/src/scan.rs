@@ -13,7 +13,7 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::name::{Namespace, NamespaceError, NamespaceResolver, QName, ResolveResult};
 
 use crate::observed::{CompleteSet, Completeness, Observed};
-use crate::{Acc, NS_DS, NS_M, NS_MC, NS_R, NS_W, NS_W14, NS_W15, NS_W16CID, NS_WP};
+use crate::{Acc, NS_CUSTOM_PROPS, NS_DS, NS_M, NS_MC, NS_R, NS_W, NS_W14, NS_W15, NS_W16CID, NS_WP};
 
 /// Parsed numeric value; invalid spellings remain explicitly separate from valid keys.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -406,6 +406,8 @@ pub(crate) enum DmlWarnEvidence {
 pub(crate) struct PartScan {
     pub malformed: Option<String>,
     pub unknown_prefixes: Vec<String>,
+    /// At least one character reference to an illegal XML 1.0 code point was reported (`XML-INVALID-CHAR`).
+    pub invalid_char_ref: bool,
     /// Every `r:id`/`r:embed`/`r:link` value in the part, with element identity.
     pub refs: Vec<RefFact>,
     /// The supported reference attributes cover all observed drawing-reference syntax.
@@ -562,6 +564,12 @@ impl ParseGuard {
     /// Leave an element, decrementing current depth.
     pub(crate) fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
+    }
+
+    /// Number of XML events charged to this guard so far.
+    #[cfg(test)]
+    pub(crate) fn events_charged(&self) -> usize {
+        self.events
     }
 
     /// Whether any resource budget (event count or recursion depth) has been exhausted.
@@ -1504,6 +1512,7 @@ pub(crate) fn scan_part(part: &str, text: &str, role: PartRole, acc: &mut Acc) -
     let mut out = PartScan {
         malformed: None,
         unknown_prefixes: Vec::new(),
+        invalid_char_ref: false,
         refs: Vec::new(),
         drawing_refs_complete: true,
         facts: StoryFacts::default(),
@@ -1859,6 +1868,10 @@ fn handle_general_ref_event(
     }
     match outcome {
         GeneralRefOutcome::Ok => false,
+        GeneralRefOutcome::InvalidChar => {
+            out.invalid_char_ref = true;
+            false
+        }
         GeneralRefOutcome::Malformed(msg) => {
             out.malformed = Some(msg);
             true
@@ -2011,7 +2024,7 @@ fn open_checked_attributes<'a>(
         push_unknown_prefix(out, scope.declared, &own_declarations(e), scope.unknown);
         return None;
     };
-    scan_attr_refs(part, &attrs, acc);
+    out.invalid_char_ref |= scan_attr_refs(part, &attrs, acc);
     if check_attr_general_refs(part, &attrs, entity_refs, out, acc, resolve) {
         let decls = declarations(&attrs);
         push_unknown_prefix(out, scope.declared, &decls, scope.unknown);
@@ -3257,7 +3270,7 @@ fn is_ncname_char(c: char) -> bool {
 }
 
 /// Whether `s` is a valid XML 1.0 Namespaces `NCName` (`NCNameStartChar NCNameChar*`).
-fn is_xml_ncname(s: &str) -> bool {
+pub(crate) fn is_xml_ncname(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -5472,6 +5485,7 @@ pub(crate) fn is_whitespace(e: &quick_xml::events::BytesText) -> bool {
 
 enum GeneralRefOutcome {
     Ok,
+    InvalidChar,
     Malformed(String),
     UnresolvedSubset,
     UncheckedReplacement,
@@ -5705,6 +5719,35 @@ pub(crate) fn expand_content_entities(text: &str) -> Option<String> {
     if out.starts_with('\u{feff}') {
         return None;
     }
+    Some(out)
+}
+
+/// Expand internal general entities in `text[doctype_end..]` using an already-read prolog
+/// `Event::DocType` slice without re-reading the XML prolog. Preserves the exact distinct-name
+/// cap (4,096 retained names), byte-work limit (`2 * text.len() + 8192`, pre-charged with
+/// `doctype_start`), and recursion depth (4) of [`expand_content_entities`].
+pub(crate) fn expand_content_entities_after_doctype(text: &str, decl: &[u8], doctype_start: usize, doctype_end: usize) -> Option<String> {
+    observation_contract! {
+        rules: "-";
+        collections: "access.is_complete*1,parser.parse_doctype_entities*1";
+        scope: "source-local bounded entity expansion for the post-DOCTYPE tail using an already-charged prolog Event::DocType";
+        loss: "external or parameter entity, unsupported declaration, 4,096-name cap, reference in attribute, unbalanced entity markup, recursion > 4, or work limit";
+        fallback: "return None so the caller withholds without re-reading the prolog";
+        package_loss: "independent";
+    }
+
+    let prefix_len = text.get(..doctype_start)?.len();
+    let (declared, entities) = parse_doctype_entities(decl, 4096);
+    if !declared.is_complete() {
+        return None;
+    }
+    let work_limit = text.len().saturating_mul(2).saturating_add(8192);
+    let mut work_done = prefix_len;
+    if work_done > work_limit {
+        return None;
+    }
+    let mut out = String::new();
+    expand_into(text.get(doctype_end..)?, &entities, 0, work_limit, &mut work_done, &mut out)?;
     Some(out)
 }
 
@@ -6000,6 +6043,7 @@ fn scan_general_ref(
     if content.first() == Some(&b'#') {
         if let Some(desc) = bad_char_ref(&format!("&{body};")) {
             acc.add(&crate::XML_INVALID_CHAR, Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
+            return GeneralRefOutcome::InvalidChar;
         }
         return GeneralRefOutcome::Ok;
     }
@@ -6113,7 +6157,8 @@ fn attr_ref_body_ok(body: &str) -> bool {
 }
 
 /// `XML-INVALID-CHAR` for an illegal character reference inside any attribute value.
-fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
+/// Returns `true` when any attribute carried an illegal character reference.
+fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) -> bool {
     observation_contract! {
         rules: "XML-INVALID-CHAR";
         collections: "-";
@@ -6123,6 +6168,7 @@ fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
         package_loss: "independent";
     }
 
+    let mut found = false;
     for a in attrs {
         let value = String::from_utf8_lossy(a.value.as_ref()).into_owned();
         let mut rest: &str = &value;
@@ -6130,11 +6176,13 @@ fn scan_attr_refs(part: &str, attrs: &[Attribute], acc: &mut Acc) {
             let after = &rest[idx..];
             if let Some(desc) = bad_char_ref(after) {
                 acc.add(&crate::XML_INVALID_CHAR, Some(part.to_string()), format!("{part} contains {desc}, which is illegal in XML 1.0"));
+                found = true;
                 break;
             }
             rest = &after[2..];
         }
     }
+    found
 }
 
 /// Return a description of the first character in `text` that is illegal in XML 1.0. XML 1.0 §2.2
@@ -6677,8 +6725,6 @@ pub(crate) fn parse_custom_prop_names(text: &str, cap: usize, guard: &mut ParseG
     parse_part_names(text, cap, guard, NS_CUSTOM_PROPS, "property", false)
 }
 
-/// The custom-properties namespace (docProps/custom.xml).
-const NS_CUSTOM_PROPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
 /// The core-properties namespace (docProps/core.xml).
 pub(crate) const NS_CORE_PROPS: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
 /// The Dublin Core Terms namespace (`dcterms:created`, `dcterms:modified`, `dcterms:W3CDTF`).
@@ -7768,7 +7814,7 @@ fn push_comment_id(out: &mut Vec<HexId>, capped: &mut bool, id: &ElemId, attrs: 
 
 /// An element's attributes, or `None` when the attribute list is malformed (a duplicate or an
 /// unterminated value).
-fn attrs_of<'a>(e: &'a BytesStart<'_>) -> Option<Vec<Attribute<'a>>> {
+pub(crate) fn attrs_of<'a>(e: &'a BytesStart<'_>) -> Option<Vec<Attribute<'a>>> {
     observation_contract! {
         rules: "-";
         collections: "type.Vec*2";

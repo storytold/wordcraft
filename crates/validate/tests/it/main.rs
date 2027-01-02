@@ -6,6 +6,7 @@ mod ambiguous_sources;
 mod coreprop_timestamp;
 mod doctype_ownership;
 mod entry_point_profiles;
+mod mark_final_picture_bullets;
 mod owner_roles;
 mod partial_glossary_discovery;
 mod partial_root_discovery;
