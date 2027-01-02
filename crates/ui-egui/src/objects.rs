@@ -557,6 +557,18 @@ impl ObjectGesture {
             let _ = app.run("ui.embeddedFile", json!({}));
             return Some(Self::inert());
         }
+        // A first click selects the picture without changing tabs. On a second click,
+        // check the member too, since every picture on a drawing canvas shares its position.
+        if p.clicks == 2
+            && p.button == craft::behavior::PointerButton::Primary
+            && mods == Mods::NONE
+            && on_selected
+            && matches!(hit_object(app, &object), Some(InlineObject::Image { ole: None, .. }))
+            && object.member == wordcraft_engine::cmd::canvas::selected_member(&app.session).map(|(_, index, _)| index)
+        {
+            let _ = app.run_keep_view("ui.tab", json!({"tab": "Picture Format"}));
+            return Some(Self::inert());
+        }
         // Ctrl/⌘+click on a linked picture or shape follows its link, as on linked text (#5267).
         if hit
             && mods.cmd

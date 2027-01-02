@@ -4360,6 +4360,48 @@ fn word_pages_renders_the_caret_page_in_the_pass() {
     app.canvas.page_keys = other.into_keys();
 }
 
+#[test]
+fn double_clicking_a_picture_opens_its_format_tab_without_an_edit() {
+    use crate::table_resize::tests::button;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut app = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Body")), Default::default());
+    app.run("caret.docEnd", json!({})).unwrap();
+    let image = image::RgbaImage::from_pixel(40, 20, image::Rgba([200, 30, 30, 255]));
+    let png = wordcraft_geom::picture::encode_format(&image::DynamicImage::ImageRgba8(image), image::ImageFormat::Png).unwrap();
+    app.run("insert.picture", json!({"data": wordcraft_engine::cmd::insert::base64_encode(&png), "width": 120})).unwrap();
+    let pos = wordcraft_engine::cmd::objects::selected(&app.session).unwrap().0;
+    app.run("caret.docStart", json!({})).unwrap();
+    app.run("ui.tab", json!({"tab": "Review"})).unwrap();
+    let mut h = crate::test_harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut WordApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    steps(&mut h, 5);
+    let rect = h.state_mut().session.layout().object(&pos, 0).unwrap().rect;
+    let at = screen(&mut h, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    let before = h.state().session.rev();
+    h.event(egui::Event::PointerMoved(at));
+    let click = |h: &mut H| {
+        for pressed in [true, false] {
+            button(h, at, pressed);
+            h.app_frame();
+        }
+        steps(h, 2);
+    };
+    click(&mut h);
+    assert!(h.query_by_role_and_label(Role::Tab, "Picture Format").is_some());
+    assert_eq!(h.state().ui.tab, "Review", "single-click keeps the current tab");
+    click(&mut h);
+    assert_eq!(h.state().ui.tab, "Picture Format");
+    assert_eq!(wordcraft_engine::cmd::objects::selected(&h.state().session).unwrap().0, pos);
+    assert_eq!(h.state().session.rev(), before);
+}
+
 /// #5602: clicking a picture that is partly off the window's edge, or taller than a small
 /// window, selects it without scrolling the view (the selection used to be followed like a
 /// caret).
