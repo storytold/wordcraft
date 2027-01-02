@@ -1213,3 +1213,42 @@ fn merge_uses_only_filtered_records_in_sort_order() {
     assert!(s.run("mailings.finish", &json!({})).is_err());
     assert!(s.run("mailings.editRecipients", &json!({})).is_ok());
 }
+
+#[test]
+fn email_preview_pairs_each_address_with_its_own_filtered_letter_without_changing_the_template() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.start", &json!({"kind":"emails"})).unwrap();
+    s.run("mailings.recipients", &json!({"csv":"Email,Name,Skip\nz@example.org,Zulu,no\nx@example.org,Xray,no\na@example.org,Alpha,yes"})).unwrap();
+    s.run("mailings.filterRecipients", &json!({"rules":[{"field":"Name","op":"notEqual","value":"Xray"}],"sort":"Name"})).unwrap();
+    s.run("mailings.rules", &json!({"rule":"SKIPIF","field":"Skip","value":"yes"})).unwrap();
+    s.run("text.insert", &json!({"text":"Hello "})).unwrap();
+    s.run("mailings.insertField", &json!({"field":"Name"})).unwrap();
+    s.run("mailings.preview", &json!({"value":true})).unwrap();
+    let before = (s.doc.clone(), s.sel.clone(), s.undo_depth(), s.merge.record);
+    let mut args = json!({"toField":"email","subject":"Update"});
+    let skipped = s.run("mailings.emailPreview", &args).unwrap();
+    assert_eq!(skipped["skipped"], true);
+    assert!(skipped.get("to").is_none() && skipped.get("body").is_none());
+    args["record"] = json!(2);
+    let preview = s.run("mailings.emailPreview", &args).unwrap();
+    assert_eq!(preview["to"], "z@example.org");
+    assert_eq!(preview["subject"], "Update");
+    assert_eq!(preview["body"], "Hello Zulu");
+    assert_eq!((s.doc.clone(), s.sel.clone(), s.undo_depth(), s.merge.record), before);
+    args["record"] = json!(3);
+    assert!(s.run("mailings.emailPreview", &args).is_err());
+}
+
+#[test]
+fn email_preview_refuses_mixed_records_and_unsafe_address_fields() {
+    let mut s = Session::new(Document::new());
+    s.run("mailings.start", &json!({"kind":"emails"})).unwrap();
+    s.run("mailings.recipients", &json!({"rows":[{"Email":"a@example.org"},{"Email":"b@example.org\nCc: c@example.org"}]})).unwrap();
+    let args = json!({"toField":"Email","subject":"Update"});
+    assert!(s.run("mailings.emailPreview", &json!({"toField":"Email","record":2,"subject":"Update"})).is_err());
+    assert!(s.run("mailings.emailPreview", &json!({"toField":"Missing","subject":"Update"})).is_err());
+    s.run("mailings.rules", &json!({"rule":"NEXT"})).unwrap();
+    s.run("mailings.insertField", &json!({"field":"Email"})).unwrap();
+    let err = s.run("mailings.emailPreview", &args).unwrap_err();
+    assert!(err.to_string().contains("NEXT"), "{err}");
+}

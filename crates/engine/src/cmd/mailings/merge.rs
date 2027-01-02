@@ -289,6 +289,48 @@ pub fn merge_range(s: &Session, v: &Value) -> Result<(usize, usize), CmdError> {
     Ok((from, to))
 }
 
+/// Preview one plain-text email without changing the current preview or reading a second
+/// recipient into the same message. The caller chooses a record in filtered, sorted order.
+pub(super) fn email_preview(s: &mut Session, v: &Value) -> CmdResult {
+    let index = match v.get("record") {
+        None => s.merge.record,
+        Some(n) => n
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(|| CmdError::Params("expected a positive record number".into()))?,
+    };
+    let row = s.merge.rows.get(index).ok_or_else(|| CmdError::Params("record outside the recipient list".into()))?;
+    let field = p::req_str(v, "toField")?;
+    let column = field_column(&s.merge.headers, field).ok_or_else(|| CmdError::Params(format!("unknown recipient field `{field}`")))?;
+    let subject = p::req_str(v, "subject")?;
+    if subject.chars().any(char::is_control) {
+        return Err(CmdError::Params("expected a single-line subject".into()));
+    }
+    let record = index + 1;
+    let mut letter = Document::new();
+    letter.body = s.doc.body.clone();
+    if let Some(name) = merge_fields(&letter).into_iter().find(|f| field_column(&s.merge.headers, f).is_none()) {
+        return Err(CmdError::Params(format!("unknown merge field `{name}`")));
+    }
+    let mut cur = index;
+    let keep = merge_blocks(s, &mut letter.body, &mut cur, record, 0);
+    if cur != index {
+        return Err(CmdError::Failed("NEXT and advancing NEXTIF rules cannot combine email recipients".into()));
+    }
+    if !keep {
+        return Ok(json!({"record":record,"skipped":true}));
+    }
+    // A single bare address, not a list or a display name. No delivery or mailbox check.
+    let to = row.get(column).map_or("", String::as_str).trim_matches(' ');
+    if !to.split_once('@').is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty() && !domain.contains('@'))
+        || to.chars().any(|c| c.is_control() || c.is_whitespace() || ",;<>".contains(c))
+    {
+        return Err(CmdError::Params(format!("expected one email address in record {record}")));
+    }
+    Ok(json!({"record":record,"skipped":false,"to":to,"subject":subject,"body":letter.shown_final_text(StoryRef::Body)}))
+}
+
 /// Most merged documents' worth of body blocks Finish & Merge builds.
 const MAX_MERGED_BLOCKS: usize = 200_000;
 
