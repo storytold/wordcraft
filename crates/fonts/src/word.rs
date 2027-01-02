@@ -9,6 +9,12 @@ use skrifa::raw::TableProvider;
 
 use crate::{FaceRef, FontDb};
 
+#[cfg(feature = "test-support")]
+thread_local! {
+    /// Count family and fallback requests in a synchronous layout test.
+    pub static RESOLUTION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A requested font resolved to a face.
 #[derive(Clone, Copy, Debug)]
 pub struct Resolved {
@@ -836,6 +842,8 @@ fn resolve_fallback_list(db: &FontDb, family: &str, has_family: impl Fn(&str, &m
 /// Resolve `family` with bold/italic against `db`. Uses the global memoisation cache when
 /// `db` is [`FontDb::global`].
 pub fn resolve_in(db: &FontDb, family: &str, bold: bool, italic: bool) -> Resolved {
+    #[cfg(feature = "test-support")]
+    RESOLUTION_CALLS.with(|n| n.set(n.get() + 1));
     if db.is_global() {
         return resolve(family, bold, italic);
     }

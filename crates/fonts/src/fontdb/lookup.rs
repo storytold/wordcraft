@@ -88,6 +88,7 @@ impl FontDb {
             .into_iter()
             .find(|f| f.family.eq_ignore_ascii_case(&fam) && f.style.eq_ignore_ascii_case(&style))?;
         let mut face = make_face(FontBytes::Owned(data), found.index, found.family, found.style, found.legacy, found.coords)?;
+        face.origin = "system";
         face.local_names = found.local;
         Some(Arc::new(face))
     }

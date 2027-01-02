@@ -70,6 +70,7 @@ pub struct FontFace {
     pub weight: f32,
     pub italic: bool,
     pub(super) bytes: FontBytes,
+    pub(super) origin: &'static str,
     pub(super) index: u32,
     pub upem: f64,
     /// Ascender in font units (positive = up).
@@ -199,6 +200,24 @@ impl std::fmt::Debug for FontFace {
 }
 
 impl FontFace {
+    /// Source class retained even when the catalog path is gone.
+    pub fn source_kind(&self) -> &'static str {
+        self.origin
+    }
+
+    /// A generic last-resort glyph need not be glyph zero.
+    pub fn is_last_resort(&self) -> bool {
+        use skrifa::raw::{TableProvider, tables::head::Flags};
+        self.skrifa().and_then(|f| f.head().ok()).is_some_and(|head| head.flags().contains(Flags::LAST_RESORT_FONT))
+    }
+
+    /// Only static monochrome outlines are fully identified by a program and index.
+    pub fn is_static_outline(&self) -> bool {
+        !self.is_variable()
+            && !self.has_color_glyphs()
+            && self.skrifa().is_some_and(|font| font.axes().is_empty() && font.outline_glyphs().format().is_some())
+    }
+
     pub fn data(&self) -> &[u8] {
         match &self.bytes {
             FontBytes::Static(b) => b,

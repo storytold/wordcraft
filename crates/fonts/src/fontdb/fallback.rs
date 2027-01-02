@@ -23,6 +23,8 @@ impl FontDb {
     /// [`Self::fallback_for`], preferring a bold and/or italic face of the chosen family (so
     /// bold Persian text in a font without Persian letters stays bold).
     pub fn fallback_styled(&self, c: char, exclude: u32, bold: bool, italic: bool) -> Option<Arc<FontFace>> {
+        #[cfg(feature = "test-support")]
+        crate::word::RESOLUTION_CALLS.with(|n| n.set(n.get() + 1));
         let base = self.cached_fallback(c, exclude)?;
         if !bold && !italic {
             return Some(base);
@@ -193,6 +195,8 @@ impl FontDb {
     /// Cached per (character set, excluded face, bold, italic) and dropped when the loaded faces
     /// change, like [`Self::fallback_for`], so relayout doesn't repeat the search.
     pub fn fallback_for_run(&self, chars: &[char], exclude: u32, bold: bool, italic: bool) -> Option<Arc<FontFace>> {
+        #[cfg(feature = "test-support")]
+        crate::word::RESOLUTION_CALLS.with(|n| n.set(n.get() + 1));
         if chars.is_empty() {
             return None;
         }
@@ -611,13 +615,13 @@ impl FontDb {
                     load.push(f.path.clone());
                 }
                 let fonts: Vec<(Vec<u8>, Option<String>)> = load.iter().filter_map(|p| read_fallback_file(p)).map(|b| (b, None)).collect();
-                if self.add_fonts(fonts) > 0 && covered(self) {
+                if self.add_from(fonts, "system") > 0 && covered(self) {
                     return true;
                 }
                 continue;
             }
             if let Some(data) = read_fallback_file(&file.path)
-                && self.add_font(data) > 0
+                && self.add_from(vec![(data, None)], "system") > 0
                 && covered(self)
             {
                 return true;

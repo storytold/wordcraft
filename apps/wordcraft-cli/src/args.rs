@@ -135,6 +135,9 @@ impl XmlFormat {
 
 #[derive(Args, Debug)]
 pub(crate) struct ConvertArgs {
+    /// Record placed font selections in a new private JSON file (PDF only for convert)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) font_trace_json: Option<PathBuf>,
     /// The document to read
     pub(crate) input: PathBuf,
     /// The file to write; its extension names the format
@@ -227,6 +230,9 @@ fn template(text: &str) -> Result<String, UsageError> {
 
 #[derive(Args, Debug)]
 pub(crate) struct RunArgs {
+    /// Record placed font selections in a new private JSON file (PDF only for convert)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) font_trace_json: Option<PathBuf>,
     /// Open this document first
     #[arg(long, value_name = "F", conflicts_with = "template")]
     pub(crate) file: Option<PathBuf>,

@@ -162,12 +162,17 @@ impl FontDb {
     /// [`FontDb::add_document_fonts`]) has them go by that name instead. Faces already present
     /// (same family and style) are skipped. Returns how many were added.
     pub(super) fn add_fonts(&self, files: Vec<(Vec<u8>, Option<String>)>) -> usize {
+        self.add_from(files, "memory")
+    }
+
+    pub(super) fn add_from(&self, files: Vec<(Vec<u8>, Option<String>)>, origin: &'static str) -> usize {
         let mut new = Vec::new();
         for (bytes, name) in files {
             let data = Arc::new(bytes);
             let name: Option<String> = name.map(|n| n.trim().chars().take(MAX_FAMILY_NAME).collect()).filter(|n: &String| !n.is_empty());
             for f in enumerate_faces(&data, MAX_FILE_FACES) {
                 if let Some(mut face) = make_face(FontBytes::Owned(data.clone()), f.index, f.family, f.style, f.legacy, f.coords) {
+                    face.origin = origin;
                     face.local_names = f.local;
                     if let Some(n) = name.as_deref().filter(|n| !face.named(n) && !face.local_names.iter().any(|l| l.name.eq_ignore_ascii_case(n))) {
                         face.family = n.to_string();
@@ -288,7 +293,7 @@ impl FontDb {
         }
         let paths = self.family_paths(family);
         let files = paths.iter().filter_map(|p| std::fs::read(p).ok()).map(|b| (b, None)).collect();
-        let added = self.add_fonts(files) > 0;
+        let added = self.add_from(files, "system") > 0;
         // The fallback searches' index: these files are loaded fonts now.
         let mut index = self.coverage.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for file in index.files.iter_mut().filter(|f| paths.contains(&f.path)) {

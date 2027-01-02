@@ -20,6 +20,7 @@ unicode-linebreak = { workspace = true }
 unicode-segmentation = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 image = { workspace = true }
 log = { workspace = true }
 
