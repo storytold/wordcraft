@@ -1,0 +1,1 @@
+- 2026-12-31 · Select Recipients reads exported vCard address books from local .vcf files, including names and postal fields for address blocks (#10632).

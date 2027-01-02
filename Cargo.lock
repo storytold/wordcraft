@@ -2664,6 +2664,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-vcard"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=c09cc994ba803972cbf7ae7f0c911035a6f43ce4#c09cc994ba803972cbf7ae7f0c911035a6f43ce4"
+dependencies = [
+ "chrono",
+ "craft-mime",
+]
+
+[[package]]
 name = "craft-wayland"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=c09cc994ba803972cbf7ae7f0c911035a6f43ce4#c09cc994ba803972cbf7ae7f0c911035a6f43ce4"
@@ -9052,6 +9061,7 @@ dependencies = [
  "craft-mime",
  "craft-proof",
  "craft-ssip",
+ "craft-vcard",
  "craft-zip",
  "encoding_rs",
  "getrandom 0.3.4",

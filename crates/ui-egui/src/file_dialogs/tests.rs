@@ -862,6 +862,25 @@ fn save_changes_waits_for_the_save_as_answer() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Original fictional vCard. The picker must pass the file name through to the
+/// recipient loader so it can distinguish address books from delimited text.
+#[test]
+fn picking_a_vcard_as_a_recipient_list_reports_the_import_scope() {
+    let dir = scratch("contacts");
+    let file = dir.join("contacts.vcf");
+    std::fs::write(&file, "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Example Studio\r\nEND:VCARD\r\n").unwrap();
+    let (mut a, files) = async_app();
+    typed(&mut a);
+    a.run("ui.openRecipientList", json!({})).unwrap();
+    answer(&files, Some(&file.to_string_lossy()));
+    a.poll_file_dialog().unwrap().unwrap();
+    assert_eq!(a.session.merge.rows.len(), 1);
+    assert!(a.session.merge.rows[0].iter().any(|field| field == "Example Studio"));
+    assert!(status_text(&a).contains("first email"));
+    assert!(body_text(&a).contains(UNSAVED));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Desktop (#240 on #94): Use an Existing List… asks the file service for a recipient list and,
 /// once the answer arrives, loads it as the mail-merge recipients, not as a document.
 #[test]

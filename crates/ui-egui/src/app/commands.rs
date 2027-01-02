@@ -1465,7 +1465,12 @@ impl WordApp {
             let _ = dialogs::merge_dialogs::open_select_table(self, sheets, params);
         } else if let Ok(v) = &r {
             let records = v.get("records").and_then(Value::as_u64).unwrap_or(0).to_string();
-            self.status(i18n::fmt(tl!("Recipients: {count}"), &[("count", &records)]));
+            let message = if v["source"] == "vcard" {
+                tl!("Recipients: {count}. Only the first email, phone and postal address per contact were imported.")
+            } else {
+                tl!("Recipients: {count}")
+            };
+            self.status(i18n::fmt(message, &[("count", &records)]));
         }
         r
     }
