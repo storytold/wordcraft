@@ -38,13 +38,13 @@ pub(super) fn shown_or_create_hf_part(s: &mut Session, header: bool) -> u32 {
     {
         return id;
     }
-    hf_part(s, header)
+    hf_part(s, header).0
 }
 
 /// The header (or footer) of the caret's section in the slot the caret's page uses (first page,
 /// even page or the default), made when there is none: with Different First Page on, a header
 /// inserted on page 1 is the one page 1 shows (#2826).
-pub(super) fn hf_part(s: &mut Session, header: bool) -> u32 {
+fn hf_part(s: &mut Session, header: bool) -> (u32, wordcraft_doc::SectionProps) {
     let block = crate::cmd::page::section_end_of_focus(s);
     let layout = s.layout();
     let page = if s.sel.focus.story == StoryRef::Body { layout.page_of(&s.sel.focus) } else { Some(s.page_hint) };
@@ -52,50 +52,54 @@ pub(super) fn hf_part(s: &mut Session, header: bool) -> u32 {
     let sect = s.doc.section_mut(block).clone();
     let existing = slot_of(slot, if header { &sect.headers } else { &sect.footers });
     if let Some(id) = existing.filter(|id| s.doc.parts.contains_key(id)) {
-        return id;
+        return (id, sect);
     }
     let style = if header { "Header" } else { "Footer" };
     let id = s.doc.add_part(if header { PartKind::Header } else { PartKind::Footer }, vec![para_block(Paragraph::new().styled(style))]);
-    let sect = s.doc.section_mut(block);
-    *slot_of_mut(slot, if header { &mut sect.headers } else { &mut sect.footers }) = Some(id);
-    id
+    let target = s.doc.section_mut(block);
+    *slot_of_mut(slot, if header { &mut target.headers } else { &mut target.footers }) = Some(id);
+    (id, sect)
+}
+
+/// Keep the style's own direction unless the section calls for right-to-left text.
+fn hf_paragraph(text: &str, style: &str, rtl: bool) -> Paragraph {
+    let mut para = Paragraph::with_text(text, CharProps::default()).styled(style);
+    para.props.bidi = rtl.then_some(true);
+    para
 }
 
 /// Three independently editable cells spanning the section's text width.
-fn three_column_hf(s: &Session, style: &str) -> wordcraft_doc::Blocks {
-    let block = s.sel.focus.path.0.first().copied().unwrap_or(0) as usize;
-    // The section `section_mut` would pick, read without making anything unique.
-    let sections = s.doc.sections();
-    let own = sections.iter().position(|(end, _)| block <= *end).filter(|i| i + 1 < sections.len()).and_then(|i| sections.get(i));
-    let width = own.map_or_else(|| s.doc.last_section.text_width(), |(_, sec)| sec.text_width());
+fn three_column_hf(section: &wordcraft_doc::SectionProps, style: &str) -> wordcraft_doc::Blocks {
+    let width = section.text_width();
     let mut table = Table::new(1, 3, width);
     table.props.style = Some("TableNormal".into());
     table.props.width = Some(width);
     table.props.fixed = true;
+    table.props.bidi_visual = section.rtl;
     // Explicit nil borders also override borders inherited from the document's table style.
     table.props.borders = Some(Borders::all(Border::default()));
     for row in &mut table.rows {
         for (cell, align) in row.cells.iter_mut().zip([Align::Left, Align::Center, Align::Right]) {
-            let mut para = Paragraph::new().styled(style);
+            let mut para = hf_paragraph("", style, section.rtl);
             para.props.align = Some(align);
             cell.blocks = vec![para_block(para)];
         }
     }
     // Keep a trailing paragraph so the story can also be edited after the table.
-    vec![std::sync::Arc::new(Block::Table(table)), para_block(Paragraph::new().styled(style))]
+    vec![std::sync::Arc::new(Block::Table(table)), para_block(hf_paragraph("", style, section.rtl))]
 }
 
 pub(super) fn header_footer(s: &mut Session, v: &Value, header: bool) -> CmdResult {
-    let id = hf_part(s, header);
+    let (id, section) = hf_part(s, header);
     let style = if header { "Header" } else { "Footer" };
     if let Some(text) = p::str(v, "text") {
-        let blocks = text.split('\n').map(|l| para_block(Paragraph::with_text(l, CharProps::default()).styled(style))).collect();
+        let blocks = text.split('\n').map(|l| para_block(hf_paragraph(l, style, section.rtl))).collect();
         s.doc.set_story(StoryRef::Part(id), blocks)?;
     } else if p::str(v, "preset") == Some("blankThree") {
-        let blocks = three_column_hf(s, style);
+        let blocks = three_column_hf(&section, style);
         s.doc.set_story(StoryRef::Part(id), blocks)?;
     } else if let Some(preset) = p::str(v, "preset") {
-        let mut para = Paragraph::new().styled(style);
+        let mut para = hf_paragraph("", style, section.rtl);
         match preset {
             "title" => {
                 para.insert_text(0, if s.doc.core.title.is_empty() { "[Document title]" } else { &s.doc.core.title }, &CharProps::default())?;
@@ -204,7 +208,7 @@ pub(super) fn create_hf(s: &mut Session, v: &Value, header: bool) -> CmdResult {
         }
         None => {
             let before = s.doc.parts.len();
-            let id = hf_part(s, header);
+            let (id, _) = hf_part(s, header);
             if s.doc.parts.len() > before {
                 s.new_header_parts.push(id);
             }
