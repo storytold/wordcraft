@@ -144,6 +144,9 @@ pub struct Settings {
     /// after plus the second's space before, not the larger of the two.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sum_paragraph_spacing: bool,
+    /// `w:doNotShadeFormData`: legacy form fields are not shaded on screen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub do_not_shade_form_data: bool,
     /// `w:doNotExpandShiftReturn`: a justified line that ends in a manual line break keeps its
     /// natural spacing; by default Word stretches it to the margin like a wrapped line.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -355,6 +358,7 @@ impl Default for Settings {
             modern_fonts: Vec::new(),
             font_alt_names: Vec::new(),
             sum_paragraph_spacing: false,
+            do_not_shade_form_data: false,
             do_not_expand_shift_return: false,
             allow_space_of_same_style_in_table: false,
             do_not_suppress_indentation: false,
