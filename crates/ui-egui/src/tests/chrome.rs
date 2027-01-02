@@ -307,6 +307,33 @@ fn focus_screen_bar_offers_exit_focus_button() {
     assert!(shows_tabs(&h), "normal chrome returns after exiting Focus");
 }
 
+/// #10442: the embedder can omit the ribbon without locking edits or changing the user's layout.
+#[test]
+fn a_host_hidden_ribbon_stays_hidden_across_focus_and_keeps_the_collapse_preference() {
+    let a = app().with_hidden_ribbon();
+    let collapsed = a.ui.ribbon_collapsed;
+    let mut h = harness(a);
+    h.run_steps(4);
+    assert!(!shows_tabs(&h));
+    assert!(h.query_by_label(SEARCH_NAME).is_some());
+    assert!(h.state_mut().run("ui.tab", json!({"tab": "Insert"})).is_err());
+    assert!(h.state_mut().run("ui.collapseRibbon", json!({})).is_err());
+    h.state_mut().run("view.focus", json!({"value": true})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().session.view.focus_mode);
+    assert!(h.query_by_label("Show the ribbon").is_none());
+    assert!(h.state_mut().run("ui.focusRibbon", json!({"value": true})).is_err());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(!h.state().session.view.focus_mode);
+    assert!(!shows_tabs(&h));
+    assert_eq!(h.state().ui.ribbon_collapsed, collapsed);
+    h.state_mut().run("text.insert", json!({"text": "Still editable"})).unwrap();
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "Still editable");
+    h.state_mut().run("ui.tab", json!({"tab": "File"})).unwrap();
+    assert!(h.state().ui.backstage);
+}
+
 /// #11834: clicking the `...` ("Show the ribbon") button in the Focus screen bar drops the ribbon down over the
 /// page instead of being overwritten by `out.dropped` at the end of the frame.
 #[test]

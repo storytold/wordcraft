@@ -18,12 +18,14 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
     match Screen::of(&app.session.view) {
         Screen::Focus => {
             let _ = Row::new().gap(Gap::Item).show(ui, |ui, _| {
-                let out = IconButton::new(IconId::new("wordcraft.more"))
-                    .label(tl!("Show the ribbon").to_string())
-                    .tooltip(TooltipSpec::new(tl!("Show the ribbon").to_string()))
-                    .show(ui);
-                if out.response.clicked() {
-                    let _ = app.run("ui.focusRibbon", json!({}));
+                if !app.host_hides_ribbon {
+                    let out = IconButton::new(IconId::new("wordcraft.more"))
+                        .label(tl!("Show the ribbon").to_string())
+                        .tooltip(TooltipSpec::new(tl!("Show the ribbon").to_string()))
+                        .show(ui);
+                    if out.response.clicked() {
+                        let _ = app.run("ui.focusRibbon", json!({}));
+                    }
                 }
                 Button::command(CommandRef::with_params("view.focus", json!({"value": false})))
                     .label(tl!("Exit Focus").to_string())

@@ -152,6 +152,7 @@ impl WordApp {
             saves_in_flight: Vec::new(),
             file_panel_queue: None,
             fallback_chooser: false,
+            host_hides_ribbon: false,
             font_generation: wordcraft_fonts::FontDb::global().generation(),
             #[cfg(test)]
             font_catalog: None,
@@ -208,6 +209,13 @@ impl WordApp {
     /// The app with `host` as its services: files, jobs, settings sections and the language.
     pub fn with_host(mut self, host: std::sync::Arc<craft::host::Host>) -> Self {
         self.host = host;
+        self
+    }
+
+    /// Leave the ribbon out of this editor, including the drop-down in Focus.
+    /// The host can still run commands and the user can still edit the document.
+    pub fn with_hidden_ribbon(mut self) -> Self {
+        self.host_hides_ribbon = true;
         self
     }
 

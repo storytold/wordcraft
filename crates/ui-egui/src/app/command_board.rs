@@ -43,6 +43,7 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
             (reason.is_none(), reason)
         }
         None if id.starts_with("ui.zotero.") => (app.zotero.busy.is_none() && !cfg!(target_arch = "wasm32"), None),
+        None if matches!(id, "ui.collapseRibbon" | "ui.focusRibbon") => (!app.host_hides_ribbon, None),
         None if id == "ui.linkTextBox" => (command_enabled(app, "shape.link"), None),
         None if id == "ui.crop" => (crate::crop::can_toggle(app), None),
         // While the mode is on the button stays live, so it can always turn the mode off.
