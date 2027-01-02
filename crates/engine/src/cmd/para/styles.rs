@@ -225,8 +225,34 @@ pub(super) fn create_style(s: &mut Session, v: &Value) -> CmdResult {
         st.chr.fmt_change = None;
         st.para = st.para.formatting();
     }
+    let pagination = if let Some(para) = v.get("para") {
+        p::only_keys(para, &["keepNext", "keepLines", "pageBreakBefore", "widowControl"])?;
+        let patch: ParaProps = deserialize_strict("para", para)?;
+        st.para.overlay(&patch);
+        Some(patch)
+    } else {
+        None
+    };
     Arc::make_mut(&mut s.doc.styles).upsert(st);
     apply_style(s, &json!({"style": id}))?;
+    // Only the explicit choices take precedence over direct formatting. Let the style supply them
+    // so later changes to the style also reach the paragraphs it was created from.
+    if let Some(patch) = pagination {
+        fmt(s, &|p| {
+            if patch.keep_next.is_some() {
+                p.keep_next = None;
+            }
+            if patch.keep_lines.is_some() {
+                p.keep_lines = None;
+            }
+            if patch.page_break_before.is_some() {
+                p.page_break_before = None;
+            }
+            if patch.widow_control.is_some() {
+                p.widow_control = None;
+            }
+        })?;
+    }
     Ok(json!({"id": id}))
 }
 

@@ -3215,6 +3215,29 @@ fn the_ribbon_customizer_lists_are_framed() {
 
 // ---------------------------------------------------------------- Manage Styles
 
+#[test]
+fn new_style_can_set_pagination_without_fixing_other_options() {
+    use egui::accesskit::Role;
+    let mut h = app_harness(app_with("Heading"));
+    h.run_steps(2);
+    open_named(&mut h, "newStyle", json!({}));
+    set_field(&mut h, "newStyle", "name", json!("Lead"));
+    let keep = h.get_by_role_and_label(Role::ComboBox, "Keep with next");
+    keep.focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    h.run_steps(2);
+    assert_eq!(fields_of(h.state(), "newStyle")["keepNext"], "off");
+    set_field(&mut h, "newStyle", "keepLines", json!("on"));
+    set_field(&mut h, "newStyle", "widowControl", json!("off"));
+    press(&mut h, "OK");
+    let style = h.state().session.doc.styles.find("Lead").unwrap();
+    assert_eq!(style.para.keep_next, Some(false));
+    assert_eq!(style.para.keep_lines, Some(true));
+    assert_eq!(style.para.widow_control, Some(false));
+    assert_eq!(style.para.page_break_before, None);
+}
+
 /// Manage Styles opens on the paragraph style at the caret when no explicit `style` parameter is given,
 /// and honors an explicit `params["style"]` when provided.
 #[test]

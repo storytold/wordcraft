@@ -507,17 +507,30 @@ pub(crate) fn open_new_child(app: &mut WordApp, based_on: &str, parent: DialogId
     open_new_with(app, based_on, Some(parent))
 }
 
+const PAGINATION: [(&str, &str); 4] = [
+    ("keepNext", "Keep with next"),
+    ("keepLines", "Keep lines together"),
+    ("pageBreakBefore", "Page break before"),
+    ("widowControl", "Widow/Orphan control"),
+];
+
 /// `None` before the first frame: the dialog reads its remembered values through the egui context.
 fn open_new_with(app: &mut WordApp, based_on: &str, parent: Option<DialogId>) -> Option<DialogId> {
     let ctx = app.ctx.clone()?;
-    let fields = DialogFields::from_pairs([("name", "Style1"), ("basedOn", based_on)]);
+    let fields =
+        DialogFields::from_pairs([("name", "Style1"), ("basedOn", based_on)].into_iter().chain(PAGINATION.map(|(key, _)| (key, "unchanged"))));
     let (name_default, based_default) = ("Style1".to_string(), based_on.to_string());
-    let dialog = HostedParamDialog::command(&ctx, NEW_KEY, fields, move |_| {
-        let params = vec![
+    let dialog = HostedParamDialog::command(&ctx, NEW_KEY, fields, move |fields| {
+        let mut params = vec![
             Param::new("name", label(tl!("Name:")), ParamKind::text(name_default.clone())),
             Param::new("basedOn", label(tl!("Style based on:")), ParamKind::text(based_default.clone())),
         ];
+        for (key, caption) in PAGINATION {
+            let options = vec![("unchanged".into(), label(tl!("Unchanged"))), ("on".into(), label(tl!("On"))), ("off".into(), label(tl!("Off")))];
+            params.push(Param::new(key, label(tl!(caption)), ParamKind::choice(options, Some("unchanged".into()))));
+        }
         ParamDialog::new(NEW_KEY, label(tl!("Create New Style")), params)
+            .values(Bind::bound(fields))
             .footer_note(label(tl!("The new style takes the formatting of the current paragraph.")))
     })
     .held_ok();
@@ -532,7 +545,19 @@ fn new_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     let Some(d) = app.dialog_host.get_mut_by_id::<HostedParamDialog>(id) else { return Settle::Done };
     let Some(ok) = d.take_ok() else { return Settle::Keep };
     let text = |k: &str| ok.fields.text(k).unwrap_or_default().to_string();
-    let result = app.run("styles.create", json!({"name": text("name"), "basedOn": text("basedOn")}));
+    let mut params = json!({"name": text("name"), "basedOn": text("basedOn")});
+    for (key, _) in PAGINATION {
+        match ok.fields.text(key) {
+            Some("on") => params["para"][key] = json!(true),
+            Some("off") => params["para"][key] = json!(false),
+            Some("unchanged") | None => {}
+            _ => {
+                d.answer_ok(Err(label(tl!("Choose a pagination setting from the list."))));
+                return Settle::Keep;
+            }
+        }
+    }
+    let result = app.run("styles.create", params);
     let answer = match result {
         Ok(v) => {
             let created = v.get("id").and_then(Value::as_str).map(str::to_string);

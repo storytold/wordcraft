@@ -11065,6 +11065,33 @@ fn props_reader_refuses_unknown_keys() {
 }
 
 #[test]
+fn creating_a_style_applies_only_the_requested_pagination_overrides() {
+    let mut s = s();
+    run(&mut s, "text.insert", json!({"text":"First"}));
+    run(&mut s, "para.keepNext", json!({"value":true}));
+    run(&mut s, "para.keepLines", json!({"value":true}));
+    let before = s.doc.clone();
+    for invalid in [json!({"keepNext":"off"}), json!({"keepLine":true})] {
+        assert!(s.run("styles.create", &json!({"name":"Caption note", "para":invalid})).is_err());
+        assert_eq!(s.doc, before);
+    }
+    run(&mut s, "styles.create", json!({"name":"Caption note", "para":{"keepNext":false, "pageBreakBefore":true}}));
+    let check = |doc: &wordcraft_doc::Document| {
+        let style = doc.styles.find("Caption note").unwrap();
+        assert_eq!(style.para.keep_lines, Some(true), "untouched direct formatting was copied");
+        assert_eq!(style.para.widow_control, None, "an inherited option stays inherited");
+        let p = doc.para_at(&doc.start_of(StoryRef::Body)).unwrap();
+        assert_eq!(p.props.keep_next, None, "the old direct value cannot mask the new style");
+        let effective = doc.styles.resolve_para(&p.props);
+        assert!(!effective.keep_next && effective.keep_lines && effective.page_break_before);
+    };
+    check(&s.doc);
+    check(&wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
 fn styles_create_refuses_an_unknown_parent_without_applying_a_new_style() {
     let mut s = s();
     let before = s.doc.clone();
