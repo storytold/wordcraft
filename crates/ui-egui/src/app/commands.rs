@@ -830,7 +830,11 @@ impl WordApp {
                 json!({"collapsed": self.ui.ribbon_collapsed})
             }
             "ui.focusFont" | "ui.focusFontSize" => {
-                if self.ui.tab != "Home" || self.ui.backstage || self.session.view.read_mode || self.ui.ribbon_collapsed {
+                // Focus and Full Screen View hide the ribbon unless it is dropped over the page; Full
+                // Screen With Menu Bar (F11) keeps it.
+                let ribbon_hidden = !self.ribbon_dropped
+                    && matches!(self.screen_mode(), craft::ui::shell::ScreenMode::Focus | craft::ui::shell::ScreenMode::Immersive);
+                if self.ui.tab != "Home" || self.ui.backstage || self.session.view.read_mode || self.ui.ribbon_collapsed || ribbon_hidden {
                     return Some(Err("open the Home ribbon to focus a font field".into()));
                 }
                 self.chrome.font_focus = Some(craft::keymap::CommandRef::new(id));

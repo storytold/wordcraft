@@ -854,6 +854,15 @@ fn remounting_the_ribbon_drops_old_font_commands() {
     a.ui.tab = "Insert".into();
     assert!(a.run("ui.focusFont", serde_json::json!({})).is_err());
     assert!(a.chrome.font_focus.is_none());
+
+    // Focus hides the ribbon, so no pass can register a field: refuse until it is dropped.
+    a.ui.tab = "Home".into();
+    a.run("view.focus", serde_json::json!({})).unwrap();
+    assert!(a.run("ui.focusFontSize", serde_json::json!({})).is_err());
+    assert!(a.chrome.font_focus.is_none());
+    a.ribbon_dropped = true;
+    assert!(a.run("ui.focusFontSize", serde_json::json!({})).is_ok());
+    assert!(a.chrome.font_focus.is_some());
 }
 
 /// #3092: Alt, H shows badges on the Home font fields. Their letters go to KeyTips,
