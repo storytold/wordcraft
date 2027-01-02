@@ -107,23 +107,6 @@ fn resolve_para(
     Ok(None)
 }
 
-/// Remove the whole paragraph at `path` when a whole-paragraph revision on its mark resolved to
-/// removal and it is the last paragraph in its container and carries no section break: it goes
-/// away, as long as the container keeps another paragraph (a story or cell must never end up
-/// with none). `false`, changing nothing, otherwise.
-fn remove_trailing_para(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path) -> Result<bool, CmdError> {
-    let Some(p) = s.doc.para(story, path) else { return Ok(false) };
-    if !p.is_empty() || p.section.is_some() {
-        return Ok(false);
-    }
-    let Some(container) = s.doc.container(story, path) else { return Ok(false) };
-    if container.iter().filter(|b| b.as_para().is_some()).count() <= 1 {
-        return Ok(false);
-    }
-    s.doc.remove_block(story, path)?;
-    Ok(true)
-}
-
 /// Accept or reject the changes of the table cell `path` is in: the table's, its row's and the
 /// cell's own. Returns whether there were any.
 fn resolve_cell(s: &mut Session, story: StoryRef, path: &wordcraft_doc::Path, accept: bool) -> Result<bool, CmdError> {
@@ -464,7 +447,7 @@ fn resolve_all(s: &mut Session, accept: bool) -> CmdResult {
             let trailing = is_last && s.doc.para(st, &path).is_some_and(|p| resolution.removes(p.mark.ins.is_some(), p.mark.del));
             let len = s.doc.para(st, &path).map(|p| p.len()).unwrap_or(0);
             let prefix_len = resolve_para(s, st, &path, (0, len), (true, true), resolution)?;
-            if trailing && remove_trailing_para(s, st, &path)? {
+            if trailing && crate::cmd::remove_trailing_para(s, st, &path)? {
                 // Selection ends in the removed paragraph go to the end of the one before it;
                 // keep that offset through any later remapping when earlier edits resolve.
                 for (end, offset) in [&mut s.sel.anchor, &mut s.sel.focus].into_iter().zip(&mut offsets) {
@@ -1185,7 +1168,12 @@ fn resolve_sel(s: &mut Session, accept: bool, next: bool) -> CmdResult {
         // A paragraph's mark is in the selection when the selection goes on past it.
         let mark = path != b.path || caret_mark.as_ref() == Some(&path);
         let props = (ranged && (path != b.path || to > from)) || caret_props.as_ref() == Some(&path);
+        let is_last = s.doc.block(a.story, &path.with_last(path.last().saturating_add(1))).is_none();
+        let trailing = mark && is_last && s.doc.para(a.story, &path).is_some_and(|p| resolution.removes(p.mark.ins.is_some(), p.mark.del));
         let _ = resolve_para(s, a.story, &path, (from, to), (mark, props), resolution)?;
+        if trailing {
+            let _ = crate::cmd::remove_trailing_para(s, a.story, &path)?;
+        }
         if ranged {
             resolve_cell(s, a.story, &path, accept)?;
         }

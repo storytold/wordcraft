@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use wordcraft_doc::edit::Fragment;
-use wordcraft_doc::{Pos, Revision, RevisionKind, StoryRef};
+use wordcraft_doc::{Block, Paragraph, Path, Pos, Revision, RevisionKind, StoryRef};
 
 use super::{now_iso, track_delete_as};
 use crate::{CmdError, Selection, Session};
@@ -118,6 +118,141 @@ pub fn take_paste(s: &mut Session, frag: &Fragment) -> Option<u32> {
     Some((s.doc.revisions.len() - 1) as u32)
 }
 
+/// Under Track Changes, moves body paragraphs `start..end` before body block `before` (or to the
+/// end, `before` = the number of blocks), as Word records a heading dragged in the Navigation
+/// pane: the paragraphs stay where they were, marked moved away (`w:moveFrom`), and a copy of
+/// them lands at `before`, marked moved there (`w:moveTo`); with Track moves off, a deletion and
+/// an insertion. Returns the body index the copy starts at. Sections holding a table or a pending
+/// deletion are refused.
+pub fn move_blocks_tracked(s: &mut Session, start: usize, end: usize, before: usize) -> Result<usize, CmdError> {
+    let len = s.doc.body.len();
+    let n = end.saturating_sub(start);
+    if n == 0 || end > len || before > len || (start..=end).contains(&before) {
+        return Err(CmdError::Failed("nothing to move there".into()));
+    }
+    let at_end = before == len;
+    if at_end && !matches!(s.doc.body.last().map(|b| &**b), Some(Block::Para(_))) {
+        return Err(CmdError::Failed("the document has to end with a paragraph".into()));
+    }
+    let src: Vec<Paragraph> = s
+        .doc
+        .body
+        .get(start..end)
+        .and_then(|bl| bl.iter().map(|b| b.as_para().cloned()).collect())
+        .ok_or_else(|| CmdError::Failed("with Track Changes on, a heading whose content holds a table doesn't move".into()))?;
+    // `track_delete_as` skips runs and paragraph marks that already carry a pending deletion,
+    // which would leave those deletions stranded at the source once the move is accepted (and
+    // duplicate them if later rejected). Refuse until pending deletions in the section are resolved.
+    let has_pending_del = src.iter().any(|p| p.mark.del.is_some() || p.runs.iter().any(|r| r.props.del.is_some()));
+    if has_pending_del {
+        return Err(CmdError::Failed("with Track Changes on, accept or reject pending deletions in this section before moving it".into()));
+    }
+    // Moving a pending move's destination (or a section holding an unresolved move) would let
+    // `track_delete_as` drop the author's prior move-to revision while leaving the original source
+    // orphaned. Refuse until existing moves in the section are accepted or rejected.
+    let has_pending_move = src.iter().any(|p| {
+        s.doc.move_name(p.mark.ins).is_some()
+            || s.doc.move_name(p.mark.del).is_some()
+            || p.runs.iter().any(|r| s.doc.move_name(r.props.ins).is_some() || s.doc.move_name(r.props.del).is_some())
+    });
+    if has_pending_move {
+        return Err(CmdError::Failed("with Track Changes on, accept or reject pending moves in this section before moving it again".into()));
+    }
+    let last_len = src.last().map(Paragraph::len).unwrap_or(0);
+    let frag = s.doc.copy_range(&Pos::body(start, 0), &Pos::body(end - 1, last_len));
+    if frag.blocks.len() != n || !frag.blocks.iter().all(|b| matches!(b, Block::Para(_))) {
+        return Err(CmdError::Failed("this content can't be moved with Track Changes on".into()));
+    }
+    // Linked text boxes cannot transfer their story chain while the original anchors remain in
+    // place for Track Changes; refuse rather than silently detaching the chain on accept.
+    let has_linked_box = frag.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox && p.body.next.is_some())
+        || s.doc.parts.values().any(|p| p.kind == wordcraft_doc::PartKind::TextBox && p.body.next.is_some_and(|id| frag.parts.contains_key(&id)));
+    if has_linked_box {
+        return Err(CmdError::Failed("with Track Changes on, a heading whose content holds linked text boxes doesn't move".into()));
+    }
+    // The two ends of the move, linked by a name no other move has.
+    let (from, to) = if s.doc.settings.track_moves {
+        let taken: BTreeSet<&str> = s.doc.revisions.iter().filter_map(|r| r.move_name.as_deref()).collect();
+        let name = (1..).map(|k: u64| format!("move{k}")).find(|k| !taken.contains(k.as_str()));
+        let utc = now_iso();
+        let mut push = |kind| {
+            let mut rev = crate::cmd::made_revision(kind, s.author.clone(), utc.clone());
+            rev.move_name = name.clone();
+            s.doc.revisions.push(rev);
+            (s.doc.revisions.len() - 1) as u32
+        };
+        (push(RevisionKind::Delete), push(RevisionKind::Insert))
+    } else {
+        (super::new_revision(s, RevisionKind::Delete), super::new_revision(s, RevisionKind::Insert))
+    };
+    // The copy goes into a new empty paragraph, so each moved paragraph lands with its own mark
+    // and nothing merges into the paragraphs around it; text boxes get stories of their own, and
+    // any skipped/unallocated text box aborts the move before the source is modified.
+    s.doc.insert_block(StoryRef::Body, &Path::top(before), Block::Para(Paragraph::new()))?;
+    s.doc.insert_fragment_complete(&Pos::body(before, 0), &frag)?;
+    if s.doc.body.len() != len + n {
+        return Err(CmdError::Failed("this content can't be moved with Track Changes on".into()));
+    }
+    // Every copied paragraph (including the last one when appending at `"end"`) carries `ins = to`
+    // on its own mark, leaving the preceding paragraph completely untouched so rejecting removes
+    // the appended paragraphs via `remove_trailing_para` and preserves an empty Normal final
+    // paragraph's properties and mark.
+    for (k, p) in src.iter().enumerate() {
+        let d = s.doc.para_mut(StoryRef::Body, &Path::top(before + k))?;
+        d.props = p.props.clone();
+        d.mark = p.mark.clone();
+        d.section = None;
+        for run in &mut d.runs {
+            run.props.ins = Some(to);
+            run.props.fmt_change = None;
+        }
+        d.mark.ins = Some(to);
+        d.mark.del = None;
+        d.mark.fmt_change = None;
+        d.touch();
+    }
+    // The paragraphs where they were, now after or before the copy.
+    let (src_start, after) = if before < start { (start + n, true) } else { (start, false) };
+    let src_end = src_start + n;
+    let src_at_end = src_end == s.doc.body.len();
+    let (a, b) =
+        if !src_at_end { (Pos::body(src_start, 0), Pos::body(src_end, 0)) } else { (Pos::body(src_start, 0), Pos::body(src_end - 1, last_len)) };
+    let blocks = s.doc.body.len();
+    track_delete_as(s, &a, &b, from)?;
+    // When the source ends the document, `track_delete_as` leaves its trailing paragraph mark
+    // untouched. Mark that trailing mark deleted (or remove the paragraph if it was an empty
+    // own-author insertion) instead of touching the preceding paragraph's mark, so accepting the
+    // move drops the trailing paragraphs cleanly via `remove_trailing_para` without altering an
+    // empty preceding paragraph's properties.
+    if src_at_end && let Some(last_idx) = s.doc.body.len().checked_sub(1) {
+        let last_path = Path::top(last_idx);
+        let author = s.author.clone();
+        let own_mark = s
+            .doc
+            .para(StoryRef::Body, &last_path)
+            .and_then(|p| p.mark.ins)
+            .and_then(|id| s.doc.revisions.get(id as usize))
+            .is_some_and(|rv| rv.author == author);
+        if own_mark && super::remove_trailing_para(s, StoryRef::Body, &last_path)? {
+            // Own-author trailing paragraph removed completely.
+        } else if let Ok(p) = s.doc.para_mut(StoryRef::Body, &last_path)
+            && p.mark.del.is_none()
+        {
+            p.mark.del = Some(from);
+            p.touch();
+        }
+    }
+    // Removing this author's own insertions there may have joined paragraphs before the copy.
+    let at = if after { before } else { before.saturating_sub(blocks.saturating_sub(s.doc.body.len())) };
+    // Nothing was left to move away (it was all this author's own insertion): an insertion.
+    if !in_use(s, from)
+        && let Some(r) = s.doc.revisions.get_mut(to as usize)
+    {
+        r.move_name = None;
+    }
+    Ok(at)
+}
+
 /// The move names and revision IDs in `a..b` (and on the paragraph marks it
 /// covers; `caret_mark` = the mark of the paragraph at that path, for a caret before it).
 pub fn selected_moves(s: &Session, a: &Pos, b: &Pos, caret_mark: Option<&wordcraft_doc::Path>) -> (BTreeSet<String>, BTreeSet<u32>) {
@@ -181,9 +316,17 @@ pub fn resolve(s: &mut Session, names: &BTreeSet<String>, accept: bool) -> Resul
             if !mark_ins && !mark_del {
                 continue;
             }
-            // A moved paragraph mark that goes away joins the next paragraph to this one.
-            if ((mark_del && accept) || (mark_ins && !accept)) && super::join_next_para(s, st, &path)? {
-                continue;
+            // A moved paragraph mark that goes away removes an empty paragraph whole (preserving the
+            // next paragraph's properties), joins a non-empty paragraph with the next, or drops an
+            // empty trailing paragraph at the end of its container.
+            if (mark_del && accept) || (mark_ins && !accept) {
+                if super::remove_empty_para(s, st, &path)? || super::join_next_para(s, st, &path)? {
+                    continue;
+                }
+                let is_last = s.doc.block(st, &path.with_last(path.last().saturating_add(1))).is_none();
+                if is_last && super::remove_trailing_para(s, st, &path)? {
+                    continue;
+                }
             }
             let para = s.doc.para_mut(st, &path)?;
             if mark_ins {
