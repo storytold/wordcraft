@@ -1,0 +1,1 @@
+- 2026-12-28 · The browser restores saved fonts one file at a time and keeps going if an individual font cannot be loaded (#1926).
