@@ -481,13 +481,23 @@ mod tests {
         call_tool(&mut b, "key", &json!({"key": "B", "cmd": true}));
         let (method, params) = b.seen.take().expect("key called backend");
         assert_eq!(method, "ui.key");
-        assert!(params.get("cmd").is_none(), "{params}");
-        assert_eq!(params["command"], json!(true));
+        assert_eq!(params, json!({"key": "B", "command": true}));
 
         call_tool(&mut b, "click", &json!({"x": 10, "y": 20, "cmd": true}));
         let (method, params) = b.seen.take().expect("click called backend");
         assert_eq!(method, "ui.click");
-        assert!(params.get("cmd").is_none(), "{params}");
-        assert_eq!(params["command"], json!(true));
+        assert_eq!(params, json!({"x": 10, "y": 20, "command": true}));
+    }
+
+    #[test]
+    fn an_existing_command_modifier_wins_over_cmd() {
+        let mut b = Recording { seen: None };
+        call_tool(&mut b, "key", &json!({"key": "B", "cmd": false, "command": true}));
+        let (_, params) = b.seen.take().expect("key called backend");
+        assert_eq!(params, json!({"key": "B", "command": true}));
+
+        call_tool(&mut b, "click", &json!({"x": 1, "y": 2, "cmd": true, "command": false}));
+        let (_, params) = b.seen.take().expect("click called backend");
+        assert_eq!(params, json!({"x": 1, "y": 2, "command": false}));
     }
 }
