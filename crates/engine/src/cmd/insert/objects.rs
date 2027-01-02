@@ -4,7 +4,7 @@ use super::{
 };
 
 /// Insert a block after the caret's paragraph (splitting it if the caret is mid-paragraph).
-fn insert_block_at_caret(s: &mut Session, block: Block) -> Result<Path, CmdError> {
+pub(crate) fn insert_block_at_caret(s: &mut Session, block: Block) -> Result<Path, CmdError> {
     let at = delete_selection(s)?;
     let len = s.doc.para_at(&at).map(|p| p.len()).unwrap_or(0);
     let insert_at = if at.off == 0 {
@@ -31,7 +31,7 @@ pub const MAX_TABLE_ROWS: usize = 1_000;
 /// The width a new table's columns share, as in Word (#6303): the text width of the section the
 /// caret is in, or in a section set in columns, the width of the caret's column. Headers,
 /// footers and notes take their section's text width.
-fn table_width_at_caret(s: &mut Session) -> f32 {
+pub(crate) fn table_width_at_caret(s: &mut Session) -> f32 {
     let sect = crate::cmd::page::sect(s);
     let boxes = sect.column_boxes();
     let Some(&(_, first)) = boxes.first().filter(|_| boxes.len() > 1 && s.sel.focus.story == StoryRef::Body) else {
