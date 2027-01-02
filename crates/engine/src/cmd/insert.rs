@@ -57,6 +57,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("insert.link", "Link", "Insert › Links", link).key("Mod+K").params(
             r#"{"url": string} | {"bookmark": name} | {"heading": block (see link.targets)} | {"top": true}, "text"?: string (Place in This Document: a bookmark, a heading or the top of the document); for every target, the result has a "warning" when a selection keeps its own text instead of "text""#,
         ),
+        CommandSpec::new("link.at", "Link", "Insert › Links", links::link_at)
+            .params(r#"{"pos"?: Pos} → {url, text, start, end} or null for the character at pos (default: selection focus). The end is exclusive."#)
+            .pure(),
         CommandSpec::new("link.targets", "Link", "Insert › Links", link_targets).pure(),
         CommandSpec::new("insert.removeLink", "Remove Hyperlink", "Insert › Links", |s, _| super::format::apply(s, &|c| {
             c.link = None;
