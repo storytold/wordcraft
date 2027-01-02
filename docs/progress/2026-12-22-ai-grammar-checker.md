@@ -1,0 +1,2 @@
+- 2026-12-22 · Review › AI Grammar Checker checks the paragraph, chapter or document with an AI model you choose and lists the fixes in a pane, where you accept, edit or ignore each; an accepted fix is a tracked change.
+- 2026-12-22 · File › Options › Models holds the AI model's address (Find looks for servers on this computer, Use OpenRouter sets up a hosted one), its API key (kept in the system's keychain), the model, and the checker skills: five built in, and your own Markdown files.
