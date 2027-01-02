@@ -1,7 +1,7 @@
 //! The folders automation may read and write (#769).
 //!
 //! `wordcraft-cli mcp --automation-read-root <dir> --automation-write-root <dir>` confines the
-//! files an agent's commands reach. [`AutomationRoots`] holds the two folders. While they are in force, every path a command
+//! files an agent's commands reach. [`AutomationRoots`] holds the folders. While they are in force, every path a command
 //! reads goes through [`check_read`] and every path it writes through [`check_write`]:
 //!
 //! - The path is made absolute against the working directory, as the file system reads it. Its
@@ -38,8 +38,8 @@ pub enum Access {
 /// The folders automation may read and write; a root left out grants no access of its kind.
 #[derive(Debug)]
 pub struct AutomationRoots {
-    read: Option<Root>,
-    write: Option<Root>,
+    read: Vec<Root>,
+    write: Vec<Root>,
 }
 
 #[derive(Debug)]
@@ -68,57 +68,68 @@ impl AutomationRoots {
     /// The roots `read` and `write`, which must be existing folders; `None` when neither is given
     /// (nothing is confined then).
     pub fn new(read: Option<&Path>, write: Option<&Path>) -> Result<Option<Arc<Self>>, String> {
-        if read.is_none() && write.is_none() {
+        Self::from_paths(read, write)
+    }
+
+    /// Open every folder before granting access. An invalid folder fails the whole request.
+    pub fn from_paths<'a>(read: impl IntoIterator<Item = &'a Path>, write: impl IntoIterator<Item = &'a Path>) -> Result<Option<Arc<Self>>, String> {
+        let read = read.into_iter().map(|p| Root::open(p, Access::Read)).collect::<Result<Vec<_>, _>>()?;
+        let write = write.into_iter().map(|p| Root::open(p, Access::Write)).collect::<Result<Vec<_>, _>>()?;
+        if read.is_empty() && write.is_empty() {
             return Ok(None);
         }
-        let read = read.map(|p| Root::open(p, Access::Read)).transpose()?;
-        let write = write.map(|p| Root::open(p, Access::Write)).transpose()?;
         Ok(Some(Arc::new(Self { read, write })))
     }
 
     /// Roots that grant no access at all: what an agent gets when its folders can't be used, so it
     /// is refused rather than left unconfined.
     pub fn none() -> Arc<Self> {
-        Arc::new(Self { read: None, write: None })
+        Arc::new(Self { read: Vec::new(), write: Vec::new() })
     }
 
-    /// The read root, absolute with its links followed.
+    /// The first read root, for callers that use a single pair.
     pub fn read_root(&self) -> Option<&Path> {
-        self.read.as_ref().map(|r| r.shown.as_path())
+        self.read_roots().next()
     }
 
-    /// The write root, absolute with its links followed.
+    /// The first write root, for callers that use a single pair.
     pub fn write_root(&self) -> Option<&Path> {
-        self.write.as_ref().map(|r| r.shown.as_path())
+        self.write_roots().next()
+    }
+
+    /// All read roots in argument order, absolute with links followed.
+    pub fn read_roots(&self) -> impl Iterator<Item = &Path> {
+        self.read.iter().map(|r| r.shown.as_path())
+    }
+
+    /// All write roots in argument order, absolute with links followed.
+    pub fn write_roots(&self) -> impl Iterator<Item = &Path> {
+        self.write.iter().map(|r| r.shown.as_path())
     }
 
     /// May the file or folder at `path` be read (or written)? `Err` says why not.
     pub fn check(&self, path: &str, access: Access) -> Result<(), String> {
-        let root = match access {
-            Access::Read => self.read.as_ref(),
-            Access::Write => self.write.as_ref(),
+        let roots = match access {
+            Access::Read => &self.read,
+            Access::Write => &self.write,
         };
-        let Some(Root { resolved: folder, shown }) = root else {
+        if roots.is_empty() {
             return match access {
                 Access::Read => Err(format!("automation filesystem access is not granted: read authority is absent: {path}")),
                 Access::Write => Err(format!("automation filesystem access is not granted: write authority is absent: {path}")),
             };
-        };
+        }
         // Writing replaces or removes the directory entry `path` names (a safe save renames its
         // temporary file over it, a rename removes it): that entry must be inside the root too,
         // not only what a link there leads to (#3735).
-        let entry_inside = || match access {
-            Access::Read => Ok(true),
-            Access::Write => resolve_entry(path).map(|entry| inside(&entry, folder)),
-        };
-        if inside(&resolve(path)?, folder) && entry_inside()? {
+        let permitted = |p: &Path| roots.iter().any(|root| inside(p, &root.resolved));
+        if permitted(&resolve(path)?) && (access == Access::Read || permitted(&resolve_entry(path)?)) {
             return Ok(());
         }
-        let root = shown.display();
-        match access {
-            Access::Read => Err(format!("automation path rejected: outside the read root {root}: {path}")),
-            Access::Write => Err(format!("automation path rejected: outside the write root {root}: {path}")),
-        }
+        let kind = if access == Access::Read { "read" } else { "write" };
+        let noun = if roots.len() == 1 { "root" } else { "roots" };
+        let folders = roots.iter().map(|root| root.shown.display().to_string()).collect::<Vec<_>>().join(", ");
+        Err(format!("automation path rejected: outside the {kind} {noun} {folders}: {path}"))
     }
 }
 
@@ -500,6 +511,14 @@ mod tests {
         assert!(e.contains("outside the write root"), "the link itself is outside: {e}");
         assert!(made(&base.join("out/doc.docx"), &base.join("out/alias.docx")));
         assert_eq!(roots.check(&s(base.join("out/alias.docx")), Access::Write), Ok(()));
+        // A link may join two granted folders. Both the entry and the target still need write access.
+        let out = base.join("out");
+        let other = base.join("in2");
+        let pair = AutomationRoots::from_paths([], [out.as_path(), other.as_path()]).unwrap().unwrap();
+        assert!(made(&out.join("doc.docx"), &other.join("across.docx")));
+        assert_eq!(pair.check(&s(other.join("across.docx")), Access::Write), Ok(()));
+        assert!(pair.check(&s(base.join("outside/alias.docx")), Access::Write).is_err());
+        assert!(pair.check(&s(out.join("away/new.png")), Access::Write).is_err());
         // A folder link outside that leads into the root: the entry is inside, as the system opens it.
         assert!(made(&base.join("out"), &base.join("outside/to-out")));
         assert_eq!(roots.check(&s(base.join("outside/to-out/new.docx")), Access::Write), Ok(()));
