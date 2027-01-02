@@ -1,0 +1,1 @@
+- 2026-12-26 · Select Recipients reads a CSV separator line before the field names, keeping every column without adding the header as a recipient.

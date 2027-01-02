@@ -37,7 +37,10 @@ pub struct CsvLimits {
 /// `limits.fields`, a list of more than `limits.cells` cells, or more than `limits.text` bytes
 /// of cell text is refused, rather than built and then cut.
 pub fn parse_csv(text: &str, limits: &CsvLimits) -> Result<Vec<Vec<String>>, CmdError> {
-    let sep = csv_separator(text);
+    parse_csv_separated(text, limits, csv_separator(text))
+}
+
+fn parse_csv_separated(text: &str, limits: &CsvLimits, sep: char) -> Result<Vec<Vec<String>>, CmdError> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut cell = String::new();
@@ -173,12 +176,26 @@ fn table_from_rows(fields: Option<&Vec<Value>>, arr: &[Value]) -> Result<(Vec<St
 
 /// Skip unquoted blank prefix lines only when a text recipient list has a header.
 /// Headerless lists and the shared CSV reader keep whitespace records.
-fn recipient_csv(text: &str, headers: bool) -> Result<Vec<Vec<String>>, CmdError> {
+fn skip_blank_prefix(text: &str, headers: bool) -> &str {
     let prefix = text
         .split_inclusive(['\n', '\r'])
         .take_while(|line| headers && line.trim().is_empty())
         .fold(0_usize, |bytes, line| bytes.saturating_add(line.len()));
-    parse_csv(text.get(prefix..).unwrap_or_default(), &RECIPIENT_LIMITS)
+    text.get(prefix..).unwrap_or_default()
+}
+
+/// Some spreadsheets put the separator on a line of its own. Treating it as a two-column
+/// header would discard every later column and turn the real header into a recipient.
+fn recipient_csv(text: &str, headers: bool) -> Result<Vec<Vec<String>>, CmdError> {
+    let text = skip_blank_prefix(text, headers);
+    if let Some((key, rest)) = text.split_at_checked(4)
+        && key.eq_ignore_ascii_case("sep=")
+        && let Some((delimiter, records)) = rest.split_once(['\r', '\n'])
+        && let [sep @ (b',' | b';' | b'\t')] = delimiter.as_bytes()
+    {
+        return parse_csv_separated(skip_blank_prefix(records, headers), &RECIPIENT_LIMITS, char::from(*sep));
+    }
+    parse_csv(text, &RECIPIENT_LIMITS)
 }
 
 pub(super) fn recipients(s: &mut Session, v: &Value) -> CmdResult {
