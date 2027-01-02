@@ -244,8 +244,25 @@ config works across the suite) keep the agent to the folders you give it:
   create its target). The result is compared with the root by whole folder names: `/work2/x` is not
   inside `/work`. On Windows names are compared exactly after what exists is resolved to its real
   case (so `OUT\x` reaches the root `out` on an ordinary volume, but not in a case-sensitive
-  folder), UNC paths (`\\server\share\...`) are resolved like drive-letter ones, and device names
-  (`CON`, `NUL`, `COM1`, `COM¹`..., also followed by an extension or a colon) are refused.
+  folder), and device names (`CON`, `NUL`, `COM1`, `COM¹`..., also followed by an extension or a
+  colon) are refused. A network path (`\\server\share\...`, `\\?\UNC\...`, WebDAV's
+  `\\host@SSL\share\...`), a device path (`\\.\...`) or a verbatim path that isn't a disk (a
+  volume by its `\\?\Volume{…}` name is local) is refused by its name before anything looks it up,
+  since looking it up would contact that host, unless the root is on the same server and share (or
+  the same verbatim prefix). A link whose target is one of those, or is drive-relative (`C:remote`), is refused from the link's text,
+  before it is followed (the same exception for a root's own share applies). On Windows a name that
+  ends in a period or a space, in a path or as a link's target, is refused too, since Windows trims
+  it where it looks a name up. The check and the open are two steps on a name, so a link put in
+  place between them is not seen: this is a known residual risk of path-based confinement, and
+  closing it means opening every folder by a handle and working relative to it. Until then, reduce
+  what such a link can reach: block every SMB transport the machine or account that runs the server
+  can use (TCP 445 by default, SMB over QUIC on UDP 443, and any alternative port) and WebDAV;
+  disable the policy "Enable SMB over QUIC" under Network > Lanman Workstation, or run
+  `Set-SmbClientConfiguration -EnableSMBQUIC $false`, with no server on its exception list; and set
+  "Restrict NTLM: Outgoing NTLM traffic to remote servers" to deny, with no exceptions listed. That
+  last policy is machine-wide: it affects every application on the host, so check for other
+  NTLM-dependent applications before enabling it, and it stops NTLM only, not Kerberos and not the
+  connection itself.
 - A refused path is an ordinary tool error the agent can read and correct, for example
   `automation path rejected: outside the write root /work/project/out: /etc/x.docx` or
   `automation filesystem access is not granted: write authority is absent: /work/project/out/x.docx`.

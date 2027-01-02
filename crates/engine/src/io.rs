@@ -719,8 +719,14 @@ impl LocalImages {
             return None;
         }
         let dir = self.dir.as_ref()?;
+        // `rel` comes from the document: check it before the lookup, which would follow a link to a network path.
+        let named = dir.join(rel);
+        // Unconfined, any native name may be read; confined, a name that isn't UTF-8 can't be checked, so it isn't.
+        if crate::file_access::current().is_some() {
+            crate::file_access::check_read(named.to_str()?).ok()?;
+        }
         // Canonical paths have `..` and symlinks resolved, so this keeps both inside the folder.
-        let path = std::fs::canonicalize(dir.join(rel)).ok()?;
+        let path = std::fs::canonicalize(&named).ok()?;
         // The folder is the one the HTML path names, which may be a link from outside the
         // automation read root; the picture itself must be inside it (#3736).
         crate::file_access::check_read(&path.to_string_lossy()).ok()?;
