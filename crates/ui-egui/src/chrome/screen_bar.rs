@@ -6,11 +6,40 @@ use craft::theme::Variant;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{BodyCx, Gap, Props as _, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::layout_components::Row;
+use craft::ui::shell::{EDGE_REVEAL_STRIP, ScreenMode, Slot};
 use egui::Ui;
 use serde_json::json;
 
 use super::Screen;
 use crate::WordApp;
+
+/// Show the Focus controls on entry and while the user is working with them.
+/// The shell's screen bar is always visible, so withdraw that slot after the idle delay.
+pub(crate) fn slot(ui: &Ui, app: &mut WordApp, mode: ScreenMode, chrome_focus: bool) -> Slot {
+    let slot = Slot::new("screenBar");
+    if mode != ScreenMode::Focus {
+        app.chrome.focus_bar_hide_at = None;
+        return slot.screen_bar();
+    }
+    let (now, pointer) = ui.input(|i| (i.time, i.pointer.hover_pos()));
+    let over_bar = pointer.is_some_and(|p| {
+        let window = ui.max_rect();
+        (window.contains(p) && p.y <= window.top() + EDGE_REVEAL_STRIP) || app.chrome.focus_bar_rect.is_some_and(|r| r.contains(p))
+    });
+    if over_bar || chrome_focus || app.keytips_active || app.ribbon_dropped {
+        app.chrome.focus_bar_hide_at = None;
+        return slot.screen_bar();
+    }
+    let hide_at = *app.chrome.focus_bar_hide_at.get_or_insert(now + 2.0);
+    if now >= hide_at {
+        return slot.visible(false);
+    }
+    // A scheduled frame can arrive just before the deadline.
+    if let Ok(remaining) = std::time::Duration::try_from_secs_f64(hide_at - now) {
+        ui.ctx().request_repaint_after(remaining);
+    }
+    slot.screen_bar()
+}
 
 /// Fills the screen-bar slot. Focus: a `more` button that drops the ribbon down over the page and an Exit Focus
 /// button. Immersive: the command search field.
