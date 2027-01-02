@@ -1638,6 +1638,164 @@ fn ctrl_space_clears_formatting_on_windows() {
     assert!(!is_bold(&mut h), "bold cleared after Ctrl+Space");
 }
 
+#[test]
+fn windows_ctrl_shift_arrows_extend_to_paragraph_boundaries() {
+    use wordcraft_doc::{CharProps, Document, Paragraph, Pos, para_block};
+
+    // A synthetic paragraph with automatic wraps, between two separate paragraphs.
+    let wrapped = "The middle paragraph has several words. ".repeat(20);
+    let last = "Final paragraph";
+    let mut doc = Document::new();
+    doc.body =
+        ["First paragraph", wrapped.as_str(), last].into_iter().map(|text| para_block(Paragraph::with_text(text, CharProps::default()))).collect();
+    for os in [craft::host::target::Os::Windows, craft::host::target::Os::Linux] {
+        let mut h = app_harness(WordApp::new(wordcraft_engine::Session::new(doc.clone()), Default::default()));
+        craft::ui::testing::windows::set_os(&h.ctx, os);
+        crate::test_harness::frames(&mut h, 2);
+
+        let middle = Pos::body(1, wrapped.len() / 2);
+        let before = body(h.state());
+        let layout = h.state_mut().session.layout();
+        let chord = Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT;
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        for (key, dir, boundary, repeated) in
+            [(Key::ArrowUp, -1, Pos::body(1, 0), Pos::body(0, 0)), (Key::ArrowDown, 1, Pos::body(2, 0), Pos::body(2, last.len()))]
+        {
+            // A one-line move from the middle stays in this paragraph in both directions.
+            let line = layout.vertical(&middle, None, dir, 0).expect("another wrapped line").0;
+            assert_eq!(line.path, middle.path);
+            assert_ne!(line, boundary);
+
+            run(&mut h, "caret.set", json!({"pos": &middle}));
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(chord), key_event(key, true, chord)]);
+            assert_eq!(h.state().session.sel.anchor, middle, "{os:?} {key:?}");
+            assert_eq!(h.state().session.sel.focus, boundary, "{os:?} {key:?}");
+
+            batch_frame(&mut h, vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: true, modifiers: chord }]);
+            assert_eq!(h.state().session.sel.anchor, middle, "{os:?} {key:?}");
+            assert_eq!(h.state().session.sel.focus, repeated, "{os:?} {key:?}");
+            batch_frame(&mut h, vec![key_event(key, false, chord), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+
+            // Without Shift the caret moves to the paragraph boundary.
+            run(&mut h, "caret.set", json!({"pos": &middle}));
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(ctrl), key_event(key, true, ctrl), key_event(key, false, ctrl)]);
+            assert_eq!(h.state().session.sel.anchor, boundary, "{os:?} {key:?}");
+            assert_eq!(h.state().session.sel.focus, boundary, "{os:?} {key:?}");
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+
+            run(&mut h, "caret.set", json!({"pos": &middle}));
+            let shift = Modifiers::SHIFT;
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(shift), key_event(key, true, shift), key_event(key, false, shift)]);
+            assert_eq!(h.state().session.sel.anchor, middle, "{os:?} {key:?}");
+            assert_eq!(h.state().session.sel.focus, line, "{os:?} {key:?}");
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        }
+        assert_eq!(body(h.state()), before);
+    }
+}
+
+#[test]
+fn ctrl_paragraph_arrows_skip_a_wholly_deleted_paragraph_in_no_markup() {
+    use wordcraft_doc::{Document, Pos};
+
+    let mut h = app_harness(WordApp::new(
+        wordcraft_engine::Session::new(Document::from_text("First paragraph\nDeleted paragraph\nLast paragraph")),
+        Default::default(),
+    ));
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    crate::test_harness::frames(&mut h, 2);
+    run(&mut h, "review.trackChanges", json!({"value": true}));
+    run(&mut h, "select.range", json!({"anchor": Pos::body(0, 4), "focus": Pos::body(2, 0)}));
+    run(&mut h, "text.delete", json!({}));
+    let removed = Pos::body(1, 0);
+    let paragraph = h.state().session.doc.para_at(&removed).unwrap();
+    assert!(paragraph.mark.del.is_some() && paragraph.runs.iter().all(|run| run.props.del.is_some()));
+
+    for (markup, hidden) in [("noMarkup", true), ("all", false)] {
+        run(&mut h, "review.markup", json!({"value": markup}));
+        run(&mut h, "review.trackingOptions", json!({"balloons": "inline"}));
+        let before = h.state().session.doc.clone();
+        let layout = h.state_mut().session.layout();
+        assert_eq!(layout.paragraph_has_height(&removed, 0), !hidden, "{markup}");
+        for (from, key, across) in [
+            (Pos::body(0, 2), Key::ArrowDown, Pos::body(2, 0)),
+            (Pos::body(2, 0), Key::ArrowUp, Pos::body(0, 0)),
+            (Pos::body(2, 2), Key::ArrowUp, Pos::body(2, 0)),
+        ] {
+            assert!(layout.paragraph_has_height(&from, 0) && layout.caret_on(&from, 0).is_some(), "{markup} {from:?}");
+            let target = if hidden || from.off > 0 && key == Key::ArrowUp { across } else { removed.clone() };
+            for (shift, extra) in [(false, Modifiers::NONE), (true, Modifiers::SHIFT)] {
+                run(&mut h, "caret.set", json!({"pos": &from}));
+                let modifiers = Modifiers::CTRL | Modifiers::COMMAND | extra;
+                batch_frame(
+                    &mut h,
+                    vec![egui::Event::ModifiersChanged(modifiers), key_event(key, true, modifiers), key_event(key, false, modifiers)],
+                );
+                let selection = &h.state().session.sel;
+                assert_eq!(selection.focus, target, "{markup} {key:?} shift={shift}");
+                assert_eq!(selection.anchor, if shift { from.clone() } else { target.clone() });
+                batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+            }
+        }
+        assert_eq!(h.state().session.doc, before);
+    }
+}
+
+#[test]
+fn ctrl_paragraph_arrows_skip_a_vertical_merge_continuation() {
+    use wordcraft_doc::{Block, Document, Paragraph, Path, Pos, StoryRef, Table, para_block};
+
+    let mut table = Table::new(3, 2, 360.0);
+    table.merge(0, 1, 1, 1);
+    for row in [1, 2] {
+        table.rows[row].cells[0].blocks = vec![para_block(Paragraph::with_text("Visible cell", Default::default()))];
+    }
+    let mut doc = Document::new();
+    doc.body = vec![std::sync::Arc::new(Block::Table(table))];
+    let mut h = app_harness(WordApp::new(wordcraft_engine::Session::new(doc), Default::default()));
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    crate::test_harness::frames(&mut h, 2);
+
+    let cell = |row, col| Pos { story: StoryRef::Body, path: Path(vec![0, row, col, 0]), off: 0 };
+    let (above, below) = (cell(1, 0), cell(2, 0));
+    let layout = h.state_mut().session.layout();
+    assert!(!layout.paragraph_has_height(&cell(1, 1), 0));
+    assert!(layout.paragraph_has_height(&above, 0) && layout.paragraph_has_height(&below, 0));
+    let before = h.state().session.doc.clone();
+    for (from, key, target) in [(&above, Key::ArrowDown, &below), (&below, Key::ArrowUp, &above)] {
+        for (shift, extra) in [(false, Modifiers::NONE), (true, Modifiers::SHIFT)] {
+            run(&mut h, "caret.set", json!({"pos": from}));
+            let modifiers = Modifiers::CTRL | Modifiers::COMMAND | extra;
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(modifiers), key_event(key, true, modifiers), key_event(key, false, modifiers)]);
+            let session = &h.state().session;
+            // Shift across cell boundaries displays whole cells while retaining the logical endpoints for the next move.
+            let selection = session.sel_ends();
+            assert_eq!(&selection.focus, target, "{key:?} shift={shift}");
+            assert_eq!(&selection.anchor, if shift { from } else { target });
+            if shift {
+                let cells = session.cell_range().expect("Shift across cell boundaries selects whole cells");
+                assert_eq!((&cells.table, cells.rows, cells.cols), (&Path::top(0), (1, 2), (0, 0)));
+                assert_eq!(&session.sel.anchor, &above);
+                let end = session.doc.para_at(&below).unwrap().len();
+                assert_eq!(session.sel.focus, Pos { off: end, ..below.clone() });
+            } else {
+                assert!(session.cell_range().is_none());
+                assert_eq!(&session.sel.focus, target);
+            }
+            batch_frame(&mut h, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+        }
+    }
+
+    // An ordinary empty cell remains a paragraph stop.
+    let empty = cell(2, 1);
+    assert!(layout.paragraph_has_height(&empty, 0));
+    run(&mut h, "caret.set", json!({"pos": &below}));
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    batch_frame(&mut h, vec![egui::Event::ModifiersChanged(ctrl), key_event(Key::ArrowDown, true, ctrl), key_event(Key::ArrowDown, false, ctrl)]);
+    assert_eq!(h.state().session.sel, wordcraft_engine::Selection::caret(empty));
+    assert_eq!(h.state().session.doc, before);
+}
+
 /// #11908: Find Next, Change Case and Word Count (on macOS Find Previous) run from their keys, not the steps of the
 /// framework's find bar, which has the same default keys and no place in WordCraft.
 #[test]
