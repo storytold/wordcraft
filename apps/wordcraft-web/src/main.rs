@@ -8,6 +8,7 @@
 //! browser file picker (bytes arrive through the host's `Files`); Save and Export download.
 //! Preferences (theme, interface size, editing options…) are kept by the settings store in
 //! `localStorage` (`prefs`).
+//! Fonts an admin uploads next to the app (`fonts/manifest.json`) load at start-up (`server_fonts`).
 //! URL flags: `?webgl` forces WebGL2; `?sample` opens the sample document.
 //! `?host=parent` (inside an `<iframe>`) talks to a same-origin parent page instead: it sends the
 //! document to open and stores what WordCraft saves (`host`). A page can also host WordCraft in
@@ -22,6 +23,8 @@ mod copy_formats;
 mod font_order;
 #[cfg(any(target_arch = "wasm32", test))]
 mod prefs;
+#[cfg(any(target_arch = "wasm32", test))]
+mod server_fonts;
 
 #[cfg(target_arch = "wasm32")]
 mod api;

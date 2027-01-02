@@ -65,6 +65,8 @@ pub fn start() {
                     let ctx = cc.egui_ctx.clone();
                     // Fonts the user added on an earlier visit (#582); the app notices them arrive.
                     font_store::load_all(ctx.clone());
+                    // Fonts the site's admin published next to the app (`fonts/manifest.json`).
+                    crate::server_fonts::load_all(ctx.clone());
 
                     // The clipboard: the browser's paste event feeds it; a late paste (a picture read
                     // asynchronously) arrives through `late_offers`. The pass clock counts frames, so a late
