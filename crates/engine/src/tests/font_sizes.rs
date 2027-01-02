@@ -383,3 +383,37 @@ fn the_size_state_of_select_all_includes_the_final_empty_mark() {
     s.run("format.size", &json!({"size": 16})).unwrap();
     assert_eq!(s.run("format.state", &json!({})).unwrap()["size"], json!(16.0));
 }
+
+#[test]
+fn full_paragraph_text_and_caret_state_ignore_unselected_trailing_mark() {
+    // A non-empty paragraph whose text run is bold/16pt while its uncrossed trailing paragraph mark
+    // still has default formatting (e.g. Markdown `**Example**` import).
+    let mut doc = Document::from_text("Example");
+    let at = Pos::body(0, 0);
+    doc.para_mut(at.story, &at.path)
+        .unwrap()
+        .format(0, "Example".len(), &|c| {
+            c.bold = Some(true);
+            c.size = Some(16.0);
+        })
+        .unwrap();
+    let mut s = Session::new(doc);
+
+    // Selecting the paragraph's text (0..7) does not cross a break, so the trailing mark must not
+    // clear bold or mix the size.
+    s.run("select.text", &json!({"text": "Example"})).unwrap();
+    let st = s.run("format.state", &json!({})).unwrap();
+    assert_eq!(st["bold"], json!(true));
+    assert_eq!(st["size"], json!(16.0));
+
+    // A collapsed caret inside the one-word paragraph widens to 0..7 and must report the same.
+    s.run("select.range", &json!({"anchor": Pos::body(0, 3), "focus": Pos::body(0, 3)})).unwrap();
+    let st = s.run("format.state", &json!({})).unwrap();
+    assert_eq!(st["bold"], json!(true));
+    assert_eq!(st["size"], json!(16.0));
+
+    // A collapsed caret without selection and with pending formatting reports the pending state.
+    let mut empty = Session::new(Document::new());
+    empty.run("format.bold", &json!({})).unwrap();
+    assert_eq!(empty.run("format.state", &json!({})).unwrap()["bold"], json!(true));
+}

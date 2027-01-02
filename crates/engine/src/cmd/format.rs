@@ -308,9 +308,12 @@ fn apply_to(s: &mut Session, target: fn(&Session) -> Option<(Pos, Pos)>, f: &dyn
 }
 
 /// Append the formatting of `a..b` as `apply` formats it: the runs in the range to `out`, and the
-/// marks `Document::format_paths` says are formatted too to `marks`. Stops at a paragraph boundary
-/// after 10,000 entries. Callers put the marks after the runs, so a toggle still follows the first
-/// selected character and a selection of only breaks follows the first break.
+/// marks of crossed breaks and selected empty paragraphs to `marks`. A non-empty final paragraph's
+/// own mark is not crossed by the selection, so selecting all text in one paragraph (or a caret
+/// inside a one-word paragraph) does not mix its runs with an unformatted trailing mark. Stops at
+/// a paragraph boundary after 10,000 entries. Callers put the marks after the runs, so a toggle
+/// still follows the first selected character and a selection of only breaks follows the first
+/// break.
 fn push_resolved(s: &Session, a: &Pos, b: &Pos, out: &mut Vec<ResolvedChar>, marks: &mut Vec<ResolvedChar>) {
     for (path, mark) in s.doc.format_paths(a, b) {
         let Some(p) = s.doc.para(a.story, &path) else { continue };
@@ -321,7 +324,7 @@ fn push_resolved(s: &Session, a: &Pos, b: &Pos, out: &mut Vec<ResolvedChar>, mar
                 out.push(s.doc.styles.resolve_char(p.props.style.as_deref(), c));
             }
         }
-        if mark {
+        if mark && (path != b.path || p.is_empty()) {
             marks.push(s.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark));
         }
         if out.len() + marks.len() > 10_000 {
