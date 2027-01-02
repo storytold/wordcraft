@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use craft::behavior::Mixed;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
@@ -22,6 +24,31 @@ use egui::Ui;
 /// The body action that deletes the form's label from the preferences.
 pub(super) const DELETE_LABEL: u32 = 1;
 
+/// Only the Numbering dialog's choices are reused for the next caption of this kind.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptionNumbering {
+    format: String,
+    chapter: bool,
+    chapter_level: u8,
+    separator: String,
+}
+
+/// Discard an unreadable label's settings without losing the other preferences.
+pub(crate) fn read_numbering<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, CaptionNumbering>, D::Error> {
+    let Value::Object(entries) = Value::deserialize(d)? else { return Ok(BTreeMap::new()) };
+    Ok(entries
+        .into_iter()
+        .filter_map(|(label, value)| {
+            let n: CaptionNumbering = serde_json::from_value(value).ok()?;
+            ((1..=9).contains(&n.chapter_level)
+                && NUMBER_FORMATS.iter().any(|(key, _)| *key == n.format)
+                && SEPARATORS.iter().any(|(key, _)| *key == n.separator))
+            .then_some((label, n))
+        })
+        .collect())
+}
+
 /// The Caption dialog's fields.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -42,6 +69,8 @@ pub struct CaptionForm {
     pub separator: String,
     #[serde(skip)]
     preview: Option<CaptionPreview>,
+    #[serde(skip)]
+    numbering: BTreeMap<String, CaptionNumbering>,
     /// Custom labels that Delete Label took off the form and that the preferences have yet to drop.
     #[serde(skip)]
     pub(super) deleted: Vec<String>,
@@ -70,19 +99,19 @@ impl CaptionForm {
                 .is_some_and(|b| matches!(&**b, Block::Table(_)));
         let last = &app.ui.last_caption_label;
         let label = if labels.contains(last) { last.as_str() } else { "Figure" };
-        CaptionForm {
-            label: if in_table { "Table" } else { label }.into(),
-            labels,
-            text: String::new(),
-            position: "below".into(),
-            exclude_label: false,
-            format: "ARABIC".into(),
-            chapter: false,
-            chapter_level: 1,
-            separator: "-".into(),
-            preview: None,
-            deleted: Vec::new(),
-        }
+        let mut form = CaptionForm { labels, position: "below".into(), numbering: app.ui.caption_numbering.clone(), ..Default::default() };
+        form.select_label(if in_table { "Table" } else { label }.into());
+        form
+    }
+
+    fn select_label(&mut self, label: String) {
+        let n = self.numbering.get(&label);
+        self.format = n.map_or_else(|| "ARABIC".into(), |n| n.format.clone());
+        self.chapter = n.is_some_and(|n| n.chapter);
+        self.chapter_level = n.map_or(1, |n| n.chapter_level);
+        self.separator = n.map_or_else(|| "-".into(), |n| n.separator.clone());
+        self.label = label;
+        self.preview = None;
     }
 
     /// The number as it will show (`Figure 1-A`).
@@ -176,7 +205,7 @@ impl WordForm for CaptionForm {
             .flatten()
             && label != self.label
         {
-            self.label = label;
+            self.select_label(label);
             ui.ctx().request_repaint();
         }
         let position_title = Label::from(tl!("Position:").to_string());
@@ -208,7 +237,9 @@ impl WordForm for CaptionForm {
         let custom = !BUILT_IN_LABELS.contains(&self.label.as_str());
         if Button::new(Label::from(tl!("Delete Label").to_string())).enabled(custom).show(ui).clicked() {
             self.labels.retain(|l| *l != self.label);
-            self.deleted.push(std::mem::replace(&mut self.label, "Figure".into()));
+            self.numbering.remove(&self.label);
+            self.deleted.push(self.label.clone());
+            self.select_label("Figure".into());
             asks.push(Asks::Act(DELETE_LABEL));
         }
         if Button::new(Label::from(tl!("Numbering…").to_string())).show(ui).clicked() {
@@ -225,7 +256,9 @@ impl WordForm for CaptionForm {
                     if !self.labels.contains(&name) {
                         self.labels.push(name.clone());
                     }
-                    self.label = name;
+                    if self.label != name {
+                        self.select_label(name);
+                    }
                 }
             }
             "captionNumbering" => {
@@ -240,15 +273,27 @@ impl WordForm for CaptionForm {
         }
     }
 
-    /// Every preference write of the Caption dialog: the last label after OK, and the custom labels
+    /// Every preference write of the Caption dialog: the label and numbering after insertion, and the custom labels
     /// the form deleted with Delete Label (a label another WordCraft process added since the form
     /// opened stays).
-    fn applied(&mut self, app: &mut WordApp, filed: Filed, _outcome: Result<&[Value], &str>) {
+    fn applied(&mut self, app: &mut WordApp, filed: Filed, outcome: Result<&[Value], &str>) {
         match filed {
-            Filed::Ok => app.ui.last_caption_label = self.label.clone(),
+            Filed::Ok if outcome.is_ok() => {
+                app.ui.last_caption_label = self.label.clone();
+                app.ui.caption_numbering.insert(
+                    self.label.clone(),
+                    CaptionNumbering {
+                        format: self.format.clone(),
+                        chapter: self.chapter,
+                        chapter_level: self.chapter_level,
+                        separator: self.separator.clone(),
+                    },
+                );
+            }
             Filed::Act(DELETE_LABEL) => {
                 let gone = std::mem::take(&mut self.deleted);
                 app.ui.caption_labels.retain(|l| !gone.contains(l));
+                app.ui.caption_numbering.retain(|l, _| !gone.contains(l));
             }
             _ => {}
         }
