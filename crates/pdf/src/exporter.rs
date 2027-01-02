@@ -435,7 +435,7 @@ impl Exporter<'_> {
         if !self.opts.include_markup {
             dropped.extend(p.deleted_ranges());
         }
-        p.text_without(&dropped)
+        wordcraft_doc::para::one_line(&p.text_without(&dropped))
     }
 
     /// The structure entry for a paragraph on this page. A heading starts at its first visible line.

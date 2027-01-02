@@ -383,7 +383,7 @@ fn entries_for(s: &mut Session, kind: &str) -> Vec<(String, bool)> {
         if let Some(ident) = &figures {
             if captioned_as(&s.doc, p, ident) {
                 let text = if bare { caption_body(p, &ident.replace('_', " ")) } else { p.plain_text() };
-                marks.push((text, Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
+                marks.push((wordcraft_doc::para::one_line(&text), Pos { story: StoryRef::Body, path: path.clone(), off: 0 }));
             }
             continue;
         }

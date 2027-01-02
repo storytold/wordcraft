@@ -169,6 +169,19 @@ fn index_and_figures() {
     assert!(fields(&s).contains(&(format!("REF {name} \\h"), "Figure 1".to_string())), "{:?}", fields(&s));
 }
 
+/// A heading with nothing but a break has no name to refer to: it is not a target, and no other
+/// heading is taken for it.
+#[test]
+fn a_heading_of_breaks_alone_is_no_cross_reference_target() {
+    let mut d = wordcraft_doc::Document::from_text("First\n\u{e}\nSecond");
+    for b in &mut d.body {
+        let wordcraft_doc::Block::Para(p) = std::sync::Arc::make_mut(b) else { panic!("a paragraph") };
+        p.props.outline_level = Some(0);
+    }
+    let names: Vec<String> = ref_targets(&Session::new(d), "heading").into_iter().map(|t| t.0).collect();
+    assert_eq!(names, ["First", "Second"]);
+}
+
 /// #2940: a caption with a label of the person's own (Insert Caption › New Label) is a
 /// cross-reference type of its own, `label:<Name>`, next to Figure, Table and Equation.
 #[test]
