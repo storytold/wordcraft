@@ -126,26 +126,37 @@ pub(super) fn list(s: &mut Session, v: &Value, default: ListKind) -> CmdResult {
     })
 }
 
+/// Effective list numbering of `para` (direct or from its paragraph style), omitting `num == 0`.
+fn effective_numbering(doc: &wordcraft_doc::Document, para: &wordcraft_doc::Paragraph) -> Option<NumRef> {
+    para.props.numbering.or_else(|| doc.styles.resolve_para(&para.props).numbering).filter(|n| n.num != 0)
+}
+
 pub(super) fn restart_numbering(s: &mut Session, _: &Value) -> CmdResult {
     let f = s.sel.focus.clone();
-    let Some(n) = s.doc.para_at(&f).and_then(|p| p.props.numbering).filter(|n| n.num != 0) else {
+    let Some(n) = s.doc.para_at(&f).and_then(|p| effective_numbering(&s.doc, p)) else {
         return Err(CmdError::Failed("not in a numbered list".into()));
     };
-    let new = Arc::make_mut(&mut s.doc.numbering).restart(n.num).ok_or_else(|| CmdError::Failed("bad list".into()))?;
-    // This paragraph and the following ones of the same list use the new instance.
+    let abs = s.doc.numbering.abstract_of(n.num).map(|a| a.id);
+    let new = Arc::make_mut(&mut s.doc.numbering).restart_level(n.num, n.level).ok_or_else(|| CmdError::Failed("bad list".into()))?;
+    // This paragraph and the following ones at the same or deeper levels of this list use the new
+    // instance, stopping at a higher level or a non-empty unnumbered paragraph.
     let paths: Vec<_> = s.doc.para_paths(f.story).into_iter().filter(|p| *p >= f.path).collect();
     for path in paths {
-        let para = s.doc.para_mut(f.story, &path)?;
-        match para.props.numbering {
+        let Some(para) = s.doc.para(f.story, &path) else { continue };
+        match effective_numbering(&s.doc, para) {
             Some(x) if x.num == n.num => {
+                if x.level < n.level {
+                    break;
+                }
+                let para = s.doc.para_mut(f.story, &path)?;
                 para.props.numbering = Some(NumRef { num: new, level: x.level });
                 para.touch();
             }
-            _ => {
-                if para.props.numbering.is_none() && !para.is_empty() {
-                    break;
-                }
+            Some(x) if abs.is_some() && s.doc.numbering.abstract_of(x.num).map(|a| a.id) == abs && x.level < n.level => {
+                break;
             }
+            None if !para.is_empty() => break,
+            _ => {}
         }
     }
     sel_result(s)

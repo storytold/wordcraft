@@ -328,6 +328,19 @@ impl Numbering {
         self.nums.push(Num { id: nid, abstract_id: a, start_overrides, level_overrides });
         Some(nid)
     }
+    /// A new `num` that restarts `level` of an existing list at its own effective start, leaving
+    /// higher levels to keep counting (`None`: no such list or level, or list ids are all taken).
+    pub fn restart_level(&mut self, num: u32, level: u8) -> Option<u32> {
+        let level = level.min(8);
+        let source = self.num(num)?;
+        let a = source.abstract_id;
+        self.abstracts.iter().find(|x| x.id == a)?;
+        let start = self.level(num, level)?.start;
+        let level_overrides = source.level_overrides.clone();
+        let nid = self.free_num_id()?;
+        self.nums.push(Num { id: nid, abstract_id: a, start_overrides: vec![(level, start)], level_overrides });
+        Some(nid)
+    }
     /// Find an existing list whose first level matches `kind`, so consecutive bullet clicks reuse it.
     pub fn find_kind(&self, kind: ListKind) -> Option<u32> {
         let want = levels_for(kind);
@@ -1188,5 +1201,25 @@ mod tests {
         assert_eq!(replayed_restart.state.len(), 1);
         assert!(replayed_restart.seen.is_empty());
         assert_eq!(replayed_restart.next_label_indexed(&index, shared_restart, 0).unwrap().0, "1.");
+    }
+
+    #[test]
+    fn restart_level_only_restarts_the_requested_level() {
+        let mut n = Numbering::default();
+        let id = n.add_list(ListKind::Numbered);
+        let own = Level { format: NumFormat::LowerLetter, text: "(%2)".into(), start: 3, ..Level::default() };
+        if let Some(num) = n.nums.iter_mut().find(|x| x.id == id) {
+            num.level_overrides.push((1, own.clone()));
+        }
+        let r = n.restart_level(id, 1).unwrap();
+        assert_eq!(n.num(r).unwrap().start_overrides, vec![(1, 3)]);
+        assert_eq!(n.num(r).unwrap().level_overrides, vec![(1, own)]);
+        let mut c = Counters::default();
+        assert_eq!(c.next_label(&n, id, 0).unwrap().0, "1.");
+        assert_eq!(c.next_label(&n, id, 1).unwrap().0, "(c)");
+        assert_eq!(c.next_label(&n, id, 1).unwrap().0, "(d)");
+        assert_eq!(c.next_label(&n, r, 1).unwrap().0, "(c)");
+        assert_eq!(c.next_label(&n, r, 0).unwrap().0, "2.");
+        assert_eq!(n.restart_level(999, 0), None);
     }
 }
