@@ -57,13 +57,27 @@ pub(crate) fn separate(doc: &mut Document) {
     if copies.is_empty() {
         return;
     }
-    // Past every comment and anchor, so an anchor without a comment doesn't gain one.
-    let mut next = doc.comments.keys().chain(total.keys()).max().and_then(|id| id.checked_add(1));
+    // Past every comment and anchor, so an anchor without a comment doesn't gain one. When the
+    // highest id is `u32::MAX`, the unused ids below it are taken in order.
+    let mut used: BTreeSet<u32> = doc.comments.keys().chain(total.keys()).copied().collect();
+    let mut next = used.last().and_then(|id| id.checked_add(1));
+    let mut low = 0u32;
     let mut left = MAX_COPIES;
     let mut fresh = || {
         left = left.checked_sub(1)?;
-        let id = next?;
-        next = id.checked_add(1);
+        let id = match next {
+            Some(id) => {
+                next = id.checked_add(1);
+                id
+            }
+            None => {
+                while used.contains(&low) {
+                    low = low.checked_add(1)?;
+                }
+                low
+            }
+        };
+        used.insert(id);
         Some(id)
     };
     for (story, counts) in stories {
@@ -107,8 +121,8 @@ pub(crate) fn separate(doc: &mut Document) {
     }
 }
 
-/// Renumber one story's anchors in document order. Its last start (or end) also serves the
-/// copies that have none of their own, through extra anchors beside it.
+/// Renumber one story's anchors in document order. Copies that have no start (or end) of their
+/// own are served by the first start (or the last end), through extra anchors beside it.
 fn relabel(blocks: &mut Blocks, slots: &mut Slots, copies: &BTreeMap<u32, Vec<u32>>) {
     for block in blocks {
         each_para_mut(Arc::make_mut(block), 0, &mut |p| {
@@ -120,7 +134,15 @@ fn relabel(blocks: &mut Blocks, slots: &mut Slots, copies: &BTreeMap<u32, Vec<u3
                     let (base, n, seen) = slots.get_mut(&id)?;
                     let (i, len, most) = (*seen.get(side)?, *n.get(side)?, n[0].max(n[1]));
                     *seen.get_mut(side)? += 1;
-                    Some((k, off, id, side, *base + i..*base + if i + 1 == len { most } else { i + 1 }))
+                    // The side with fewer anchors shares one with the others: the first start
+                    // (it opens before the ends it serves) or the last end.
+                    let missing = most - len;
+                    let range = match side {
+                        0 if i == 0 => 0..missing + 1,
+                        0 => i + missing..i + missing + 1,
+                        _ => i..if i + 1 == len { most } else { i + 1 },
+                    };
+                    Some((k, off, id, side, *base + range.start..*base + range.end))
                 })
                 .collect();
             // Last first, so inserting leaves the earlier offsets and indices alone.

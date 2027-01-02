@@ -61,6 +61,34 @@ fn repeated_anchors_are_saved_under_their_own_ids() {
 }
 
 #[test]
+fn every_split_range_is_saved_whole() {
+    // A start and an end of one id are paired in order: no copy ends before it starts.
+    for (spec, order) in [("SEESE", ["0", "1", "0", "1", "2", "2"]), ("SSESE", ["0", "1", "0", "2", "1", "2"])] {
+        let bytes = saved(&doc(spec, 0), 3);
+        let xml = part(&bytes, "word/document.xml");
+        let ids: Vec<&str> = xml.split("<w:commentRange").skip(1).filter_map(|e| e.split_once("w:id=\"")?.1.split('"').next()).collect();
+        assert_eq!(ids, order, "{spec}");
+        for id in ["0", "1", "2"] {
+            let at = |tag: &str| ids.iter().zip(xml.split("<w:commentRange").skip(1)).position(|(i, e)| *i == id && e.starts_with(tag));
+            assert!(at("Start") < at("End"), "{spec} {id}");
+        }
+    }
+}
+
+#[test]
+fn copies_use_unused_ids_when_the_highest_is_taken() {
+    let mut d = doc("SESE", 0);
+    d.comments.insert(u32::MAX, d.comments[&0].clone());
+    let bytes = wordcraft_docx::write(&d).unwrap();
+    let ids = values(&part(&bytes, "word/comments.xml"), "w:comment", "w:id");
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    let body = part(&bytes, "word/document.xml");
+    let mut starts = values(&body, "w:commentRangeStart", "w:id");
+    starts.sort();
+    assert_eq!(starts, ["0", "1"]);
+}
+
+#[test]
 fn a_repeated_comment_takes_its_replies_along() {
     let bytes = wordcraft_docx::write(&doc("SESE", 2)).unwrap();
     let comments = part(&bytes, "word/comments.xml");
