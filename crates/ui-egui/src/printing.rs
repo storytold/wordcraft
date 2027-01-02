@@ -16,13 +16,13 @@ pub fn commands(app: &crate::WordApp) -> Vec<Value> {
         Some(_) => true,
         None => false,
     };
-    let submit_params = "pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; copies?: integer 1..999; collate?: bool; orientation?: auto|portrait|landscape; paper?: none|Layout › Size name|form ID from ui.printPage. Scales the output and keeps the document’s size. Native uses the selected printer, duplex and grayscale from ui.printSettings; omitted copies/collation use current settings. Browser printing opens its dialog. Submits only when explicitly executed.";
+    let submit_params = "pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; copies?: integer 1..999; collate?: bool; orientation?: auto|portrait|landscape; paper?: none|Layout › Size name|form ID from ui.printPage. Scales the output and keeps the document’s size. Native uses the selected printer, duplex and grayscale from ui.printSettings; native printer scaling follows ui.printPage; omitted copies/collation use current settings. Browser printing opens its dialog. Submits only when explicitly executed.";
     vec![
         json!({"id":"ui.printSettings", "label":"Print settings", "location":"File › Print", "shortcut":null,
             "params":"printer?: discovered name; copies?: integer 1..999; duplex?: printerDefault|off|longEdge|shortEdge|null; grayscale?: bool; refresh?: bool. Empty params inspect printer/copies/duplex/grayscale, printers, busy/discovering/ready and status/detail. Updates are atomic; refresh discovers only on native hosts. Never submits or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printPage", "label":"Print page settings", "location":"File › Print", "shortcut":null,
-            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name|form ID from printerPapers; preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect, including the selected printer’s available forms. Updates are atomic. Never prints or opens a dialog.",
+            "params":"range?: all|current|selection|custom; pages?: string (1-3,5); parity?: all|odd|even; orientation?: auto|portrait|landscape; pagesPerSheet?: 1|2|4|6|9|16|booklet|bookletReverse; paper?: none|Layout › Size name|form ID from printerPapers; shrinkToFit?: bool (native printers only, defaults to true, false for exact forms, null when unavailable); preview?: sheet index (0-based); zoom?: number 0.1..5 or null (fit). Empty params inspect, including the selected printer’s available forms. Updates are atomic. Never prints or opens a dialog.",
             "enabled":true}),
         json!({"id":"ui.printSubmit", "label":"Submit print job", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
         json!({"id":"ui.print", "label":"Print (alias of ui.printSubmit)", "location":"File › Print", "shortcut":null, "params":submit_params, "enabled":enabled}),
@@ -110,9 +110,9 @@ fn one_of<'a>(object: &'a serde_json::Map<String, Value>, key: &str, ids: impl I
 /// Never prints or opens a dialog. Paper discovery runs on a separate worker.
 pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Value, String> {
     let object = params.as_object().ok_or("print page settings must be an object")?;
-    const KEYS: [&str; 8] = ["range", "pages", "parity", "orientation", "pagesPerSheet", "paper", "preview", "zoom"];
+    const KEYS: [&str; 9] = ["range", "pages", "parity", "orientation", "pagesPerSheet", "paper", "shrinkToFit", "preview", "zoom"];
     if object.keys().any(|key| !KEYS.contains(&key.as_str())) {
-        return Err("unknown print page setting; use range, pages, parity, orientation, pagesPerSheet, paper, preview or zoom".into());
+        return Err("unknown print page setting; use range, pages, parity, orientation, pagesPerSheet, paper, shrinkToFit, preview or zoom".into());
     }
     update_papers(app, false, None);
     let mut next = app.print.settings.clone();
@@ -142,6 +142,18 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
             _ => return Err("paper must be none, a Layout › Size name or a form from the selected printer".into()),
         }
     }
+    let native = app.services.print.as_ref().is_some_and(|spool| spool.chooses_printer());
+    let exact = app.print.papers.requires_exact(printer_name(&app.printing.settings), &next.paper);
+    if let Some(value) = object.get("shrinkToFit") {
+        let shrink = value.as_bool().ok_or("shrinkToFit must be a boolean")?;
+        if !native {
+            return Err("shrinkToFit requires a native printer".into());
+        }
+        if exact && shrink {
+            return Err("the selected printer paper requires exact size".into());
+        }
+        next.shrink_to_fit = shrink;
+    }
     if let Some(value) = object.get("pages") {
         let pages = value.as_str().filter(|pages| pages.chars().count() <= wordcraft_engine::print::MAX_SPEC_CHARS);
         next.pages = pages.ok_or("pages must be a page list of at most 500 characters")?.to_owned();
@@ -167,6 +179,7 @@ pub(crate) fn print_page(app: &mut crate::WordApp, params: &Value) -> Result<Val
     Ok(json!({
         "range": settings.range, "pages": settings.pages, "parity": settings.parity, "orientation": settings.orientation,
         "pagesPerSheet": settings.pages_per_sheet, "paper": settings.paper, "preview": settings.preview,
+        "shrinkToFit": native.then_some(!exact && settings.shrink_to_fit),
         "printerPapers": app.print.papers.forms.iter().map(|(id, form)| json!({"id": id, "name": form.name, "size": form.size})).collect::<Vec<_>>(),
         "zoom": if app.print.view.fit { Value::Null } else { json!(app.print.view.transform.scale) },
     }))
@@ -325,7 +338,8 @@ impl crate::WordApp {
             return;
         }
         let Some(open) = self.services.print_properties.as_ref() else { return };
-        let mut job = job_of(&self.printing.settings, self.print.settings.collate, Vec::new());
+        let exact = self.print.papers.requires_exact(&request.queue, &self.print.settings.paper);
+        let mut job = job_of(&self.printing.settings, self.print.settings.collate, !exact && self.print.settings.shrink_to_fit, Vec::new());
         job.driver_settings = self
             .print
             .driver_properties
@@ -358,9 +372,9 @@ impl crate::WordApp {
     }
 }
 
-/// The spooler's job for `settings`: the app's choices, shrink-to-fit paper and the options list.
+/// The spooler's job for `settings`: the app's choices, scaling and the options list.
 // PLAN: assumed `craft::print` is reachable from ui-egui (the Job is built here, as apps/wordcraft/src/print.rs did).
-fn job_of(settings: &Settings, collate: bool, options: Vec<(String, String)>) -> craft::print::Job {
+fn job_of(settings: &Settings, collate: bool, shrink: bool, options: Vec<(String, String)>) -> craft::print::Job {
     craft::print::Job {
         printer: Some(printer_name(settings)).filter(|name| !name.is_empty()).map(str::to_owned),
         copies: settings.copies.clamp(1, 999),
@@ -372,7 +386,7 @@ fn job_of(settings: &Settings, collate: bool, options: Vec<(String, String)>) ->
         }),
         grayscale: settings.grayscale,
         grey_pages: false,
-        scaling: craft::print::Scaling::ShrinkToFit,
+        scaling: if shrink { craft::print::Scaling::ShrinkToFit } else { craft::print::Scaling::Exact },
         title: "WordCraft document".into(),
         options,
         driver_settings: None,
@@ -481,10 +495,7 @@ pub fn submit(app: &mut crate::WordApp, params: &Value) -> Result<Value, String>
         } else {
             print_options.push(("orientation-requested".into(), "3".into()));
         }
-        let mut job = job_of(&settings, collate, print_options);
-        if exact {
-            job.scaling = craft::print::Scaling::Exact;
-        }
+        let mut job = job_of(&settings, collate, !exact && app.print.settings.shrink_to_fit, print_options);
         if app.ui.backstage
             && app.ui.backstage_page == "print"
             && let Some(settings) = app.print.driver_properties.take_settings_for(app.session.document_id(), job.printer.as_deref())

@@ -1,0 +1,1 @@
+- 2026-12-31 · File › Print can turn off shrinking to the printable area on native printers. Printer forms that require an exact size keep it (#5342).
