@@ -497,6 +497,7 @@ fn bullets_menu(ui: &mut Ui, cx: &mut BodyCx<'_>, app: &mut WordApp) {
         }
     }
     MenuItem::command(CommandRef::with_params("para.bullets", json!({"off": true}))).label(tl!("None").to_string()).show(ui);
+    MenuItem::command(CommandRef::new("para.convertTypedBullets")).label(tl!("Convert Typed Bullets")).show(ui);
     bullet_list_items(ui, cx, app);
     Divider::horizontal().show(ui);
     skip_blank_list_paragraphs_option(ui, app);

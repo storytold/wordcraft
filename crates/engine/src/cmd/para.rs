@@ -170,6 +170,9 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("para.heading2", "Heading 2", "Home › Styles", |s, v| apply_paragraph_style(s, v, "Heading2")).key("Mod+Alt+2"),
         CommandSpec::new("para.heading3", "Heading 3", "Home › Styles", |s, v| apply_paragraph_style(s, v, "Heading3")).key("Mod+Alt+3"),
         CommandSpec::new("para.bullets", "Bullets", "Home › Paragraph", |s, v| list(s, v, ListKind::Bullet)).params(r#"{"kind"?: "bullet" | single char, "off"?: bool}"#).key("Mod+Shift+L"),
+        CommandSpec::new("para.convertTypedBullets", "Convert Typed Bullets", "Home › Paragraph › Bullets", tools::convert_typed_bullets)
+            .params("{} — convert two or more selected whole body paragraphs starting with -, * or • and a space or tab into a bulleted list")
+            .when(tools::typed_bullets_disabled),
         CommandSpec::new("para.numbering", "Numbering", "Home › Paragraph", |s, v| list(s, v, ListKind::Numbered))
             .params(r#"{"kind"?: "numbered|numberedParen|outline|upperLetter|lowerLetter|lowerLetterDot|lowerRoman", "off"?: bool}"#),
         CommandSpec::new("para.multilevel", "Multilevel List", "Home › Paragraph", |s, v| list(s, v, ListKind::Legal)).params(r#"{"kind"?: "legal|outline"}"#),

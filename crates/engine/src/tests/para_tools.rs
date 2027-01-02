@@ -23,6 +23,78 @@ fn select_all(s: &mut Session) {
     run(s, "select.all", json!({}));
 }
 
+#[test]
+fn convert_typed_bullets_keeps_runs_and_the_reversed_selection_in_one_undo_step() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\n- red\n*\tgreen\n•  blue\nAfter"));
+    run(&mut s, "select.text", json!({"text": "blue"}));
+    run(&mut s, "format.bold", json!({"value": true}));
+    s.sel = crate::Selection { anchor: Pos::body(3, "•  blue".len()), focus: Pos::body(1, 0) };
+    let before = (s.doc.clone(), s.sel.clone());
+    run(&mut s, "para.convertTypedBullets", json!({}));
+    let para = |i| s.doc.para_at(&Pos::body(i, 0)).unwrap();
+    assert_eq!(text(&s), "Intro\nred\ngreen\nblue\nAfter");
+    let list = para(1).props.numbering.unwrap();
+    assert_eq!(s.doc.numbering.level(list.num, list.level).unwrap().format, wordcraft_doc::section::NumFormat::Bullet);
+    assert!(para(0).props.numbering.is_none() && para(4).props.numbering.is_none());
+    assert!((1..=3).all(|i| para(i).props.numbering == Some(list)));
+    assert_eq!(para(3).props_of_char(0).bold, Some(true));
+    assert_eq!(s.sel, crate::Selection { anchor: Pos::body(3, "blue".len()), focus: Pos::body(1, 0) });
+    assert!(s.undo());
+    assert_eq!((s.doc, s.sel), before);
+}
+
+#[test]
+fn convert_typed_bullets_refuses_non_lists_and_existing_lists_before_editing() {
+    for input in ["- one", "- one\nordinary text", "- one\n-2", "- one\n*  ", "- one\n\n- two"] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text(input));
+        select_all(&mut s);
+        let before = s.doc.clone();
+        assert!(s.run("para.convertTypedBullets", &json!({})).is_err(), "{input}");
+        assert_eq!(s.doc, before);
+        assert!(!s.can_undo());
+    }
+    let mut s = Session::new(wordcraft_doc::Document::from_text("- one\n- two"));
+    run(&mut s, "para.numbering", json!({}));
+    select_all(&mut s);
+    let before = s.doc.clone();
+    assert!(s.run("para.convertTypedBullets", &json!({})).is_err());
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn convert_typed_bullets_refuses_partial_selections_and_locked_items() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("- one\n- two"));
+    s.sel = crate::Selection { anchor: Pos::body(0, 0), focus: Pos::body(1, "- tw".len()) };
+    let before = s.doc.clone();
+    assert!(s.run("para.convertTypedBullets", &json!({})).is_err());
+    assert_eq!(s.doc, before);
+    run(&mut s, "select.text", json!({"text":"two"}));
+    run(&mut s, "developer.richText", json!({"tag":"locked"}));
+    run(&mut s, "developer.properties", json!({"control":"locked", "lockEdit":true}));
+    select_all(&mut s);
+    let before = s.doc.clone();
+    let err = s.run("para.convertTypedBullets", &json!({})).unwrap_err();
+    assert!(err.to_string().contains("can't be edited"), "{err}");
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn convert_typed_bullets_tracks_the_deleted_prefixes() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("- first\n- second"));
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    select_all(&mut s);
+    run(&mut s, "para.convertTypedBullets", json!({}));
+    assert!(first_deleted(&s, 0));
+    assert_eq!(text(&s), "- first\n- second");
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(text(&s), "- first\n- second");
+    assert_eq!(listed(&s), [false, false]);
+    assert!(s.undo());
+    run(&mut s, "review.acceptAll", json!({}));
+    assert_eq!(text(&s), "first\nsecond");
+    assert!(s.doc.para_at(&Pos::body(1, 0)).unwrap().props.numbering.is_some());
+}
+
 /// One paragraph with `\n` as manual line breaks, typed as text.
 fn type_breaks(s: &mut Session, t: &str) {
     run(s, "text.insert", json!({"text": t}));

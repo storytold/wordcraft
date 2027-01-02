@@ -491,6 +491,18 @@ fn open_bullets_menu(h: &mut Harness) {
     crate::test_harness::frames(h, 3);
 }
 
+#[test]
+fn convert_typed_bullets_from_home_removes_the_typed_markers() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("- first\n- second")), Default::default());
+    app.run("select.all", json!({})).unwrap();
+    let mut h = tab_harness(app, "Home");
+    open_bullets_menu(&mut h);
+    click_row(&mut h, "Convert Typed Bullets");
+    let doc = &h.state().session.doc;
+    assert_eq!(doc.plain_text(wordcraft_doc::StoryRef::Body), "first\nsecond");
+    assert!(doc.para_at(&wordcraft_doc::Pos::body(1, 0)).unwrap().props.numbering.is_some());
+}
+
 /// The Home tab with Change List Level › open on `app`'s list.
 fn open_level_menu(app: WordApp) -> Harness {
     let mut h = tab_harness(app, "Home");
