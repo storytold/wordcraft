@@ -547,6 +547,10 @@ fn print_booklet_choice_updates_sheet_preview() {
     h.run_steps(4);
     assert_eq!(page_of(h.state_mut())["pagesPerSheet"], "4");
     assert!(h.query(By::new().role(egui::accesskit::Role::Group).label("Sheet 2 of 2")).is_some());
+    h.state_mut().run("ui.printPage", json!({"pagesPerSheet": 8})).unwrap();
+    h.run_steps(4);
+    assert_eq!(page_of(h.state_mut())["pagesPerSheet"], "8");
+    assert!(h.query(By::new().role(egui::accesskit::Role::Group).label("Sheet 1 of 1")).is_some());
 }
 
 /// Changing a late-page range opens its first physical sheet in single-page and N-up previews.

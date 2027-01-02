@@ -8,7 +8,7 @@ pub enum Imposition {
     /// Keep one logical page per PDF page.
     #[default]
     Single,
-    /// Fill a fixed grid in row order; supported counts are 2, 4, 6, 9 and 16.
+    /// Fill a fixed grid in row order; supported counts are 2, 4, 6, 8, 9 and 16.
     NUp(u8),
     /// Pad to a multiple of four and pair outer/inner pages for duplex folding.
     Booklet { reverse: bool },
@@ -42,7 +42,7 @@ pub struct Sheet {
 
 impl Imposition {
     /// Plan one copy, keeping selected page order and padding only after its last page.
-    /// Paper defaults to the first selected page. Two-up and booklets use landscape sheets.
+    /// Paper defaults to the first selected page. Two-up, eight-up and booklets use landscape sheets.
     pub fn sheets(self, lay: &DocLayout, pages: &[usize], paper: Option<(f32, f32)>) -> Result<Vec<Sheet>, PdfError> {
         if pages.is_empty() {
             return Err(PdfError::NoPages);
@@ -72,17 +72,17 @@ impl Imposition {
         }
         let (cols, rows) = match self {
             Self::Single => (1, 1),
-            Self::NUp(2) | Self::Booklet { .. } => {
+            Self::NUp(2 | 8) | Self::Booklet { .. } => {
                 if width < height {
                     std::mem::swap(&mut width, &mut height);
                 }
-                (2, 1)
+                if self == Self::NUp(8) { (4, 2) } else { (2, 1) }
             }
             Self::NUp(4) => (2, 2),
             Self::NUp(6) => (2, 3),
             Self::NUp(9) => (3, 3),
             Self::NUp(16) => (4, 4),
-            Self::NUp(_) => return Err(PdfError::Write("pages per sheet must be 1, 2, 4, 6, 9 or 16".into())),
+            Self::NUp(_) => return Err(PdfError::Write("pages per sheet must be 1, 2, 4, 6, 8, 9 or 16".into())),
         };
         let ordered: Vec<Option<usize>> = match self {
             Self::Booklet { reverse } => {
