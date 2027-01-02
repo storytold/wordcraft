@@ -176,6 +176,7 @@ fn label_for(prop: &str) -> Option<&'static str> {
         "eastAsianLayout" => "East Asian typography",
         "textEffects" => "Text effects",
         "link" => "Linked style",
+        "linkLocation" => "Location in linked document",
         "align" => "Alignment",
         "indentLeft" => "Left indent",
         "indentRight" => "Right indent",

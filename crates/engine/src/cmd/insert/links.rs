@@ -61,6 +61,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
             crate::cmd::mark_inline_insertion(s, &mut props);
         }
         props.link = Some(url.clone());
+        props.link_location = None;
         props.style = style;
         let at = s.sel.focus.clone();
         let end = s.doc.insert_text(&at, &text, &props)?;
@@ -73,6 +74,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         let start = Pos { off: end.off.saturating_sub(text.len()), ..end.clone() };
         s.doc.format_range(&start, &end, &|c| {
             c.link = Some(url.clone());
+            c.link_location = None;
             c.style = style.clone();
         })?;
         s.sel = Selection::caret(end);
@@ -84,6 +86,7 @@ pub(super) fn link(s: &mut Session, v: &Value) -> CmdResult {
         let (a, b) = s.sel.ordered();
         s.doc.format_range(&a, &b, &|c| {
             c.link = Some(url.clone());
+            c.link_location = None;
             c.style = style.clone();
         })?;
         if kept {
