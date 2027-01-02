@@ -296,6 +296,24 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     if let Some(layout) = current_layout(app) {
         Section::fixed(tl!("Layout & Properties")).show(ui, |ui, _| layout_section(app, ui, &layout));
     }
+    let (target, effects) = effect_target(app, &shapes);
+    if !effects.is_empty() {
+        Section::fixed(tl!("Effects")).show(ui, |ui, _| {
+            if app.canvas.pending_effects_focus == Some(target) {
+                let ctx = ui.ctx().clone();
+                let (_, took) = craft::ui::runtime::focus::request_first_in(&ctx, || effects_section(app, ui, target, &effects));
+                if took {
+                    app.canvas.pending_effects_focus = None;
+                }
+            } else {
+                effects_section(app, ui, target, &effects);
+            }
+        });
+    }
+}
+
+/// A canvas can have a fill and outline, but only shapes and text boxes have effects.
+fn effect_target(app: &WordApp, shapes: &[(wordcraft_doc::Pos, InlineObject)]) -> (egui::Id, Vec<ShapeEffects>) {
     let (positions, effects): (Vec<_>, Vec<_>) = shapes
         .iter()
         .filter_map(|(pos, o)| match o {
@@ -303,10 +321,19 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
             _ => None,
         })
         .unzip();
-    if !effects.is_empty() {
-        let target = egui::Id::unique((app.session.document_id(), positions));
-        Section::fixed(tl!("Effects")).show(ui, |ui, _| effects_section(app, ui, target, &effects));
+    (egui::Id::unique((app.session.document_id(), positions)), effects)
+}
+
+/// Queue focus for this selection only, until a non-measuring pass accepts it.
+pub(crate) fn open_effect_options(app: &mut WordApp) -> Result<serde_json::Value, String> {
+    if !app.command_enabled("shape.effects") {
+        return Err(tl!("Select a shape or text box to change its effects.").to_string());
     }
+    let (target, _) = effect_target(app, &target_shapes(app));
+    let result = app.execute("view.formatShapePane", json!({"value": true}))?;
+    app.canvas.cancel_focus_page();
+    app.canvas.pending_effects_focus = Some(target);
+    Ok(result)
 }
 
 /// Display a mixed selection without choosing one shape's value for the others.

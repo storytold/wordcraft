@@ -136,6 +136,8 @@ pub struct CanvasState {
     /// `(document_id, comment_id)` picked in the Comments pane: its range is outlined on the page while the pane shows
     /// (#10108). A click on the page drops it, as it does a selected balloon.
     pub(crate) pane_comment: Option<(u64, u32)>,
+    /// The selected drawings whose Effects controls should take keyboard focus.
+    pub(crate) pending_effects_focus: Option<egui::Id>,
     /// The one context-menu ask waiting for the pass (`ui.contextMenu`).
     pub(crate) context_request: Option<ContextAsk>,
     /// A press on a table's selection area or move handle is held (`table_mouse`).
@@ -490,6 +492,7 @@ impl Default for CanvasState {
             comments: Default::default(),
             comment_draft_id: None,
             pending_comment_focus: None,
+            pending_effects_focus: None,
             pane_comment: None,
             context_request: None,
             ruler_gesture: None,
