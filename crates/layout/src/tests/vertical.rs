@@ -743,3 +743,88 @@ fn turned_line_does_not_cross_pages_in_a_header_text_box() {
         assert!(l.turned_line(&at(0, 1), None, false, page).is_none(), "previous from the first column on page {page}");
     }
 }
+
+/// A `vert` run in top-to-bottom text must break at tabs and non-zero-width inline objects
+/// sharing the same style, instead of spanning and spacing its digits across the gap.
+#[test]
+fn tate_chu_yoko_breaks_at_tabs_and_inline_objects() {
+    let vert = |c: &mut CharProps| {
+        c.east_asian_layout = Some(EastAsianLayout { vert: Some(true), ..Default::default() });
+    };
+    let cx_of = |d: &Document, ch: &str| -> f32 {
+        let l = lay(d);
+        let draws = display::page_display(d, &l.pages[0], &Default::default());
+        draws
+            .iter()
+            .find_map(|x| match x {
+                display::Draw::Turned { items, .. } => items.iter().find_map(|it| match it {
+                    display::Draw::Rotated { cx, items, .. }
+                        if items.iter().any(|g| matches!(g, display::Draw::Glyphs { text, .. } if text == ch)) =>
+                    {
+                        Some(*cx)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("upright glyph drawn")
+    };
+    let cluster_mid = |d: &Document, ch: char| -> (f32, f32) {
+        let l = lay(d);
+        let pl = para_of(&l, 0);
+        let line = pl.lines.first().expect("one line");
+        let off = d.para(StoryRef::Body, &Path::top(0)).unwrap().text.find(ch).expect("char");
+        let k = pl.clusters.iter().position(|c| c.start == off).expect("cluster");
+        let a = line.cl_left(k).expect("left");
+        let b = line.cl_right(k).expect("right");
+        ((a + b) / 2.0, b - a)
+    };
+
+    // "1\t2": each digit stands at its own cluster midpoint, not shifted into the tab gap.
+    let mut tab_mid = Document::from_text("1\t2");
+    tab_mid.last_section.text_direction = TextDirection::Down;
+    tab_mid.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(0, 3, &vert).unwrap();
+    for ch in ['1', '2'] {
+        let (mid, _) = cluster_mid(&tab_mid, ch);
+        let cx = cx_of(&tab_mid, &ch.to_string());
+        assert!((cx - mid).abs() < 0.05, "tab between digits: {ch} cx={cx} mid={mid}");
+    }
+
+    // "12\t" and "\t12": the pair's midpoint matches the digits alone, excluding the tab.
+    for text in ["12\t", "\t12"] {
+        let mut d = Document::from_text(text);
+        d.last_section.text_direction = TextDirection::Down;
+        d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().format(0, text.len(), &vert).unwrap();
+        let (m1, w1) = cluster_mid(&d, '1');
+        let (m2, w2) = cluster_mid(&d, '2');
+        let pair_mid = ((m1 - w1 / 2.0) + (m2 + w2 / 2.0)) / 2.0;
+        let cx = cx_of(&d, "1");
+        assert!((cx - pair_mid).abs() < 0.05, "{text:?}: cx={cx} pair_mid={pair_mid}");
+    }
+
+    // "1<inline shape>2": each digit stands at its own cluster midpoint, not across the shape.
+    let mut obj_doc = Document::from_text("12");
+    obj_doc.last_section.text_direction = TextDirection::Down;
+    let shape = InlineObject::Shape {
+        kind: wordcraft_doc::para::ShapeKind::Rectangle,
+        w: 30.0,
+        h: 12.0,
+        fill: None,
+        stroke: None,
+        stroke_width: 1.0,
+        float: Default::default(),
+        story: None,
+        effects: Default::default(),
+        freeform: None,
+        extra: Default::default(),
+    };
+    let p = obj_doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.insert_object(1, shape, &Default::default()).unwrap();
+    let len = p.len();
+    p.format(0, len, &vert).unwrap();
+    for ch in ['1', '2'] {
+        let (mid, _) = cluster_mid(&obj_doc, ch);
+        let cx = cx_of(&obj_doc, &ch.to_string());
+        assert!((cx - mid).abs() < 0.05, "inline object between digits: {ch} cx={cx} mid={mid}");
+    }
+}

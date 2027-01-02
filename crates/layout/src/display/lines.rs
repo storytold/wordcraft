@@ -108,9 +108,18 @@ fn collect_glyph_run(ctx: &LineContext<'_, '_, '_>, start: usize, style_index: u
     let symbol_font = wordcraft_doc::symbol_fonts::is_symbol_font(&st.rc.font);
     // On a bidirectional line a run also ends where the direction does, so each piece reads one way.
     let level = |k: usize| k.checked_sub(line.c0).and_then(|i| line.vis.get(i)).map(|v| v.level);
+    let vert_down = ctx.down && st.rc.vert;
     while k < line.c1 {
         let Some(c) = pl.clusters.get(k) else { break };
         if c.style != si || level(k) != level(start) {
+            break;
+        }
+        // Horizontal-in-vertical runs must not span across tabs or inline objects, or
+        // `placement()` and `tate_chu_yoko()` include the gap width in the glyph layout.
+        if vert_down && (c.kind == ClKind::Tab || matches!(c.kind, ClKind::Object(_) if c.adv > 0.0)) {
+            if k == start {
+                k += 1;
+            }
             break;
         }
         let cx = x + line.cl_left(k).unwrap_or(0.0);
