@@ -1,0 +1,1 @@
+- 2026-12-31 · Double-click an editable chart to open the same data grid as Chart Design › Edit Data (#10632).
