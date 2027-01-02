@@ -487,7 +487,8 @@ pub(super) fn cover_page(s: &mut Session, v: &Value) -> CmdResult {
 pub(super) fn drop_cap_off(s: &Session) -> Option<&'static str> {
     let why = drop_cap_selection_off(s)?;
     let story = s.sel.focus.story;
-    let has_cap = crate::cmd::selected_paths(s).iter().any(|path| s.doc.para(story, path).is_some_and(|p| p.props.drop_cap.is_some()));
+    let has_cap =
+        crate::cmd::selected_paths(s).iter().any(|path| s.doc.para(story, path).is_some_and(|p| s.doc.styles.resolve_para(&p.props).drop_cap > 0));
     (!has_cap).then_some(why)
 }
 
@@ -554,6 +555,10 @@ pub(super) fn drop_cap(s: &mut Session, v: &Value) -> CmdResult {
             p.drop_cap_margin = (!none && margin).then_some(true);
             p.drop_cap_distance = (!none && distance > 0.0).then_some(distance);
             p.drop_cap_font = font.clone().filter(|_| !none);
+            // Clearing direct formatting can reveal a style's cap. Override it only then.
+            if none && styles.resolve_para(p).drop_cap > 0 {
+                p.drop_cap = Some(0);
+            }
         }
     })
 }

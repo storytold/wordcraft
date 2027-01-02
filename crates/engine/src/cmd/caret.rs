@@ -43,10 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             .key("Mod+Down / Alt+Down")
             .params(EXTEND)
             .pure(),
-        CommandSpec::new("caret.docStart", "Document Start", "Navigation", |s, v| mv(s, v, |s, _| s.doc.start_of(s.sel.focus.story)))
-            .key("Mod+Home")
-            .params(EXTEND)
-            .pure(),
+        CommandSpec::new("caret.docStart", "Document Start", "Navigation", |s, v| mv(s, v, doc_start)).key("Mod+Home").params(EXTEND).pure(),
         CommandSpec::new("caret.docEnd", "Document End", "Navigation", |s, v| mv(s, v, |s, _| s.doc.end_of(s.sel.focus.story)))
             .key("Mod+End")
             .params(EXTEND)
@@ -104,6 +101,15 @@ fn mv(s: &mut Session, v: &Value, f: fn(&mut Session, &Pos) -> Pos) -> CmdResult
     let to = f(s, &from);
     apply(s, to, ext);
     sel_result(s)
+}
+
+fn doc_start(s: &mut Session, from: &Pos) -> Pos {
+    // When the document starts with a repeated table heading, go to its original
+    // occurrence. A header or footer, on the other hand, stays on the current page.
+    if from.story == StoryRef::Body {
+        s.set_page_hint(0);
+    }
+    s.doc.start_of(from.story)
 }
 
 /// Does the caret's paragraph read right to left?
@@ -411,19 +417,15 @@ fn wholly_deleted(s: &Session, story: StoryRef, path: &Path) -> bool {
 
 fn step_to_neighbor(s: &Session, from: &Pos, is_left: bool, skip_deleted: bool) -> Pos {
     let story = from.story;
-    let neighbor = if is_left { s.doc.prev_para(story, &from.path) } else { s.doc.next_para(story, &from.path) };
-    let Some(mut path) = neighbor else { return from.clone() };
-    let deleted = |path: &Path| wholly_deleted(s, story, path);
-    if skip_deleted && deleted(&path) {
-        // Get the story's paths once for the rest of the walk, even across many deleted paragraphs.
-        let paths = s.doc.para_paths(story);
-        let Ok(i) = paths.binary_search(&path) else { return from.clone() };
-        let stop = if is_left { paths[..i].iter().rev().find(|p| !deleted(p)) } else { paths[i + 1..].iter().find(|p| !deleted(p)) };
-        let Some(stop) = stop else { return from.clone() };
-        path = stop.clone();
-    }
-    let off = if is_left { s.doc.para(story, &path).map_or(0, Paragraph::len) } else { 0 };
-    Pos { story, path, off }
+    // A vertical merge's continuation has paragraphs in document order but no
+    // caret stops. Skip them before using the neighbour's direction to choose a cell.
+    let paths = s.doc.para_paths(story);
+    let Ok(i) = paths.binary_search(&from.path) else { return from.clone() };
+    let visible = |path: &&Path| !(super::references::in_merged_cell(&s.doc, story, path) || skip_deleted && wholly_deleted(s, story, path));
+    let neighbor = if is_left { paths[..i].iter().rev().find(visible) } else { paths[i + 1..].iter().find(visible) };
+    let Some(path) = neighbor else { return from.clone() };
+    let off = if is_left { s.doc.para(story, path).map_or(0, Paragraph::len) } else { 0 };
+    Pos { story, path: path.clone(), off }
 }
 
 fn visible_word_start(para: &Paragraph, off: usize, hides: impl Fn(Option<u32>) -> bool) -> Option<usize> {
@@ -546,19 +548,20 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     let ext = extend(v);
     let l = s.layout();
     let from = s.sel.focus.clone();
-    let to = match l.vertical(&from, s.goal_x, dir, s.page_hint) {
-        Some((p, gx)) => {
+    let (to, page) = match l.vertical(&from, s.goal_x, dir, s.page_hint) {
+        Some((p, gx, page)) => {
             s.goal_x = Some(gx);
-            p
+            (p, page)
         }
         None => {
             // Top/bottom of the story: go to its start/end.
-            if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) }
+            let p = if dir < 0 { s.doc.start_of(from.story) } else { s.doc.end_of(from.story) };
+            let hint = if from.story == StoryRef::Body { if dir < 0 { 0 } else { l.pages.len().saturating_sub(1) } } else { s.page_hint };
+            let page = l.caret_on(&p, hint).map_or(s.page_hint, |c| c.page);
+            (p, page)
         }
     };
-    if let Some(c) = l.caret_on(&to, s.page_hint) {
-        s.set_page_hint(c.page);
-    }
+    s.set_page_hint(page);
     let gx = s.goal_x;
     apply(s, to, ext);
     s.goal_x = gx;

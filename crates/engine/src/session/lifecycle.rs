@@ -5,8 +5,12 @@ use super::{Arc, DocState, Document, ImeEditOutcome, Registry, Session, Value};
 
 impl Session {
     /// Queue a request for the front end. A headless session never drains the queue, so only
-    /// the newest [`MAX_UI_REQUESTS`] are kept.
+    /// the newest [`MAX_UI_REQUESTS`] are kept, and of the Paste Special requests only the newest,
+    /// which holds the clipboard it was asked with.
     pub fn push_ui_request(&mut self, req: Value) {
+        if req["open"] == "pasteSpecial" {
+            self.ui_requests.retain(|r| r["open"] != "pasteSpecial");
+        }
         if self.ui_requests.len() >= MAX_UI_REQUESTS {
             self.ui_requests.remove(0);
         }

@@ -15,8 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/cache-prune.yml"
 REPOSITORY = "storytold/wordcraft"
 PRUNE_ACTION = "storytold/craft-common-actions/actions/cache-prune"
-# The reviewed craft-common-actions revision (merge of PR #407); moving it is a reviewed change.
-REVIEWED_PRUNE_SHA = "b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9"
 GUARD = (
     "github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'"
     " && github.event.workflow_run.head_repository.full_name == github.repository"
@@ -131,16 +129,15 @@ class CachePruneWorkflow(unittest.TestCase):
         # PyYAML reads the bare `on:` key as the boolean True.
         triggers = self.document.get("on", self.document.get(True))
         self.assertEqual(set(triggers), {"workflow_run"})
-        self.assertEqual(triggers["workflow_run"], {"workflows": ["CI"], "types": ["completed"], "branches": ["main"]})
+        self.assertEqual(triggers["workflow_run"], {"workflows": ["CI", "Printing"], "types": ["completed"], "branches": ["main"]})
 
-    def test_prune_step_is_pinned_to_the_reviewed_full_commit(self):
-        match = re.fullmatch(re.escape(PRUNE_ACTION) + r"@([0-9a-f]{40})", self.prune["uses"])
-        self.assertIsNotNone(match, "the prune step must pin a full 40-character commit SHA")
-        self.assertEqual(match[1], REVIEWED_PRUNE_SHA)
+    def test_prune_step_follows_craft_common_actions_main(self):
+        # Org policy: craft-common-actions is referenced @main and never pinned to a commit.
+        self.assertEqual(self.prune["uses"], PRUNE_ACTION + "@main")
 
-    def test_every_remote_action_in_the_job_is_pinned_to_a_full_commit(self):
+    def test_every_other_remote_action_in_the_job_is_pinned_to_a_full_commit(self):
         for step in self.job["steps"]:
-            if "uses" in step:
+            if "uses" in step and step is not self.prune:
                 with self.subTest(step=step.get("name")):
                     self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
 

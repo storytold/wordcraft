@@ -54,6 +54,8 @@ craft-testkit = { git = "https://github.com/storytold/craft-libs", rev = "c09cc9
 craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
 craft-metafile = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4" }
+# The suite's design-system checker, which `cargo xtask widgets` runs (xtask only).
+craft-design-lint = { git = "https://github.com/storytold/craft-libs", rev = "c09cc994ba803972cbf7ae7f0c911035a6f43ce4", version = "=0.1.0" }
 
 # foundation
 kurbo = { version = "0.13", features = ["serde"] }
@@ -172,6 +174,18 @@ debug = false
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
+
+# Tests are compiled again for nearly every change and run once, so optimizing these four takes longer
+# than it saves. The app itself, also in a debug build, keeps its level. Each of the other crates lost
+# more time in its tests than its build won, and `doc`'s tests fail without optimization.
+[profile.test.package.wordcraft-ui-egui]
+opt-level = 0
+[profile.test.package.wordcraft-engine]
+opt-level = 0
+[profile.test.package.wordcraft-docx]
+opt-level = 0
+[profile.test.package.wordcraft-docbin]
+opt-level = 0
 
 [profile.release]
 opt-level = 3

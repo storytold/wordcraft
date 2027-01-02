@@ -103,6 +103,10 @@ fn readouts(app: &mut WordApp, ui: &mut Ui) -> (egui::Rect, f32) {
     })
     .x;
     let page = page(ui);
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.updates_rt.restart_ready {
+        Button::command(CommandRef::new("ui.quit")).label(tl!("Restart to Update").to_string()).variant(Variant::GHOST).show(ui);
+    }
     count(app, ui);
     if app.session.sel.focus.story != StoryRef::Body && !crate::canvas::in_text_box(app) {
         let label = match crate::canvas::part_kind(app, app.session.sel.focus.story) {

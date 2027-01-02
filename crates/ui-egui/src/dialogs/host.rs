@@ -354,7 +354,8 @@ impl<F: WordForm> StackDialog for FormHost<F> {
     }
 
     fn modeless(&self) -> bool {
-        self.form.modeless()
+        // A child such as Mark Entry opened from Index must stay above its modal parent.
+        self.parent.is_none() && self.form.modeless()
     }
 
     fn key(&self) -> Option<&str> {
@@ -368,9 +369,14 @@ impl<F: WordForm> StackDialog for FormHost<F> {
         let buttons_kind = self.form.buttons();
         let buttons = self.form.extra_buttons();
         let collection = self.form.collection_body();
+        let modeless = self.modeless();
         let waiting = self.held.is_waiting();
         let FormHost { form, held, parent, accepts, pending, asks, .. } = self;
         let mut dialog = FormDialog::new(title, Bind::bound(&mut *form)).held(held).buttons(buttons_kind).collection_body(collection);
+        if modeless {
+            // One Escape still cancels the field's draft and the form together.
+            dialog = dialog.shaped(|dialog| dialog.modeless().holds_edits(true));
+        }
         if let Some(label) = ok_label {
             dialog = dialog.ok_label(label);
         }

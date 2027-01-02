@@ -104,6 +104,8 @@ pub(crate) struct BackstageState {
     pub(crate) focus_on_launch: bool,
     /// Why the last attempt to open a recent document failed.
     pub(crate) open_error: Option<String>,
+    /// File › Open's live notice when Browse failed before the first document.
+    pub(crate) browse_error: Option<String>,
     /// The Save As page's write-failure message ([`WordApp::fail_save_as`]): this page skips the
     /// status bar, so a failed write (no permission, disk full, a bad path) says why here.
     pub(crate) save_as_error: Option<String>,
@@ -120,6 +122,7 @@ impl BackstageState {
     /// Forgets every error message, so none comes back when File is opened next time.
     pub(crate) fn clear_errors(&mut self) {
         self.open_error = None;
+        self.browse_error = None;
         self.save_as_error = None;
         self.personal_error = None;
     }

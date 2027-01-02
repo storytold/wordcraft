@@ -229,6 +229,35 @@ fn arrows_skip_hidden_deletions_when_crossing_a_cell_edge() {
 }
 
 #[test]
+fn arrows_cross_a_row_boundary_past_a_hidden_vertical_merge() {
+    use wordcraft_doc::{Block, Document, Paragraph, Table, para_block};
+
+    for (rtl, text, next, back) in [(false, "end", "caret.right", "caret.left"), (true, "סוף", "caret.left", "caret.right")] {
+        let mut table = Table::new(3, 2, 360.0);
+        table.props.bidi_visual = rtl;
+        table.merge(0, 1, 1, 1);
+        let paragraph = |text, bidi| {
+            let mut p = Paragraph::with_text(text, Default::default());
+            p.props.bidi = Some(bidi);
+            para_block(p)
+        };
+        table.rows[1].cells[0].blocks = vec![paragraph(text, rtl)];
+        table.rows[1].cells[1].blocks = vec![paragraph("", true)];
+        table.rows[2].cells[0].blocks = vec![paragraph(text, rtl)];
+        let mut doc = Document::new();
+        doc.body = vec![Arc::new(Block::Table(table))];
+        let mut s = Session::new(doc);
+        run(&mut s, "caret.set", json!({"pos": {"story":"body", "path":[0,1,0,0], "off":text.len()}}));
+        let before = s.sel.focus.clone();
+        run(&mut s, next, json!({}));
+        assert_eq!(s.sel.focus.path.0, [0, 2, 0, 0], "{next} must reach the next visible row");
+        assert_eq!(s.sel.focus.off, 0);
+        run(&mut s, back, json!({}));
+        assert_eq!(s.sel.focus, before, "{back} must return to the last visible text");
+    }
+}
+
+#[test]
 fn arrows_cross_visual_neighbours_of_a_merged_cell() {
     let cell = |r: u32, c: u32| json!({"story": "body", "path": [0, r, c, 0], "off": 0});
     let mut s = session("", false);
