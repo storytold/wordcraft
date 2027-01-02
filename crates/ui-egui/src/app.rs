@@ -402,11 +402,6 @@ impl WordApp {
         self.drain_inbox();
         crate::keys::tick_paste_wait(self, ctx);
         self.paste_arrived(ctx);
-        // Focus hides the title bar's search box: a search left open there has no box to show it, and would keep
-        // Escape from leaving Focus (#5398).
-        if self.chrome.search && matches!(crate::chrome::Screen::of(&self.session.view), crate::chrome::Screen::Focus) {
-            self.chrome.search = false;
-        }
         self.pump_close_prompt();
         #[cfg(not(target_arch = "wasm32"))]
         self.sync_agents(ctx);
@@ -494,6 +489,11 @@ impl WordApp {
         let t0 = monotonic_ms();
         let ctx = ui.ctx().clone();
         self.canvas.take_focus_after_pass(&ctx);
+        // A hidden search box must not keep Escape from leaving Focus (#5398). Each window drops its own
+        // open search here, since the tools setting is app-wide and only the drawn window's state is in.
+        if self.chrome.search && !chrome::search::field_visible(self) {
+            self.chrome.search = false;
+        }
         self.escape_free = self.dialog_host.is_empty()
             && !self.ui.backstage
             && !self.keytips_active

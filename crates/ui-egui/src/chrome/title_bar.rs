@@ -25,10 +25,26 @@ use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::{Title, TitleBar};
 use craft::ui::style::GlyphRole;
 use egui::Ui;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{QAT_MENU, qat_enabled, undo_list_rows};
 use crate::WordApp;
+
+/// Show or hide the tools together without changing which ones the user chose.
+pub(crate) fn tools_command(app: &mut WordApp, p: &Value) -> Result<Value, String> {
+    let shown = match p.get("value") {
+        None => !app.ui.title_bar_tools,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("`value` must be true or false".into()),
+    };
+    app.ui.title_bar_tools = shown;
+    if !shown {
+        app.chrome.undo = false;
+        app.chrome.undo_closing = None;
+    }
+    crate::announce::say(app, if shown { tl!("Title bar tools shown") } else { tl!("Title bar tools hidden") }.to_string());
+    Ok(json!({"titleBarTools": shown}))
+}
 
 /// Fills the shell's title slot: the title bar, and what its title and Close report.
 pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
@@ -58,12 +74,16 @@ pub(crate) fn show(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut WordApp) {
         ui,
         title,
         |ui, _| {
-            if let Ok(mut a) = app.try_borrow_mut() {
+            if let Ok(mut a) = app.try_borrow_mut()
+                && a.ui.title_bar_tools
+            {
                 lead.set(leading(&mut a, ui));
             }
         },
         |ui, _| {
-            if let Ok(mut a) = app.try_borrow_mut() {
+            if let Ok(mut a) = app.try_borrow_mut()
+                && a.ui.title_bar_tools
+            {
                 trail.set(trailing(&mut a, ui, step));
             }
         },

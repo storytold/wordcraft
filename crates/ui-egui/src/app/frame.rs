@@ -101,13 +101,16 @@ impl WordApp {
         let dropped = self.ribbon_dropped;
         let key = self.windows.window_key();
         let ribbon_out = std::cell::RefCell::new(None);
+        // The integrated frame owns the window buttons and the inset frame needs room for them.
+        let title =
+            self.ui.title_bar_tools || !matches!(craft::ui::runtime::windows::WindowHost::of(ui.ctx()).frame(), craft::ui::shell::Frame::Native);
         let shell = AppShell::new(key)
             .mode_set(ScreenModeSet::Document)
             .screen_mode(Bind::given(mode))
             .dropped(Bind::given(dropped))
             .window_title(self.window_title())
             .page(self.ui.backstage, crate::backstage::scope(), |_| None, crate::backstage::show)
-            .title_bar_if(mode != craft::ui::shell::ScreenMode::Focus, WordApp::title_bar_slot_version, chrome::title_bar::show)
+            .title_bar_if(title && mode != craft::ui::shell::ScreenMode::Focus, WordApp::title_bar_slot_version, chrome::title_bar::show)
             .top(Slot::new("screenBar").screen_bar(), WordApp::screen_bar_slot_version, chrome::screen_bar::show)
             // The ribbon is a tab strip over a group row: its slots are as tall as it is and stack it. A slot of the
             // default size is one options bar high and lays its content in one line, which put the groups beside the

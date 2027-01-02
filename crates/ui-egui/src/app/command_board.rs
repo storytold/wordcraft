@@ -152,7 +152,7 @@ pub(crate) struct CommandStatesCache {
 impl CommandStatesCache {
     fn new(registry: Arc<wordcraft_engine::Registry>, lang: &'static str) -> Self {
         let registered = registry.all().iter().map(|spec| (spec.id, spec.location, spec.label, CommandRef::new(spec.id), None)).collect();
-        let ui_commands = ["ui.collapseRibbon", "ui.resetInterfaceSize", "ui.print", "ui.printSubmit"]
+        let ui_commands = ["ui.titleBarTools", "ui.collapseRibbon", "ui.resetInterfaceSize", "ui.print", "ui.printSubmit"]
             .into_iter()
             .chain(GATED_UI_COMMANDS.iter().map(|(id, _)| *id))
             .map(|id| (id, CommandRef::new(id), None))
@@ -274,6 +274,7 @@ impl WordApp {
             } else {
                 interface(CommandRef::new("ui.collapseRibbon"), "Collapse the Ribbon", "Mod+Alt+R");
             }
+            interface(CommandRef::new("ui.titleBarTools"), "Toggle Title Bar Tools", "Mod+Shift+F1");
             interface(CommandRef::new("ui.resetInterfaceSize"), "Reset Interface Size", "Mod+Shift+0");
             // The File keytips fire it (one badge per page); without an entry it shows its id as its label.
             defs.push(CommandDef::new(CommandRef::new("ui.backstage"), tl!("File"), Scope::app()));

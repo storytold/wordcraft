@@ -69,10 +69,18 @@ pub(crate) fn help_entries(app: &WordApp) -> Vec<HelpEntry> {
 /// shortcut beside its name (#7983). The closed field is narrower (about 130).
 const SEARCH_POPUP_MIN_WIDTH: f32 = 350.0;
 
-/// Opens the search where this window shows its field (the title bar, or Immersive's screen bar). `false`
-/// when it shows none: Focus hides it, so the Search dialog takes over.
+/// Immersive has a separate search field on its screen bar.
+pub(crate) fn field_visible(app: &WordApp) -> bool {
+    match super::Screen::of(&app.session.view) {
+        super::Screen::Normal => app.ui.title_bar_tools,
+        super::Screen::Focus => false,
+        super::Screen::FullScreen => true,
+    }
+}
+
+/// When there is no field, the Search dialog takes over.
 pub(crate) fn open(app: &mut WordApp) -> bool {
-    if matches!(crate::chrome::Screen::of(&app.session.view), crate::chrome::Screen::Focus) {
+    if !field_visible(app) {
         return false;
     }
     app.chrome.search = true;

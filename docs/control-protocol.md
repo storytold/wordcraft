@@ -232,6 +232,13 @@ on the active window only: with the id of another document they are an error.
 
 ### The active window
 
+Use `engine.execute` with `ui.titleBarTools` to toggle the tools above the ribbon, or pass
+`{"value": false}` to hide them and `{"value": true}` to show them. The result's `titleBarTools`
+is the value now in effect; the reply doesn't say the preferences store has
+written it, so a restart can bring back the earlier value if that write doesn't happen. Window
+buttons stay available. The separate Quick Access Toolbar
+setting survives hiding and showing the row.
+
 Input and window methods go to the active window, the one focused last: `ui.click`, `ui.key`,
 `ui.type`, `ui.wheel` and the other input methods (coordinates are that window's),
 `ui.screenshot` (a PNG of that window), `ui.inspect` (its size), `ui.resize` and `ui.focus`. To

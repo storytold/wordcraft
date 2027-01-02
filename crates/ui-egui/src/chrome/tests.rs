@@ -453,6 +453,35 @@ fn the_title_shows_in_a_native_frame() {
     crate::test_harness::frames(&mut h, 6);
     let shown = h.query_all_by_label_contains("Not saved").any(|n| n.accesskit_node().role() == Role::Button);
     assert!(shown, "the document title is drawn in the bar");
+    let before = h.get_by_label("Share").rect().top();
+    let bold = h.get_by_role_and_label(Role::Button, "Bold").rect().center();
+    click_at(&mut h, bold, egui::PointerButton::Secondary);
+    h.get_by_label("Hide Title Bar Tools").click();
+    crate::test_harness::frames(&mut h, 4);
+    assert!(h.get_by_label("Share").rect().top() < before, "the ribbon takes the space the title row freed");
+    h.state_mut().run("ui.dialog", json!({"name":"commands"})).unwrap();
+    crate::test_harness::frames(&mut h, 2);
+    assert!(!h.state().dialog_host.open_dialogs().is_empty(), "Search opens as a dialog");
+}
+
+#[test]
+fn title_bar_tools_toggle_without_losing_window_controls_or_toolbar_preference() {
+    use crate::test_harness::frames;
+    use egui::accesskit::Role;
+    let mut h = integrated_harness(new_app());
+    h.state_mut().run("ui.quickAccessToolbar", json!({"value": false})).unwrap();
+    frames(&mut h, 3);
+    h.get_by_role_and_label(Role::TextInput, "Search commands and help");
+    let chord = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    h.key_press_modifiers(chord, egui::Key::F1);
+    frames(&mut h, 3);
+    assert!(h.query_by_label("Search commands and help").is_none());
+    h.get_by_role_and_label(Role::Button, "Close");
+    h.get_by_role_and_label(Role::Button, "Minimize");
+    h.key_press_modifiers(chord, egui::Key::F1);
+    frames(&mut h, 3);
+    h.get_by_role_and_label(Role::TextInput, "Search commands and help");
+    assert!(h.query_by_label("Customize Quick Access Toolbar").is_none());
 }
 
 /// #1945: Hide Quick Access Toolbar, the last item of the toolbar's menu, takes the toolbar's

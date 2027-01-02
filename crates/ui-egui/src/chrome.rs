@@ -325,6 +325,7 @@ impl WordApp {
         self.session.ribbon.qat().hash(&mut h);
         std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
         self.ui.language.hash(&mut h);
+        self.ui.title_bar_tools.hash(&mut h);
         self.ui.quick_access_toolbar.hash(&mut h);
         self.ui.show_discord.hash(&mut h);
         self.ui.backstage.hash(&mut h);
@@ -512,6 +513,7 @@ impl WordApp {
         self.ui.nav_tab.hash(&mut h);
         std::mem::discriminant(&self.ui.theme).hash(&mut h);
         self.ui.ribbon_collapsed.hash(&mut h);
+        self.ui.title_bar_tools.hash(&mut h);
         self.ui.quick_access_toolbar.hash(&mut h);
         self.ui.language.hash(&mut h);
         self.ui.recent_colors.hash(&mut h);

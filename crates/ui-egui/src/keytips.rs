@@ -558,7 +558,7 @@ pub(crate) fn show(ui: &mut Ui, app: &mut WordApp, ribbon: &RibbonOutput<String>
     let controls: &[KeytipControl<'_>] = if app.ui.backstage { backstage_controls() } else { &cache.tab_controls };
     let sequences = sequences(app.ui.backstage);
     // A hidden toolbar has no badges, and a disabled command's button has none to press.
-    let digits: Vec<CommandRef> = if app.ui.quick_access_toolbar {
+    let digits: Vec<CommandRef> = if app.ui.title_bar_tools && app.ui.quick_access_toolbar {
         app.session
             .ribbon
             .qat()

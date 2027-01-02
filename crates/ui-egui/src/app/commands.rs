@@ -953,6 +953,7 @@ impl WordApp {
                 }
                 json!({"focusRibbon": self.ribbon_dropped})
             }
+            "ui.titleBarTools" => return Some(chrome::title_bar::tools_command(self, p)),
             "ui.quickAccessToolbar" => {
                 // Hide Quick Access Toolbar (its menu) and Show Quick Access Toolbar (the ribbon's
                 // right-click menu, Customize Ribbon), #1945: `value` true shows the toolbar in
@@ -1663,6 +1664,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.dialog"
             | "ui.closeDialog"
             | "ui.collapseRibbon"
+            | "ui.titleBarTools"
             | "ui.quickAccessToolbar"
             | "ui.keytips"
             | "ui.dark"
