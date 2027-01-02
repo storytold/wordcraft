@@ -1,4 +1,4 @@
-use super::cells::{cell, cell_lang, cell_text, selected_cells, with_table};
+use super::cells::{cell, cell_lang, cell_live_text, selected_cells, with_table};
 use super::layout::autofit;
 use super::{
     Block, CmdError, CmdResult, InlineObject, Paragraph, Path, Pos, Selection, Session, SortKey, StoryRef, Table, Value, json, p, para_block,
@@ -31,7 +31,7 @@ pub(super) fn sort_table(s: &mut Session, v: &Value) -> CmdResult {
     // A total order (numbers, then text), so sorting never sees inconsistent comparisons.
     let keys: Vec<(Option<f64>, SortKey)> = column()
         .map(|c| {
-            let text = c.map(cell_text).unwrap_or_default();
+            let text = c.map(cell_live_text).unwrap_or_default();
             let num_lang = c.and_then(|c| cell_lang(&s.doc, c)).or_else(|| lang.clone());
             let num = parse_number(text.trim(), num_lang.as_deref()).filter(|x| x.is_finite());
             (num, if num.is_some() { SortKey::default() } else { sort_key(text.trim(), lang.as_deref()) })

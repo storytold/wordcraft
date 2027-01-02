@@ -245,7 +245,7 @@ pub(super) fn sort(s: &mut Session, v: &Value) -> CmdResult {
         None
     };
     let mut keyed: Vec<_> =
-        slice.iter().map(|b| (natural_key(&b.as_para().map(|p| p.plain_text()).unwrap_or_default(), lang.as_deref()), b.clone())).collect();
+        slice.iter().map(|b| (natural_key(&b.as_para().map(crate::cmd::live_text).unwrap_or_default(), lang.as_deref()), b.clone())).collect();
     keyed.sort_by(|(x, _), (y, _)| {
         let o = natural_cmp(x, y);
         if desc { o.reverse() } else { o }

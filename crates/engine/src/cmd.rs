@@ -854,6 +854,28 @@ pub fn story_param(s: &Session, v: &Value) -> StoryRef {
     v.get("story").and_then(|x| serde_json::from_value(x.clone()).ok()).unwrap_or(s.sel.focus.story)
 }
 
+/// The paragraph's plain text with tracked-deleted runs omitted (live objects become their plain text).
+pub(crate) fn live_text(p: &wordcraft_doc::Paragraph) -> String {
+    let mut out = String::with_capacity(p.text.len());
+    let mut k = 0;
+    let mut runs = p.run_ranges().peekable();
+    for (i, c) in p.text.char_indices() {
+        while runs.peek().is_some_and(|(r, _)| r.end <= i) {
+            runs.next();
+        }
+        let keep = runs.peek().filter(|(r, _)| r.contains(&i)).is_none_or(|(_, props)| props.del.is_none());
+        if c == wordcraft_doc::para::OBJ {
+            if keep && let Some(o) = p.objects.get(k) {
+                out.push_str(o.plain_text());
+            }
+            k += 1;
+        } else if keep {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The language (`w:lang`) of a paragraph's text: that of its first run with text (else of the
 /// paragraph mark), through styles and the document defaults. Sorting and number parsing follow it.
 pub fn para_lang(doc: &wordcraft_doc::Document, p: &wordcraft_doc::Paragraph) -> Option<String> {
