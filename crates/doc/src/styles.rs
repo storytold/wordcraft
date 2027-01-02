@@ -551,6 +551,19 @@ fn chr() -> CharProps {
 fn para() -> ParaProps {
     ParaProps::default()
 }
+
+/// The paragraph defaults of a new WordCraft document, also used when a file omits
+/// `w:pPrDefault`: omission leaves those defaults to the application.
+fn application_default_para() -> ParaProps {
+    ParaProps {
+        space_after: Some(8.0),
+        space_before: Some(0.0),
+        line_spacing: Some(LineSpacing::Multiple(1.15)),
+        widow_control: Some(true),
+        ..ParaProps::default()
+    }
+}
+
 fn color(c: Rgb) -> Option<TextColor> {
     Some(TextColor::Rgb(c))
 }
@@ -571,6 +584,17 @@ impl StyleSheet {
         Self::builtin_with_theme(&FontTheme::default())
     }
 
+    /// Paragraph defaults before styles and direct formatting. A file without `w:pPrDefault`
+    /// leaves these to the application; defaults recorded after an edit still take precedence.
+    pub(crate) fn effective_default_para(&self) -> ParaProps {
+        if self.default_para_present {
+            return self.default_para.clone();
+        }
+        let mut defaults = application_default_para();
+        defaults.overlay(&self.default_para);
+        defaults
+    }
+
     /// Build the same styles with a host's choice of body and heading families.
     /// The family names become ordinary font properties in the returned sheet.
     pub fn builtin_with_theme(theme: &FontTheme) -> Self {
@@ -578,13 +602,7 @@ impl StyleSheet {
         let heading = theme.heading.as_str();
         let mut s = StyleSheet {
             default_chr: CharProps { font: Some(body.into()), size: Some(12.0), kern: Some(1.0), lang: Some("en-US".into()), ..chr() },
-            default_para: ParaProps {
-                space_after: Some(8.0),
-                space_before: Some(0.0),
-                line_spacing: Some(LineSpacing::Multiple(1.15)),
-                widow_control: Some(true),
-                ..para()
-            },
+            default_para: application_default_para(),
             default_para_present: true,
             styles: Vec::new(),
             latent_styles: None,

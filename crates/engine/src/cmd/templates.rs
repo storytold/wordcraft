@@ -101,8 +101,10 @@ fn update_styles(s: &mut Session, v: &Value) -> CmdResult {
 
 /// What [`update_styles`] does to a document: all of `src`'s styles and its defaults.
 pub fn apply_template_styles(doc: &mut Document, src: &Document) -> Value {
-    Arc::make_mut(&mut doc.styles).default_chr = src.styles.default_chr.clone();
-    Arc::make_mut(&mut doc.styles).default_para = src.styles.default_para.clone();
+    let styles = Arc::make_mut(&mut doc.styles);
+    styles.default_chr = src.styles.default_chr.clone();
+    styles.default_para = src.styles.default_para.clone();
+    styles.default_para_present = src.styles.default_para_present;
     let ids: Vec<String> = src.styles.styles.iter().map(|st| st.id.clone()).collect();
     copy_styles(doc, src, &ids)
 }
@@ -449,6 +451,45 @@ mod tests {
         let path = dir.join("Report.dotx");
         crate::io::save_path(&path, doc).unwrap();
         path
+    }
+
+    /// Applying a template carries whether its paragraph defaults were present, so an omitted
+    /// default keeps the application spacing while an explicit empty default does not.
+    #[test]
+    fn applying_styles_copies_paragraph_default_presence() {
+        use wordcraft_doc::props::ParaProps;
+        use wordcraft_doc::styles::StyleSheet;
+
+        let application = StyleSheet::builtin().resolve_para(&ParaProps::default());
+        let mut omitted = Document::new();
+        {
+            let styles = Arc::make_mut(&mut omitted.styles);
+            styles.default_para = ParaProps::default();
+            styles.default_para_present = false;
+            if let Some(normal) = styles.get_mut("Normal") {
+                normal.para = ParaProps::default();
+            }
+        }
+        let mut doc = Document::new();
+        apply_template_styles(&mut doc, &omitted);
+        assert!(!doc.styles.default_para_present, "the template omitted w:pPrDefault");
+        let resolved = doc.styles.resolve_para(&ParaProps::default());
+        assert_eq!((resolved.space_after, resolved.line_spacing), (application.space_after, application.line_spacing));
+
+        let mut explicit = Document::new();
+        {
+            let styles = Arc::make_mut(&mut explicit.styles);
+            styles.default_para = ParaProps::default();
+            styles.default_para_present = true;
+            if let Some(normal) = styles.get_mut("Normal") {
+                normal.para = ParaProps::default();
+            }
+        }
+        let mut doc = Document::new();
+        Arc::make_mut(&mut doc.styles).default_para_present = false;
+        apply_template_styles(&mut doc, &explicit);
+        assert!(doc.styles.default_para_present, "the template wrote an explicit empty w:pPrDefault");
+        assert_ne!(doc.styles.resolve_para(&ParaProps::default()).space_after, application.space_after);
     }
 
     #[test]

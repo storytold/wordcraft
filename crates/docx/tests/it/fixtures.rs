@@ -299,6 +299,46 @@ fn omitted_paragraph_defaults_can_be_edited() {
     assert_eq!(wordcraft_docx::read(&wordcraft_docx::write(&new).unwrap()).unwrap().styles.default_para, new.styles.default_para);
 }
 
+/// Fit One Page's edit to an omitted paragraph default is written as `w:pPrDefault`, so the
+/// reduced spacing survives saving to DOCX and reopening.
+#[test]
+fn fit_one_page_default_spacing_survives_docx_save_and_reopen() {
+    let styles =
+        format!(r#"<w:styles {W_NS}><w:style w:type="paragraph" w:styleId="Normal" w:default="1"><w:name w:val="Normal"/></w:style></w:styles>"#);
+    let mut d = wordcraft_docx::read(&docx(
+        "<w:p><w:r><w:t>Body text</w:t></w:r></w:p>",
+        &[("rId1", "styles", "styles.xml")],
+        &[("word/styles.xml", &styles)],
+    ))
+    .unwrap();
+    assert!(!d.styles.default_para_present);
+
+    let resolve = |d: &Document| d.styles.resolve_para(&wordcraft_doc::props::ParaProps::default());
+    let before = resolve(&d);
+    wordcraft_doc::shrink::fit_document_typography(&mut d, 0.0, 0.9);
+    let edited = resolve(&d);
+    assert!(d.styles.default_para_present, "Fit One Page stores its edited defaults");
+    assert!(edited.space_after < before.space_after);
+    assert!(multiple(edited.line_spacing) < multiple(before.line_spacing));
+
+    let saved = wordcraft_docx::write(&d).unwrap();
+    assert!(text(&unzip(&saved), "word/styles.xml").contains("<w:pPrDefault>"));
+    let reopened = wordcraft_docx::read(&saved).unwrap();
+    let after = resolve(&reopened);
+    assert!(reopened.styles.default_para_present);
+    assert!((after.space_after - edited.space_after).abs() < 0.01, "{} vs {}", after.space_after, edited.space_after);
+    assert!((multiple(after.line_spacing) - multiple(edited.line_spacing)).abs() < 0.01);
+    assert!(after.space_after < before.space_after);
+    assert!(multiple(after.line_spacing) < multiple(before.line_spacing));
+}
+
+fn multiple(spacing: wordcraft_doc::props::LineSpacing) -> f32 {
+    match spacing {
+        wordcraft_doc::props::LineSpacing::Multiple(m) => m,
+        other => panic!("expected multiple spacing, got {other:?}"),
+    }
+}
+
 fn paras(d: &Document) -> Vec<&Paragraph> {
     d.body.iter().filter_map(|b| b.as_para()).collect()
 }
