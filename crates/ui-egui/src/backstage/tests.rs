@@ -49,6 +49,217 @@ fn every_side_menu_item_has_a_drawn_icon() {
     }
 }
 
+fn step_frames_with(h: &mut egui_kittest::Harness<'static, WordApp>, rtl: bool, density: craft::theme::Size, count: usize) {
+    let ctx = h.ctx.clone();
+    for _ in 0..count {
+        craft::ui::shell::embed::before_input(&ctx, |out| {
+            let mut input = h.state_mut().frame_input(out);
+            input.root = input.root.density(density);
+            if rtl {
+                input.root = input.root.direction(craft::i18n::Direction::Rtl);
+            }
+            input
+        });
+        h.step();
+    }
+}
+
+fn framed_file_page(
+    spec: impl FnOnce() -> craft::ui::InstallSpec + 'static,
+    rtl: bool,
+    density: craft::theme::Size,
+) -> egui_kittest::Harness<'static, WordApp> {
+    let a = new_app();
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    // macOS shortcut tooltips on Back draw "⎋", which minimal headless test fonts omit without craft-fonts.
+    h.ctx.add_glyph_rasterizer(egui::GlyphRasterizer::new("wordcraft::backstage::tests::mac_esc", |req| {
+        (req.cluster == "⎋").then(|| egui::RasterizedGlyph {
+            bitmap: egui::GlyphBitmap {
+                image: egui::ColorImage::new([1, 1], vec![egui::Color32::WHITE]),
+                offset_px: egui::Vec2::ZERO,
+                is_color: false,
+            },
+            advance_px: req.font_size_px.max(1.0),
+        })
+    }));
+    step_frames_with(&mut h, rtl, density, 2);
+    h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
+    step_frames_with(&mut h, rtl, density, 6);
+    h
+}
+
+fn click_at(h: &mut egui_kittest::Harness<'static, WordApp>, at: egui::Pos2, rtl: bool, density: craft::theme::Size) {
+    h.event(egui::Event::PointerMoved(at));
+    step_frames_with(h, rtl, density, 2);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    step_frames_with(h, rtl, density, 1);
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    step_frames_with(h, rtl, density, 4);
+}
+
+fn home_leading_icon_center(h: &egui_kittest::Harness<'static, WordApp>, home: egui::Rect, rtl: bool) -> f32 {
+    let env = craft::ui::runtime::env::Env::of_root(&h.ctx);
+    let offset = env.tokens.space.pad.roomy + env.tokens.size.icon.lg * 0.5;
+    if rtl { home.max.x - offset } else { home.min.x + offset }
+}
+
+/// #7462 / #7317 C6-2 (#222, #1873, #2972, #3041): `Back` shares the top band beside the macOS
+/// traffic lights in `Frame::Inset` windowed mode, realigns over `Home`'s leading icon in full
+/// screen and when the RTL rail sits away from left-side traffic lights, clears integrated caption
+/// bars below `band`, omits any phantom top band on `Frame::Native`, and closes File only when Back
+/// itself is clicked.
+#[test]
+fn back_button_placement_across_window_frames() {
+    use craft::host::target::{Caps, Os, ShellInfo};
+    use craft::theme::Size;
+    use craft::ui::shell::{Caption, CaptionFamily, Captions, Frame, MacInset};
+    use craft::window::policy::{Decision, Desktop, DesktopKind};
+    use egui::accesskit::Role;
+
+    let mac_inset_spec = |lights_right: bool| {
+        move || {
+            let shell = ShellInfo::default().os(Os::Mac).caps(Caps::native(Os::Mac));
+            let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
+            craft::ui::InstallSpec::new(shell, Arc::new(craft::ui::testing::windows::NoWindows)).frame(Decision {
+                frame: Frame::Inset(MacInset::default().with_lights_right(lights_right)),
+                overridden: None,
+                desktop,
+            })
+        }
+    };
+    let integrated_right_spec = || {
+        let layout = craft::window::Layout { left: vec![], right: vec![Caption::Minimize, Caption::Maximize, Caption::Close] };
+        let frame = Frame::Integrated(Captions { family: CaptionFamily::Windows, layout });
+        let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
+        crate::test_harness::install_spec().frame(Decision { frame, overridden: None, desktop })
+    };
+    let integrated_adwaita_left_spec = || {
+        let layout = craft::window::Layout { left: vec![Caption::Close, Caption::Maximize, Caption::Minimize], right: vec![] };
+        let frame = Frame::Integrated(Captions { family: CaptionFamily::Adwaita, layout });
+        let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
+        crate::test_harness::install_spec().frame(Decision { frame, overridden: None, desktop })
+    };
+    let native_spec = || {
+        let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
+        crate::test_harness::install_spec().frame(Decision { frame: Frame::Native, overridden: None, desktop })
+    };
+
+    for density in [Size::Compact, Size::Comfortable] {
+        // 1. macOS Inset windowed LTR: beside traffic lights inside 0..band.
+        let mut h = framed_file_page(mac_inset_spec(false), false, density);
+        let control_md = craft::ui::runtime::env::Env::of_root(&h.ctx).tokens.size.control.md;
+        let band = h.get_by_role_and_label(Role::Group, "Title Bar").rect();
+        let menu = h.get_by_role_and_label(Role::Group, "File").rect();
+        let windowed_back = h.get_by_role_and_label(Role::Button, "Back").rect();
+        let home = h.get_by_role_and_label(Role::Button, "Home").rect();
+        let at = format!("{density:?} mac_inset_ltr");
+        assert!(windowed_back.width().min(windowed_back.height()) > control_md, "{at}: {windowed_back:?} larger than {control_md}");
+        assert!(
+            windowed_back.min.x >= band.min.x + MacInset::default().leading - 0.5
+                && windowed_back.min.y >= band.min.y - 0.5
+                && windowed_back.max.y <= band.max.y + 0.5,
+            "{at}: Back {windowed_back:?} must sit beside traffic lights inside band {band:?}"
+        );
+        assert!(
+            (windowed_back.center().y - band.center().y).abs() <= 1.0,
+            "{at}: Back {windowed_back:?} should align vertically inside band {band:?}"
+        );
+        assert!(home.min.y > band.max.y, "{at}: Home {home:?} sits below band {band:?}");
+
+        // Plain rail beside Back must not close File (#3041), while clicking Back closes it (#2972).
+        click_at(&mut h, egui::pos2(menu.max.x - 20.0, windowed_back.center().y), false, density);
+        assert!(h.state().ui.backstage, "{at}: clicking plain rail beside Back leaves File open");
+        click_at(&mut h, windowed_back.center(), false, density);
+        assert!(!h.state().ui.backstage, "{at}: clicking Back closes File");
+
+        // 2. macOS Inset full screen (#1873): traffic lights leave the band, so Back shifts back over Home's icon.
+        h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
+        h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().fullscreen = Some(true);
+        step_frames_with(&mut h, false, density, 6);
+        let full_back = h.get_by_role_and_label(Role::Button, "Back").rect();
+        let full_home = h.get_by_role_and_label(Role::Button, "Home").rect();
+        let full_icon_center = home_leading_icon_center(&h, full_home, false);
+        assert!(full_back.min.x < windowed_back.min.x, "{density:?} mac_fullscreen: Back shifts left of traffic-lights inset");
+        assert!(
+            (full_back.center().x - full_icon_center).abs() <= 1.0 && full_back.max.y <= full_home.min.y,
+            "{density:?} mac_fullscreen: Back {full_back:?} aligns above Home icon ({full_icon_center}) before {full_home:?}"
+        );
+
+        // 3. macOS Inset RTL: rail moves to the physical right; aligns with Home's icon when lights stay on the left,
+        // and clears the lights when AppKit mirrors the titlebar (`lights_right`).
+        let h_rtl = framed_file_page(mac_inset_spec(false), true, density);
+        let band = h_rtl.get_by_role_and_label(Role::Group, "Title Bar").rect();
+        let menu = h_rtl.get_by_role_and_label(Role::Group, "File").rect();
+        let back = h_rtl.get_by_role_and_label(Role::Button, "Back").rect();
+        let home = h_rtl.get_by_role_and_label(Role::Button, "Home").rect();
+        let rtl_icon_center = home_leading_icon_center(&h_rtl, home, true);
+        let at = format!("{density:?} mac_inset_rtl");
+        assert!(menu.min.x > 1000.0, "{at}: side menu moves to physical right: {menu:?}");
+        assert!(back.min.y >= band.min.y - 0.5 && back.max.y <= band.max.y + 0.5, "{at}: Back {back:?} stays inside top band {band:?}");
+        assert!((back.center().y - band.center().y).abs() <= 1.0, "{at}: Back {back:?} aligns vertically in {band:?}");
+        assert!((back.center().x - rtl_icon_center).abs() <= 1.0, "{at}: Back {back:?} aligns with Home icon at {rtl_icon_center}");
+
+        let h_rtl_lights = framed_file_page(mac_inset_spec(true), true, density);
+        let band = h_rtl_lights.get_by_role_and_label(Role::Group, "Title Bar").rect();
+        let back = h_rtl_lights.get_by_role_and_label(Role::Button, "Back").rect();
+        assert!(
+            back.max.x <= band.max.x - MacInset::default().leading + 0.5 && (back.center().y - band.center().y).abs() <= 1.0,
+            "{density:?} mac_inset_rtl_lights_right: Back {back:?} clears right-side traffic lights in {band:?}"
+        );
+
+        // 4. Integrated frames (Windows right-captions and Adwaita left-captions): Back clears `band` below captions and aligns over Home's icon.
+        let mut integrated_back_y = 0.0;
+        let mut integrated_home_y = 0.0;
+        for (captions_side, spec) in [
+            ("integrated_windows_right", integrated_right_spec as fn() -> craft::ui::InstallSpec),
+            ("integrated_adwaita_left", integrated_adwaita_left_spec as fn() -> craft::ui::InstallSpec),
+        ] {
+            let h = framed_file_page(spec, false, density);
+            let band = h.get_by_role_and_label(Role::Group, "Title Bar").rect();
+            let back = h.get_by_role_and_label(Role::Button, "Back").rect();
+            let home = h.get_by_role_and_label(Role::Button, "Home").rect();
+            let icon_center = home_leading_icon_center(&h, home, false);
+            let at = format!("{density:?} {captions_side}");
+            assert!(back.min.y >= band.max.y - 0.5, "{at}: integrated Back {back:?} must sit below band {band:?}");
+            assert!((back.center().x - icon_center).abs() <= 1.0, "{at}: integrated Back {back:?} aligns over Home icon at {icon_center}");
+            assert!(home.min.y >= back.max.y, "{at}: Home {home:?} sits below Back {back:?}");
+            for caption in ["Minimize", "Maximize", "Close"] {
+                for btn in h.query_all_by_role_and_label(Role::Button, caption) {
+                    if band.contains_rect(btn.rect()) {
+                        assert!(!btn.rect().intersect(back).is_positive(), "{at}: Back {back:?} overlaps {caption}");
+                    }
+                }
+            }
+            integrated_back_y = back.min.y;
+            integrated_home_y = home.min.y;
+        }
+
+        // 5. Native frame: no phantom band gap beneath the OS title bar, aligned with Home's icon, and clickable.
+        let mut h = framed_file_page(native_spec, false, density);
+        let menu = h.get_by_role_and_label(Role::Group, "File").rect();
+        let back = h.get_by_role_and_label(Role::Button, "Back").rect();
+        let home = h.get_by_role_and_label(Role::Button, "Home").rect();
+        let icon_center = home_leading_icon_center(&h, home, false);
+        let at = format!("{density:?} native");
+        assert!(
+            back.min.y < integrated_back_y && home.min.y < integrated_home_y,
+            "{at}: Native omits phantom band ({back:?} vs {integrated_back_y})"
+        );
+        assert!((back.center().x - icon_center).abs() <= 1.0, "{at}: Native Back {back:?} aligns over Home icon at {icon_center}");
+        click_at(&mut h, egui::pos2(menu.max.x - 20.0, back.center().y), false, density);
+        assert!(h.state().ui.backstage, "{at}: clicking plain rail beside Back leaves File open");
+        click_at(&mut h, back.center(), false, density);
+        assert!(!h.state().ui.backstage, "{at}: clicking Back on Native frame closes File");
+    }
+}
+
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn clicking_a_recent_row_opens_its_document_from_home_and_open() {
