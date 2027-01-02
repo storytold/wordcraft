@@ -742,9 +742,9 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
     let child_vp = out.trees.iter().map(|(id, _)| *id).find(|id| *id != ViewportId::ROOT).expect("child viewport rendered");
 
     assert!(a.enter_window(win1));
-    let fit1 = a.chrome.status_fit.clone();
+    let fit1 = a.chrome_open.status_fit.clone();
     assert!(a.enter_window(win2));
-    let fit2 = a.chrome.status_fit.clone();
+    let fit2 = a.chrome_open.status_fit.clone();
 
     assert_eq!(fit1.step(), 0, "wide window stays at full controls step: {fit1:?}");
     assert!(fit2.step() >= 1, "narrow window compacts controls (step >= 1): {fit2:?}");
@@ -761,9 +761,9 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
     assert!(has_zoom_slider(&frame_out, ViewportId::ROOT), "child-focused frame: wide window keeps Zoom slider");
     assert!(!has_zoom_slider(&frame_out, child_vp), "child-focused frame: narrow window keeps compact controls");
     assert!(a.enter_window(win1));
-    assert_eq!(a.chrome.status_fit, fit1, "wide window 1 settled without changes");
+    assert_eq!(a.chrome_open.status_fit, fit1, "wide window 1 settled without changes");
     assert!(a.enter_window(win2));
-    assert_eq!(a.chrome.status_fit, fit2, "narrow window 2 settled without changes");
+    assert_eq!(a.chrome_open.status_fit, fit2, "narrow window 2 settled without changes");
 
     // 2. Direct single-pass inspection (`ctx.run_ui`): reuse `a` with one window, verify narrow (400 pt)
     // and wide (1200 pt) layouts settle to distinct steps and run in 1 pass with no immediate repaint loop.
@@ -792,14 +792,14 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
         let mut calm = 0;
         for _ in 0..8 {
             let (_, delay) = run_pass(app);
-            let step_ok = if expect_compact { app.chrome.status_fit.step() >= 1 } else { app.chrome.status_fit.step() == 0 };
+            let step_ok = if expect_compact { app.chrome_open.status_fit.step() >= 1 } else { app.chrome_open.status_fit.step() == 0 };
             calm = if delay > Duration::ZERO && step_ok { calm + 1 } else { 0 };
             if calm >= 2 {
                 break;
             }
         }
         assert!(calm >= 2, "width {width}: failed to reach steady state within 8 passes");
-        let settled = app.chrome.status_fit.clone();
+        let settled = app.chrome_open.status_fit.clone();
         if expect_compact {
             assert!(settled.step() >= 1, "width {width}: settled at compact step: {settled:?}");
         } else {
@@ -808,7 +808,7 @@ fn status_bar_controls_width_cache_is_per_window_and_avoids_discard_loops() {
         let (passes, delay) = run_pass(app);
         assert_eq!(passes, 1, "width {width}: completed in 1 pass (no discard loop)");
         assert!(delay > Duration::ZERO, "width {width}: requested no immediate repaint (delay {delay:?})");
-        assert_eq!(app.chrome.status_fit, settled, "width {width}: status_fit remained unchanged");
+        assert_eq!(app.chrome_open.status_fit, settled, "width {width}: status_fit remained unchanged");
         settled
     };
 
@@ -1297,16 +1297,22 @@ fn slot_versions_stay_stable_while_idle_or_scrolling_and_invalidate_on_changes()
     assert_eq!(app.ribbon_slot_version(), Some(rb0));
     assert_ne!(app.status_bar_slot_version(), Some(sb0));
 
+    // The host can hide File while the window is idle, taking Share and the account button with it.
+    app.chrome.file_tab = false;
+    assert_ne!(app.title_bar_slot_version(), Some(tb0));
+    assert_ne!(app.ribbon_slot_version(), Some(rb0));
+    app.chrome.file_tab = true;
+
     // Switching ribbon tab invalidates ribbon only; opening popups/keytips bypasses memoization.
     app.run("ui.tab", json!({"tab": "Insert"})).unwrap();
     assert_ne!(app.ribbon_slot_version(), Some(rb0));
-    app.chrome.search = true;
+    app.chrome_open.search = true;
     assert_eq!(app.title_bar_slot_version(), None);
     assert_eq!(app.screen_bar_slot_version(), None);
-    app.chrome.search = false;
-    app.chrome.undo_closing = Some((vec!["Typing".into()], Default::default()));
+    app.chrome_open.search = false;
+    app.chrome_open.undo_closing = Some((vec!["Typing".into()], Default::default()));
     assert_eq!(app.title_bar_slot_version(), None);
-    app.chrome.undo_closing = None;
+    app.chrome_open.undo_closing = None;
     app.keytips_active = true;
     assert_eq!(app.ribbon_slot_version(), None);
     assert_eq!(app.title_bar_slot_version(), None);
@@ -1543,7 +1549,7 @@ fn ribbon_view_tab_and_context_menu_rerun_without_closing() {
     let bold_pos = wh.get_by_role_and_label(Role::Button, "Bold").rect().center();
     click_at(&mut wh, bold_pos, egui::PointerButton::Secondary);
     assert!(wh.query_by_label("Customize the Ribbon…").is_some(), "ribbon context menu must open");
-    assert!(wh.state().chrome.ribbon_context_menu);
+    assert!(wh.state().chrome_open.ribbon_context_menu);
     let v_open = wh.state().ribbon_slot_version().expect("keeps MemoView mounted so Ribbon Id stays stable");
     crate::test_harness::frames(&mut wh, 3);
     assert!(wh.query_by_label("Customize the Ribbon…").is_some(), "ribbon context menu must stay open across idle frames");
@@ -1552,7 +1558,7 @@ fn ribbon_view_tab_and_context_menu_rerun_without_closing() {
     wh.key_press(egui::Key::Escape);
     crate::test_harness::frames(&mut wh, 2);
     assert!(wh.query_by_label("Customize the Ribbon…").is_none(), "Escape closes the ribbon context menu");
-    assert!(!wh.state().chrome.ribbon_context_menu);
+    assert!(!wh.state().chrome_open.ribbon_context_menu);
     let v_closed = wh.state().ribbon_slot_version().expect("ribbon memoizes again once context menu closes");
     crate::test_harness::frames(&mut wh, 2);
     assert_eq!(wh.state().ribbon_slot_version(), Some(v_closed));
@@ -1584,7 +1590,7 @@ fn status_bar_version_tracks_layout_inputs_outside_rev_and_ignores_expired_messa
     changed(&mut app, &|a| a.session.view.read_height += 10.0, "read_height");
     changed(&mut app, &|a| a.session.view.read_line_spacing = Some(1.5), "read_line_spacing");
     changed(&mut app, &|a| a.session.view.read_column_width = Some(480.0), "read_column_width");
-    changed(&mut app, &|a| a.chrome.page_total += 1, "page_total");
+    changed(&mut app, &|a| a.chrome_open.page_total += 1, "page_total");
     assert_ne!(app.status_bar_slot_version(), Some(sb0));
 
     // The ribbon shows these toggles too.

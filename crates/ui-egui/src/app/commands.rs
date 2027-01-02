@@ -44,6 +44,10 @@ impl WordApp {
     /// Close, Envelopes, Labels and Finish & Merge on a document with unsaved changes first ask
     /// Save / Don't Save / Cancel, and the command runs once that is answered (`ui.saveChanges`).
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        // A hidden File tab cannot start a close prompt or flush a comment draft.
+        if id == "ui.backstage" && !self.chrome.file_tab {
+            return self.execute(id, params);
+        }
         if id == "file.close"
             && let Some(result) = self.raise_closing()
         {
@@ -80,8 +84,7 @@ impl WordApp {
         // line), and replacing the document asks Save / Don't Save / Cancel about it.
         let refused = if flushes_comment_drafts(id, &params) { panes::flush_comment_drafts(self).err() } else { None };
         if id == "file.recover" && params.as_object().is_none_or(|p| p.is_empty()) {
-            self.ui.backstage = true;
-            self.ui.backstage_page = "recover".into();
+            self.open_backstage(Some("recover"));
         }
         #[cfg(not(target_arch = "wasm32"))]
         if id == "insert.object" && !has_value(&params, "path") && command_enabled(self, id) {
@@ -743,15 +746,12 @@ impl WordApp {
                 "addFont" => self.pick_font(),
                 "loadSystemFonts" => self.load_system_fonts(),
                 "print" => {
-                    let (was_shown, was_page) = (self.ui.backstage, self.ui.backstage_page.clone());
-                    self.ui.backstage = true;
-                    self.ui.backstage_page = "print".into();
-                    self.enter_print_draft(was_shown, &was_page);
+                    self.open_backstage(Some("print"));
                 }
                 "options" => {
-                    self.ui.backstage = true;
-                    self.ui.backstage_page = "options".into();
-                    if let Some(pane) = req.get("pane").and_then(Value::as_str) {
+                    if self.open_backstage(Some("options"))
+                        && let Some(pane) = req.get("pane").and_then(Value::as_str)
+                    {
                         self.ui.options_pane = pane.into();
                     }
                 }
@@ -875,9 +875,7 @@ impl WordApp {
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 if tab == "File" {
-                    let (was_shown, was_page) = (self.ui.backstage, self.ui.backstage_page.clone());
-                    self.ui.backstage = true;
-                    self.enter_print_draft(was_shown, &was_page);
+                    self.open_backstage(None);
                 } else {
                     self.ui.tab = tab;
                     self.ui.backstage = false;
@@ -885,6 +883,10 @@ impl WordApp {
                 json!({"tab": self.ui.tab})
             }
             "ui.backstage" => {
+                if !self.chrome.file_tab {
+                    self.ui.backstage = false;
+                    return Some(Ok(json!({"backstage": false})));
+                }
                 let pg = s("page");
                 if pg == Some("close") && p.get("value").and_then(Value::as_bool) != Some(false) {
                     return Some(self.close_document(p));

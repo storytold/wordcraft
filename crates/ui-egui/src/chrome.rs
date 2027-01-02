@@ -273,14 +273,14 @@ impl WordApp {
         }
         if unit == StatusCount::Words {
             let doc_id = self.session.document_id();
-            if let Some((cached_doc, cached_key, words)) = self.chrome.status_words
+            if let Some((cached_doc, cached_key, words)) = self.chrome_open.status_words
                 && cached_doc == doc_id
                 && cached_key == key
             {
                 return words;
             }
             let words = self.session.word_count();
-            self.chrome.status_words = Some((doc_id, key, words));
+            self.chrome_open.status_words = Some((doc_id, key, words));
             return words;
         }
         self.cached_status_counts().in_unit(unit)
@@ -295,7 +295,7 @@ impl WordApp {
         if self.status_counts.0 != key {
             let text = self.session.counted_text();
             let words = self.session.word_count();
-            self.chrome.status_words = Some((self.session.document_id(), key, words));
+            self.chrome_open.status_words = Some((self.session.document_id(), key, words));
             self.status_counts =
                 (key, StatusCounts { words, chars: wordcraft_doc::count_chars(&text), chars_no_spaces: wordcraft_doc::count_chars_no_spaces(&text) });
         }
@@ -305,7 +305,7 @@ impl WordApp {
     /// Version stamp for `AppShell`'s `title_bar` slot (`None` while popups/keytips are active so they run live).
     pub(crate) fn title_bar_slot_version(&self) -> Option<u64> {
         use std::hash::{Hash as _, Hasher as _};
-        if self.chrome.undo || self.chrome.undo_closing.is_some() || self.chrome.search || self.keytips_active {
+        if self.chrome_open.undo || self.chrome_open.undo_closing.is_some() || self.chrome_open.search || self.keytips_active {
             return None;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -325,11 +325,12 @@ impl WordApp {
         self.session.ribbon.qat().hash(&mut h);
         std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
         self.ui.language.hash(&mut h);
+        self.chrome.file_tab.hash(&mut h);
         self.ui.quick_access_toolbar.hash(&mut h);
         self.ui.show_discord.hash(&mut h);
         self.ui.backstage.hash(&mut h);
-        self.chrome.title_fit.step().hash(&mut h);
-        self.chrome.focus_tick.hash(&mut h);
+        self.chrome_open.title_fit.step().hash(&mut h);
+        self.chrome_open.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);
         Some(h.finish())
     }
@@ -337,7 +338,7 @@ impl WordApp {
     /// Version stamp for `AppShell`'s `screenBar` slot.
     pub(crate) fn screen_bar_slot_version(&self) -> Option<u64> {
         use std::hash::{Hash as _, Hasher as _};
-        if self.chrome.search || self.keytips_active {
+        if self.chrome_open.search || self.keytips_active {
             return None;
         }
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -345,7 +346,7 @@ impl WordApp {
         self.windows.shown().hash(&mut h);
         self.ui.language.hash(&mut h);
         std::sync::Arc::as_ptr(&self.session.registry).hash(&mut h);
-        self.chrome.focus_tick.hash(&mut h);
+        self.chrome_open.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);
         Some(h.finish())
     }
@@ -512,6 +513,7 @@ impl WordApp {
         self.ui.nav_tab.hash(&mut h);
         std::mem::discriminant(&self.ui.theme).hash(&mut h);
         self.ui.ribbon_collapsed.hash(&mut h);
+        self.chrome.file_tab.hash(&mut h);
         self.ui.quick_access_toolbar.hash(&mut h);
         self.ui.language.hash(&mut h);
         self.ui.recent_colors.hash(&mut h);
@@ -533,9 +535,9 @@ impl WordApp {
         self.canvas.table_tool.hash(&mut h);
         self.canvas.link_from.is_some().hash(&mut h);
         self.command_states.revision().hash(&mut h);
-        self.chrome.focus_tick.hash(&mut h);
-        if self.chrome.ribbon_context_menu {
-            (true, self.chrome.ribbon_context_menu_tick).hash(&mut h);
+        self.chrome_open.focus_tick.hash(&mut h);
+        if self.chrome_open.ribbon_context_menu {
+            (true, self.chrome_open.ribbon_context_menu_tick).hash(&mut h);
         }
         Some(h.finish())
     }
@@ -576,15 +578,15 @@ impl WordApp {
         self.session.view.read_height.to_bits().hash(&mut h);
         self.session.view.read_line_spacing.map(f32::to_bits).hash(&mut h);
         self.session.view.read_column_width.map(f32::to_bits).hash(&mut h);
-        self.chrome.page_total.hash(&mut h);
+        self.chrome_open.page_total.hash(&mut h);
         self.session.doc.settings.track_changes.hash(&mut h);
         self.session.read_aloud.open.hash(&mut h);
-        self.chrome.status_fit.step().hash(&mut h);
+        self.chrome_open.status_fit.step().hash(&mut h);
         #[cfg(not(target_arch = "wasm32"))]
         self.updates_rt.restart_ready.hash(&mut h);
         self.font_generation.hash(&mut h);
         wordcraft_engine::proof::dictionary_generation().hash(&mut h);
-        self.chrome.focus_tick.hash(&mut h);
+        self.chrome_open.focus_tick.hash(&mut h);
         self.command_states.revision().hash(&mut h);
         Some(h.finish())
     }
