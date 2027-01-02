@@ -238,6 +238,14 @@ pub(crate) fn record(s: &mut Session, id: &str, before: &Document) {
     let doc = &mut s.doc;
     let mut r = Recorder { author, date: super::now_iso(), before: &before.revisions, revisions: &mut doc.revisions, rid: None };
     r.blocks(&before.body, &mut doc.body, 0);
+    // The final section (often the only one) is not on a paragraph mark. As in `blocks`,
+    // compare existing sections, not the new section made by inserting a break.
+    if before.body.len() == doc.body.len()
+        && before.last_section != doc.last_section
+        && let Some(Replacement(change)) = r.change(&before.last_section, &doc.last_section, strip_section, |x| &x.fmt_change)
+    {
+        doc.last_section.fmt_change = change;
+    }
     for (k, pb) in &before.parts {
         if let Some(pa) = doc.parts.get_mut(k) {
             r.blocks(&pb.blocks, &mut pa.blocks, 0);

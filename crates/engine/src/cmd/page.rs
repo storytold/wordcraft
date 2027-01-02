@@ -827,6 +827,10 @@ fn breaks(s: &mut Session, v: &Value) -> CmdResult {
     let next_block = new.path.last();
     para.section = Some(Box::new(props.clone()));
     props.start = start;
+    // Rejecting formatting that predates the break must keep the new section's start.
+    if let Some(change) = &mut props.fmt_change {
+        change.old.start = start;
+    }
     *s.doc.section_mut(next_block) = props;
     // The selection keeps its text, which now starts the new section.
     let first = Pos { off: 0, ..new };
