@@ -38,6 +38,7 @@ pub struct PrintSettings {
     pub parity: String,
     pub copies: u32,
     pub collate: bool,
+    pub page_borders: bool,
     /// The physical sheet side shown in the planned print job (0-based).
     pub preview: usize,
     /// `auto`, `portrait` or `landscape`.
@@ -57,6 +58,7 @@ impl Default for PrintSettings {
             parity: "all".into(),
             copies: 1,
             collate: true,
+            page_borders: false,
             preview: 0,
             orientation: "auto".into(),
             paper: NO_SCALING.into(),
@@ -66,6 +68,11 @@ impl Default for PrintSettings {
 }
 
 impl PrintSettings {
+    /// Only numeric multi-page grids can include page borders.
+    pub fn grid(&self) -> bool {
+        self.pages_per_sheet.parse::<u32>().is_ok_and(|n| n > 1)
+    }
+
     /// The params of `ui.print` and `file.printPdf` for these settings.
     pub fn params(&self) -> Value {
         let mut v = json!({
@@ -76,6 +83,9 @@ impl PrintSettings {
             "orientation": self.orientation,
             "pagesPerSheet": self.pages_per_sheet.parse::<u32>().map_or_else(|_| json!(self.pages_per_sheet), |n| json!(n)),
         });
+        if self.grid() && self.page_borders {
+            v["pageBorders"] = json!(true);
+        }
         if self.range == "custom" {
             v["pages"] = json!(self.pages);
         }
@@ -393,6 +403,12 @@ fn settings(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>, hide_message: 
     choice(ui, tl!("Pages per sheet"), "print_pages_per_sheet", &mut sheet.pages_per_sheet, &PAGES_PER_SHEET);
     if sheet.pages_per_sheet.starts_with("booklet") {
         Text::new(tl!("Booklets: duplex on the short edge. Blank pages are added at the end.")).show(ui);
+    }
+    if sheet.grid() {
+        let borders = Checkbox::new(Bind::given(sheet.page_borders)).label(tl!("Show page borders")).id_salt("print_page_borders").show(ui);
+        if let Some(value) = borders.value() {
+            sheet.page_borders = *value;
+        }
     }
     // Word: Pages per sheet › Scale to paper size. Only the printout changes.
     let mut papers = vec![(NO_SCALING, "No Scaling")];

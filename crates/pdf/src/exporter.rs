@@ -320,6 +320,26 @@ impl Exporter<'_> {
         }
     }
 
+    /// Print guides sit inside the fitted page, in sheet coordinates. Keep them out of the reading order.
+    pub(crate) fn page_border(&mut self, s: &mut Surface, r: Rect) {
+        let w = super::imposition::PAGE_BORDER_PT.min(r.w * 0.5).min(r.h * 0.5);
+        self.tagged(s, Role::Artifact(ArtifactType::Other), None, |_, s| {
+            s.set_stroke(None);
+            s.set_fill(Some(fill(Rgb::BLACK, 1.0)));
+            for band in [
+                Rect::new(r.x, r.y, r.w, w),
+                Rect::new(r.x, r.y + r.h - w, r.w, w),
+                Rect::new(r.x, r.y, w, r.h),
+                Rect::new(r.x + r.w - w, r.y, w, r.h),
+            ] {
+                if let Some(path) = rect_path(&band) {
+                    s.draw_path(&path);
+                }
+            }
+            s.set_fill(None);
+        });
+    }
+
     /// Draws the content of a single page (background, watermark, headers, footers, body items, and comments) onto the surface.
     pub(crate) fn page(&mut self, s: &mut Surface, page: &Page, w: f32, h: f32) {
         self.at = (self.at.0.saturating_add(1), 0);

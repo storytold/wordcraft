@@ -348,6 +348,9 @@ repeat complete sheet plans, preserving blank slots at copy boundaries. Native c
 remain a spooler setting. Two-up and booklet sheets are landscape. Use duplex on the
 short edge for folded booklets; this does not configure a printer's duplex capability.
 The preview shows physical sheet sides, before copies, using the same sheet plan.
+For a multi-page grid, set `"pageBorders": true` to print a thin frame inside each fitted
+page. Empty cells stay blank. The setting defaults to false. `ui.printPage` reads and
+updates the same checkbox in File › Print. Single pages and booklets have no frames.
 Explicit `paper` chooses the physical sheet; otherwise the first selected page supplies
 its size. Independent Page Setup multiple-page modes (#2414) are not required.
 

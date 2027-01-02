@@ -2,6 +2,9 @@
 use crate::PdfError;
 use wordcraft_layout::DocLayout;
 
+/// Printed width in points, independent of how many pages share a sheet.
+pub const PAGE_BORDER_PT: f32 = 0.5;
+
 /// How logical pages are placed on each physical side of a sheet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Imposition {

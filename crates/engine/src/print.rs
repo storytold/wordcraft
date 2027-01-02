@@ -11,7 +11,7 @@
 
 use serde_json::{Value, json};
 use wordcraft_layout::DocLayout;
-pub use wordcraft_pdf::imposition::{Imposition, Sheet};
+pub use wordcraft_pdf::imposition::{Imposition, PAGE_BORDER_PT, Sheet};
 
 use crate::{CmdError, Session, p};
 
@@ -163,7 +163,7 @@ fn paper_size(v: &Value) -> Result<Option<(f32, f32)>, CmdError> {
 
 /// Validate the physical sheet layout without touching document page setup.
 pub fn imposition(v: &Value) -> Result<wordcraft_pdf::imposition::Imposition, CmdError> {
-    match v.get("pagesPerSheet") {
+    let mode = match v.get("pagesPerSheet") {
         None => Ok(Imposition::Single),
         Some(Value::Number(n)) => match n.as_u64() {
             Some(1) => Ok(Imposition::Single),
@@ -172,6 +172,11 @@ pub fn imposition(v: &Value) -> Result<wordcraft_pdf::imposition::Imposition, Cm
         },
         Some(Value::String(s)) if s == "booklet" || s == "bookletReverse" => Ok(Imposition::Booklet { reverse: s == "bookletReverse" }),
         _ => Err(CmdError::Params("pagesPerSheet must be 1, 2, 4, 6, 9, 16, booklet or bookletReverse".into())),
+    }?;
+    match v.get("pageBorders") {
+        None | Some(Value::Bool(false)) => Ok(mode),
+        Some(Value::Bool(true)) if matches!(mode, Imposition::NUp(_)) => Ok(mode),
+        _ => Err(CmdError::Params("pageBorders must be a boolean and can only be enabled for a multi-page grid".into())),
     }
 }
 
@@ -245,6 +250,7 @@ impl Session {
             imposition: imposition(v)?,
             sheet_copies: plan.copies,
             sheet_collate: p::bool(v, "collate").unwrap_or(true),
+            page_borders: p::bool(v, "pageBorders").unwrap_or(false),
             // Repeated pages would repeat the structure tree's entries too.
             tagged: plan.copies <= 1,
             include_markup: markup.markup,
@@ -439,5 +445,23 @@ mod imposition_tests {
             assert!(s.print_pdf(&params).is_err());
         }
         assert_eq!((s.rev(), s.dirty, s.sel.clone(), serde_json::to_value(&s.doc).unwrap()), before);
+    }
+}
+
+#[test]
+fn print_page_borders_require_a_grid_in_preview_and_both_print_paths() {
+    let s = Session::new(wordcraft_doc::Document::new());
+    let lay = s.export_layout();
+    for params in [json!({"pageBorders": true}), json!({"pagesPerSheet":"booklet","pageBorders":true}), json!({"pagesPerSheet":4,"pageBorders":1})] {
+        assert!(sheets(&params, &lay, s.current_pages(&lay)).is_err());
+        assert!(s.print_pdf(&params).is_err());
+        assert!(s.print_job_pdf(&params).is_err());
+    }
+    for job in [Session::print_pdf, Session::print_job_pdf] {
+        let pdf = |borders| {
+            let (bytes, _) = job(&s, &json!({"pagesPerSheet":4,"pageBorders":borders,"compress":false})).unwrap();
+            String::from_utf8_lossy(&bytes).split_ascii_whitespace().filter(|op| matches!(*op, "f" | "f*")).count()
+        };
+        assert!(pdf(true) > pdf(false), "the blank page gains a frame");
     }
 }

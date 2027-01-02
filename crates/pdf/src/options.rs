@@ -25,6 +25,8 @@ pub struct PdfOptions {
     pub sheet_copies: u32,
     /// Collate physical sheet sides when repeating a print job.
     pub sheet_collate: bool,
+    /// Draw a frame inside each occupied logical page of a multi-page grid.
+    pub page_borders: bool,
     /// Pages to export (0-based layout page indexes, in output order); `None` = all.
     pub pages: Option<Vec<usize>>,
     /// Title / author overrides (default: the document properties).
@@ -100,6 +102,7 @@ impl Default for PdfOptions {
             imposition: Default::default(),
             sheet_copies: 1,
             sheet_collate: true,
+            page_borders: false,
             pages: None,
             title: None,
             author: None,
