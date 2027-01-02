@@ -1760,6 +1760,7 @@ fn word_cluster(kind: para::ClKind, adv: f32, break_after: bool) -> para::Cluste
         run_h: 0.0,
         dot: false,
         kern: 0.0,
+        selection: Default::default(),
         font_notice: 0,
     }
 }

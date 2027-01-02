@@ -24,6 +24,7 @@ pub mod balloons;
 mod contour;
 pub mod display;
 pub mod fields;
+pub mod font_trace;
 pub mod hit;
 pub mod kinsoku;
 pub mod math;
@@ -432,6 +433,7 @@ pub fn layout(doc: &Document, cache: &mut LayoutCache, opts: &LayoutOptions) -> 
         }
     };
     l.ms = now_ms() - t0;
+    font_trace::placed(doc, &l);
     l
 }
 

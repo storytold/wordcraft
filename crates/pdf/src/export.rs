@@ -18,6 +18,7 @@ pub fn export(doc: &Document, opts: &PdfOptions) -> Result<Vec<u8>, PdfError> {
 /// Write the PDF and return the layout used to draw it.
 pub fn export_and_layout(doc: &Document, opts: &PdfOptions) -> Result<(Vec<u8>, DocLayout), PdfError> {
     write::guard(|| {
+        let _scope = wordcraft_layout::font_trace::pdf_scope();
         let lay = layout(doc, &mut LayoutCache::new(), &opts.layout_options());
         let bytes = export_layout_inner(doc, &lay, opts)?;
         Ok((bytes, lay))
@@ -72,6 +73,7 @@ enum Attempt {
 
 /// Serialize physical sheet sides while mapping link and outline destinations onto their cells.
 fn write_attempt(doc: &Document, lay: &DocLayout, opts: &PdfOptions, pages: &[usize], outlined: &HashSet<u32>) -> Result<Attempt, PdfError> {
+    let _trace = wordcraft_layout::font_trace::drawing(doc, lay, !outlined.is_empty());
     let one_copy = opts.imposition.sheets(lay, pages, opts.paper)?;
     let copies = opts.sheet_copies.clamp(1, 999) as usize;
     if (opts.imposition != imposition::Imposition::Single || copies > 1) && one_copy.len().checked_mul(copies).is_none_or(|n| n > 5000) {

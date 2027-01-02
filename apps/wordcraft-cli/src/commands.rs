@@ -497,12 +497,22 @@ fn write_stdout(io: &mut Io, write: impl FnOnce(&mut dyn Write) -> std::io::Resu
     Ok(())
 }
 
+use wordcraft_engine::layout::font_trace::Job;
+
+fn trace_failure(_: std::io::Error) -> CliError {
+    CliError::Failed("font trace needs a new, writable private file distinct from all inputs and outputs".into())
+}
+
 fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     let o = unicode(&a.output)?.to_owned();
     // Before the input is opened: a wrong output type is a usage error, not a file error.
     let lower_output = o.to_ascii_lowercase();
     let to_png = lower_output.ends_with(".png");
     let to_pdf = lower_output.ends_with(".pdf");
+    if a.font_trace_json.is_some() && !to_pdf {
+        return Err(CliError::Usage("--font-trace-json requires PDF output for convert".into()));
+    }
+    let trace = Job::start(a.font_trace_json.as_deref(), true).map_err(trace_failure)?;
     let extension = &output_extension(&lower_output);
     if a.flatten_radio_controls && !wordcraft_engine::io::is_word_package(extension) {
         return Err(CliError::Usage("convert: --flatten-radio-controls needs a .docx, .docm, .dotx or .dotm output".into()));
@@ -564,6 +574,7 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
         report_pdf_metric_font_notices(io, &saved);
     }
     let mut output = RunOutput::default();
+    trace.finish().map_err(trace_failure)?;
     report_run_result(io, &mut output, "file.save", &saved, false);
     // The confirmation is a result, so it goes to stdout with the others (#7070).
     write_stdout(io, |w| writeln!(w, "wrote {}", escape_output_path(&o)))
@@ -715,6 +726,7 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
         from_file = script.as_ref().and_then(|loaded| loaded.file.as_deref().map(std::path::PathBuf::from));
         from_template = script.as_ref().and_then(|loaded| loaded.template.clone());
     }
+    let trace = Job::start(a.font_trace_json.as_deref(), false).map_err(trace_failure)?;
     let mut s = match (from_file, from_template) {
         // The password is read only for a document that is opened: a template run never uses it.
         (Some(f), _) => open(&f, password_from(&a.open)?.as_deref())?,
@@ -736,10 +748,12 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
     // Results are printed while stdout is open; once it stops taking them, the commands and saves still run.
     let mut stdout = RunOutput::default();
     for (n, (id, params)) in script.iter().flat_map(|c| c.commands.iter()).enumerate() {
+        trace.command(id, params);
         let r = s.run(id, params).map_err(|e| engine_error(format!("command {} ({id}): {e}", n + 1)))?;
         report_run_result(io, &mut stdout, id, &r, a.print);
     }
     for args::Cmd { id, params } in &a.cmds {
+        trace.command(id, params);
         let r = s.run(id, params).map_err(|e| engine_error(format!("{id}: {e}")))?;
         report_run_result(io, &mut stdout, id, &r, a.print);
     }
@@ -777,10 +791,14 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
                 return Err(CliError::Failed(escape_text(&format!("{out}: {what} cannot keep editable radio groups. {advice}"), false)));
             }
             let options = wordcraft_engine::io::ExportOptions { flatten_radio_controls: flatten, ..Default::default() };
+            if a.font_trace_json.is_some() && out.to_ascii_lowercase().ends_with(".pdf") {
+                trace.save(out);
+            }
             wordcraft_engine::io::save_bytes_opts(out, &s.doc, &options).map_err(engine_error)?;
         }
     }
     for out in outputs {
+        trace.save(&out);
         let r = if out.to_ascii_lowercase().ends_with(".png") {
             let mut v = json!({"path": out});
             if let Some(n) = a.page {
@@ -802,6 +820,7 @@ fn run_script(a: RunArgs, io: &mut Io) -> Result<()> {
         // The confirmation is a result, so it goes to stdout. A reader that hung up only loses it; the remaining saves run.
         stdout.write(io, |w| writeln!(w, "wrote {}", escape_output_path(&out)));
     }
+    trace.finish().map_err(trace_failure)?;
     match stdout.failure {
         Some(e) => Err(e),
         None => Ok(()),

@@ -549,6 +549,16 @@ impl<'a> Builder<'a> {
             names_east_asian: wanted_ea.is_some(),
         }
         .active();
+        let tracing = crate::font_trace::enabled();
+        let alternate = tracing
+            && requested_missing
+            && self
+                .env
+                .doc
+                .settings
+                .font_alt_names
+                .iter()
+                .any(|(name, alt)| name.eq_ignore_ascii_case(&rc.font) && alt.trim().eq_ignore_ascii_case(family));
         let no_kern = [wordcraft_fonts::feature_value(b"kern", 0)];
         for (a, b, key) in segs {
             let Some(sub) = text.get(a..b) else { continue };
@@ -565,6 +575,22 @@ impl<'a> Builder<'a> {
             let si = self.style(rc, face, small, key.twin_height);
             let Some(st) = self.styles.get(si as usize).cloned() else { continue };
             let upper = rc.caps || small;
+            let trace_selection = |source: &str, displayed: Option<&str>| {
+                if !tracing {
+                    return crate::font_trace::Selection::default();
+                }
+                let ea = key.face.zip(primary_ea).is_some_and(|(face, ea)| face == ea);
+                let script = key.complex || ea || run_face.is_some_and(|f| f == st.face);
+                let base = primary_cs.filter(|_| key.complex).unwrap_or(primary);
+                crate::font_trace::Selection::new(
+                    if key.complex { resolved_cs.is_some_and(|(_, missing, _)| missing) } else { requested_missing },
+                    alternate && !key.complex,
+                    script,
+                    st.face != base && !ea && run_face != Some(st.face),
+                    displayed != Some(source) || source.chars().any(|ch| ch == '\u{a0}' || (upper && upper_char(ch) != ch)),
+                    sym.is_some() || (key.complex && st.requested_face != base) || ea && wanted_ea.is_some_and(|(_, _, missing, _)| missing),
+                )
+            };
             // All Caps and Small Caps draw a letter's full capital, which can be several
             // characters (ß → SS, ﬀ → FF, ŉ → ʼN), as Word does (#1581). A symbol-font run
             // draws its codes as symbols, never as expanded capitals.
@@ -688,6 +714,7 @@ impl<'a> Builder<'a> {
                 let substituted_mask = self.note_missing_fonts(source, key, (primary, primary_cs, primary_ea), &missing);
                 let font_notice = self.insert_cluster_font_notice(substituted_mask, metric.as_ref(), source, key.complex, in_ea_font);
                 self.clusters.push(Cluster {
+                    selection: trace_selection(source, shape_text.get(gs..ge)),
                     font_notice,
                     start: base + a + cs,
                     end: base + a + ce,
@@ -783,6 +810,7 @@ impl<'a> Builder<'a> {
                 run_h: 0.0,
                 dot: false,
                 kern: 0.0,
+                selection: Default::default(),
                 font_notice: 0,
             });
             return;
@@ -845,6 +873,7 @@ impl<'a> Builder<'a> {
         self.shown.push((self.clusters.len(), text.to_string(), ranges));
         let font_notice = self.merge_font_notices(added.iter().map(|cluster| cluster.font_notice));
         self.clusters.push(Cluster {
+            selection: crate::font_trace::Selection::merged(&added),
             font_notice,
             start,
             end,
@@ -911,6 +940,7 @@ impl<'a> Builder<'a> {
             self.shown.push((k, text, ranges));
         }
         self.clusters.push(Cluster {
+            selection: crate::font_trace::Selection::merged(&added),
             font_notice,
             start,
             end,

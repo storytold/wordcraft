@@ -64,6 +64,7 @@ impl Slot {
             run_h: 0.0,
             dot: false,
             kern: 0.0,
+            selection: Default::default(),
             font_notice: 0,
         }
     }

@@ -142,6 +142,7 @@ pub enum ClKind {
 /// Font/style changes may split its drawing; paragraph edit/wrap boundaries keep it atomic.
 #[derive(Clone, Debug)]
 pub struct Cluster {
+    pub(crate) selection: crate::font_trace::Selection,
     pub start: usize,
     pub end: usize,
     pub adv: f32,

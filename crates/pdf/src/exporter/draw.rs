@@ -90,6 +90,7 @@ impl Exporter<'_> {
         let Draw::Glyphs { face, size, glyphs, color, alpha, synth_bold, synth_italic, text, link, ranges, x_scale, .. } = d else {
             return;
         };
+        wordcraft_layout::font_trace::draw(*face, *synth_bold, *synth_italic, glyphs, text, ranges);
         let paint = GlyphPaint { color: *color, alpha: *alpha, bold: *synth_bold, italic: *synth_italic };
         let scale = if x_scale.is_finite() && *x_scale > 0.0 && (x_scale - 1.0).abs() > 1e-4 { *x_scale } else { 1.0 };
         match glyphs.first().map(|g| g.1).filter(|_| scale != 1.0) {
