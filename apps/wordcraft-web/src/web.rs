@@ -56,7 +56,7 @@ pub fn start() {
         }
         let result = eframe::WebRunner::new()
             .start(
-                canvas,
+                canvas.clone(),
                 options,
                 Box::new(move |cc| {
                     if let Some(rs) = &cc.wgpu_render_state {
@@ -155,7 +155,7 @@ pub fn start() {
                         crate::host::Bridge::set_author(&mut app, &name);
                         author = crate::prefs::HostAuthor::new(&app.session.author, &own);
                     }
-                    Ok(Box::new(WebShell { app, sender, messages, settings, author }))
+                    Ok(Box::new(WebShell { app, sender, messages, settings, author, canvas, input_label: None }))
                 }),
             )
             .await;
@@ -260,9 +260,27 @@ fn write_item(copy: &Copy) -> Result<js_sys::Promise, wasm_bindgen::JsValue> {
     Ok(window.navigator().clipboard().write(&js_sys::Array::of1(&item)))
 }
 
+/// eframe inserts its transparent text agent immediately after the canvas and may replace it on
+/// an IME reset. Restrict the workaround to that input and respect names supplied by a host.
+fn name_text_input(input: &web_sys::Element, previous: Option<&str>, name: &str) -> bool {
+    if !input.matches("input[type=text][autocapitalize=off]:not([aria-labelledby])").unwrap_or(false)
+        || input.get_attribute("aria-label").as_deref() != previous
+    {
+        return false;
+    }
+    let Some(element) = input.dyn_ref::<web_sys::HtmlElement>() else { return false };
+    let style = element.style();
+    if style.get_property_value("opacity").as_deref() != Ok("0") || style.get_property_value("pointer-events").as_deref() != Ok("none") {
+        return false;
+    }
+    input.set_attribute("aria-label", name).is_ok()
+}
+
 /// Wraps the app to read dropped files asynchronously (browsers can't read them synchronously)
 /// and feed them through the intake.
 struct WebShell {
+    canvas: web_sys::HtmlCanvasElement,
+    input_label: Option<(web_sys::Element, &'static str)>,
     app: WordApp,
     sender: IntakeSender,
     messages: Rc<RefCell<Vec<String>>>,
@@ -308,6 +326,9 @@ impl eframe::App for WebShell {
             });
         }
         embed::before_input(ctx, |out| self.app.frame_input(out));
+        // frame_input has bound the interface language for this frame.
+        let name = wordcraft_ui_egui::i18n::t("Document");
+        crate::input_label::refresh(&mut self.input_label, self.canvas.next_element_sibling(), name, name_text_input);
     }
 
     /// Draws the app.
