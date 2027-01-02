@@ -156,6 +156,7 @@ impl Session {
             macros: _,
             versions: _,
             building_blocks: _,
+            toc_regenerations: _,
             autosave: _,
             bib_style: _,
             merge: _,

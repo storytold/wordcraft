@@ -291,22 +291,45 @@ fn toc_range_in(doc: &wordcraft_doc::Document) -> Option<(usize, usize)> {
 }
 
 /// Compare the generated blocks even if an edit above the table moved it.
-/// Replace All can touch the table with the selection somewhere else.
-pub(crate) fn manual_toc_change(id: &str, before: &wordcraft_doc::Document, after: &wordcraft_doc::Document) -> bool {
+/// Replace All can touch the table with the selection somewhere else. The protected span starts at
+/// the title above a section break when the table has one. `regenerated` is set when the command
+/// rebuilt the entries itself (a field edit updates the fields): they are generated, not edited,
+/// so only the title and the field's paragraph are compared.
+pub(crate) fn manual_toc_change(id: &str, before: &wordcraft_doc::Document, after: &wordcraft_doc::Document, regenerated: bool) -> bool {
     if !before.settings.protect_toc || matches!(id, "references.toc" | "references.updateToc" | "references.removeToc" | "references.updateFields") {
         return false;
     }
     let Some((start, end)) = toc_range_in(before) else { return false };
     let Some((new_start, new_end)) = toc_range_in(after) else { return true };
-    before.body[start..=end] != after.body[new_start..=new_end]
+    let first = title_above_break(before, start).unwrap_or(start);
+    let new_first = title_above_break(after, new_start).unwrap_or(new_start);
+    if !regenerated {
+        return before.body[first..=end] != after.body[new_first..=new_end];
+    }
+    let (Some(head), Some(new_head)) = (before.body[start].as_para(), after.body[new_start].as_para()) else { return true };
+    before.body[first..start] != after.body[new_first..new_start] || without_toc_result(head) != without_toc_result(new_head)
+}
+
+/// `p` with the result of its TOC field cleared, as a rebuild of the entries clears it.
+fn without_toc_result(p: &Paragraph) -> Paragraph {
+    let mut p = p.clone();
+    for o in &mut p.objects {
+        if let InlineObject::Field { instr, result, .. } = o {
+            let f = FieldCode::parse(instr);
+            if f.name == "TOC" && !f.is_table_of_figures() {
+                result.clear();
+            }
+        }
+    }
+    p
 }
 
 /// The TOC title Word's table keeps above a section break (#4041): the TOC field's paragraph at
 /// `start` holds nothing but the field (Word's blank paragraph ending the title's one-column
 /// section, which the field moves into), and a TOC Heading paragraph of its own sits just above
 /// it. The title's block.
-fn title_above_break(s: &Session, start: usize) -> Option<usize> {
-    let field = s.doc.body.get(start)?.as_para()?;
+fn title_above_break(doc: &wordcraft_doc::Document, start: usize) -> Option<usize> {
+    let field = doc.body.get(start)?.as_para()?;
     let blank = field.text.chars().all(|c| c == OBJ)
         && field.objects.iter().all(|o| match o {
             InlineObject::Field { instr, .. } => {
@@ -320,7 +343,7 @@ fn title_above_break(s: &Session, start: usize) -> Option<usize> {
         return None;
     }
     let i = start.checked_sub(1)?;
-    let title = s.doc.body.get(i)?.as_para()?;
+    let title = doc.body.get(i)?.as_para()?;
     (title.props.style.as_deref() == Some("TOCHeading") && title.section.is_none() && toc_field(title).is_none()).then_some(i)
 }
 
@@ -335,7 +358,7 @@ pub(super) fn remove_toc(s: &mut Session, start: usize, end: usize) -> Result<us
     for i in (start + 1..=end).rev() {
         s.doc.remove_block(StoryRef::Body, &Path::top(i))?;
     }
-    if let Some(title) = title_above_break(s, start) {
+    if let Some(title) = title_above_break(&s.doc, start) {
         s.doc.remove_block(StoryRef::Body, &Path::top(start))?;
         s.doc.remove_block(StoryRef::Body, &Path::top(title))?;
         return Ok(title);
@@ -520,7 +543,7 @@ fn build_toc(s: &mut Session, v: &Value) -> CmdResult {
         // keeps that layout, as Word's Insert Table of Contents does (#4041). The title stays
         // above the break (retitled when a title is given), the field takes the new settings in
         // its paragraph ending the title's section, and the new entries follow in their columns.
-        Some((start, _)) if title_above_break(s, start).is_some() => {
+        Some((start, _)) if title_above_break(&s.doc, start).is_some() => {
             replace_toc_above_break(s, v, start, &tabs)?;
             caret_after_toc(s)?;
             return sel_result(s);
@@ -782,6 +805,7 @@ fn regenerate_toc(s: &mut Session, leader: Option<TabLeader>, tabs: &[(String, V
         }
     }
     s.touch();
+    s.toc_regenerations = s.toc_regenerations.wrapping_add(1);
     Ok(())
 }
 

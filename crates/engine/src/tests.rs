@@ -7254,6 +7254,23 @@ fn replacing_a_toc_above_a_section_break_leaves_the_caret_after_it() {
     assert!(paras.iter().any(|(st, _, t)| t == "typed" && !st.starts_with("TOC")), "{paras:?}");
 }
 
+/// A protected table's title above its section break is part of the protected table: replacing the
+/// title's text is refused and changes nothing, while the paragraphs around the table stay editable.
+#[test]
+fn a_protected_toc_protects_its_title_above_the_section_break() {
+    let mut s = word_toc_above_a_section_break("TOCHeading");
+    run(&mut s, "references.toc", json!({"protected": true}));
+    let before = s.doc.clone();
+    s.run("select.text", &json!({"text": "Contents"})).unwrap();
+    let error = s.run("text.insert", &json!({"text": "Changed"})).unwrap_err();
+    assert!(error.to_string().contains("table of contents"), "{error}");
+    assert!(s.doc.same_content(&before), "{}", text(&s));
+    // Removing the table still works, and takes the title with it.
+    run(&mut s, "references.removeToc", json!({}));
+    let (paras, _) = toc_layout(&s);
+    assert!(paras.iter().all(|(_, _, t)| t != "Contents"), "{paras:?}");
+}
+
 /// #4041: removing Word's TOC whose title sits above a section break takes the title, the blank
 /// paragraph ending its section and that break with the entries, as Word's Remove Table of
 /// Contents does (observed in Word for Mac): the empty paragraph after the table, ending the

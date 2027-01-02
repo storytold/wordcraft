@@ -165,6 +165,7 @@ impl Session {
             macros: Default::default(),
             versions,
             building_blocks: Default::default(),
+            toc_regenerations: 0,
             autosave,
             bib_style,
             merge,

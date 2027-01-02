@@ -2180,6 +2180,29 @@ fn protected_toc_rejects_manual_changes_but_can_be_updated_unlocked_and_removed(
 }
 
 #[test]
+fn protected_toc_is_rebuilt_by_unrelated_field_edits_but_not_edited_through_them() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nChapter\nBody"));
+    s.run("select.text", &json!({"text":"Chapter"})).unwrap();
+    s.run("styles.apply", &json!({"style":"Heading 1"})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("references.toc", &json!({"title":"Outline","protected":true})).unwrap();
+    // A heading changes outside the table, which leaves its entry stale.
+    s.run("select.text", &json!({"text":"Chapter"})).unwrap();
+    s.run("text.insert", &json!({"text":"Revised"})).unwrap();
+    assert!(!toc1(&s).iter().any(|e| e.contains("Revised")));
+    // Inserting a field in the body updates the fields, and with them the table.
+    s.run("caret.docStart", &json!({})).unwrap();
+    s.run("insert.field", &json!({"instr":"PAGE"})).unwrap();
+    assert!(toc1(&s).iter().any(|e| e.contains("Revised")), "{:?}", toc1(&s));
+    // A field put into the table's title is still a manual change.
+    s.run("select.text", &json!({"text":"Outline"})).unwrap();
+    let before = s.doc.clone();
+    let error = s.run("insert.field", &json!({"instr":"PAGE"})).unwrap_err();
+    assert!(error.to_string().contains("table of contents"), "{error}");
+    assert!(s.doc.same_content(&before));
+}
+
+#[test]
 fn protected_toc_rejection_keeps_the_spike() {
     let mut s = Session::new(wordcraft_doc::Document::from_text("Intro\nChapter\nBody"));
     s.run("select.text", &json!({"text":"Chapter"})).unwrap();

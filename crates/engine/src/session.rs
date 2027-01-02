@@ -232,6 +232,9 @@ pub struct Session {
     pub versions: Vec<(String, String, Document)>,
     /// Quick Parts / AutoText entries.
     pub building_blocks: std::collections::BTreeMap<String, Fragment>,
+    /// How many times the table of contents has been rebuilt: a command that rebuilds it (a field
+    /// edit updates the fields) changes its entries without a manual edit.
+    pub(crate) toc_regenerations: u64,
     pub autosave: bool,
     /// Citation style: APA, MLA, Chicago, IEEE.
     pub bib_style: String,

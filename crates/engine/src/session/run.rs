@@ -149,6 +149,7 @@ impl Session {
         let guard = if spec.mutates { crate::cmd::protect::check_before(self, id, params)? } else { false };
         // Quick Parts aren't part of the document, so a refused edit puts them back itself (the Spike).
         let blocks_before = (guard || (spec.mutates && self.doc.settings.protect_toc)).then(|| self.building_blocks.clone());
+        let toc_regenerations_before = self.toc_regenerations;
         let forced_tracking = spec.mutates && self.doc.settings.protection.as_deref() == Some("trackedChanges") && !self.doc.settings.track_changes;
         self.doc.settings.track_changes |= forced_tracking;
         // What Repeat and the macro being recorded held before this command noted itself: a
@@ -287,7 +288,7 @@ impl Session {
             && result.is_ok()
             && !replaces_document
             && let Some((before, ..)) = &before_doc
-            && crate::cmd::references::manual_toc_change(id, before, &self.doc)
+            && crate::cmd::references::manual_toc_change(id, before, &self.doc, self.toc_regenerations != toc_regenerations_before)
         {
             result = Err(CmdError::Disabled(format!("{id}: the table of contents is protected against manual changes")));
         }
