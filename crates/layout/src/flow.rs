@@ -179,7 +179,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     // the flow's lead does: the lines start that much further below the frame's top.
     let lead = pl.lines.first().map_or(0.0, |l| (l.top - plain_top).max(0.0));
     let origin = (rect.x, rect.y + lead);
-    let notes = para_notes(ctx.doc, p, &pl);
+    let notes = para_notes(ctx.doc, ctx.opts, p, &pl);
     let mut new_notes = Vec::new();
     for line in &pl.lines {
         new_notes.extend(notes_on_line(ctx, pb, line, &notes, &new_notes));
@@ -1385,7 +1385,7 @@ fn place_para_in_flow(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block:
         // A paragraph's first line may start below its top (pushed down by a floating object).
         let Some(first) = f.pl.lines.get(f.l0) else { break };
         let lead = if f.l0 == 0 { first.top.max(0.0) + rooms.top } else { 0.0 };
-        let notes = para_notes(ctx.doc, p, &f.pl);
+        let notes = para_notes(ctx.doc, ctx.opts, p, &f.pl);
         let mut fit = f.fit_lines(ctx, pb, &notes, lead);
         let (end, widowed) = f.settled_end(ctx, pb, &fit);
         let settled = end;
