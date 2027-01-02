@@ -72,6 +72,40 @@ fn inside_horizontal_and_vertical_draw_only_their_own_lines_on_the_table() {
 }
 
 #[test]
+fn one_direction_on_the_table_keeps_the_cells_other_borders() {
+    use wordcraft_doc::props::{Border, BorderStyle, Borders};
+    let line = Border { style: BorderStyle::Single, width: 2.0, color: None, space: 0.0 };
+    // Per kind: the own sides (top, left, bottom, right) left on the middle cell and on the
+    // top-left corner cell, when every cell starts with a line of its own on every side.
+    let cases = [
+        ("insideH", [false, true, false, true], [true, true, false, true]),
+        ("insideV", [true, false, true, false], [true, true, true, false]),
+        ("top", [true; 4], [false, true, true, true]),
+        ("left", [true; 4], [true, false, true, true]),
+    ];
+    for (kind, middle, corner) in cases {
+        let mut s = doc();
+        for row in &mut s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap().rows {
+            for cell in &mut row.cells {
+                cell.props.borders = Some(Borders::all(line));
+            }
+        }
+        borders(&mut s, json!({"kind": kind}));
+        let own = |r: usize, c: usize| {
+            let b = table(&s.doc).rows[r].cells[c].props.borders.unwrap_or_default();
+            [b.top, b.left, b.bottom, b.right].map(|x| x.is_some())
+        };
+        assert_eq!(own(1, 1), middle, "{kind}: the middle cell");
+        assert_eq!(own(0, 0), corner, "{kind}: the corner cell");
+    }
+    // A cell left with no border of its own has none recorded.
+    let mut s = doc();
+    s.doc.table_mut(StoryRef::Body, &Path(vec![0])).unwrap().rows[1].cells[1].props.borders = Some(Borders { top: Some(line), ..Borders::default() });
+    borders(&mut s, json!({"kind": "insideH"}));
+    assert_eq!(table(&s.doc).rows[1].cells[1].props.borders, None);
+}
+
+#[test]
 fn borders_go_on_the_selected_cells_and_survive_a_docx_round_trip() {
     let mut s = doc();
     borders(&mut s, json!({"kind": "none"}));

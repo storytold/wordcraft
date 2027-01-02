@@ -312,7 +312,10 @@ const BORDER_KINDS: [&str; 10] = ["all", "outside", "inside", "insideH", "inside
 /// Table Design › Borders. With whole cells selected (a block of cells, rows, columns or the
 /// table) the border goes on those cells as one block (#2859), as Home › Borders does; with only a
 /// caret it goes on the whole table. `applyTo` picks one outright: `"cells"` with only a caret
-/// borders the caret's cell, `"table"` sets the table's own borders whatever is selected.
+/// borders the caret's cell, `"table"` sets the table's own borders whatever is selected. Setting
+/// the table's borders drops the cells' own borders that would hide them: all of them for `all`,
+/// `none`, `outside` and `inside`, but for one side or direction (`top`, `bottom`, `left`, `right`,
+/// `insideH`, `insideV`) only the cell sides on that line, so the other edges keep their formatting.
 pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
     // A value that is not a string is a mistake, not a request for the default.
     for key in ["kind", "applyTo"] {
@@ -380,9 +383,27 @@ pub(super) fn borders(s: &mut Session, v: &Value) -> CmdResult {
             _ => {}
         }
         t.props.borders = Some(cur);
-        for r in &mut t.rows {
-            for c in &mut r.cells {
-                c.props.borders = None;
+        // A cell's own border hides the table's line on that side, so it goes. A kind that sets
+        // one direction drops only the cell sides that lie on its lines and keeps the rest.
+        let rows = t.rows.len();
+        for (ri, row) in t.rows.iter_mut().enumerate() {
+            let last = row.cells.len().saturating_sub(1);
+            for (ci, cl) in row.cells.iter_mut().enumerate() {
+                // The cell sides (top, left, bottom, right) to clear.
+                let clear = match kind {
+                    "insideH" => [ri > 0, false, ri + 1 < rows, false],
+                    "insideV" => [false, ci > 0, false, ci < last],
+                    "top" => [ri == 0, false, false, false],
+                    "bottom" => [false, false, ri + 1 == rows, false],
+                    "left" => [false, ci == 0, false, false],
+                    "right" => [false, false, false, ci == last],
+                    _ => [true; 4],
+                };
+                let Some(mut own) = cl.props.borders else { continue };
+                for (i, _) in clear.iter().enumerate().filter(|(_, x)| **x) {
+                    *side_mut(&mut own, i) = None;
+                }
+                cl.props.borders = (own != Borders::default()).then_some(own);
             }
         }
     })
