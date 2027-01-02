@@ -15,6 +15,9 @@
 //! - **The blink is a fade:** each time the caret turns on or off it takes [`GLIDE_SECS`] to get
 //!   there. A move by a key or a click turns it on the same way, from however visible it was, so
 //!   a caret that was off fades in while it glides.
+//! - **A caret left at rest** (our choice; Word wasn't measured there): after
+//!   [`BLINK_FADES_FOR_SECS`] without a key or a click it still blinks, but turns on and off at once,
+//!   so an idle window draws two frames a second instead of a frame every 16 ms through each fade.
 //!
 //! What never glides: a caret that moved because the view changed (zoom, a resized window,
 //! scrolling, another document), one that wasn't drawn the frame before (a selection, the canvas
@@ -38,6 +41,10 @@ use crate::WordApp;
 pub const GLIDE_SECS: f64 = 0.10;
 /// The caret is on for this long, then off for this long (seconds).
 pub const BLINK_SECS: f64 = 0.53;
+/// After this long at rest (seconds since the last command or click), the blink turns on and off
+/// without fading: a fade asks for a frame every 16 ms, and each frame redraws the whole window, so a
+/// window left with its caret showing would keep a core busy for as long as it stays open (#5636).
+pub const BLINK_FADES_FOR_SECS: f64 = 5.0;
 
 /// Moves shorter than this (screen points) aren't worth a glide.
 const MIN_MOVE: f32 = 0.5;
@@ -327,11 +334,13 @@ pub fn ease(s: f32) -> f32 {
 
 /// A resting caret's opacity `since` seconds after its blink was restarted: on for
 /// [`BLINK_SECS`], off for as long, and so on, taking `fade` seconds over each change (the first
-/// turn-on isn't faded here: the move that restarted the blink does that).
+/// turn-on isn't faded here: the move that restarted the blink does that), and switching at once
+/// after [`BLINK_FADES_FOR_SECS`].
 pub fn blink(since: f64, fade: f64) -> f32 {
     if !since.is_finite() || since < BLINK_SECS {
         return 1.0;
     }
+    let fade = if since < BLINK_FADES_FOR_SECS { fade } else { 0.0 };
     let phase = since % (2.0 * BLINK_SECS);
     let (into, turning_on) = if phase < BLINK_SECS { (phase, true) } else { (phase - BLINK_SECS, false) };
     let done = if fade > 0.0 { (into / fade).clamp(0.0, 1.0) as f32 } else { 1.0 };
@@ -340,7 +349,7 @@ pub fn blink(since: f64, fade: f64) -> f32 {
 
 /// The blink is part-way through a fade: keep repainting.
 pub(crate) fn blink_fading(since: f64, fade: f64) -> bool {
-    since.is_finite() && since >= BLINK_SECS && (since % BLINK_SECS) < fade
+    since.is_finite() && (BLINK_SECS..BLINK_FADES_FOR_SECS).contains(&since) && (since % BLINK_SECS) < fade
 }
 
 fn lerp(a: Bar, b: Bar, t: f32) -> Bar {
