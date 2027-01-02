@@ -1533,3 +1533,29 @@ fn print_settings_buttons_stay_clear_of_the_bar_and_the_preview() {
         assert!(button.min.x >= column.min.x && button.max.x <= column.max.x - 4.0, "{name} leaves the bar's lane: {button:?} {column:?}");
     }
 }
+
+/// #4051: Share explains the local workflow before asking where to write an editable copy.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn share_offers_an_editable_copy_without_taking_over_the_original() {
+    let dir = personal_dir("share-copy");
+    let path = dir.join("Shared.docx");
+    let files = Arc::new(ScriptedFiles::answering([Picked::Paths(vec![path.clone()])]));
+    let mut app = app_with_files(&files);
+    app.ui.language = "en".into();
+    app.run("text.insert", json!({"text":"Draft for review"})).unwrap();
+    let mut h = harness(app, egui::vec2(1440.0, 900.0));
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Share").click();
+    h.run_steps(4);
+    assert_eq!(h.state().ui.backstage_page, "share");
+    h.get_by_label_contains("Link sharing is unavailable");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Save a PDF copy…");
+    assert!(files.requests().is_empty());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Save an editable copy (.docx)…").click();
+    h.run_steps(6);
+    let bytes = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let copy = wordcraft_engine::io::open_bytes("Shared.docx", &bytes).unwrap();
+    assert!(copy.plain_text(wordcraft_doc::StoryRef::Body).contains("Draft for review"));
+    assert!(h.state().session.dirty && h.state().session.path.is_none());
+}
