@@ -1,7 +1,7 @@
 //! References › Index: Mark Entry (XE fields), Insert Index and Update Index (the INDEX field).
 //! Field switches follow ECMA-376 §17.16.5.32 (INDEX) and §17.16.5.79 (XE).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 use wordcraft_doc::collate::{SortKey, heading_letter, sort_key};
@@ -336,30 +336,36 @@ struct Node {
 /// Every XE entry in the body with its page (or page range), grouped by entry and sorted in the
 /// order of language `lang` (Polish files `Łódź` between `L` and `M`).
 fn collect(s: &mut Session, lang: Option<&str>) -> BTreeMap<Vec<SortKey>, Node> {
+    let formats = page_formats(s);
+    let l = s.page_layout();
+    // Keep the first endpoint of each kind, as a search in body order would. Borrow
+    // the names while visiting the XE marks so each range needs only two lookups.
+    let mut starts = HashMap::new();
+    let mut ends = HashMap::new();
     let mut marks: Vec<(FieldCode, Pos)> = Vec::new();
     for path in s.doc.para_paths(StoryRef::Body) {
         let Some(p) = s.doc.para(StoryRef::Body, &path) else { continue };
-        for off in p.object_offsets() {
-            if let Some(InlineObject::Field { instr, .. }) = p.object_at(off) {
-                let f = FieldCode::parse(instr);
-                if f.name == "XE" {
-                    marks.push((f, Pos { story: StoryRef::Body, path: path.clone(), off }));
+        for (off, object) in p.objects_with_offsets() {
+            let pos = || Pos { story: StoryRef::Body, path: path.clone(), off };
+            match object {
+                InlineObject::BookmarkStart { name } => {
+                    starts.entry(name.as_str()).or_insert_with(pos);
                 }
+                InlineObject::BookmarkEnd { name } => {
+                    ends.entry(name.as_str()).or_insert_with(pos);
+                }
+                InlineObject::Field { instr, .. } => {
+                    let f = FieldCode::parse(instr);
+                    if f.name == "XE" {
+                        marks.push((f, pos()));
+                    }
+                }
+                _ => {}
             }
         }
     }
-    let formats = page_formats(s);
-    let l = s.page_layout();
     // A page's index in the layout and its number as its footer shows it (`ii`).
     let page = |pos: &Pos| page_at(&l, &formats, pos).map_or_else(|| (0, "1".to_string()), |(i, n, fmt)| (i, page_text(n, fmt)));
-    let bookmark_end = |name: &str| {
-        s.doc.para_paths(StoryRef::Body).into_iter().find_map(|path| {
-            let p = s.doc.para(StoryRef::Body, &path)?;
-            let off = p.object_offsets().into_iter().find(|o| matches!(p.object_at(*o), Some(InlineObject::BookmarkEnd { name: n }) if n == name))?;
-            Some(Pos { story: StoryRef::Body, path, off })
-        })
-    };
-    let starts = s.doc.bookmarks();
     let mut tree: BTreeMap<Vec<SortKey>, Node> = BTreeMap::new();
     for (f, pos) in marks {
         let text = f.args.first().cloned().unwrap_or_default();
@@ -381,8 +387,8 @@ fn collect(s: &mut Session, lang: Option<&str>) -> BTreeMap<Vec<SortKey>, Node> 
             continue;
         }
         let range = f.arg('r').and_then(|bm| {
-            let a = starts.iter().find(|(n, _)| n == bm).map(|(_, p)| page(p))?;
-            let b = bookmark_end(bm).map(|p| page(&p)).unwrap_or_else(|| a.clone());
+            let a = page(starts.get(bm)?);
+            let b = ends.get(bm).map(page).unwrap_or_else(|| a.clone());
             Some(if b.0 > a.0 { (a.0, format!("{}\u{2013}{}", a.1, b.1)) } else { a })
         });
         let (at, label) = range.unwrap_or_else(|| page(&pos));
@@ -561,6 +567,48 @@ mod tests {
 
     fn index_lines(s: &Session) -> Vec<String> {
         s.doc.body.iter().filter_map(|b| b.as_para()).filter(|p| p.props.style.as_deref() == Some(ENTRY_STYLE)).map(|p| p.plain_text()).collect()
+    }
+
+    /// Each XE range used to search the body again for its end (#3649).
+    #[test]
+    fn collecting_index_ranges_walks_the_body_in_linear_work() {
+        let steps = |n: usize| {
+            let mut s = Session::new(wordcraft_doc::Document::from_text(&"word\n".repeat(n)));
+            for i in 0..n {
+                let p = s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+                let name = format!("Mark{i}");
+                let instr = format!(r#"XE "Entry {i}" \r {name}"#);
+                let field = InlineObject::Field { instr, result: String::new(), locked: false, dirty: false, code: false, form: String::new() };
+                p.insert_object(0, InlineObject::BookmarkStart { name: name.clone() }, &CharProps::default()).unwrap();
+                p.insert_object(p.len(), InlineObject::BookmarkEnd { name }, &CharProps::default()).unwrap();
+                p.insert_object(p.len(), field, &CharProps { hidden: Some(true), ..Default::default() }).unwrap();
+            }
+            // Count the collection pass shared by Insert and Update Index, with pages already laid out.
+            s.page_layout();
+            wordcraft_doc::work::count(|| assert_eq!(collect(&mut s, None).len(), n))
+        };
+        let (small, big) = (steps(8), steps(64));
+        assert!(small > 0 && big < 16 * small, "eight times the ranges took {big} steps vs {small}");
+    }
+
+    /// Imported bookmarks may repeat a name. Keep the first start and first end in body order.
+    #[test]
+    fn an_index_range_uses_the_first_pair_of_duplicate_endpoints() {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("First\nSecond\nThird\nFourth"));
+        for i in 0..4 {
+            let p = s.doc.para_mut(StoryRef::Body, &Path::top(i)).unwrap();
+            p.props.page_break_before = Some(i != 0);
+            let name = "Span".into();
+            let mark = if i % 2 == 0 { InlineObject::BookmarkStart { name } } else { InlineObject::BookmarkEnd { name } };
+            p.insert_object(0, mark, &CharProps::default()).unwrap();
+        }
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("references.markEntry", &json!({"entry": "Topic", "bookmark": "Span"})).unwrap();
+        s.run("references.index", &json!({"columns": 1})).unwrap();
+        let lines = index_lines(&s);
+        assert!(lines.iter().any(|line| line.starts_with("Topic") && line.ends_with("1–2")), "{lines:?}");
+        s.run("references.updateIndex", &json!({})).unwrap();
+        assert_eq!(index_lines(&s), lines);
     }
 
     /// #3669: the bookmark is looked up trimmed, and a name with a space or a quote (one a file
