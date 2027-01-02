@@ -26,6 +26,29 @@ pub(super) fn strong_rtl(c: char) -> Option<bool> {
     }
 }
 
+/// The base direction of `text` from its first strong letter outside any isolate (UAX #9 P2/P3):
+/// `true` when that letter is right to left (`R` or `AL`), `false` otherwise.
+pub(crate) fn first_strong_rtl(text: &str) -> bool {
+    use unicode_bidi::BidiClass::{AL, FSI, L, LRI, PDI, R, RLI};
+    let mut isolate_depth = 0u32;
+    for c in text.chars() {
+        if c.is_ascii() {
+            if isolate_depth == 0 && c.is_ascii_alphabetic() {
+                return false;
+            }
+            continue;
+        }
+        match unicode_bidi::bidi_class(c) {
+            LRI | RLI | FSI => isolate_depth = isolate_depth.saturating_add(1),
+            PDI => isolate_depth = isolate_depth.saturating_sub(1),
+            R | AL if isolate_depth == 0 => return true,
+            L if isolate_depth == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Bidi embedding levels per byte of `text` (UAX #9 rules up to I2), or empty when the
 /// paragraph is left to right and has no right-to-left characters.
 pub fn bidi_levels(text: &str, rtl_para: bool) -> Vec<u8> {
