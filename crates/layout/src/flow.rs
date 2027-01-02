@@ -336,8 +336,9 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
                 prev
             };
             (pb.y, pb.prev, pb.content_bottom) = (y_left, prev, content_bottom);
+            let mirror = ctx.mirror && !pb.sect.text_direction.is_turned();
             if let Some(page) = pb.page() {
-                strip_mark(page, drawn, true, closes_section.then_some(block), ctx.mirror);
+                strip_mark(page, drawn, true, closes_section.then_some(block), mirror);
             }
         }
         return;
@@ -354,10 +355,11 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         }
         if (pb.pages.len(), pb.col) == at && pb.y > bottom + 0.01 {
             (pb.y, pb.prev, pb.content_bottom) = (bottom.max(y), prev, content_bottom);
+            let mirror = ctx.mirror && !pb.sect.text_direction.is_turned();
             if p.objects.is_empty()
                 && let Some(page) = pb.page()
             {
-                strip_mark(page, drawn, false, Some(block), ctx.mirror);
+                strip_mark(page, drawn, false, Some(block), mirror);
             }
         }
         return;
@@ -370,7 +372,8 @@ fn strip_mark(page: &mut Page, drawn: usize, keep_others: bool, section_end: Opt
     // The following text can start on the very same line. Reserve the wider page margin
     // for the break label without moving the caret or taking space from either section.
     // Mirroring moves the body after layout. Measure from the paragraph so the mark
-    // moves with it, allowing for the space on each side after the move.
+    // moves with it, allowing for the space on each side after the move. (`mirror` is false for
+    // a turned section: the move is across the turned page, not along the margins measured here.)
     let (mut left, mut right) = (page.body.x, page.w - page.markup - page.body.right());
     if mirror && page.number.is_multiple_of(2) {
         std::mem::swap(&mut left, &mut right);
