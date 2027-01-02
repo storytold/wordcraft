@@ -2508,6 +2508,53 @@ fn a_typed_haraka_joins_the_run_of_its_letter() {
     assert_eq!(p.props_of_char(p.text.len() - 1).rtl, None, "a typed Latin letter");
 }
 
+#[test]
+fn indic_viramas_and_nuktas_stay_inside_words_for_caret_and_selection() {
+    let text = "जन्माचे क्षेत्र ज़मीन";
+    let second_start = "जन्माचे ".len();
+    let third_start = "जन्माचे क्षेत्र ".len();
+
+    // Ctrl+Right from just before a virama crosses the complete word.
+    let mut s = typed(text);
+    s.sel = crate::Selection::caret(Pos::body(0, second_start + "क".len()));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, third_start), "Ctrl+Right passes the virama in क्षेत्र");
+
+    // Ctrl+Right from just before a nukta crosses the complete word too.
+    s.sel = crate::Selection::caret(Pos::body(0, third_start + "ज".len()));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, text.len()));
+
+    // Ctrl+Left from each word's end crosses back over its combining mark.
+    s.sel = crate::Selection::caret(Pos::body(0, second_start + "क्षेत्र".len()));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, second_start), "Ctrl+Left passes the virama in क्षेत्र");
+    s.sel = crate::Selection::caret(Pos::body(0, text.len()));
+    run(&mut s, "caret.wordLeft", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, third_start));
+
+    for (word, start, inside) in [("क्षेत्र", second_start, "क्"), ("ज़मीन", third_start, "ज़")] {
+        let mut s = typed(text);
+        s.sel = crate::Selection::caret(Pos::body(0, start + inside.len()));
+        run(&mut s, "select.word", json!({}));
+        assert_eq!(s.selected_text().trim_end(), word, "Select Word includes the marks in {word}");
+    }
+
+    // Bengali nukta is a combining mark too, so Ctrl+Right crosses it inside its word.
+    let bengali = "ক\u{09BC} next";
+    let mut s = typed(bengali);
+    s.sel = crate::Selection::caret(Pos::body(0, "ক".len()));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "ক\u{09BC} ".len()));
+
+    // U+0984 is unassigned and remains a word boundary between its neighbors.
+    let separated = "left\u{0984}right";
+    let mut s = typed(separated);
+    s.sel = crate::Selection::caret(Pos::body(0, 0));
+    run(&mut s, "caret.wordRight", json!({}));
+    assert_eq!(s.sel.focus, Pos::body(0, "left".len()));
+}
+
 /// Arabic vowel and Quranic marks are individually editable without retyping their base (#4757).
 #[test]
 fn arabic_backspace_removes_one_mark_and_keeps_the_base() {
