@@ -191,7 +191,12 @@ fn start(path: PathBuf, parent: String, wake: Option<(egui::Context, egui::Viewp
     };
     let spawned = std::thread::Builder::new().name("open-with".into()).spawn({
         let (tx, answer) = (tx.clone(), answer.clone());
-        move || answer(&tx, show_chooser(&path, &parent))
+        // Language is thread-local: the chooser must use the language of the window that opened it.
+        let lang = crate::i18n::current();
+        move || {
+            crate::i18n::apply_language(lang);
+            answer(&tx, show_chooser(&path, &parent));
+        }
     });
     if let Err(e) = spawned {
         answer(&tx, Err(e.to_string()));
@@ -222,7 +227,8 @@ fn show_chooser(path: &Path, parent: &str) -> Result<(), String> {
     let error = |e: zbus::Error| e.to_string();
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let connection = zbus::blocking::Connection::session().map_err(error)?;
-    let sender = connection.unique_name().map(|n| n.as_str().trim_start_matches(':').replace('.', "_")).ok_or("no name on the session bus")?;
+    let sender =
+        connection.unique_name().map(|n| n.as_str().trim_start_matches(':').replace('.', "_")).ok_or_else(|| tl!("no name on the session bus"))?;
     let token = format!("wordcraft{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
     // One stream, read until the answer comes, so no queue of its own fills up meanwhile.
     let incoming = zbus::blocking::MessageIterator::from(&connection);
@@ -270,19 +276,19 @@ fn show_chooser(path: &Path, parent: &str) -> Result<(), String> {
                 // 0: an app was picked; 1: the user closed the chooser; anything else: it failed.
                 return match code {
                     0 | 1 => Ok(()),
-                    _ => Err("the app chooser reported an error".into()),
+                    _ => Err(tl!("the app chooser reported an error").into()),
                 };
             }
             Some("NameOwnerChanged") => {
                 let (name, _, owner): (String, String, String) = message.body().deserialize().map_err(error)?;
                 if name == PORTAL && owner.is_empty() {
-                    return Err("the app chooser's service stopped".into());
+                    return Err(tl!("the app chooser's service stopped").into());
                 }
             }
             _ => {}
         }
     }
-    Err("the portal closed without answering".into())
+    Err(tl!("the portal closed without answering").into())
 }
 
 /// Windows: the system's own "How do you want to open this file?" window.
