@@ -1494,10 +1494,15 @@ pub fn render_area(doc: &Document, page: &Page, area: wordcraft_geom::Rect, scal
     render_region(doc, page, pw, ph, view, opts)
 }
 
-/// Render the page `area` (points) into exactly `w`×`h` pixels: the area fills the raster, scaled
-/// across and down by whatever that takes. For a raster that must be a given number of device
-/// pixels each way, where [`render_area`]'s single scale gives the next whole pixel up: a picture
-/// one pixel larger than its place on screen is scaled into it, and every glyph resampled.
+/// Render the page `area` (points) at a requested width and height in pixels. The area fills the
+/// raster. Each side is clamped to 1 through [`MAX_SIDE`] before scaling. If the result exceeds
+/// [`wordcraft_geom::MAX_RASTER_PIXELS`], both sides are reduced to fit the pixel budget.
+/// Use the `width` and `height` of the returned [`Rendered`] for the actual pixel dimensions.
+///
+/// For one texel per device pixel, request the destination size in device pixels and draw
+/// the returned image at its actual size with its edges on whole device pixels. Scaling the
+/// image or placing it between pixels can cause resampling. The single scale in
+/// [`render_area`] can round a side up by one pixel.
 pub fn render_area_to(doc: &Document, page: &Page, area: wordcraft_geom::Rect, w: u32, h: u32, opts: &RenderOptions) -> Rendered {
     let (w, h) = (w.clamp(1, MAX_SIDE), h.clamp(1, MAX_SIDE));
     let (sx, sy) = (f64::from(w) / f64::from(area.w), f64::from(h) / f64::from(area.h));
