@@ -121,6 +121,7 @@ fn check_complete(bytes: &[u8], pkg: &mut craft_xlsx::Package<'_>, sheet: &craft
     options.strict_end_tags = true;
     // Opened again: a part read twice from one package counts twice toward its size limit.
     let mut parts = craft_xlsx::Package::open(bytes, &craft_xlsx::Limits::default()).map_err(|e| e.to_string())?;
+    let mut bad_index = false;
     for part in sheet.part.as_deref().into_iter().chain([strings]) {
         let Some(xml) = parts.opc().read(part).map_err(|e| e.to_string())? else {
             // A workbook without the relationship may have no shared strings; one that names the part
@@ -130,7 +131,18 @@ fn check_complete(bytes: &[u8], pkg: &mut craft_xlsx::Package<'_>, sheet: &craft
             }
             continue;
         };
-        options.parse_streaming(&xml, &["row", "si"], |_| Ok::<(), craft_xlsx::Error>(())).map_err(|e| incomplete(&sheet.name, &e.to_string()))?;
+        options
+            .parse_streaming(&xml, &["row", "si"], |el| {
+                bad_index |= el.children("c").any(|c| {
+                    c.attr("t") == Some("s") && c.child("v").is_some_and(|v| !v.text().trim().is_empty() && v.text().trim().parse::<u32>().is_err())
+                });
+                Ok::<(), craft_xlsx::Error>(())
+            })
+            .map_err(|e| incomplete(&sheet.name, &e.to_string()))?;
+    }
+    // `craft_xlsx` reads such an index as a value that is no text, and the cell as empty.
+    if bad_index {
+        return Err(incomplete(&sheet.name, "a cell refers to a shared string by a number that is not an index"));
     }
     Ok(())
 }
@@ -514,6 +526,10 @@ mod tests {
         refused(&format!("{}{sheet_end}", rows.replace("<v>2</v>", "<v>2</c>")), &format!("{strings}{strings_end}"));
         // The shared strings stop inside the last name.
         refused(&format!("{rows}{sheet_end}"), strings.strip_suffix("an</t></si>").unwrap());
+        // A cell refers to a shared string by a number that is not an index.
+        for index in ["-1", "4294967296", "x"] {
+            refused(&format!("{}{sheet_end}", rows.replace("<v>2</v>", &format!("<v>{index}</v>"))), &format!("{strings}{strings_end}"));
+        }
         // The shared strings part the workbook names is not in the file.
         refused(&format!("{rows}{sheet_end}"), "");
         // The shared strings are whole but hold fewer names than the sheet refers to.
