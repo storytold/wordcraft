@@ -1,5 +1,6 @@
 mod comment_anchors;
 mod comment_ids;
+mod compare_comment_ids;
 mod content_controls;
 mod date_fields;
 mod drop_cap;
