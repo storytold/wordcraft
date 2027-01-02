@@ -1,0 +1,1 @@
+- 2026-12-31 · Home’s Change Case keyboard badge opens the menu and leaves the selection unchanged until a case is chosen (#4496).

@@ -21,6 +21,15 @@ use super::{Ui, WordApp, json};
 use crate::icons;
 use crate::undo_marks::apply_edits;
 
+/// A badge requests the menu in this pass only. The bare engine command
+/// cycles case and must stay available for Shift+F3 and the Quick Access Toolbar.
+pub(crate) fn request_change_case(ctx: &egui::Context) {
+    let pass = ctx.cumulative_pass_nr();
+    let key = egui::Id::unique("change-case-menu").with(ctx.viewport_id());
+    ctx.data_mut(|d| d.insert_temp(key, pass));
+    ctx.request_repaint();
+}
+
 /// The arrow after the label of a ribbon menu button: the small filled triangle of the old ribbon.
 pub(crate) static MENU_ARROW: DisclosureGlyph = DisclosureGlyph::new(1.0);
 
@@ -44,8 +53,28 @@ pub(crate) fn menu_button(
     if ui.is_sizing_pass() {
         return None;
     }
-    crate::keytips::note_menu_button(ui.ctx(), opener.response.id, about.filter(|id| !id.is_empty()));
-    Some(Menu::new(name).opened_by(&opener.response, Trigger::Click).show(ui, body).output)
+    let badge = if about == Some("format.changeCase") { Some("ui.changeCaseMenu") } else { about };
+    crate::keytips::note_menu_button(ui.ctx(), opener.response.id, badge.filter(|id| !id.is_empty()));
+    let menu = Menu::new(name).opened_by(&opener.response, Trigger::Click);
+    if enabled && badge == Some("ui.changeCaseMenu") {
+        let ctx = ui.ctx().clone();
+        let pass = ctx.cumulative_pass_nr();
+        let request = egui::Id::unique("change-case-menu").with(ctx.viewport_id());
+        let requested = ctx.data_mut(|d| d.remove_temp::<u64>(request)) == Some(pass);
+        // Only take over the open state for a keyboard request. Pointer presses need
+        // the menu's own press/release tracking. Forget the request if the opener leaves.
+        let key = opener.response.id.with("change-case-open");
+        let showing = ctx.data_mut(|d| d.remove_temp::<u64>(key)).is_some_and(|last| pass <= last + 1);
+        if requested || showing {
+            let mut open = true;
+            let out = menu.open(Bind::bound(&mut open)).show(ui, body).output;
+            if open {
+                ctx.data_mut(|d| d.insert_temp(key, pass));
+            }
+            return Some(out);
+        }
+    }
+    Some(menu.show(ui, body).output)
 }
 
 /// Shows `add` with its inline buttons as icons alone (the compact group level): buttons the old

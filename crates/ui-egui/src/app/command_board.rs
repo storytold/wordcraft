@@ -44,6 +44,7 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
         }
         None if id.starts_with("ui.zotero.") => (app.zotero.busy.is_none() && !cfg!(target_arch = "wasm32"), None),
         None if id == "ui.linkTextBox" => (command_enabled(app, "shape.link"), None),
+        None if id == "ui.changeCaseMenu" => gate(app, "format.changeCase"),
         None if id == "ui.crop" => (crate::crop::can_toggle(app), None),
         // While the mode is on the button stays live, so it can always turn the mode off.
         None if id == "ui.highlighter" => (app.canvas.highlighter.is_some() || command_enabled(app, "format.highlight"), None),
@@ -59,6 +60,7 @@ pub(crate) fn command_enabled(app: &WordApp, id: &str) -> bool {
 /// The interface commands whose enabled state depends on app state (`gate`): each has a catalog
 /// entry without a chord and a command state, so bound controls resolve them like any command.
 const GATED_UI_COMMANDS: &[(&str, &str)] = &[
+    ("ui.changeCaseMenu", "Change Case"),
     ("ui.crop", "Crop"),
     ("ui.linkTextBox", "Link Text Box"),
     ("ui.highlighter", "Text Highlight Color"),

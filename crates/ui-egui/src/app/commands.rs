@@ -872,6 +872,13 @@ impl WordApp {
             // it; with a caret it turns highlighter mode on, and a second click (or Esc) turns it
             // off, as in Word. `value` turns the mode on or off whatever is selected.
             "ui.highlighter" => return Some(self.highlighter_command(p)),
+            "ui.changeCaseMenu" => {
+                let Some(ctx) = self.ctx.as_ref().filter(|_| self.ui.tab == "Home" && !self.ui.backstage) else {
+                    return Some(Err(tl!("Open the Home tab to use Change Case.").into()));
+                };
+                crate::ribbon::common::request_change_case(ctx);
+                json!({"requested": true})
+            }
             "ui.tab" => {
                 let tab = s("tab").unwrap_or("Home").to_string();
                 if tab == "File" {
