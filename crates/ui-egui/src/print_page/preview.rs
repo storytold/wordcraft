@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use craft::behavior::IconId;
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Sizing, clicked};
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing, clicked};
 use craft::ui::display::Text;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{PreviewPane, PreviewState, PreviewZoom};
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::primitives::textures::{Priority, Revision, TextureState, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::style::SurfaceKind;
+use craft::ui::text::NumberField;
 use egui::{Color32, ColorImage, Mesh, Rect, Shape, Stroke, StrokeKind, Ui, Vec2, pos2};
 use wordcraft_layout::DocLayout;
 
@@ -191,7 +192,9 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
     // The sheet is drawn for the pane at fit; zoomed in, it is stretched, up to the store's limit.
     let request = ThumbRequest::for_cell(room.max_elem(), ctx.pixels_per_point());
     let state = thumbnails(&ctx).state(&ctx, &SheetSource::new(app, lay, &sheets), &page, &request, Priority::VISIBLE);
-    let label = crate::i18n::fmt(tl!("Sheet {page} of {pages}"), &[("page", &(page + 1).to_string()), ("pages", &total.to_string())]);
+    let template = tl!("Sheet {page} of {pages}");
+    let count = total.to_string();
+    let label = crate::i18n::fmt(template, &[("page", &(page + 1).to_string()), ("pages", &count)]);
     let mut view = app.print.view.clone();
     let mut step = None;
     // The pane takes the room the settings column leaves, the bar under it (production: the sheet at the page's
@@ -236,7 +239,7 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
             view.transform = pane.shown.transform;
         }
         Row::new().show(ui, |ui, _| {
-            // Production's sheet count between a back and a forward chevron, each named for the sheet it goes to.
+            // The field uses physical sheet numbers starting at one, even for a filtered or imposed job.
             let previous = IconButton::new(IconId::new("chevronLeft"))
                 .label(tl!("Previous sheet"))
                 .tooltip(tl!("Previous sheet"))
@@ -246,7 +249,30 @@ pub(super) fn show(app: &mut WordApp, ui: &mut Ui, lay: &Arc<DocLayout>) {
             if previous.clicked() {
                 step = Some(page.saturating_sub(1));
             }
-            Text::new(label.clone()).show(ui);
+            if total == 1 {
+                Text::new(label.clone()).show(ui);
+            } else {
+                // Keep the translated word order, including languages that put the total first.
+                let (before, after) = template.split_once("{page}").unwrap_or(("", template));
+                let show_part = |ui: &mut Ui, part: &str| {
+                    if !part.is_empty() {
+                        Text::new(crate::i18n::fmt(part, &[("pages", &count)])).show(ui);
+                    }
+                };
+                show_part(ui, before);
+                let field = NumberField::new(tl!("Sheet number"), Bind::given(Some((page + 1) as f64)))
+                    .id_salt("sheet-number")
+                    .range(1.0..=total as f64)
+                    .step(1.0)
+                    .whole_only(true)
+                    .commit_typed(true)
+                    .select_on_focus()
+                    .show(ui);
+                if let Some(number) = field.value().copied().flatten() {
+                    step = Some((number as usize).clamp(1, total) - 1);
+                }
+                show_part(ui, after);
+            }
             let next = IconButton::new(IconId::new("chevronRight"))
                 .label(tl!("Next sheet"))
                 .tooltip(tl!("Next sheet"))
