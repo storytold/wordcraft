@@ -166,11 +166,14 @@ fn normalise(mut v: Value, free_text: bool) -> Value {
         }
     }
     // 3. Document ids come from a process-wide counter, so two sessions in one process differ.
-    if let Some(text) = v.pointer_mut("/result/content/0/text")
-        && let Some(Ok(mut j)) = text.as_str().map(serde_json::from_str::<Value>)
-    {
-        zero_ids(&mut j);
-        *text = json!(j.to_string());
+    //    A tool's reply and a read resource both carry them.
+    for at in ["/result/content/0/text", "/result/contents/0/text"] {
+        if let Some(text) = v.pointer_mut(at)
+            && let Some(Ok(mut j)) = text.as_str().map(serde_json::from_str::<Value>)
+        {
+            zero_ids(&mut j);
+            *text = json!(j.to_string());
+        }
     }
     // 4. A tool call refused before the tool runs: the validator's own words.
     if free_text && v.pointer("/result/isError") == Some(&json!(true)) {
@@ -183,7 +186,7 @@ fn zero_ids(v: &mut Value) {
     match v {
         Value::Object(o) => {
             for (k, x) in o.iter_mut() {
-                if k == "id" && x.is_number() {
+                if matches!(k.as_str(), "id" | "documentId") && x.is_number() {
                     *x = json!(0);
                 } else {
                     zero_ids(x);

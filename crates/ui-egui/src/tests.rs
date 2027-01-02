@@ -4465,6 +4465,7 @@ fn the_full_screen_button_reports_the_commands_own_enabled_state() {
                     params: s.params,
                     mutates: s.mutates,
                     enabled: unavailable,
+                    check: s.check,
                     run: s.run,
                 }
             } else {

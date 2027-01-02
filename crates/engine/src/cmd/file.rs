@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
         .pure(),
         CommandSpec::new("document.paragraph", "Paragraph Details", "Agents", paragraph)
             .params(
-                r#"{"path": [n], "story"?: Story} → {"paragraph": Paragraph, "resolved": ResolvedPara, "revisionSpans"?: [{"start": byte, "end": byte, "ins"?: revision ID, "del"?: revision ID}]} — offsets are zero-based, half-open UTF-8 byte ranges in stored paragraph.text, including three bytes per inline object placeholder"#,
+                r#"{"path": [n], "story"?: Story} → {"paragraph": Paragraph, "resolved": ResolvedPara, "documentId": n, "revision": n, "revisionSpans"?: [{"start": byte, "end": byte, "ins"?: revision ID, "del"?: revision ID}]} — offsets are zero-based, half-open UTF-8 byte ranges in stored paragraph.text, including three bytes per inline object placeholder"#,
             )
             .pure(),
         CommandSpec::new("document.selection", "Selection", "Agents", |s, _| {
@@ -1004,6 +1004,8 @@ fn inspect(s: &mut Session, v: &Value) -> CmdResult {
         })
         .collect();
     Ok(json!({
+        "documentId": s.document_id(),
+        "revision": s.rev(),
         "blocks": blocks,
         "parts": parts,
         "selection": {"anchor": pos_json(&s.sel.anchor), "focus": pos_json(&s.sel.focus), "text": s.selected_text()},
@@ -1024,7 +1026,7 @@ fn paragraph(s: &mut Session, v: &Value) -> CmdResult {
     let story = super::story_param(s, v);
     let p = s.doc.para(story, &wordcraft_doc::Path(path)).ok_or_else(|| CmdError::Params("no paragraph there".into()))?;
     let resolved = s.doc.styles.resolve_para(&p.props);
-    let mut result = json!({"paragraph": p, "resolved": resolved});
+    let mut result = json!({"paragraph": p, "resolved": resolved, "documentId": s.document_id(), "revision": s.rev()});
     let spans: Vec<_> = p
         .run_ranges()
         .filter(|(range, props)| !range.is_empty() && (props.ins.is_some() || props.del.is_some()))

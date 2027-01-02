@@ -5,6 +5,7 @@ mod date_fields;
 mod drop_cap;
 mod empty_paragraph_merge;
 mod find_validation;
+mod guarded_replacement;
 mod leading_tabs;
 mod macro_packages;
 mod odt_charts;

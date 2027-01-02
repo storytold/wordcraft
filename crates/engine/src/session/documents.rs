@@ -314,6 +314,7 @@ impl Session {
                 ime_state_exhausted: _,
             pending_ime_application_change: _,
             ime_origin: _,
+            edit_before: _,
             edit_after: _,
             others: _,
             order: _,

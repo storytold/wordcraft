@@ -113,6 +113,8 @@ pub struct CommandSpec {
     pub mutates: bool,
     /// `None` = enabled; `Some(reason)` = disabled.
     pub enabled: fn(&Session) -> Option<&'static str>,
+    /// Optional pre-dispatch check with params, run before dispatch bookkeeping is touched.
+    pub check: Option<fn(&Session, &Value) -> Result<(), CmdError>>,
     pub run: fn(&mut Session, &Value) -> CmdResult,
 }
 
@@ -122,7 +124,7 @@ fn always(_: &Session) -> Option<&'static str> {
 
 impl CommandSpec {
     pub const fn new(id: &'static str, label: &'static str, location: &'static str, run: fn(&mut Session, &Value) -> CmdResult) -> Self {
-        CommandSpec { id, label, location, shortcut: "", params: "{}", mutates: true, enabled: always, run }
+        CommandSpec { id, label, location, shortcut: "", params: "{}", mutates: true, enabled: always, check: None, run }
     }
     pub const fn key(mut self, s: &'static str) -> Self {
         self.shortcut = s;
@@ -139,6 +141,10 @@ impl CommandSpec {
     }
     pub const fn when(mut self, f: fn(&Session) -> Option<&'static str>) -> Self {
         self.enabled = f;
+        self
+    }
+    pub const fn check(mut self, f: fn(&Session, &Value) -> Result<(), CmdError>) -> Self {
+        self.check = Some(f);
         self
     }
 }

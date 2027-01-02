@@ -25,6 +25,8 @@ struct SuccessContext<'a> {
     ime_caret_before: ImeCaretState,
     rev_before: u64,
     sel_before: &'a Selection,
+    /// What the command edited, when that was not the selection (`Session::edit_before`).
+    edit_before: Option<Selection>,
     /// The selection the command recorded after its edit (`Session::edit_after`).
     edit_after: Option<Selection>,
     results_selection_before: Option<(Pos, Pos)>,
@@ -77,7 +79,7 @@ impl Session {
     /// it was; a panic inside a command, or in the checks and hooks around it, becomes an error.
     pub fn run(&mut self, id: &str, params: &Value) -> Result<Value, CmdError> {
         // Panics in the command and the work after it are caught inside, with the document
-        // restored; this catches the rest (the Markdown source, `enabled` and protection
+        // restored; this catches the rest (the Markdown source, `enabled`, `check` and protection
         // pre-checks) (#3721).
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.md_source.is_some()
@@ -122,8 +124,19 @@ impl Session {
         let home = self.document_id;
         let mark = document_id_mark();
         // Every dispatch starts from an unclassified outcome. Early returns (unknown, disabled,
-        // protected) leave it at the default.
+        // protected, refused by its own check) leave it at the default.
         self.ime_edit_outcome = ImeEditOutcome::default();
+        let reg = self.registry.clone();
+        // A command with its own check is refused before anything below is spent or cleared: the
+        // pending joins, the typing group, Repeat, the macro step and a tracked cut stay as they were.
+        if let Some(spec) = reg.get(id)
+            && let Some(check) = spec.check
+        {
+            if let Some(why) = (spec.enabled)(self) {
+                return Err(CmdError::Disabled(format!("{id}: {why}")));
+            }
+            check(self, params)?;
+        }
         let join = std::mem::take(&mut self.join_next);
         // The equation replacement promise is not a generic undo join: only the command that
         // actually types into the equation may consume it. Any other command discards it.
@@ -131,7 +144,6 @@ impl Session {
         // The body replacement promise is likewise scoped: only the `text.insert` at the
         // selection the deletion left may consume it.
         let ime_text_join = self.ime_text_join.take();
-        let reg = self.registry.clone();
         let Some(spec) = reg.get(id) else { return Err(CmdError::Unknown(id.to_string())) };
         let review_target_before = self.review_target.clone();
         self.forget_review_target(id, spec.mutates);
@@ -236,7 +248,7 @@ impl Session {
         {
             self.pending_move = None;
         }
-        let edit_after_before = self.edit_after.take();
+        let edited_before = (self.edit_before.take(), self.edit_after.take());
         let results_selection_before = spec.mutates.then(|| self.find.results_selection.clone()).flatten();
         // Set As Default queues its template change; the outermost command writes the queue once
         // its hooks are done, only if it succeeds. A nested command that succeeds hands its queue
@@ -261,7 +273,8 @@ impl Session {
         // Put back what the command that ran this one had, whatever happens next: only a success
         // passes on this command's own queue and recorded selection.
         let template = std::mem::replace(&mut self.pending_template, template_before);
-        let edit_after = std::mem::replace(&mut self.edit_after, edit_after_before);
+        let edit_before = std::mem::replace(&mut self.edit_before, edited_before.0);
+        let edit_after = std::mem::replace(&mut self.edit_after, edited_before.1);
         let result = result.unwrap_or_else(|p| Err(panicked(id, &*p)));
         let outcome = 'settled: {
             if self.document_id != home || (result.is_err() && self.order.iter().any(|d| *d >= mark)) {
@@ -291,6 +304,7 @@ impl Session {
                         ime_caret_before,
                         rev_before: before.rev,
                         sel_before: &before.sel,
+                        edit_before,
                         edit_after,
                         results_selection_before,
                     },
@@ -472,8 +486,12 @@ impl Session {
         // Set As Default and Reset change the Normal template, not the document: Repeat or a macro
         // replaying one would rewrite the person's defaults unasked (#4237 review).
         let template_command = id.ends_with(".setDefault") || id == "defaults.reset";
+        // Checked replacements carry one-shot document and revision tokens, so replaying them
+        // through Repeat or a recorded macro always fails with replacement_conflict.
+        let checked_replacement = id == "edit.replaceText";
         let record = !matches!(id, "tools.recordMacro" | "tools.macros" | "edit.undo" | "edit.redo" | "edit.repeat")
             && !template_command
+            && !checked_replacement
             && (mutates || id.starts_with("caret.") || id.starts_with("select."));
         // A password never lands in a recorded macro or Repeat.
         let kept = || {
@@ -487,7 +505,9 @@ impl Session {
         if record && let Some((_, steps)) = self.recording.as_mut() {
             steps.push((id.to_string(), kept()));
         }
-        if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
+        if checked_replacement {
+            self.last_command = None;
+        } else if mutates && !template_command && !matches!(id, "edit.undo" | "edit.redo" | "edit.repeat") {
             self.last_command = Some((id.to_string(), kept()));
         }
         previous_steps
@@ -539,6 +559,7 @@ impl Session {
             ime_caret_before,
             rev_before,
             sel_before,
+            edit_before,
             edit_after,
             results_selection_before,
         } = context;
@@ -605,9 +626,10 @@ impl Session {
             }
         }
         self.clamp_selection();
+        let edit_before = edit_before.as_ref().unwrap_or(sel_before);
         let edit_after = edit_after.unwrap_or_else(|| self.sel.clone());
         if spec.mutates && !no_op && !matches!(id, "edit.undo" | "edit.redo" | "view.markdownSourceText") && self.undo_steps_so_far() == step_depth {
-            self.record_edit_location(pushed, id == "document.setText", sel_before, &edit_after);
+            self.record_edit_location(pushed, id == "document.setText", edit_before, &edit_after);
         }
         if id == "document.setText" {
             if self.find.results_selection.as_ref().is_some_and(|(a, _)| a.story == StoryRef::Body) {
@@ -617,7 +639,7 @@ impl Session {
             && !no_op
             && let Some((before, ..)) = before_doc
         {
-            self.adjust_results_selection(before, Some(sel_before), Some(&edit_after), results_selection_before);
+            self.adjust_results_selection(before, Some(edit_before), Some(&edit_after), results_selection_before);
         }
         let mut ime_outcome = self.ime_edit_outcome;
         if ime_outcome.content_changed {

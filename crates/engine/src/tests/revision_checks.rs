@@ -14,7 +14,7 @@ fn run(s: &mut Session, id: &str, v: Value) -> Value {
 
 fn paragraph_details(s: &mut Session) -> Value {
     let p = s.doc.para_at(&Pos::body(0, 0)).unwrap();
-    let expected = json!({"paragraph": p, "resolved": s.doc.styles.resolve_para(&p.props)});
+    let expected = json!({"paragraph": p, "resolved": s.doc.styles.resolve_para(&p.props), "documentId": s.document_id(), "revision": s.rev()});
     let result = run(s, "document.paragraph", json!({"path": [0]}));
     let mut raw = result.clone();
     raw.as_object_mut().unwrap().remove("revisionSpans");

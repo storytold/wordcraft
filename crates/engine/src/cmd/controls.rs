@@ -303,6 +303,19 @@ fn replacement_props(s: &Session, r: &ControlRange) -> CharProps {
 // ---------------------------------------------------------------------------------------------
 // Rules for typing and deleting
 
+/// Why text can't be typed in control `r`, if it can't.
+pub(crate) fn typing_refusal(r: &ControlRange) -> Option<&'static str> {
+    if !r.control.lock.can_edit() {
+        return Some(CANT_EDIT);
+    }
+    match r.control.kind {
+        _ if r.control.kind.takes_typing() => None,
+        ControlKind::CheckBox { .. } => Some(CLICK_CHECK_BOX),
+        ControlKind::DropDown { .. } => Some("Choose an entry from the list."),
+        _ => Some("This content control holds a picture."),
+    }
+}
+
 /// Before text goes in at the selection: refuse what a locked or list-only control doesn't
 /// take; a control showing its placeholder gets the placeholder selected (so it is replaced)
 /// and stops showing it. Returns the formatting the text should get, when it changes.
@@ -334,15 +347,7 @@ pub fn prepare_edit(s: &mut Session) -> Result<Option<CharProps>, CmdError> {
     }
     let (a, b) = s.sel.ordered();
     let Some(r) = s.doc.control_at(&a) else { return Ok(None) };
-    if !r.control.lock.can_edit() {
-        return Err(locked(s, CANT_EDIT));
-    }
-    if !r.control.kind.takes_typing() {
-        let msg = match r.control.kind {
-            ControlKind::CheckBox { .. } => CLICK_CHECK_BOX,
-            ControlKind::DropDown { .. } => "Choose an entry from the list.",
-            _ => "This content control holds a picture.",
-        };
+    if let Some(msg) = typing_refusal(&r) {
         return Err(locked(s, msg));
     }
     if !r.control.showing_placeholder || !r.contains(&b) {
@@ -428,12 +433,11 @@ pub fn check_delete(s: &mut Session, a: &Pos, b: &Pos) -> Result<(), CmdError> {
     check_deletions(s, a.story, std::iter::once((a, b)))
 }
 
-/// Check a batch before editing, reading the story's control ranges only once. An empty
-/// control list needs no per-match work, including for large Replace All operations.
-pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl IntoIterator<Item = (&'a Pos, &'a Pos)>) -> Result<(), CmdError> {
+/// Read-only check for [`check_deletions`], usable in pre-dispatch checks (`&Session`).
+pub(crate) fn deletion_refusal<'a>(s: &Session, story: StoryRef, deletions: impl IntoIterator<Item = (&'a Pos, &'a Pos)>) -> Option<&'static str> {
     let controls = s.doc.control_ranges(story);
     if controls.is_empty() {
-        return Ok(());
+        return None;
     }
     let w = OBJ.len_utf8();
     for (a, b) in deletions {
@@ -445,10 +449,10 @@ pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl Int
             let cs = r.content_start();
             let touches = (&a.path, a.off) < (&r.end.path, r.end.off) && (&b.path, b.off) > (&cs.path, cs.off);
             if whole && !r.control.lock.can_delete() {
-                return Err(locked(s, CANT_DELETE));
+                return Some(CANT_DELETE);
             }
             if !whole && touches && !r.control.lock.can_edit() {
-                return Err(locked(s, CANT_EDIT));
+                return Some(CANT_EDIT);
             }
             // Under Track Changes a mark that is already deleted is stepped over, as other text is.
             if !whole
@@ -457,11 +461,20 @@ pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl Int
                 && (*a <= at && at < *b)
                 && !(deleted && s.doc.settings.track_changes)
             {
-                return Err(locked(s, CLICK_CHECK_BOX));
+                return Some(CLICK_CHECK_BOX);
             }
         }
     }
-    Ok(())
+    None
+}
+
+/// Check a batch before editing, reading the story's control ranges only once. An empty
+/// control list needs no per-match work, including for large Replace All operations.
+pub fn check_deletions<'a>(s: &mut Session, story: StoryRef, deletions: impl IntoIterator<Item = (&'a Pos, &'a Pos)>) -> Result<(), CmdError> {
+    match deletion_refusal(s, story, deletions) {
+        Some(msg) => Err(locked(s, msg)),
+        None => Ok(()),
+    }
 }
 
 /// Before an edit that rewrites the text of `a..b` in place (Change Case, unlinking a field):

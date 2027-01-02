@@ -150,8 +150,9 @@ fn no_failure_leaves_a_command_counted_as_running() {
     let mut specs = s.registry.all().to_vec();
     specs.push(CommandSpec::new("test.disabled", "Disabled", "Test", |_, _| Ok(json!({}))).when(|_| Some("off")));
     specs.push(CommandSpec::new("test.checkPanics", "Check", "Test", |_, _| Ok(json!({}))).when(|_| panic!("in the check")));
+    specs.push(CommandSpec::new("test.preCheckPanics", "PreCheck", "Test", |_, _| Ok(json!({}))).check(|_, _| panic!("in pre-check")));
     s.registry = Arc::new(Registry::new(specs));
-    for id in ["no.such.command", "test.disabled", "test.checkPanics", "test.panics"] {
+    for id in ["no.such.command", "test.disabled", "test.checkPanics", "test.preCheckPanics", "test.panics"] {
         assert!(s.run(id, &json!({})).is_err(), "{id}");
         assert_eq!(s.run_depth, 0, "{id}");
     }
@@ -449,4 +450,76 @@ fn a_kept_edit_still_signals_the_input_method() {
             assert_eq!(s.take_pending_ime_application_change(), kept, "elsewhere: {elsewhere}");
         }
     }
+}
+
+/// A command without its own check still spends the pending undo join when protection refuses it,
+/// so a later, unrelated edit gets its own undo step.
+#[test]
+fn a_protected_refusal_of_an_ordinary_command_spends_the_pending_undo_join() {
+    let mut s = Session::new(Document::from_text("A"));
+    run(&mut s, "format.bold", json!({}));
+    let depth = s.undo_depth();
+    s.doc.settings.protection = Some("readOnly".into());
+    s.join_next_undo();
+    assert!(s.run("text.insert", &json!({"text": "B", "raw": true})).is_err());
+    s.doc.settings.protection = None;
+    run(&mut s, "text.insert", json!({"text": "C", "raw": true}));
+    assert_eq!(s.undo_depth(), depth + 1, "the next edit must not join the step before the refusal");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(super::text(&s), "A");
+    assert!(s.can_undo(), "the bold step is still there to undo");
+}
+
+/// A `CommandSpec::check` refusal runs before dispatch bookkeeping (`join_next`, macro recording,
+/// `last_command`, `pending_move`, `typing_open`, `review_target`) is touched and never invokes the
+/// command handler.
+#[test]
+fn pre_dispatch_check_refusal_keeps_dispatch_bookkeeping() {
+    let mut s = Session::new(Document::from_text("Move this sentence. Tail: "));
+    let mut specs = s.registry.all().to_vec();
+    specs.push(
+        CommandSpec::new("test.checked", "Checked", "Test", |_, _| panic!("handler must not run when check fails"))
+            .check(|_, v| if v["allow"] == json!(true) { Ok(()) } else { Err(crate::CmdError::Failed("refused in check".into())) }),
+    );
+    s.registry = Arc::new(Registry::new(specs));
+
+    // Typing grouping stays open across a refused pre-check.
+    run(&mut s, "caret.docEnd", json!({}));
+    let before = super::text(&s);
+    run(&mut s, "text.insert", json!({"text": "ab", "raw": true}));
+    assert!(s.typing_open());
+    let typing_depth = s.undo_depth();
+    assert!(s.run("test.checked", &json!({"allow": false})).is_err());
+    assert!(s.typing_open());
+    run(&mut s, "text.insert", json!({"text": "c", "raw": true}));
+    assert_eq!(super::text(&s), format!("{before}abc"));
+    assert_eq!(s.undo_depth(), typing_depth);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(super::text(&s), before);
+
+    // Navigated review target stays intact across a refused pre-check.
+    run(&mut s, "review.trackChanges", json!({"value": true}));
+    run(&mut s, "styles.modify", json!({"style": "Normal", "chr": {"bold": true}}));
+    run(&mut s, "review.nextChange", json!({}));
+    assert!(s.review_target.is_some());
+    let review_target = format!("{:?}", s.review_target);
+    assert!(s.run("test.checked", &json!({"allow": false})).is_err());
+    assert_eq!(format!("{:?}", s.review_target), review_target);
+
+    // Pending undo join, macro recording, Repeat and tracked cut stay intact.
+    run(&mut s, "select.text", json!({"text": "Move this sentence."}));
+    run(&mut s, "edit.cut", json!({}));
+    assert!(s.pending_move.is_some());
+    run(&mut s, "tools.recordMacro", json!({"name": "PreCheck"}));
+    let recording = s.recording.clone();
+    let last_command = s.last_command.clone();
+    let pending_move = format!("{:?}", s.pending_move);
+    let join_depth = s.undo_depth();
+    s.join_next_undo();
+    assert!(s.run("test.checked", &json!({"allow": false})).is_err());
+    assert_eq!(s.recording, recording);
+    assert_eq!(s.last_command, last_command);
+    assert_eq!(format!("{:?}", s.pending_move), pending_move);
+    run(&mut s, "format.italic", json!({}));
+    assert_eq!(s.undo_depth(), join_depth, "a refused pre-check must not consume join_next_undo");
 }

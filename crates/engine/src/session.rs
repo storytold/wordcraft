@@ -136,6 +136,9 @@ pub struct Session {
     /// follows (`cmd::review`). It names its document and selection, so it is shared by the open
     /// documents and stops counting once either changes.
     pub(crate) review_target: Option<crate::cmd::review::ReviewTarget>,
+    /// What a command edited when that was not the selection (`edit.replaceText`), in the document
+    /// before the edit: the counterpart of `edit_after`.
+    pub(crate) edit_before: Option<Selection>,
     /// Actual post-edit selection recorded by a command (e.g. `edit.replace`) before advancing
     /// the caret to the next match, used to map scoped Find results accurately.
     pub(crate) edit_after: Option<Selection>,
