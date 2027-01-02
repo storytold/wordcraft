@@ -290,6 +290,13 @@ pub fn field_code_text(instr: &str) -> String {
     format!("{{ {} }}", instr.trim())
 }
 
+/// Whether a locked field with this instruction shows its stored result instead of what the
+/// page it lands on gives it: `w:fldLock` says a locked field's result is not calculated again
+/// (ECMA-376 Part 1 §17.16.18 and §17.16.19). The other fields show their stored result anyway.
+pub fn keeps_locked_result(instr: &str) -> bool {
+    matches!(field_name(instr).as_str(), "PAGE" | "NUMPAGES" | "SECTIONPAGES" | "SECTION" | "PAGEREF")
+}
+
 /// Display text for a field and whether it depends on the page it lands on.
 pub fn field_text(instr: &str, result: &str, ctx: &FieldCtx) -> (String, bool) {
     field_text_on(instr, result, ctx, ctx.page)

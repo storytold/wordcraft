@@ -751,6 +751,28 @@ impl DocLayout {
         })
     }
 
+    /// The text drawn for the object at `pos` in place of the paragraph's own text: a field's
+    /// result (or its code, when codes show), a note's number. Of a repeated header or footer,
+    /// as page `page_hint` draws it ([`Self::caret_on`]). `None` when the object is not laid out
+    /// or draws no text.
+    pub fn shown_at(&self, pos: &Pos, page_hint: usize) -> Option<&str> {
+        self.pieces(pos.story, &pos.path, page_hint).into_iter().find_map(|(_, it)| {
+            let Placed::Lines { para, l0, l1, .. } = it else { return None };
+            if !(*l0..*l1).contains(&para.line_of(pos.off)) {
+                return None;
+            }
+            let at = |ci: &usize| para.clusters.get(*ci).is_some_and(|c| c.start == pos.off);
+            para.shown.iter().find(|(ci, ..)| at(ci)).map(|(_, text, _)| text.as_str())
+        })
+    }
+
+    /// How many pages show the body of each section (by its index in `doc.sections()`), a page
+    /// two sections share counting for both: what `SECTIONPAGES` shows in that section. Counted
+    /// over every page: ask once for several fields.
+    pub fn section_pages(&self, doc: &Document) -> Vec<u32> {
+        crate::cache::Totals::of(&self.pages, &doc.sections()).into_sections()
+    }
+
     /// Caret geometry for a position.
     pub fn caret(&self, pos: &Pos) -> Option<Caret> {
         self.caret_on(pos, 0)
