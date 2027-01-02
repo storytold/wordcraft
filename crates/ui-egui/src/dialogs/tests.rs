@@ -3243,6 +3243,42 @@ fn manage_styles_opens_on_caret_style() {
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
 
+/// #5079: the script-specific settings can start on a parent and be changed on just its child.
+#[test]
+fn modify_style_edits_complex_script_formatting_without_freezing_latin_text() {
+    use egui::accesskit::Role;
+    let mut app = app_with("Hello مرحبا");
+    app.run("styles.modify", json!({"style": "Normal", "chr": {"size": 11, "sizeCs": 16.5, "bold": false, "boldCs": true, "italicCs": false}}))
+        .unwrap();
+    app.run("styles.create", json!({"name": "Bilingual", "basedOn": "Normal", "fromSelection": false})).unwrap();
+    let mut h = app_harness(app);
+    h.run_steps(2);
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "Bilingual"}));
+    let fields = fields_of(h.state(), "modifyStyle");
+    assert_eq!(fields["sizeCs"], 16.5);
+    assert_eq!(fields["boldCs"], true);
+    assert_eq!(fields["italicCs"], false);
+    let bold = "Bold for complex scripts";
+    h.get_by_role_and_label(Role::CheckBox, bold).focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::CheckBox, bold).accesskit_node().is_focused());
+    h.key_press(egui::Key::Space);
+    h.run_steps(2);
+    assert_eq!(fields_of(h.state(), "modifyStyle")["boldCs"], false);
+    set_field(&mut h, "modifyStyle", "sizeCs", json!(18.5));
+    set_field(&mut h, "modifyStyle", "italicCs", json!(true));
+    confirm(&mut h, id);
+    let doc = &h.state().session.doc;
+    let child = &doc.styles.get("Bilingual").unwrap().chr;
+    assert_eq!((child.size, child.bold, child.italic), (None, None, None));
+    let bytes = wordcraft_engine::io::save_bytes("bilingual.docx", doc).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes("bilingual.docx", &bytes).unwrap();
+    let resolved = reopened.styles.resolve_char(Some("Bilingual"), &Default::default());
+    assert_eq!((resolved.size_cs, resolved.bold_cs, resolved.italic_cs), (18.5, false, true));
+    assert_eq!((resolved.size, resolved.bold, resolved.italic), (11.0, false, false));
+    assert_eq!(reopened.styles.get("Normal").unwrap().chr.bold_cs, Some(true));
+}
+
 /// #5833: Modify Style rejects a tab it does not draw and keeps the previous selection.
 #[test]
 fn modify_style_rejects_unsupported_tab() {
