@@ -513,3 +513,270 @@ fn quit_commits_the_focused_fields_draft_before_asking() {
     host_close(&mut h);
     assert!(h.state().quit_requested && prompt(h.state()).is_none(), "the answered quit is not asked about again");
 }
+
+/// #10737: synthetic control-channel Copy and Cut (`ui.key`, `ui.click`, `engine.execute`) keep
+/// WordCraft's own clipboard updated without overwriting the user's system clipboard; real user
+/// Copy afterwards still publishes to the system clipboard.
+#[test]
+fn synthetic_copy_and_cut_keep_system_clipboard_intact() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut a = app();
+    a.run("document.setText", json!({"text": "Document secret"})).unwrap();
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, a: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            crate::test_harness::logic(&ctx, a);
+            a.ui(ui);
+        },
+        a,
+    );
+    frames(&mut h, 6);
+
+    let seed_system = "keep-user-clipboard";
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text(seed_system.into())]).unwrap();
+    let system_text = |ctx: &egui::Context| ClipboardHandle::of(ctx).read_text().unwrap();
+
+    // 1. Synthetic `ui.key` Cmd+C updates the engine clipboard without touching the system clipboard.
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 2);
+    send(&mut h, "ui.key", json!({"key": "C", "command": true}));
+    frames(&mut h, 8);
+    assert_eq!(h.state().session.clipboard_text, "Document secret");
+    assert_eq!(system_text(&h.ctx).as_deref(), Some(seed_system), "synthetic Cmd+C must not replace the system clipboard");
+    assert!(!h.state().clipboard_published);
+
+    // 2. Synthetic `ui.click` on the ribbon's Copy button (deferred through `frame_input` / `run_fired`).
+    h.state_mut().run("document.setText", json!({"text": "Ribbon secret"})).unwrap();
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 4);
+    let copy_center = h.get_by_role_and_label(Role::Button, "Copy").rect().center();
+    send(&mut h, "ui.click", json!({"x": copy_center.x, "y": copy_center.y}));
+    frames(&mut h, 10);
+    assert_eq!(h.state().session.clipboard_text, "Ribbon secret");
+    assert_eq!(system_text(&h.ctx).as_deref(), Some(seed_system), "synthetic ribbon Copy must not replace the system clipboard");
+    assert!(!h.state().clipboard_published);
+
+    // 3. Synthetic `ui.key` Cmd+X cuts into the engine clipboard without touching the system clipboard.
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 2);
+    send(&mut h, "ui.key", json!({"key": "X", "command": true}));
+    frames(&mut h, 8);
+    assert!(body_text(h.state()).is_empty(), "synthetic Cmd+X cut the selected text");
+    assert_eq!(h.state().session.clipboard_text, "Ribbon secret");
+    assert_eq!(system_text(&h.ctx).as_deref(), Some(seed_system), "synthetic Cmd+X must not replace the system clipboard");
+    assert!(!h.state().clipboard_published);
+
+    // 4. Direct control-channel `engine.execute` edit.copy stays off the system clipboard too.
+    h.state_mut().run("document.setText", json!({"text": "Direct secret"})).unwrap();
+    h.state_mut().run("select.all", json!({})).unwrap();
+    let r = send(&mut h, "engine.execute", json!({"command": "edit.copy"}));
+    assert_eq!(r["ok"], json!(true), "{r}");
+    assert_eq!(h.state().session.clipboard_text, "Direct secret");
+    assert_eq!(system_text(&h.ctx).as_deref(), Some(seed_system), "control-channel edit.copy must not replace the system clipboard");
+
+    // 5. After synthetic input finishes, real user Copy (both Event::Copy and ribbon click) still publishes.
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 2);
+    h.event(egui::Event::Copy);
+    frames(&mut h, 4);
+    assert_eq!(system_text(&h.ctx).as_deref(), Some("Direct secret"), "real user Event::Copy must still publish to the system clipboard");
+    assert!(h.state().clipboard_published);
+
+    h.state_mut().run("document.setText", json!({"text": "User ribbon copy"})).unwrap();
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 4);
+    h.get_by_role_and_label(Role::Button, "Copy").click();
+    frames(&mut h, 4);
+    assert_eq!(system_text(&h.ctx).as_deref(), Some("User ribbon copy"), "real user ribbon Copy must still publish to the system clipboard");
+    assert!(h.state().clipboard_published);
+}
+
+/// #10737: the frame after a synthetic step fences only what that step left behind. A real Cut the
+/// user makes in that frame still reaches the system clipboard.
+#[test]
+fn user_cut_in_the_frame_after_a_synthetic_step_reaches_the_system_clipboard() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use craft::ui::runtime::windows::WindowHost;
+
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut a = app();
+    a.run("document.setText", json!({"text": "User cut"})).unwrap();
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, a: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            crate::test_harness::logic(&ctx, a);
+            a.ui(ui);
+        },
+        a,
+    );
+    frames(&mut h, 6);
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text("before".into())]).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 2);
+
+    send(&mut h, "ui.move", json!({"x": 700.0, "y": 450.0}));
+    for _ in 0..20 {
+        frames(&mut h, 1);
+        if h.state().pass_synthetic && WindowHost::of(&ctx).injected_idle() {
+            break;
+        }
+    }
+    assert!(h.state().pass_synthetic, "the synthetic move ran in the last frame");
+
+    h.event(egui::Event::Cut);
+    frames(&mut h, 1);
+    assert!(h.state().deferred_synthetic, "the Cut came in the frame after the synthetic step");
+    assert!(body_text(h.state()).is_empty(), "the user's Cut removed the selection");
+    let system = ClipboardHandle::of(&h.ctx).read_text().unwrap();
+    assert_eq!(system.as_deref(), Some("User cut"), "the user's Cut reaches the system clipboard");
+}
+
+/// #10737: a Copy a synthetic ribbon click queued for the next pass stays off the system clipboard even when the user
+/// presses a key in that pass.
+#[test]
+fn synthetic_ribbon_copy_stays_fenced_when_the_user_types_in_the_frame_after() {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use craft::ui::runtime::windows::WindowHost;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut a = app();
+    a.run("document.setText", json!({"text": "Agent copy"})).unwrap();
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, a: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            crate::test_harness::logic(&ctx, a);
+            a.ui(ui);
+        },
+        a,
+    );
+    frames(&mut h, 6);
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text("before".into())]).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 4);
+
+    let copy_center = h.get_by_role_and_label(Role::Button, "Copy").rect().center();
+    send(&mut h, "ui.click", json!({"x": copy_center.x, "y": copy_center.y}));
+    for _ in 0..20 {
+        frames(&mut h, 1);
+        if h.state().pass_synthetic && WindowHost::of(&ctx).injected_idle() {
+            break;
+        }
+    }
+    assert!(h.state().pass_synthetic, "the synthetic click ran in the last frame");
+
+    // A key with no command: it changes nothing in the document but is the user's own input.
+    h.key_press(egui::Key::F20);
+    frames(&mut h, 1);
+    assert!(h.state().deferred_synthetic, "the key came in the frame after the synthetic step");
+    frames(&mut h, 2);
+    assert_eq!(h.state().session.clipboard_text, "Agent copy", "the synthetic Copy reached WordCraft's clipboard");
+    let system = ClipboardHandle::of(&h.ctx).read_text().unwrap();
+    assert_eq!(system.as_deref(), Some("before"), "the synthetic Copy stays off the system clipboard");
+}
+
+/// Builds an app harness on an in-memory system clipboard holding "before", runs `setup`, and takes a synthetic
+/// `ui.move`: the next frame is the one after a synthetic step (#10737).
+fn after_synthetic_move(setup: impl FnOnce(&mut WordApp)) -> egui_kittest::Harness<'static, WordApp> {
+    use craft::platform::clipboard::{Clipboard, MemoryClipboard};
+    use craft::ui::runtime::commands::{ClipItem, ClipboardHandle};
+    use craft::ui::runtime::windows::WindowHost;
+
+    let spec = || crate::test_harness::install_spec().clipboard(Clipboard::new(MemoryClipboard::default()));
+    let mut a = app();
+    setup(&mut a);
+    let mut h = crate::test_harness::builder_with(spec).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        |ui, a: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            crate::test_harness::logic(&ctx, a);
+            a.ui(ui);
+        },
+        a,
+    );
+    frames(&mut h, 6);
+    let _ = ClipboardHandle::of(&h.ctx).offer(&[ClipItem::Text("before".into())]).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().canvas.focus_page(&ctx);
+    h.state_mut().run("select.all", json!({})).unwrap();
+    frames(&mut h, 2);
+    send(&mut h, "ui.move", json!({"x": 700.0, "y": 450.0}));
+    for _ in 0..20 {
+        frames(&mut h, 1);
+        if h.state().pass_synthetic && WindowHost::of(&ctx).injected_idle() {
+            break;
+        }
+    }
+    assert!(h.state().pass_synthetic, "the synthetic move ran in the last frame");
+    h
+}
+
+fn system_text(h: &egui_kittest::Harness<'_, WordApp>) -> Option<String> {
+    craft::ui::runtime::commands::ClipboardHandle::of(&h.ctx).read_text().unwrap()
+}
+
+/// #10737: the user's click on Copy in Check for Errors in the frame after a synthetic step reaches the system
+/// clipboard: the report's Copy is an action of that frame's own click, not one the step queued.
+#[test]
+fn user_report_copy_in_the_frame_after_a_synthetic_step_reaches_the_system_clipboard() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let mut h = after_synthetic_move(|a| {
+        a.run("mailings.recipients", json!({"csv": "First Name,City\nAda,London"})).unwrap();
+        a.run("mailings.checkErrors", json!({})).unwrap();
+    });
+    let buttons = h.get_all_by_role_and_label(Role::Button, "Copy").collect::<Vec<_>>();
+    let dialog = h.get_by_role_and_label(Role::Dialog, "Check for Errors").rect();
+    let copy = buttons.into_iter().find(|b| dialog.contains_rect(b.rect())).expect("the report's Copy button");
+    copy.click();
+    frames(&mut h, 1);
+    assert!(h.state().deferred_synthetic && !h.state().pass_synthetic, "the click came in the frame after the synthetic step");
+    let copied: Vec<&String> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert!(copied.iter().any(|t| t.contains("Recipients: 1")), "the user's report Copy reaches the system clipboard: {copied:?}");
+}
+
+/// #10737: the user's Shift+Delete in the frame after a synthetic step cuts to the system clipboard; a synthetic
+/// Shift+Delete in that frame stays off it.
+#[test]
+fn user_shift_delete_in_the_frame_after_a_synthetic_step_reaches_the_system_clipboard() {
+    let mut h = after_synthetic_move(|a| a.run("document.setText", json!({"text": "User cut"})).map(drop).unwrap());
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Delete);
+    frames(&mut h, 1);
+    assert!(h.state().deferred_synthetic && !h.state().pass_synthetic, "the Shift+Delete came in the frame after the synthetic step");
+    assert!(body_text(h.state()).is_empty(), "the user's Shift+Delete cut the selection");
+    assert_eq!(system_text(&h).as_deref(), Some("User cut"), "the user's Shift+Delete reaches the system clipboard");
+
+    let mut h = after_synthetic_move(|a| a.run("document.setText", json!({"text": "Agent cut"})).map(drop).unwrap());
+    send(&mut h, "ui.key", json!({"key": "Delete", "shift": true}));
+    frames(&mut h, 1);
+    assert!(h.state().deferred_synthetic && h.state().pass_synthetic, "the synthetic Shift+Delete came in the frame after the synthetic step");
+    frames(&mut h, 2);
+    assert!(body_text(h.state()).is_empty(), "the synthetic Shift+Delete cut the selection");
+    assert_eq!(h.state().session.clipboard_text, "Agent cut", "the synthetic cut reached WordCraft's clipboard");
+    assert_eq!(system_text(&h).as_deref(), Some("before"), "the synthetic Shift+Delete stays off the system clipboard");
+}

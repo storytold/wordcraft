@@ -181,6 +181,9 @@ impl WordApp {
             #[cfg(not(target_arch = "wasm32"))]
                 agents: _,
             pass_roots: _,
+            pass_synthetic: _,
+            deferred_synthetic: _,
+            synthetic_input: _,
             capture_token: _,
             file_panel_queue: _,
             fallback_chooser: _,
@@ -206,6 +209,7 @@ impl WordApp {
             print_document: _,
             chooser_parents: _,
             clipboard_published: _,
+            clipboard_fenced: _,
             // Per document: the shown document's, swapped with `parked` on a document switch.
             autosave_path: _,
             autosave_choice: _,

@@ -455,7 +455,7 @@ impl WordApp {
             && let Some(ctx) = &ctx
         {
             // Its HTML too when it has some (an equation as MathML, #816).
-            crate::system_clipboard::put_result(self, ctx, v);
+            crate::system_clipboard::put_command_result(self, ctx, v);
         }
         // Another document is shown (not when Open only showed its picker): the window's state
         // for the one it showed is put aside.
