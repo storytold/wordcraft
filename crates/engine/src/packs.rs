@@ -652,11 +652,13 @@ pub fn document_languages(s: &Session) -> Vec<String> {
             if rc.no_proof {
                 continue;
             }
-            let tag = rc.lang.unwrap_or_else(|| "en-US".into());
-            if !out.contains(&tag) {
-                out.push(tag);
-                if out.len() >= MAX_DOC_LANGUAGES {
-                    return out;
+            for (span, lang) in wordcraft_layout::para::proof_languages(text, &rc) {
+                let tag = lang.unwrap_or("en-US");
+                if !out.iter().any(|seen| seen == tag) && text[span].chars().any(char::is_alphabetic) {
+                    out.push(tag.to_owned());
+                    if out.len() >= MAX_DOC_LANGUAGES {
+                        return out;
+                    }
                 }
             }
         }

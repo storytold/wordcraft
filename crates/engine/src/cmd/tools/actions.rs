@@ -17,6 +17,14 @@ pub(super) fn preferred_language(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"preferred": l}))
 }
 
+/// A language chosen for a range applies to all its text, including scripts whose
+/// inherited language would otherwise take precedence over the general tag.
+fn set_proof_language(c: &mut CharProps, lang: &str) {
+    c.lang = Some(lang.to_owned());
+    c.lang_bidi = Some(lang.to_owned());
+    c.lang_ea = Some(lang.to_owned());
+}
+
 /// Set Proofing Language: the selection's language and "do not check spelling or grammar",
 /// or (`default`) the document's default and the saved language for future blank documents;
 /// `detect` is the per-user detection preference.
@@ -47,12 +55,12 @@ pub(super) fn language(s: &mut Session, v: &Value) -> CmdResult {
     }
     if p::bool(v, "default") == Some(true) {
         let l = lang.clone().ok_or_else(|| CmdError::Params("`default` needs `lang`".into()))?;
-        Arc::make_mut(&mut s.doc.styles).default_chr.lang = Some(l.clone());
+        set_proof_language(&mut Arc::make_mut(&mut s.doc.styles).default_chr, &l);
         // A Normal style that names its own language follows the new default.
-        if let Some(n) = Arc::make_mut(&mut s.doc.styles).styles.iter_mut().find(|x| x.id == "Normal")
-            && n.chr.lang.is_some()
-        {
-            n.chr.lang = Some(l);
+        if let Some(n) = Arc::make_mut(&mut s.doc.styles).styles.iter_mut().find(|x| x.id == "Normal") {
+            for tag in [&mut n.chr.lang, &mut n.chr.lang_bidi, &mut n.chr.lang_ea].into_iter().flatten() {
+                tag.clone_from(&l);
+            }
         }
     }
     let lang = match (lang, no_proof, detect) {
@@ -64,7 +72,7 @@ pub(super) fn language(s: &mut Session, v: &Value) -> CmdResult {
     }
     let change = |c: &mut CharProps| {
         if let Some(l) = &lang {
-            c.lang = Some(l.clone());
+            set_proof_language(c, l);
         }
         if let Some(np) = no_proof {
             c.no_proof = Some(np);

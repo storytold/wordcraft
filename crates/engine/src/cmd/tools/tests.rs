@@ -2729,6 +2729,37 @@ fn accessibility_and_quick_parts() {
     assert!(s.doc.plain_text(StoryRef::Body).ends_with("Membership"));
 }
 
+#[test]
+fn proofing_uses_the_language_of_each_script_in_one_run() {
+    use wordcraft_proof::ProofLang;
+
+    let mut s = Session::new(Document::from_text("helloשלום日本語한글"));
+    let defaults = &mut Arc::make_mut(&mut s.doc.styles).default_chr;
+    defaults.lang = Some("en-GB".into());
+    defaults.lang_bidi = Some("he-IL".into());
+    defaults.lang_ea = Some("ja-JP".into());
+    let first = Pos::body(0, 0);
+    let p = s.doc.para_at(&first).unwrap();
+    let runs = wordcraft_layout::para::proof_runs(&s.doc, p, None);
+    let spans: Vec<_> = runs.iter().map(|r| (&p.text[r.range.clone()], r.lang)).collect();
+    assert_eq!(
+        spans,
+        [("hello", ProofLang::EnGb), ("שלום", ProofLang::from_tag(Some("he-IL"))), ("日本語한글", ProofLang::from_tag(Some("ja-JP"))),]
+    );
+    assert_eq!(crate::packs::document_languages(&s), ["en-GB", "he-IL", "ja-JP"]);
+
+    s.run("select.text", &json!({"text":"שלום"})).unwrap();
+    s.run("review.language", &json!({"lang":"ar-SA"})).unwrap();
+    let p = s.doc.para_at(&first).unwrap();
+    assert_eq!(p.props_of_char("hello".len()).lang_bidi.as_deref(), Some("ar-SA"));
+    assert_eq!(crate::packs::document_languages(&s), ["en-GB", "ar-SA", "ja-JP"]);
+    s.run("select.text", &json!({"text":"한글"})).unwrap();
+    s.run("review.language", &json!({"lang":"ko-KR"})).unwrap();
+    assert_eq!(crate::packs::document_languages(&s), ["en-GB", "ar-SA", "ja-JP", "ko-KR"]);
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(crate::packs::document_languages(&s), ["en-GB", "ar-SA", "ja-JP"]);
+}
+
 /// #407 Language: the selection's language and "do not check", the default language and
 /// the detect preference; a bad tag is refused.
 #[test]

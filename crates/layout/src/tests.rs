@@ -17118,6 +17118,22 @@ fn list_item_first_word_gets_no_capital_squiggle() {
     assert_eq!(grammar_squiggles(&d), 1, "list switched off");
 }
 
+#[test]
+fn a_run_forced_to_complex_script_uses_its_complex_language_for_spelling() {
+    crate::test_fonts();
+    let mut doc = Document::from_text("Beautifull.");
+    let issues = |doc: &Document| {
+        let pages = layout(doc, &mut LayoutCache::new(), &LayoutOptions { proofing: true, ..LayoutOptions::default() });
+        pages.pages[0].items.iter().any(|item| matches!(item, Placed::Lines { para, .. } if para.issues.iter().any(|i| !i.2)))
+    };
+    let defaults = &mut Arc::make_mut(&mut doc.styles).default_chr;
+    defaults.lang = Some("en-US".into());
+    defaults.cs = Some(true);
+    assert!(issues(&doc), "without a script tag the general language applies");
+    Arc::make_mut(&mut doc.styles).default_chr.lang_bidi = Some("zxx".into());
+    assert!(!issues(&doc), "the complex-script tag marks the text as nonlinguistic");
+}
+
 /// Text in a language WordCraft can't proof gets no spelling marks, and "Do not check spelling
 /// or grammar" text none either; the document default language applies to text without its own.
 #[test]
