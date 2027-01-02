@@ -689,6 +689,86 @@ fn finish_recovery_covers_every_open_document() {
     assert_eq!(records(&t.0), [dirty]);
 }
 
+/// Caller-level regression for FredApps's review on #11800: an unsupported staged-file sync error
+/// fails `file.save` on non-Apple targets, keeps `Session.dirty == true`, leaves the original file
+/// bytes intact with no leftover temp file, and retains the desktop recovery snapshot.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn unsupported_staged_sync_keeps_session_dirty_preserves_file_and_retains_recovery() {
+    for err in [
+        std::io::Error::from(std::io::ErrorKind::Unsupported),
+        std::io::Error::from_raw_os_error(95),
+        std::io::Error::from_raw_os_error(25),
+        std::io::Error::from_raw_os_error(22),
+    ] {
+        let profile = Temp::new();
+        let files = Temp::new();
+        let path = files.0.join("contract.docx");
+        let original_bytes = crate::io::save_bytes("contract.docx", &Document::from_text("Original content.")).unwrap();
+        fs::write(&path, &original_bytes).unwrap();
+
+        let mut s = session(&profile.0);
+        s.run("file.open", &json!({"path": path})).unwrap();
+        s.run("caret.docEnd", &json!({})).unwrap();
+        s.run("text.insert", &json!({"text": " Unsaved edit."})).unwrap();
+        assert!(s.dirty);
+
+        save_now(&mut s);
+        assert_eq!(records(&profile.0).len(), 1);
+        let record_id = s.recovery_slot.id.clone().unwrap();
+
+        let save_res = crate::io::with_staged_sync_error(err, None, || s.run("file.save", &json!({})));
+        assert!(save_res.is_err());
+        assert!(s.dirty);
+        assert_eq!(fs::read(&path).unwrap(), original_bytes);
+        assert_eq!(fs::read_dir(&files.0).unwrap().count(), 1);
+        assert_eq!(crate::io::open_path(&path).unwrap().plain_text(StoryRef::Body), "Original content.");
+
+        s.finish_recovery();
+        assert_eq!(records(&profile.0), [record_id]);
+    }
+}
+
+/// Apple #6155 caller-level regression: `F_FULLFSYNC` returning `ENOTSUP` (45) falls back to plain
+/// `fsync`; when plain `fsync` fails, `file.save` fails and retains recovery, and when it succeeds,
+/// `file.save` commits and `finish_recovery` retires the snapshot.
+#[cfg(target_vendor = "apple")]
+#[test]
+fn unsupported_staged_sync_keeps_session_dirty_preserves_file_and_retains_recovery() {
+    let profile = Temp::new();
+    let files = Temp::new();
+    let path = files.0.join("contract.docx");
+    let original_bytes = crate::io::save_bytes("contract.docx", &Document::from_text("Original content.")).unwrap();
+    fs::write(&path, &original_bytes).unwrap();
+
+    let mut s = session(&profile.0);
+    s.run("file.open", &json!({"path": path})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " Unsaved edit."})).unwrap();
+    assert!(s.dirty);
+
+    save_now(&mut s);
+    assert_eq!(records(&profile.0).len(), 1);
+    let record_id = s.recovery_slot.id.clone().unwrap();
+
+    let failed = crate::io::with_staged_sync_error(std::io::Error::from_raw_os_error(45), Some(std::io::Error::from_raw_os_error(5)), || {
+        s.run("file.save", &json!({}))
+    });
+    assert!(failed.is_err());
+    assert!(s.dirty);
+    assert_eq!(fs::read(&path).unwrap(), original_bytes);
+    assert_eq!(fs::read_dir(&files.0).unwrap().count(), 1);
+    s.finish_recovery();
+    assert_eq!(records(&profile.0), [record_id]);
+
+    let ok = crate::io::with_staged_sync_error(std::io::Error::from_raw_os_error(45), None, || s.run("file.save", &json!({})));
+    assert!(ok.is_ok());
+    assert!(!s.dirty);
+    assert_eq!(crate::io::open_path(&path).unwrap().plain_text(StoryRef::Body), "Original content. Unsaved edit.");
+    s.finish_recovery();
+    assert!(records(&profile.0).is_empty());
+}
+
 /// Removing a record's emptied folder waits out a file Windows hasn't finished deleting (another
 /// process, such as an antivirus scanner, still has it open, so the folder isn't empty yet: os
 /// error 145), which made saving with a password, and discarding a closed document's copy, fail
