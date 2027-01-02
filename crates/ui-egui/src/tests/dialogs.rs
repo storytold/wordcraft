@@ -897,3 +897,18 @@ fn an_enter_that_confirms_composed_text_in_the_nav_pane_search_field_does_not_st
     press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(selected_result(&h), Some(1), "the next Enter goes on");
 }
+
+#[test]
+fn style_inspector_shows_which_tabs_override_the_style() {
+    use egui_kittest::kittest::Queryable;
+    let mut a = typed();
+    a.ui.language = "en".into();
+    a.run("para.style", json!({"style":"Header"})).unwrap();
+    a.run("para.tabs", json!({"set":[{"pos":72.5,"align":"decimal","leader":"dot"}],"clear":[234.0]})).unwrap();
+    a.run("styles.inspector", json!({"value":true})).unwrap();
+    let mut h = harness(a);
+    h.run_steps(4);
+    for label in ["72.5 pt — Decimal (Direct), Dot leader", "234 pt — Cleared", "468 pt — Right (Inherited)"] {
+        assert!(h.query_by_label(label).is_some(), "missing {label}");
+    }
+}

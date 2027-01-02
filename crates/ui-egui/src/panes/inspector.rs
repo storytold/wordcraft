@@ -52,6 +52,19 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
                 clear = Some("characterFormatting");
             }
         });
+        if let Some(stops) = para["tabStops"].as_array().filter(|stops| !stops.is_empty()) {
+            GroupBox::new(tl!("Tab stops").to_owned(), None).show(ui, |ui, _| {
+                for stop in stops.iter().take(64) {
+                    Text::new(tab_description(stop)).show(ui);
+                }
+                if stops.len() > 64 {
+                    Text::new(tl!("Only the first 64 tab stops are shown.")).show(ui);
+                }
+                if let Some(interval) = para["defaultTab"].as_f64() {
+                    Text::new(crate::i18n::fmt(tl!("Default interval {n} pt"), &[("n", &trim_num(interval))])).show(ui);
+                }
+            });
+        }
         Row::new().wrap(true).show(ui, |ui, _| {
             // PLAN: assumed `Props::tooltip(impl Into<Label>)` on the common props.
             if Button::new(tl!("Clear All").to_owned()).tooltip(tl!("Clear All Formatting").to_owned()).show(ui).clicked() {
@@ -67,6 +80,29 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
         let _ = app.run("styles.inspectorClear", json!({"level": level}));
         app.canvas.focus_page(&ctx);
     }
+}
+
+/// A cleared stop suppresses the style's tab at that position.
+fn tab_description(stop: &Value) -> String {
+    let pos = trim_num(stop["pos"].as_f64().unwrap_or_default());
+    let align = match stop["align"].as_str() {
+        Some("clear") => return crate::i18n::fmt(tl!("{n} pt — Cleared"), &[("n", &pos)]),
+        Some("right") => tl!("Right"),
+        Some("center") => tl!("Center"),
+        Some("decimal") => tl!("Decimal"),
+        Some("bar") => tl!("Bar"),
+        _ => tl!("Left"),
+    };
+    let source = if stop["source"] == "direct" { tl!("Direct") } else { tl!("Inherited") };
+    let label = crate::i18n::fmt(tl!("{n} pt — {align} ({source})"), &[("n", &pos), ("align", align), ("source", source)]);
+    let leader = match stop["leader"].as_str() {
+        Some("dot") => tl!("Dot leader"),
+        Some("hyphen") => tl!("Hyphen leader"),
+        Some("underscore") => tl!("Underline leader"),
+        Some("middleDot") => tl!("Middle dot leader"),
+        _ => return label,
+    };
+    crate::i18n::fmt(tl!("{stop}, {leader}"), &[("stop", &label), ("leader", leader)])
 }
 
 /// One level: a muted caption, its value (faint when `none`, which stands for no value), and a clear button
