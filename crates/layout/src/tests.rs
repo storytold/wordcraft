@@ -7305,6 +7305,81 @@ fn footnotes_sit_at_page_bottom() {
     assert!(l.caret_on(&Pos { story: StoryRef::Part(eid), path: Path::top(0), off: 0 }, 0).is_some());
 }
 
+/// #12576: starting a drag near the top of the second footnote must not put
+/// the selection in the first note, even where its click tolerance reaches down.
+#[test]
+fn a_drag_starts_in_the_footnote_under_the_pointer() {
+    crate::test_fonts();
+    let mut d = Document::from_text("First\nSecond");
+    let notes = [("Longer first citation", Pos::body(0, 5)), ("Second citation", Pos::body(1, 6))].map(|(text, anchor)| {
+        let id = footnote(&mut d, &anchor, text);
+        let props = &mut d.para_mut(StoryRef::Part(id), &Path::top(0)).unwrap().props;
+        props.space_before = Some(0.0);
+        props.space_after = Some(0.0);
+        (id, text.len())
+    });
+    let layout = lay(&d);
+    let first = StoryRef::Part(notes[0].0);
+    for (id, len) in notes {
+        let story = StoryRef::Part(id);
+        let start = Pos::new(story, Path::top(0), 0);
+        let end = Pos { off: len, ..start.clone() };
+        let left = layout.caret(&start).unwrap();
+        let right = layout.caret(&end).unwrap();
+        let (page, _, _, top) = note_pieces(&layout, id)[0];
+        assert_eq!(page, 0);
+        // Just above the first note the click allowance still applies. Just
+        // above the second, the pointer is inside the first note.
+        assert_eq!(layout.story_at(0, left.x, top - 1.0), Some(first));
+        assert_eq!(layout.story_at(0, left.x, top), Some(story));
+        if story != first {
+            let bottom = crate::hit::page_lines(&layout.pages[0], story)[0].bottom;
+            assert_eq!(layout.story_at(0, left.x, bottom + 1.0), Some(story));
+        }
+        for (x, from, to) in [(left.x, &start, &end), (right.x, &end, &start)] {
+            let hit = layout.story_at(0, x, top + 1.0).unwrap();
+            assert_eq!(hit, story, "press at {from:?}");
+            assert_eq!(layout.hit(0, x, top + 1.0, hit).as_ref(), Some(from));
+            let target = layout.caret(to).unwrap();
+            assert_eq!(layout.hit(0, target.x, target.top + target.height / 2.0, hit).as_ref(), Some(to));
+        }
+    }
+}
+
+#[test]
+fn turned_text_in_a_footnote_respects_adjacent_notes() {
+    crate::test_fonts();
+    let mut d = Document::from_text("First\nMiddle\nLast");
+    let [first, middle, last] = [0, 1, 2].map(|i| {
+        let id = footnote(&mut d, &Pos::body(i, 1), "Citation");
+        let props = &mut d.para_mut(StoryRef::Part(id), &Path::top(0)).unwrap().props;
+        props.space_before = Some(0.0);
+        props.space_after = Some(0.0);
+        id
+    });
+    let mut table = Table::new(1, 1, 468.0);
+    let cell = &mut table.rows[0].cells[0];
+    cell.props.text_direction = TextDirection::Up;
+    cell.props.margins = Some([2.5, 0.0, 0.0, 0.0]);
+    let note = d.parts.get_mut(&middle).unwrap();
+    cell.blocks = std::mem::take(&mut note.blocks);
+    note.blocks = vec![wordcraft_doc::Block::Table(table).into()];
+
+    let layout = lay(&d);
+    let turned = layout.pages[0].items.iter().find_map(Placed::turned_bounds).unwrap();
+    let x = turned.x + turned.w / 2.0;
+    // Both notes reach into the gap above the table. Keep the first nearby match.
+    let first_bottom = crate::hit::page_lines(&layout.pages[0], StoryRef::Part(first))[0].bottom;
+    let gap = turned.y - first_bottom;
+    assert!(gap > 0.0 && gap < 4.0, "gap between notes: {gap}");
+    assert_eq!(layout.story_at(0, x, first_bottom + gap / 2.0), Some(StoryRef::Part(first)));
+    assert_eq!(layout.story_at(0, x, turned.y + 1.0), Some(StoryRef::Part(middle)));
+    // Below the table a direct hit takes priority over the turned text's allowance.
+    let (_, _, _, top) = note_pieces(&layout, last)[0];
+    assert!((top - turned.bottom()).abs() < 1.0);
+    assert_eq!(layout.story_at(0, x, top + 1.0), Some(StoryRef::Part(last)));
+}
+
 #[test]
 fn deleted_note_anchors_take_no_number_and_print_no_note() {
     crate::test_fonts();
