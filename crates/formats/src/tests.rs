@@ -292,6 +292,40 @@ fn html_embeds_tiff_pictures_as_png() {
     }
 }
 
+/// A TIFF the HTML leaves out (a hidden drawing, a hidden run, a deleted run) is not decoded and
+/// encoded again on every export or copy; the one that shows is converted.
+#[test]
+fn html_does_not_convert_tiff_pictures_it_leaves_out() {
+    use craft_image_codecs::{ChannelLayout, Format, Image, encode};
+
+    let tiff = |width: u32| {
+        let image = Image::from_u8(width, 1, ChannelLayout::Rgb, vec![200; width as usize * 3]).unwrap();
+        encode(&image, Format::Tiff, &Default::default()).unwrap()
+    };
+    let hidden_run = CharProps { hidden: Some(true), ..Default::default() };
+    let deleted_run = CharProps { del: Some(1), ..Default::default() };
+    let mut doc = Document::new();
+    let mut p = Paragraph::default();
+    let mut keys = Vec::new();
+    for (width, props, hidden_float) in
+        [(2, CharProps::default(), false), (3, CharProps::default(), true), (4, hidden_run, false), (5, deleted_run, false)]
+    {
+        let media = doc.add_media(tiff(width), "tiff");
+        keys.push(media.clone());
+        let float = wordcraft_doc::para::Float { hidden: hidden_float, ..Default::default() };
+        let pic = InlineObject::Image { media, w: 60.0, h: 40.0, alt: String::new(), float, crop: [0.0; 4], fx: Default::default(), ole: None };
+        let at = p.len();
+        p.insert_object(at, pic, &props).unwrap();
+    }
+    doc.body = vec![para_block(p)];
+    let shared = crate::html::html_model(&doc).unwrap();
+    let format = |key: &String| craft_image_codecs::detect(&shared.media[key]);
+    assert_eq!(format(&keys[0]), Some(Format::Png), "the picture that shows is converted");
+    for key in &keys[1..] {
+        assert_eq!(format(key), Some(Format::Tiff), "a picture the HTML leaves out keeps its bytes");
+    }
+}
+
 #[test]
 fn html_ruby_round_trip() {
     // #1681: a phonetic guide exports as `<ruby>` and opens back as one ruby object, its base
