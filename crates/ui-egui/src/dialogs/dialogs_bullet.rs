@@ -366,6 +366,36 @@ mod tests {
         assert_eq!(h.state().session.doc.para_at(&wordcraft_doc::Pos::body(0, 0)).unwrap().text, "One");
     }
 
+    /// The picker replaces the inserting dialog under the same id. Automation can open the two forms in either order.
+    #[test]
+    fn the_bullet_gets_the_first_pick_when_symbol_was_open() {
+        use craft::ui::dialog::dialog_id;
+        use egui::accesskit::Role;
+
+        let open_picker = |h: &mut egui_kittest::Harness<'_, WordApp>| {
+            h.get_by_label("Symbol…").click();
+            h.run_steps(3);
+            let has_font = h.query_by_role_and_label(Role::ComboBox, "Font:").is_some();
+            let code_focused = h.get_by_role_and_label(Role::TextInput, "Character code:").is_focused();
+            (has_font, code_focused)
+        };
+        for order in [["symbol", "defineBullet"], ["defineBullet", "symbol"]] {
+            let mut h = harness(app_with_bullet());
+            h.run_steps(3);
+            for name in order {
+                let opened = h.state_mut().execute("ui.dialog", json!({"name": name})).unwrap();
+                assert_eq!(opened["dialog"], name);
+                h.run_steps(4);
+            }
+            let first = open_picker(&mut h);
+            let symbol = dialog_id("symbol");
+            set(&mut h, symbol, "selected", json!("?"));
+            confirm(&mut h, symbol);
+            assert_eq!(form_of(&h, dialog_id("defineBullet")).unwrap().ch, "?", "{order:?}");
+            assert_eq!(first, open_picker(&mut h), "{order:?}: the first picker has the same controls and focus as the next one");
+        }
+    }
+
     /// Closing the Symbol dialog leaves the bullet form open and unchanged.
     #[test]
     fn closing_the_symbol_dialog_returns_to_the_bullet() {

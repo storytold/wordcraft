@@ -13,6 +13,7 @@ use craft::ui::list::{ListRow, ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{FormCx, FormDialog};
 use craft::ui::primitives::ContentPainterCx;
 use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::focus;
 use craft::ui::table::Table;
 use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::TextField;
@@ -302,10 +303,12 @@ pub(crate) struct SymbolDialog {
     settings_changed: bool,
     /// Insert mode: OK files the form here for the settle hook to insert.
     held: HeldAnswer<SymbolForm>,
+    /// Restore focus only on the pass after Insert, not for as long as a refusal is visible.
+    insert_answered: bool,
 }
 
 impl SymbolDialog {
-    /// The hooks every Symbol dialog opens with.
+    /// The hooks for the inserting dialog. A picker's parent takes its answer instead.
     pub(crate) fn hooks() -> DialogHooks {
         DialogHooks { prepare: Some(prepare), settle }
     }
@@ -320,12 +323,12 @@ impl SymbolDialog {
             settings: FontPickerSettings::default(),
             settings_changed: false,
             held: HeldAnswer::new(),
+            insert_answered: false,
         };
         open_with(app, parent, dialog, Self::hooks())
     }
 
-    /// The dialog picking the character `req` names; it finishes with `Some(SymbolPick)`. The
-    /// app's state (fonts, recent symbols) arrives through the prepare hook.
+    /// The dialog picking the character `req` names; it finishes with `Some(SymbolPick)`.
     pub(crate) fn for_pick(req: SymbolRequest) -> SymbolDialog {
         let mut form = SymbolForm { font: req.font.clone(), selected: Some(req.ch), ..SymbolForm::default() };
         form.sync_code();
@@ -336,6 +339,7 @@ impl SymbolDialog {
             settings: FontPickerSettings::default(),
             settings_changed: false,
             held: HeldAnswer::new(),
+            insert_answered: false,
         }
     }
 
@@ -345,9 +349,16 @@ impl SymbolDialog {
         if !self.settings_changed {
             self.settings = settings;
         }
+        // Moving the caret changes the normal text grid, not the character the user picked.
+        let picked = self.form.selected.filter(|_| self.form.font.is_empty() && self.form.chars_of.is_some() && self.form.text_font != text_font);
         self.form.text_font = text_font;
         self.form.recent = recent;
         self.form.load();
+        if let Some(c) = picked {
+            self.form.selected = Some(c);
+            self.form.sync_code();
+            self.form.reveal = self.form.index_of(c);
+        }
     }
 
     /// The form OK filed, once.
@@ -357,7 +368,7 @@ impl SymbolDialog {
 
     /// The app's answer to the filed form.
     fn answer_ok(&mut self, answer: Result<(), Label>) {
-        self.held.answer(answer);
+        self.insert_answered = self.held.answer(answer);
     }
 }
 
@@ -367,7 +378,10 @@ fn prepare(app: &mut WordApp, id: DialogId) {
     let settings = app.font_picker_settings();
     let text_font = SymbolForm::text_font_of(app);
     let recent = app.ui.recent_symbols.clone();
-    if let Some(d) = app.dialog_host.get_mut_by_id::<SymbolDialog>(id) {
+    // If the picker replaced Symbol after its settle hook ran, this hook can run once more.
+    if let Some(d) = app.dialog_host.get_mut_by_id::<SymbolDialog>(id)
+        && d.request.is_none()
+    {
         d.refresh(catalog, settings, text_font, recent);
     }
 }
@@ -376,6 +390,8 @@ fn prepare(app: &mut WordApp, id: DialogId) {
 /// remembered fonts.
 fn settle(app: &mut WordApp, _ctx: &egui::Context, id: DialogId) -> Settle {
     let (filed, changed) = match app.dialog_host.get_mut_by_id::<SymbolDialog>(id) {
+        // A picker can replace Symbol under the same id while the host is settling this pass's hooks.
+        Some(d) if d.request.is_some() => return Settle::Done,
         Some(d) => {
             let changed = d.settings_changed.then(|| d.settings.clone());
             d.settings_changed = false;
@@ -458,6 +474,8 @@ impl StackDialog for SymbolDialog {
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Option<SymbolPick>>> {
         let picking = self.request.is_some();
+        let modeless = self.modeless();
+        let answered = std::mem::take(&mut self.insert_answered);
         let SymbolDialog { form, catalog, settings, settings_changed, held, .. } = self;
         if !picking {
             // An accepted insert leaves the dialog open: drop the accepted answer.
@@ -465,12 +483,20 @@ impl StackDialog for SymbolDialog {
         }
         let before = settings.clone();
         let mut dialog = FormDialog::new(word("Symbol"), Bind::bound(&mut *form));
+        if modeless {
+            // One Escape still discards the character code being typed and closes Symbol.
+            dialog = dialog.shaped(|dialog| dialog.modeless().holds_edits(true));
+        }
         dialog = if picking {
             dialog.ok_label(word("OK"))
         } else {
             dialog.ok_label(word("Insert")).cancel_label(word("Close")).accept_stays_open(true).held(&mut *held)
         };
-        let out = dialog.show(ui, |ui, cx, form| symbol_body(ui, cx, form, catalog.as_ref(), settings, picking));
+        let ctx = ui.ctx().clone();
+        let show = || dialog.show(ui, |ui, cx, form| symbol_body(ui, cx, form, catalog.as_ref(), settings, picking));
+        // Clicking Insert from the page can leave nothing focused. Give the dialog Escape again,
+        // without moving focus off a tile that the user can press Enter on repeatedly.
+        let out = if answered && !focus::has_any(&ctx) { focus::request_first_in(&ctx, show).0 } else { show() };
         *settings_changed |= *settings != before;
         if picking {
             let pick = |form: &SymbolForm| form.selected.map(|ch| SymbolPick { ch, font: form.font.clone() });

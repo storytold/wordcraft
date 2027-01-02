@@ -119,6 +119,115 @@ fn symbol_dialog_inserts_with_its_font() {
     assert_eq!(f.params().unwrap(), json!({"char": "\u{2665}"}));
 }
 
+// These tests need full window passes: the host's modeless flag alone cannot tell which layer took the input.
+fn symbol_beside_page(mut a: WordApp) -> (egui_kittest::Harness<'static, WordApp>, DialogId) {
+    a.run("view.zoom", json!({"value": 150})).unwrap(); // Leave the text to the left of the dialog.
+    let mut h = testing::harness(a);
+    h.run_steps(3);
+    let id = crate::dialogs::open(h.state_mut(), "symbol", &json!({})).unwrap();
+    h.run_steps(4);
+    (h, id)
+}
+
+fn click_after_two(h: &mut egui_kittest::Harness<'_, WordApp>) {
+    use egui::{Event, Modifiers, PointerButton, accesskit::Role};
+
+    let target = wordcraft_doc::Pos::body(1, 3);
+    assert_ne!(h.state().session.sel.focus, target);
+    let c = h.state_mut().session.layout().caret(&target).unwrap();
+    let pos = crate::canvas::page_to_screen(h.state_mut(), c.page, c.x, c.top + c.height / 2.0).unwrap();
+    assert!(pos.x < h.get_by_role_and_label(Role::Dialog, "Symbol").rect().left());
+    assert_eq!(crate::canvas::pos_from_screen(h.state_mut(), pos), Some(target.clone()));
+    h.event(Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(2);
+    assert_eq!(h.state().session.sel.focus, target, "the page took the click beside Symbol");
+    assert!(h.state().canvas.focused(&h.ctx));
+}
+
+fn click_insert(h: &mut egui_kittest::Harness<'_, WordApp>) {
+    h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Insert").last().expect("the dialog's Insert button").click();
+    h.run_steps(4);
+}
+
+/// #4076: type and insert at the new caret, then return to the page with one Escape.
+#[test]
+fn symbol_inserts_at_the_caret_moved_by_a_page_click() {
+    use egui::accesskit::Role;
+
+    let (mut h, id) = symbol_beside_page(app());
+    h.get_by_role_and_label(Role::ListItem, "?").click();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::ListItem, "?").is_focused());
+    click_after_two(&mut h);
+    h.event(egui::Event::Text("s".into()));
+    h.run_steps(2);
+    click_insert(&mut h);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "one\ntwos?");
+    assert!(h.state().dialog_host.get_dyn(id).is_some(), "Insert keeps Symbol open");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().dialog_host.get_dyn(id).is_none(), "one Escape closes Symbol after Insert");
+    assert!(h.state().canvas.focused(&h.ctx));
+}
+
+#[test]
+fn symbol_keeps_the_pick_when_the_new_caret_font_lacks_it() {
+    use egui::accesskit::Role;
+
+    let mut a = app();
+    a.run("select.text", json!({"text": "two"})).unwrap();
+    a.run("format.set", json!({"props": {"font": "Source Serif 4"}})).unwrap();
+    a.run("caret.set", json!({"pos": {"block": 0, "off": 3}})).unwrap();
+    let (mut h, _) = symbol_beside_page(a);
+    h.get_by_role_and_label(Role::TextInput, "Character code:").click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(2);
+    h.event(egui::Event::Text("2605".into())); // ★ in Inter, absent from Source Serif 4.
+    h.run_steps(3);
+    click_after_two(&mut h);
+    assert_eq!(h.get_by_role_and_label(Role::ComboBox, "Font:").value().as_deref(), Some("Source Serif 4"));
+    assert_eq!(h.get_by_role_and_label(Role::TextInput, "Character code:").value().as_deref(), Some("2605"));
+    click_insert(&mut h);
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "one\ntwo★");
+}
+
+#[test]
+fn escape_closes_symbol_after_a_refused_insert() {
+    let (mut h, id) = symbol_beside_page(app());
+    h.state_mut().run("review.restrict", json!({"mode": "readOnly"})).unwrap();
+    h.run_steps(2);
+    click_after_two(&mut h);
+    click_insert(&mut h);
+    assert!(matches!(h.state().dialog_host.held_state(id), Some(craft::ui::dialog::HeldOk::Refused(_))));
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().dialog_host.get_dyn(id).is_none(), "one Escape closes Symbol after a refusal");
+    assert!(h.state().canvas.focused(&h.ctx));
+}
+
+#[test]
+fn escape_discards_the_character_code_and_closes_symbol() {
+    use egui::accesskit::Role;
+
+    let (mut h, id) = symbol_beside_page(app());
+    click_after_two(&mut h);
+    h.get_by_role_and_label(Role::TextInput, "Character code:").click();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Character code:").is_focused());
+    h.event(egui::Event::Text("0".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().dialog_host.get_dyn(id).is_none(), "one Escape discards the draft and closes Symbol");
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "one\ntwo");
+}
+
 /// #7326: Recently used symbols and Symbols map use compact tile sizing so the dialog
 /// fits comfortably within default window bounds without vertical overflow.
 #[test]

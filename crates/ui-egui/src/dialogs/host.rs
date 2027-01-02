@@ -616,6 +616,8 @@ fn form_settle<F: WordForm>(app: &mut WordApp, ctx: &Context, id: DialogId) -> S
             }
             Asks::Symbol(request) => {
                 let child = open_with(app, Some(id), SymbolDialog::for_pick(request), SPENT);
+                // Replacing an open Symbol leaves its Cancel under the same id. It is not the picker's answer.
+                let _ = app.dialog_host.take_by_id::<SymbolDialog>(child);
                 children.push(Child::Symbol(child));
             }
             Asks::Color { field, current, tab } => {
