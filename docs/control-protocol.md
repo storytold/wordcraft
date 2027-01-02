@@ -245,6 +245,10 @@ instead of hanging for 8 seconds and timing out. Select the root window with
 `view.switchWindows {"window": root}` and request the capture again. The error gives the root
 window key when it is available.
 
+With a shape, text box or drawing canvas selected, `engine.execute` with `ui.formatShapeOptions`
+opens Format Shape. Use `{"section": "fill"}` or `{"section": "line"}` to move keyboard focus to
+the corresponding controls without changing the selection or formatting.
+
 The `CharProps` and `ParaProps` that `format.set`, `para.set` and `styles.modify` take, and the
 `para` of `table.newStyle` / `table.modifyStyle`, are listed in
 [MCP server](mcp.md#character-and-paragraph-properties).

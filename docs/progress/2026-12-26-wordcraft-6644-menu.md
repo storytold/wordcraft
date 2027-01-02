@@ -1,0 +1,1 @@
+- 2026-12-26 · Shape Fill and Shape Outline now have More Options shortcuts. Each opens Format Shape and moves keyboard focus to its own controls (#6644).

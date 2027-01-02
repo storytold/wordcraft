@@ -251,6 +251,40 @@ pub(crate) fn fill_tile(fill: &Fill) -> (GradientStops, GradientTile) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Group {
+    Fill,
+    Line,
+}
+
+/// Show the pane without toggling it closed, then give the requested group the keyboard.
+pub(crate) fn open_options(app: &mut WordApp, section: Option<&str>) -> Result<serde_json::Value, String> {
+    let group = match section {
+        Some("fill") => Group::Fill,
+        Some("line") => Group::Line,
+        _ => return Err("`section` must be fill or line".into()),
+    };
+    if current_object(app).is_none() {
+        return Err(tl!("Select a shape, text box or drawing canvas to format it.").to_string());
+    }
+    app.run("view.formatShapePane", json!({"value": true}))?;
+    app.canvas.pending_shape_focus = Some(group);
+    Ok(json!({"section": section}))
+}
+
+/// A measuring pass can't take focus. Keep the request until the actual draw or the next command.
+fn options<R>(app: &mut WordApp, ui: &mut Ui, group: Group, show: impl FnOnce(&mut Ui) -> R) -> R {
+    if app.canvas.pending_shape_focus != Some(group) {
+        return show(ui);
+    }
+    let ctx = ui.ctx().clone();
+    let (out, took) = craft::ui::runtime::focus::request_first_in(&ctx, || show(ui));
+    if took {
+        app.canvas.pending_shape_focus = None;
+    }
+    out
+}
+
 /// The pane, while open.
 pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     let shapes = target_shapes(app);
@@ -263,12 +297,14 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     let first_kind = fill_kind_of(&fill);
     let fill_mixed = shapes.iter().skip(1).any(|(_, o)| fill_kind_of(&fill_of(o)) != first_kind);
     let shown_kind = if fill_mixed { Mixed::Mixed } else { Mixed::Same(first_kind) };
-    let shown = RadioGroup::new(tl!("Fill"), Bind::given(shown_kind)).show(ui, |ui, _| {
-        Stack::new().show(ui, |ui, _| {
-            Radio::new(0u8).label(tl!("No fill")).show(ui);
-            Radio::new(1u8).label(tl!("Solid fill")).show(ui);
-            Radio::new(2u8).label(tl!("Gradient fill")).show(ui);
-        });
+    let shown = options(app, ui, Group::Fill, |ui| {
+        RadioGroup::new(tl!("Fill"), Bind::given(shown_kind)).show(ui, |ui, _| {
+            Stack::new().show(ui, |ui, _| {
+                Radio::new(0u8).label(tl!("No fill")).show(ui);
+                Radio::new(1u8).label(tl!("Solid fill")).show(ui);
+                Radio::new(2u8).label(tl!("Gradient fill")).show(ui);
+            });
+        })
     });
     if let Some(pick) = shown.output.events.committed().copied()
         && (fill_mixed || pick != first_kind)
@@ -417,11 +453,13 @@ fn preset_select<'a>(
 /// Draws the Line section: No line or Solid line (color, width, dash type, cap type).
 fn line_section(app: &mut WordApp, ui: &mut Ui, theme: &[Rgb], line: &CurrentLine) {
     let has_line = line.has_line.map_or(Mixed::Mixed, Mixed::Same);
-    let shown = RadioGroup::new(tl!("Line"), Bind::given(has_line)).show(ui, |ui, _| {
-        Stack::new().show(ui, |ui, _| {
-            Radio::new(false).label(tl!("No line")).show(ui);
-            Radio::new(true).label(tl!("Solid line")).show(ui);
-        });
+    let shown = options(app, ui, Group::Line, |ui| {
+        RadioGroup::new(tl!("Line"), Bind::given(has_line)).show(ui, |ui, _| {
+            Stack::new().show(ui, |ui, _| {
+                Radio::new(false).label(tl!("No line")).show(ui);
+                Radio::new(true).label(tl!("Solid line")).show(ui);
+            });
+        })
     });
     if let Some(solid_line) = shown.output.events.committed().copied()
         && line.has_line != Some(solid_line)

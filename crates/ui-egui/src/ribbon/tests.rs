@@ -374,6 +374,27 @@ pub(super) fn png_data() -> String {
     wordcraft_engine::cmd::insert::base64_encode(&b)
 }
 
+#[test]
+fn shape_options_focus_the_requested_group_without_reformatting() {
+    let mut a = WordApp::new(Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.run("insert.shape", json!({"kind": "rectangle"})).unwrap();
+    let mut h = tab_harness(a, "Shape Format");
+    let before = h.state().session.rev();
+    for (button, item, choices) in [
+        ("Shape Outline", "More Line Options…", &["No line", "Solid line"][..]),
+        ("Shape Fill", "More Fill Options…", &["No fill", "Solid fill", "Gradient fill"][..]),
+    ] {
+        click_button(&mut h, button);
+        h.get(menu_row(item)).focus();
+        crate::test_harness::frames(&mut h, 2);
+        h.key_press(egui::Key::Enter);
+        crate::test_harness::frames(&mut h, 4);
+        assert!(h.state().session.view.format_shape_pane);
+        assert!(choices.iter().any(|label| h.get_by_label(label).is_focused()), "{item} takes focus in the pane");
+        assert_eq!(h.state().session.rev(), before, "opening options leaves the shape alone");
+    }
+}
+
 /// #3917 review: Shape Outline › Weight on a drawing canvas reads the canvas's border, so its
 /// weight is checked and a new weight keeps the border's colour instead of turning it black.
 #[test]

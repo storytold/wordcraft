@@ -87,12 +87,18 @@ pub(super) fn shape_format(row: &mut RibbonRow<'_>, app: &mut WordApp) {
                 crate::colors::menu(ui, app, Target::cmd("shape.fill"));
                 Divider::horizontal().show(ui);
                 Menu::submenu_row(ui, tl!("Gradient"), |ui, _| gradient_menu(ui, app, fill.as_ref()));
+                MenuItem::command(CommandRef::with_params("ui.formatShapeOptions", json!({"section": "fill"})))
+                    .label(tl!("More Fill Options…"))
+                    .show(ui);
             });
             menu_button(ui, Button::new(tl!("Shape Outline")).icon(IconId::new("pen")), tl!("Shape Outline"), Some("shape.outline"), |ui, _| {
                 MenuItem::command(CommandRef::with_params("shape.outline", json!({"color": null}))).label(tl!("No Color")).show(ui);
                 crate::colors::menu(ui, app, Target::cmd("shape.outline"));
                 Divider::horizontal().show(ui);
                 Menu::submenu_row(ui, tl!("Weight"), |ui, _| shape_weight_menu(ui, app));
+                MenuItem::command(CommandRef::with_params("ui.formatShapeOptions", json!({"section": "line"})))
+                    .label(tl!("More Line Options…"))
+                    .show(ui);
             });
             let effects = Button::new(tl!("Shape Effects")).icon(IconId::new("shapeEffects")).tooltip(tl!("Shadow, glow and soft edges"));
             menu_button(ui, effects, tl!("Shape Effects"), Some("shape.effects"), |ui, _| shape_effects_menu(ui, app, glow_size));
