@@ -27,7 +27,7 @@ pub fn save_filters(name: &str) -> Vec<FileFilter> {
     save_exts(name)
         .into_iter()
         .map(|e| {
-            let label = format!("{} (*.{e})", format_name(&e));
+            let label = format!("{} (*.{e})", tl!(&format_name(&e)));
             if e == "md" { FileFilter::new(label, &["md", "markdown"]) } else { FileFilter::new(label, &[e.as_str()]) }
         })
         .collect()

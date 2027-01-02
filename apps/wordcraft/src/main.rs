@@ -1013,7 +1013,6 @@ fn main() -> eframe::Result {
             app.use_launcher_updates();
         } else {
             app.set_startup_update_check(true);
-            // After the preferences, so the reason it gives is in the interface language.
             if updates_unsafe {
                 app.disable_self_update();
             }

@@ -321,7 +321,7 @@ pub(crate) fn put_result(app: &mut WordApp, ctx: &egui::Context, r: &Value) {
         }
         Some(Err(e)) => {
             app.clipboard_published = false;
-            app.status(format!("Couldn't copy the picture: {e}"));
+            app.status(crate::i18n::fmt(tl!("Couldn't copy the picture: {e}"), &[("e", &e)]));
             return;
         }
         None => {

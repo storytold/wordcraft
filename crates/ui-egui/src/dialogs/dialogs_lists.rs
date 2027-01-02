@@ -374,7 +374,7 @@ fn number_format(ui: &mut Ui, l: &mut LevelForm, i: usize, styles: &[(String, St
         .map(|(_, sample)| match *sample {
             "" => word(tl!("None")),
             "•" => word(format!("• {}", tl!("Bullet"))),
-            other => word(other),
+            other => word(tl!(other)),
         })
         .collect();
     let current = STYLES.iter().position(|(k, _)| *k == l.format);
