@@ -46,6 +46,310 @@ mod vertical;
 
 const WRAP_TEST_FONT: &str = "Source Sans 3";
 
+/// A compact multi-page table with identifiable cells and zero, one or two header rows.
+fn navigation_table_doc(headers: usize) -> Document {
+    let mut doc = Document::from_text("before\nafter");
+    doc.last_section.page_h = 300.0;
+    doc.last_section.margin_top = 30.0;
+    doc.last_section.margin_bottom = 30.0;
+    let mut table = Table::new(48, 3, 468.0);
+    for (r, row) in table.rows.iter_mut().enumerate() {
+        row.props.header = r < headers;
+        for (c, cell) in row.cells.iter_mut().enumerate() {
+            cell.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Row {r} Col {c}"), Default::default()))];
+        }
+    }
+    doc.insert_block(StoryRef::Body, &Path::top(1), wordcraft_doc::Block::Table(table)).unwrap();
+    doc
+}
+
+/// Leaving an inner table must not restart navigation at the edge of its enclosing cell.
+#[test]
+fn vertical_table_exit_keeps_the_adjacent_outer_paragraph() {
+    let mut doc = Document::new();
+    let mut outer = Table::new(1, 1, 468.0);
+    let text = || {
+        let mut p = wordcraft_doc::Paragraph::with_text("x", Default::default());
+        p.props.indent_right = Some(300.0);
+        wordcraft_doc::para_block(p)
+    };
+    outer.rows[0].cells[0].blocks = vec![text(), wordcraft_doc::Block::Table(Table::new(1, 1, 300.0)).into(), text()];
+    doc.body = vec![wordcraft_doc::Block::Table(outer).into()];
+    let layout = lay(&doc);
+    let from = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 1, 0, 0, 0]), 0);
+    let goal = layout.caret(&from).unwrap().x + 220.0;
+    for (dir, index) in [(1, 2), (-1, 0)] {
+        let expected = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, index]), 1);
+        let (to, _, page) = layout.vertical(&from, Some(goal), dir, 0).unwrap();
+        assert_eq!((to, page), (expected, 0));
+    }
+}
+
+/// A second paragraph closer to goal x must not win over the entry line of the cell.
+#[test]
+fn vertical_table_page_break_enters_first_paragraph() {
+    let mut doc = navigation_table_doc(0);
+    let original = lay(&doc);
+    let row = crate::hit::page_lines(&original.pages[1], StoryRef::Body).iter().find_map(|l| l.path.cell()).unwrap().1;
+    let cell = &mut doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap().rows[row].cells[1];
+    cell.blocks.push(wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("second", Default::default())));
+    let pos = |r| Pos::new(StoryRef::Body, Path(vec![1, r, 1, 0]), 0);
+    let target = pos(row as u32);
+    doc.format_paragraphs(&target, &target, &|p| p.indent_left = Some(36.0)).unwrap();
+    let layout = lay(&doc);
+    let from = pos(row as u32 - 1);
+    let (to, _, page) = layout.vertical(&from, None, 1, 0).unwrap();
+    assert_eq!((to, page), (target, 1));
+}
+
+/// Across distinct tables, the cell containing the goal wins over a neighbour with closer text.
+#[test]
+fn vertical_table_page_break_enters_another_table() {
+    let mut doc = navigation_table_doc(0);
+    let original = lay(&doc);
+    let row = crate::hit::page_lines(&original.pages[1], StoryRef::Body).iter().find_map(|l| l.path.cell()).unwrap().1;
+    let table = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    table.rows.truncate(row);
+    let mut next = Table::new(2, 3, 468.0);
+    next.rows[0].cells[0].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("x", Default::default()))];
+    doc.insert_block(StoryRef::Body, &Path::top(2), wordcraft_doc::Block::Table(next)).unwrap();
+    let first = Pos::new(StoryRef::Body, Path(vec![2, 0, 0, 0]), 0);
+    doc.format_paragraphs(&first, &first, &|p| p.indent_right = Some(100.0)).unwrap();
+    let layout = lay(&doc);
+    let from = Pos::new(StoryRef::Body, Path(vec![1, row as u32 - 1, 0, 0]), 0);
+
+    let goal = layout.caret(&first).unwrap().x + 130.0;
+    let target = Pos::new(StoryRef::Body, first.path, 1);
+    let (to, _, page) = layout.vertical(&from, Some(goal), 1, 0).unwrap();
+    assert_eq!((to, page), (target, 1));
+}
+
+/// Shift arrows starting in a heading copy move within that copy before leaving it.
+#[test]
+fn vertical_table_page_break_selection_inside_heading_copy() {
+    let layout = lay(&navigation_table_doc(2));
+    let first = Pos::new(StoryRef::Body, Path(vec![1, 0, 1, 0]), 0);
+    let second = Pos::new(StoryRef::Body, Path(vec![1, 1, 1, 0]), 0);
+    for (from, dir, expected) in [(&first, 1, &second), (&second, -1, &first)] {
+        let (to, _, page) = layout.vertical_selection(from, None, dir, 1).unwrap();
+        assert_eq!((&to, page), (expected, 1));
+    }
+}
+
+/// A wrapped heading has distinct lines at the same path on both pages.
+#[test]
+fn vertical_table_page_break_selection_inside_wrapped_heading() {
+    let mut doc = navigation_table_doc(1);
+    let wordcraft_doc::Block::Table(table) = Arc::make_mut(&mut doc.body[1]) else { panic!("table") };
+    let text = "A heading that wraps onto another line in its own column";
+    table.rows[0].cells[1].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(text, Default::default()))];
+    let layout = lay(&doc);
+    let path = Path(vec![1, 0, 1, 0]);
+    let lines = crate::hit::page_lines(&layout.pages[1], StoryRef::Body);
+    let second = lines.iter().find(|l| *l.path == path && l.li == 1).unwrap();
+    let from = Pos::new(StoryRef::Body, path.clone(), second.para.lines[1].start);
+    let (to, _, page) = layout.vertical_selection(&from, None, -1, 1).unwrap();
+    assert_eq!((to, page), (Pos::new(StoryRef::Body, path, 0), 1));
+}
+
+/// The cell under the goal x wins even if its neighbour's text is closer.
+#[test]
+fn vertical_table_page_break_indented_destination() {
+    let mut doc = navigation_table_doc(0);
+    let layout = lay(&doc);
+    let lines = crate::hit::page_lines(&layout.pages[1], StoryRef::Body);
+    let first = lines.iter().filter(|l| l.path.0.len() == 4 && l.path.0[2] == 1).min_by(|a, b| a.top.total_cmp(&b.top)).unwrap();
+    let row = first.path.0[1];
+    let pos = |r| Pos::new(StoryRef::Body, Path(vec![1, r, 1, 0]), 0);
+    let target = pos(row);
+    doc.format_paragraphs(&target, &target, &|p| p.indent_left = Some(36.0)).unwrap();
+    let layout = lay(&doc);
+    for (from, dir, page) in [(pos(row - 1), 1, 0), (pos(row + 1), -1, 1)] {
+        assert_eq!(layout.caret(&from).unwrap().page, page);
+        let (to, _, landed) = layout.vertical(&from, None, dir, page).unwrap();
+        assert_eq!((&to, landed), (&target, 1));
+    }
+}
+
+/// Shift+Down/Up cross every table page boundary in the same column, past repeated headings.
+#[test]
+fn vertical_table_page_break_skips_repeated_header() {
+    for headers in 0..=2 {
+        let layout = lay(&navigation_table_doc(headers));
+        assert!(layout.pages.len() >= 3);
+        for col in 0..3 {
+            let mut crossings = 0;
+            for page in 0..layout.pages.len() - 1 {
+                let lines = crate::hit::page_lines(&layout.pages[page], StoryRef::Body);
+                let next = crate::hit::page_lines(&layout.pages[page + 1], StoryRef::Body);
+                let body_cell = |line: &&crate::hit::LineHit<'_>| line.path.0.len() == 4 && line.path.0[1] >= headers as u32 && line.path.0[2] == col;
+                let Some(last) = lines.iter().filter(body_cell).max_by(|a, b| a.top.total_cmp(&b.top)) else { continue };
+                let Some(first) = next.iter().filter(body_cell).min_by(|a, b| a.top.total_cmp(&b.top)) else { continue };
+                let from = Pos { story: StoryRef::Body, path: last.path.clone(), off: last.para.lines[last.li].start };
+                // Plain arrows visit every visual heading on its own page, in both directions.
+                let mut cursor = from.clone();
+                let mut hint = page;
+                let mut goal = None;
+                let mut stops: Vec<_> = (0..headers).map(|r| Path(vec![1, r as u32, col, 0])).collect();
+                stops.push(first.path.clone());
+                for (dir, expected) in stops.iter().map(|p| (1, p)).chain(stops[..headers].iter().rev().map(|p| (-1, p))) {
+                    let (next, x, landed) = layout.vertical(&cursor, goal, dir, hint).unwrap();
+                    assert_eq!(landed, page + 1);
+                    assert_eq!(next.path, *expected);
+                    (cursor, goal, hint) = (next, Some(x), landed);
+                }
+                let (prev, _, landed) = layout.vertical(&cursor, goal, -1, hint).unwrap();
+                assert_eq!((prev, landed), (from.clone(), page));
+                let (to, gx, _) = layout.vertical_selection(&from, None, 1, page).unwrap();
+                assert_eq!(to.path, *first.path, "headers {headers}, column {col}, page {page}: Down must continue in the same column");
+                assert_eq!(layout.caret_on(&to, page + 1).unwrap().page, page + 1);
+                let (back, _, _) = layout.vertical_selection(&to, Some(gx), -1, page + 1).unwrap();
+                assert_eq!(back, from, "Up must skip the repeated header and return to the previous page");
+                crossings += 1;
+            }
+            assert!(crossings >= 2, "headers {headers}, column {col}: exercise multiple page boundaries");
+        }
+    }
+}
+
+/// #3591: short destination text must not pull a cross-page caret into an adjacent cell.
+#[test]
+fn vertical_table_page_break_keeps_short_destination_column() {
+    for dir in [-1, 1] {
+        for col in 0..3 {
+            let mut doc = navigation_table_doc(1);
+            Arc::make_mut(&mut doc.styles).default_chr.font = Some(WRAP_TEST_FONT.into());
+            Arc::make_mut(&mut doc.styles).default_chr.size = Some(12.0);
+            for row in &mut doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap().rows {
+                for cell in &mut row.cells {
+                    cell.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("MMMMMMMMMMMM", Default::default()))];
+                }
+            }
+            let original = lay(&doc);
+            let lines = crate::hit::page_lines(&original.pages[0], StoryRef::Body);
+            let row = lines.iter().filter_map(|l| l.path.cell().map(|(_, r, _)| r)).max().unwrap();
+            let (source_row, target_row, source_page, target_page) = if dir > 0 { (row, row + 1, 0, 1) } else { (row + 1, row, 1, 0) };
+            doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap().rows[target_row].cells[col].blocks =
+                vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("x", Default::default()))];
+            let layout = lay(&doc);
+            let from = Pos::new(StoryRef::Body, Path(vec![1, source_row as u32, col as u32, 0]), 12);
+            let expected = Path(vec![1, target_row as u32, col as u32, 0]);
+            assert_eq!(layout.caret_on(&from, source_page).unwrap().page, source_page);
+            let (to, gx, _) = layout.vertical_selection(&from, None, dir, source_page).unwrap();
+            assert_eq!(to.path, expected, "direction {dir}, column {col}");
+            assert_eq!(to.off, 1);
+            assert_eq!(layout.caret_on(&to, target_page).unwrap().page, target_page);
+            let (back, _, _) = layout.vertical_selection(&to, Some(gx), -dir, target_page).unwrap();
+            assert_eq!(back, from);
+        }
+    }
+}
+
+/// In a split row, the short cell and the next row stay connected in both directions.
+#[test]
+fn vertical_table_page_break_leaves_split_row_from_short_cell() {
+    let mut doc = navigation_table_doc(1);
+    let table = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    table.rows.truncate(3);
+    let text = "This cell continues onto the next page. ".repeat(35);
+    for col in [0, 2] {
+        table.rows[1].cells[col].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&text, Default::default()))];
+    }
+    let layout = lay(&doc);
+    let from = Pos::new(StoryRef::Body, Path(vec![1, 1, 1, 0]), 0);
+    let expected = Path(vec![1, 2, 1, 0]);
+    let first_page = layout.caret(&from).unwrap().page;
+    let last_page = layout.caret(&Pos::new(StoryRef::Body, expected.clone(), 0)).unwrap().page;
+    assert!(last_page > first_page, "the destination must be on a later page");
+    assert!(
+        crate::hit::page_lines(&layout.pages[first_page + 1], StoryRef::Body).iter().any(|line| matches!(line.path.0.as_slice(), [1, 1, 0 | 2, 0])),
+        "only the long cells continue the split row"
+    );
+    let (to, gx, _) = layout.vertical(&from, None, 1, first_page).unwrap();
+    assert_eq!(to.path, expected);
+    assert_eq!(layout.caret_on(&to, last_page).unwrap().page, last_page);
+    let (back, _, landed) = layout.vertical(&to, Some(gx), -1, last_page).unwrap();
+    assert_eq!(landed, first_page);
+    assert_eq!(back, from);
+    assert_eq!(layout.caret_on(&back, first_page).unwrap().page, first_page);
+}
+
+/// A span to the left changes cell indices without changing the visual column.
+#[test]
+fn vertical_table_page_break_above_spanned_row() {
+    let mut doc = navigation_table_doc(1);
+    let table = doc.table_mut(StoryRef::Body, &Path::top(1)).unwrap();
+    table.rows.truncate(3);
+    let text = "This cell continues onto the next page. ".repeat(35);
+    table.rows[1].cells[2].blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&text, Default::default()))];
+    table.rows[2].cells.remove(1);
+    table.rows[2].cells[0].props.span = 2;
+    let layout = lay(&doc);
+    let from = Pos::new(StoryRef::Body, Path(vec![1, 2, 1, 0]), 0);
+    let page = layout.caret(&from).unwrap().page;
+    let short = Pos::new(StoryRef::Body, Path(vec![1, 1, 1, 0]), 0);
+    assert!(layout.caret(&short).unwrap().page < page);
+    let (up, gx, _) = layout.vertical(&from, None, -1, page).unwrap();
+    assert_eq!(up.path, Path(vec![1, 1, 2, 0]));
+    let (back, _, _) = layout.vertical(&up, Some(gx), 1, layout.caret(&up).unwrap().page).unwrap();
+    assert_eq!(back, from);
+}
+
+/// A page break between paragraphs in one cell must not insert a heading stop.
+#[test]
+fn vertical_table_page_break_between_cell_paragraphs() {
+    let mut doc = navigation_table_doc(1);
+    let wordcraft_doc::Block::Table(table) = std::sync::Arc::make_mut(&mut doc.body[1]) else { panic!("table") };
+    table.rows.truncate(2);
+    table.rows[1].cells.truncate(1);
+    table.rows[1].cells[0].props.span = 3;
+    table.rows[1].cells[0].blocks =
+        (0..60).map(|i| wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&format!("Line {i}"), Default::default()))).collect();
+    let layout = lay(&doc);
+    let lines = crate::hit::page_lines(&layout.pages[0], StoryRef::Body);
+    let next = crate::hit::page_lines(&layout.pages[1], StoryRef::Body);
+    assert!(next.iter().any(|l| l.path.0.starts_with(&[1, 0])), "expected a repeated heading");
+    let last = lines.iter().filter(|l| l.path.0.starts_with(&[1, 1, 0])).max_by(|a, b| a.top.total_cmp(&b.top)).unwrap();
+    let first = next.iter().filter(|l| l.path.0.starts_with(&[1, 1, 0])).min_by(|a, b| a.top.total_cmp(&b.top)).unwrap();
+    assert_ne!(last.path, first.path);
+    let a = Pos::new(StoryRef::Body, last.path.clone(), 0);
+    let b = Pos::new(StoryRef::Body, first.path.clone(), 0);
+    let (down, _, down_page) = layout.vertical(&a, None, 1, 0).unwrap();
+    let (up, _, up_page) = layout.vertical(&b, None, -1, 1).unwrap();
+    assert_eq!((down, down_page, up, up_page), (b, 1, a, 0));
+}
+
+/// Continuing lines of one tall cell are not mistaken for copies of its heading.
+#[test]
+fn vertical_table_page_break_keeps_split_cell_lines() {
+    let mut doc = navigation_table_doc(1);
+    let wordcraft_doc::Block::Table(table) = std::sync::Arc::make_mut(&mut doc.body[1]) else { panic!("table") };
+    table.rows.truncate(2);
+    let text = "A long cell continues through the page break without repeating its text. ".repeat(30);
+    for cell in &mut table.rows[1].cells {
+        cell.blocks = vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text(&text, Default::default()))];
+    }
+    let layout = lay(&doc);
+    assert!(layout.pages.len() >= 3);
+    let path = Path(vec![1, 1, 1, 0]);
+    let mut crossings = 0;
+    for page in 0..layout.pages.len() - 1 {
+        let lines = crate::hit::page_lines(&layout.pages[page], StoryRef::Body);
+        let next = crate::hit::page_lines(&layout.pages[page + 1], StoryRef::Body);
+        let Some(last) = lines.iter().filter(|l| *l.path == path).max_by(|a, b| a.top.total_cmp(&b.top)) else { continue };
+        let Some(first) = next.iter().filter(|l| *l.path == path).min_by(|a, b| a.top.total_cmp(&b.top)) else { continue };
+        let from = Pos { story: StoryRef::Body, path: path.clone(), off: last.para.lines[last.li].start };
+        let (to, gx, _) = layout.vertical(&from, None, 1, page).unwrap();
+        assert_eq!(to.path, path);
+        assert_eq!(to.off, first.para.lines[first.li].start);
+        assert!(to.off > from.off);
+        let (back, _, _) = layout.vertical(&to, Some(gx), -1, page + 1).unwrap();
+        assert_eq!(back, from);
+        crossings += 1;
+    }
+    assert!(crossings > 0, "exercise an actual continuation across a page boundary");
+}
+
 fn lay(doc: &Document) -> DocLayout {
     let mut c = LayoutCache::new();
     layout(doc, &mut c, &LayoutOptions::default())

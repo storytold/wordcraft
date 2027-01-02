@@ -548,7 +548,8 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
     let ext = extend(v);
     let l = s.layout();
     let from = s.sel.focus.clone();
-    let (to, page) = match l.vertical(&from, s.goal_x, dir, s.page_hint) {
+    let target = if ext { l.vertical_selection(&from, s.goal_x, dir, s.page_hint) } else { l.vertical(&from, s.goal_x, dir, s.page_hint) };
+    let (to, page) = match target {
         Some((p, gx, page)) => {
             s.goal_x = Some(gx);
             (p, page)
