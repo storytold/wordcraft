@@ -1274,3 +1274,28 @@ fn middle_clicking_a_style_in_styles_pane_applies_nothing() {
     h.run_steps(3);
     assert_eq!(style_at_caret(h.state()), "Heading1", "primary click applies the style");
 }
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn navigation_can_jump_before_any_headings_with_the_keyboard() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use serde_json::json;
+    use wordcraft_doc::{Document, StoryRef};
+
+    let mut app = crate::WordApp::new(wordcraft_engine::Session::new(Document::from_text("Preface\nLast paragraph")), crate::Services::default());
+    app.run("select.text", json!({"text":"Last paragraph"})).unwrap();
+    app.run("view.navigationPane", json!({"value":true})).unwrap();
+    app.ui.nav_tab = "headings".into();
+    let mut h = pane_harness(app);
+    let button = "Jump to beginning";
+    h.get_by_role_and_label(Role::Button, button).focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, button).is_focused());
+    assert_eq!(h.state().session.selected_text(), "Last paragraph");
+    press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    let s = &h.state().session;
+    assert_eq!(s.sel.focus, s.doc.start_of(StoryRef::Body));
+    assert_eq!(s.sel.anchor, s.sel.focus);
+    assert!(h.state().canvas.focused(&h.ctx));
+}
