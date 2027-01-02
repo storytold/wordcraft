@@ -109,7 +109,7 @@ impl WordApp {
     /// › Let AI agents use this window (`connectAgents`).
     pub(crate) fn sync_agents(&mut self, ctx: &egui::Context) {
         let Some(agents) = self.agents.as_mut() else { return };
-        let allowed = agents.switch.allows(self.ui.integrations.connect_agents);
+        let allowed = self.windows.has_regular_window() && agents.switch.allows(self.ui.integrations.connect_agents);
         let update = agents.link.sync(allowed.then_some(&self.ui.integrations.agents), &WindowHost::of(ctx));
         if update.stopped {
             self.control = None;

@@ -1,0 +1,1 @@
+- 2026-12-19 · On macOS, closing the last document keeps WordCraft running and returns to Home when the Start screen is enabled. New, Open and Quit remain available after Home closes.

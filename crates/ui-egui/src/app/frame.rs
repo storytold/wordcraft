@@ -28,7 +28,16 @@ impl WordApp {
         log::warn!("{path}: {error}");
         let msg = Self::open_failure_message(path, error);
         self.post_status(msg.clone(), STATUS_MS, Tone::Bad);
+        if self.window_count() == 0 {
+            self.alert_windowless_open_failure(&msg);
+        }
         msg
+    }
+
+    /// A standalone Open has no status bar. Keep the error available until acknowledged.
+    pub(crate) fn alert_windowless_open_failure(&mut self, message: &str) {
+        let alert = craft::ui::dialog::Alert::new(crate::tl!("Open").to_string(), message.to_owned());
+        self.dialog_host.open(craft::ui::dialog::HostedAlert::new(alert));
     }
 
     /// Sets a temporary status message in the bottom status bar.

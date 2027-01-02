@@ -4,7 +4,7 @@
 //! A connection authenticates once with the token (`docs/control-protocol.md`, Token). When no
 //! token or token file is supplied, the app generates a token and writes it to
 //! `<settings>/control-key.<instance>` (mode 0600) after the port is bound, and removes the file
-//! when the window closes. The server itself goes to the agent link for the run
+//! on normal exit. The server itself goes to the agent link for the run
 //! (`AgentLink::from_launch`), so File › Options › Agents says the launch options manage it.
 
 use std::net::TcpListener;
@@ -17,7 +17,7 @@ use craft::automation::control::ControlRequest;
 use craft::automation::server::{Listening, serve};
 use craft::ui::runtime::windows::WindowHost;
 
-/// A running control server. [`Control::shut_down`] it when the window closes.
+/// A control server started at launch. It runs until WordCraft quits.
 pub struct Control {
     /// Dropping it stops accepting connections and frees the port.
     listening: Listening,
@@ -27,7 +27,7 @@ pub struct Control {
 
 impl Control {
     /// The server, for the agent link to keep for the whole run (`AgentLink::from_launch`), and the
-    /// token file this run wrote, which the app removes when the window closes.
+    /// token file this run wrote, which the app removes on normal exit.
     pub fn split(self) -> (Listening, TokenFile) {
         (self.listening, TokenFile(self.created))
     }

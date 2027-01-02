@@ -137,6 +137,45 @@ fn without_the_flag_the_persons_consent_starts_and_stops_the_agent_link() {
     assert!(port(&app).is_none() && app.control.is_none(), "with the flag the launcher's switch decides");
 }
 
+#[test]
+fn macos_dismissing_home_pauses_the_agent_link_until_a_regular_window_returns() {
+    use craft::host::target::{Caps, Os, ShellInfo};
+    use craft::ui::testing::windows::FakeSystem;
+
+    for launcher in [false, true] {
+        let dir = Folder::new("windowless");
+        let mut app = linked(&dir, AgentSwitch::fixed(launcher, launcher));
+        app.ui.integrations.connect_agents = !launcher;
+        app.ui.start_screen = true;
+        assert!(app.start_screen());
+        let shell = ShellInfo::default().os(Os::Mac).caps(Caps::native(Os::Mac));
+        let spec = craft::ui::InstallSpec::new(shell, std::sync::Arc::new(FakeSystem::new())).windowless_root();
+        let kit = craft_ui_test_kit::windows::Windows::with(spec);
+        let frame = |app: &mut WordApp| {
+            kit.frame(vec![], vec![], |ui| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            });
+        };
+        frame(&mut app);
+        assert!(port(&app).is_some());
+        app.run("file.close", json!({})).unwrap();
+        frame(&mut app);
+        assert_eq!(app.window_count(), 0);
+        assert!(port(&app).is_none() && app.control.is_none() && app.agent_roots().is_none());
+        assert!(!dir.settings().join(CONNECTION_FILE).exists());
+
+        app.run("ui.dialog", json!({"name": "about"})).unwrap();
+        frame(&mut app);
+        frame(&mut app);
+        assert!(port(&app).is_none(), "a temporary dialog does not grant access");
+        app.run("ui.closeDialog", json!({})).unwrap();
+        app.run("ui.backstage", json!({"page": "home", "value": true})).unwrap();
+        frame(&mut app);
+        assert!(port(&app).is_some() && app.control.is_some() && app.agent_roots().is_some());
+    }
+}
+
 /// End to end over the agent link's port, token file and challenge handshake: an agent's save goes
 /// into the agent folder and is refused outside it.
 #[test]
