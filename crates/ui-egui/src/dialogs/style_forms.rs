@@ -6,6 +6,8 @@ use std::sync::Arc;
 use craft::behavior::{SelectionChange, keyed};
 use craft::font_manager::Catalog;
 use craft::font_manager::picker::FontPickerSettings;
+use craft::text::ui::tabs_dialog::MAX_STOPS;
+use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Show as _, ShowCollection as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
@@ -19,8 +21,10 @@ use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::{NumberField, TextField};
 use egui::{Context, Ui};
 use serde_json::{Value, json};
+use wordcraft_doc::props::{TAB_POS_EPS, TabAlign, TabStop};
 use wordcraft_geom::Unit;
 
+use super::dialogs_para::{TabStopsHost, document_stops, tabs_for};
 use super::host::{DialogHooks, Settle, open_with, run_as_one_step};
 use super::styles::{ManageStylesDialog, label};
 use crate::WordApp;
@@ -55,6 +59,8 @@ pub(crate) struct ModifyStyleForm {
     bidi: bool,
     /// Current tab index: 0 Font, 1 Paragraph.
     tab: u8,
+    /// Effective stops, including inherited ones, until Modify Style is accepted.
+    tabs: Vec<TabStop>,
     /// Interface measurement unit for length fields.
     unit: Unit,
     /// "New documents based on this template": OK also saves the style in the Normal template
@@ -98,6 +104,7 @@ impl ModifyStyleForm {
             is_char,
             bidi: rp.bidi,
             tab: 0,
+            tabs: rp.tabs,
             unit: app.session.units(),
             new_documents: false,
             start: None,
@@ -186,8 +193,15 @@ impl ModifyStyleForm {
 
     /// The `styles.modify` parameters for fields that changed since `start`, or `None` when nothing changed so an
     /// untouched OK leaves the style's own properties and base-style inheritance intact (#5833).
-    fn edited_params(&self, font: &str, start_font: &str, bidi: bool) -> Option<Value> {
-        let (name_changed, chr, para) = self.diff_parts(font, font != start_font, bidi);
+    fn edited_params(&self, font: &str, start_font: &str, bidi: bool, app: &WordApp) -> Option<Value> {
+        let (name_changed, chr, mut para) = self.diff_parts(font, font != start_font, bidi);
+        if !self.is_char
+            && let Some(start) = self.start.as_deref()
+            && start.tabs != self.tabs
+        {
+            let tabs = style_tabs(app, &self.id, &start.tabs, &self.tabs);
+            para.insert("tabs".into(), json!(tabs));
+        }
         let mut params = serde_json::Map::new();
         params.insert("style".into(), json!(self.id));
         if name_changed {
@@ -207,6 +221,7 @@ impl ModifyStyleForm {
 enum Request {
     /// The font box's Add Font… entry.
     AddFont,
+    Tabs,
 }
 
 /// Modify Style on the dialog stack, over a font box that needs the app's catalog and recent fonts.
@@ -358,6 +373,9 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
             });
             form.before = before.unwrap_or(form.before);
             form.after = after.unwrap_or(form.after);
+            if Button::new(tl!("Tabs…")).enabled(form.tabs.len() <= MAX_STOPS).show(ui).clicked() {
+                requests.push(Request::Tabs);
+            }
         }
         _ => {}
     }
@@ -465,8 +483,19 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
     let requests = std::mem::take(&mut d.requests);
     let settings = d.settings.clone();
     let filed = d.held.take();
-    for Request::AddFont in requests {
-        let _ = app.run("font.add", json!({}));
+    for request in requests {
+        match request {
+            Request::AddFont => {
+                let _ = app.run("font.add", json!({}));
+            }
+            Request::Tabs => {
+                if let Some(parent) = app.dialog_host.get_mut_by_id::<ModifyStyleDialog>(id) {
+                    let stops = parent.form.tabs.clone();
+                    let dialog = tabs_for(app, &stops, app.session.doc.settings.default_tab);
+                    open_with(app, Some(id), dialog, DialogHooks { prepare: None, settle: settle_style_tabs });
+                }
+            }
+        }
     }
     app.set_font_picker_settings(settings);
     if let Some(form) = filed {
@@ -482,7 +511,7 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
             .map(|_| app.session.doc.styles.para_style_props(&form.id).0.bidi.unwrap_or(false))
             .unwrap_or(form.bidi);
         let mut commands = Vec::new();
-        if let Some(params) = form.edited_params(&font, &start_font, current_bidi) {
+        if let Some(params) = form.edited_params(&font, &start_font, current_bidi, app) {
             commands.push(("styles.modify".to_string(), params));
         }
         if form.new_documents {
@@ -498,6 +527,51 @@ fn modify_settle(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
         if let Some(d) = app.dialog_host.get_mut_by_id::<ModifyStyleDialog>(id) {
             d.held.answer(answer);
         }
+    }
+    Settle::Keep
+}
+
+/// Keep the style's own overrides and clears, applying only the edited positions.
+/// Stops that still come from the base style must keep following it.
+fn style_tabs(app: &WordApp, id: &str, before: &[TabStop], after: &[TabStop]) -> Vec<TabStop> {
+    let styles = &app.session.doc.styles;
+    let Some(style) = styles.get(id) else { return Vec::new() };
+    let mut own = style.para.tabs.clone().unwrap_or_default();
+    let inherited = match &style.based_on {
+        Some(base) => styles.para_style_props(base).0.tabs,
+        None => styles.default_para.tabs.clone(),
+    }
+    .unwrap_or_default();
+    let near = |a: &TabStop, b: &TabStop| (a.pos - b.pos).abs() < TAB_POS_EPS;
+    for removed in before.iter().filter(|t| !after.iter().any(|a| near(t, a))) {
+        own.retain(|t| !near(t, removed));
+        if inherited.iter().any(|t| t.align != TabAlign::Clear && near(t, removed)) {
+            own.push(TabStop { pos: removed.pos, align: TabAlign::Clear, leader: Default::default() });
+        }
+    }
+    for added in after.iter().filter(|t| !before.contains(t)) {
+        own.retain(|t| !near(t, added));
+        own.push(*added);
+    }
+    own.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+    own
+}
+
+/// Tabs edits the parent draft only. The interval belongs to the whole document.
+fn settle_style_tabs(app: &mut WordApp, _: &Context, id: DialogId) -> Settle {
+    let Some(result) = app.dialog_host.get_mut_by_id::<TabStopsHost>(id).and_then(|host| host.inner_mut().take_ok()) else {
+        return Settle::Keep;
+    };
+    let Some(parent) = app.dialog_host.stack().parent(id) else { return Settle::Done };
+    let Some(dialog) = app.dialog_host.get_mut_by_id::<ModifyStyleDialog>(parent) else { return Settle::Done };
+    let answer = if (result.default_interval - app.session.doc.settings.default_tab).abs() > 1e-4 {
+        Err(label(tl!("The default tab interval applies to the whole document. Leave it unchanged here and use Paragraph to change it.")))
+    } else {
+        dialog.form.tabs = document_stops(&result);
+        Ok(())
+    };
+    if let Some(host) = app.dialog_host.get_mut_by_id::<TabStopsHost>(id) {
+        host.inner_mut().answer_ok(answer);
     }
     Settle::Keep
 }

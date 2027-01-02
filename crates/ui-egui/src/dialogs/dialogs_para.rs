@@ -219,10 +219,14 @@ fn caret_tabs(app: &WordApp) -> Option<(Vec<TabStop>, f32)> {
 /// and the leader fills are the framework dialog's.
 pub(crate) fn tabs_dialog(app: &WordApp) -> Option<TabStopsHost> {
     let (stops, default) = caret_tabs(app)?;
+    Some(tabs_for(app, &stops, default))
+}
+
+pub(super) fn tabs_for(app: &WordApp, stops: &[TabStop], default: f32) -> TabStopsHost {
     let stops = stops.iter().map(|t| UiStop::new(t.pos, ui_align(t.align), ui_leader(t.leader))).collect();
     // Only pixel units read the resolution, and WordCraft never shows pixels.
     let unit = DocUnit::new(unit_kind(app.session.units()), 96.0);
-    Some(Keyed::new("tabs", TabStopsDialog::new(stops, default).unit(unit).held_ok()))
+    Keyed::new("tabs", TabStopsDialog::new(stops, default).unit(unit).held_ok())
 }
 
 fn ui_align(a: TabAlign) -> UiAlign {
@@ -265,12 +269,15 @@ fn doc_leader(l: UiLeader) -> TabLeader {
     }
 }
 
+pub(super) fn document_stops(result: &TabStopsResult) -> Vec<TabStop> {
+    result.stops.iter().map(|s| TabStop { pos: s.position, align: doc_align(s.align), leader: doc_leader(s.leader) }).collect()
+}
+
 /// `para.tabs` parameters for what the Tabs dialog changed (`None` when nothing did). `basis` and `default_basis`
 /// are the stops and the default interval the dialog opened with, points; the framework dialog keeps its result in
 /// points whatever unit it shows.
 pub(crate) fn tabs_params(basis: &[TabStop], default_basis: f32, result: &TabStopsResult) -> Option<Value> {
-    let stops: Vec<TabStop> =
-        result.stops.iter().map(|s| TabStop { pos: s.position, align: doc_align(s.align), leader: doc_leader(s.leader) }).collect();
+    let stops = document_stops(result);
     let mut v = Map::new();
     if stops.is_empty() && !basis.is_empty() {
         // Clear All removes the inherited stops too.
