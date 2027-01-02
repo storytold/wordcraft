@@ -16,6 +16,7 @@ mod combining_marks;
 mod comment_shading;
 mod complex;
 mod float_space_before;
+mod float_table_notes;
 mod float_top;
 mod footer_legacy_float;
 mod grid;

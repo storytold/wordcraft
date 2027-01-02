@@ -760,6 +760,12 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
             h_area.0 - legacy,
             &obstacles,
         );
+        let saved_notes = pb.notes.len();
+        let saved_bottom = pb.bottom;
+        let (saved_counters, saved_eq_count) = (ctx.counters.clone(), ctx.eq_count);
+        for row in &tl.rows {
+            table_notes(ctx, pb, &row.items);
+        }
         // Like Word, a table that doesn't fit below the text before it moves to the next page with
         // its anchor: one placed relative to the paragraph when it would run off the page, one
         // placed on the page or margin when it would also cover the text already on the page.
@@ -770,7 +776,12 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
             covers_text && pb.y + h > pb.bottom + 0.01
         };
         if attempt == 0 && moves && !pb.at_top() {
+            pb.notes.truncate(saved_notes);
+            pb.bottom = saved_bottom;
+            (ctx.counters, ctx.eq_count) = (saved_counters, saved_eq_count);
             pb.advance(block, body_top);
+            // The retry lays the cell footnotes out on the page the table moved to.
+            ctx.fields.page = pb.number;
             continue;
         }
         if let Some(pg) = pb.page() {
