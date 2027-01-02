@@ -788,7 +788,10 @@ impl DocLayout {
             let (asc, desc) = para.caret_metrics_at(li, pos.off);
             let base = top + (l.baseline - l.top);
             let ctop = (base - asc).max(top);
-            let r = crate::turn_rect(*turn, *x, *y, Rect::new(cx, ctop, 0.0, (base + desc - ctop).max(4.0)));
+            let h = (base + desc - ctop).max(4.0);
+            // A short run's minimum height moves up to stay inside the line box.
+            let ctop = ctop.min(top + l.height - h).max(top);
+            let r = crate::turn_rect(*turn, *x, *y, Rect::new(cx, ctop, 0.0, h));
             return Some(Caret { page: pi, x: r.x, top: r.y, height: r.h, width: r.w });
         }
         None
