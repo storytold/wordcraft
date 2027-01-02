@@ -107,7 +107,7 @@ impl Table {
         for _ in 0..=MAX_COLS.saturating_add(1) {
             let (mut nlo, mut nhi, mut found) = (lo, hi, false);
             for row in kept() {
-                let mut g = 0usize;
+                let mut g = row.first_grid();
                 for cell in &row.cells {
                     let end = g.saturating_add(cell.span());
                     if g < hi && end > lo {
@@ -135,7 +135,7 @@ impl Table {
         let (lo, hi, any) = self.slice_bounds(rows, cols);
         let mut out_rows = Vec::new();
         for row in kept() {
-            let mut g = 0usize;
+            let mut g = row.first_grid();
             let mut cells = Vec::new();
             for cell in &row.cells {
                 let end = g.saturating_add(cell.span());
@@ -145,7 +145,10 @@ impl Table {
                 g = end;
             }
             if !cells.is_empty() {
-                out_rows.push(Row { props: row.props.clone(), cells, controls: ControlWrap::default() });
+                let mut props = row.props.clone();
+                props.grid_before = row.first_grid().saturating_sub(lo) as u32;
+                props.grid_after = row.grid_after().min(hi.saturating_sub(g)) as u32;
+                out_rows.push(Row { props, cells, controls: ControlWrap::default() });
             }
         }
         if let Some(first) = out_rows.first_mut() {
@@ -763,6 +766,39 @@ mod tests {
         assert_eq!(t.cell_at_grid(1, 0), None);
         assert_eq!(t.cell_at_grid(1, 2), Some(1));
         assert_eq!(t.cols(), 3);
+    }
+
+    #[test]
+    fn slice_respects_grid_before_and_trims_grid_offsets() {
+        use crate::Block;
+        let mut t = Table::new(2, 4, 400.0);
+        // Row 0: 4 normal cells [0, 1, 2, 3]
+        // Row 1: grid_before=1, 2 cells at grid [1, 2], grid_after=1 (grid 3)
+        t.rows[1].cells.drain(2..);
+        t.rows[1].props.grid_before = 1;
+        t.rows[1].props.grid_after = 1;
+        t.rows[1].cells[0].blocks[0] = Block::Para(Paragraph::with_text("c1", Default::default())).into();
+        t.rows[1].cells[1].blocks[0] = Block::Para(Paragraph::with_text("c2", Default::default())).into();
+
+        // Slicing columns 1..=2 should take row 1's both cells and trim grid_before/grid_after to 0.
+        let s12 = t.slice((0, 1), (1, 2));
+        assert_eq!(s12.rows[1].cells.len(), 2);
+        assert_eq!(s12.rows[1].props.grid_before, 0);
+        assert_eq!(s12.rows[1].props.grid_after, 0);
+
+        // Slicing row 1 only at column 2..=3 should take only "c2" and trim grid_before to 0, keeping grid_after=1.
+        let s23 = t.slice((1, 1), (2, 3));
+        assert_eq!(s23.rows[0].cells.len(), 1);
+        assert_eq!(s23.rows[0].cells[0].blocks[0].as_para().unwrap().text, "c2");
+        assert_eq!(s23.rows[0].props.grid_before, 0);
+        assert_eq!(s23.rows[0].props.grid_after, 1);
+
+        // Slicing row 1 at column 0..=1 should keep grid_before=1 and trim grid_after to 0.
+        let s01 = t.slice((1, 1), (0, 1));
+        assert_eq!(s01.rows[0].cells.len(), 1);
+        assert_eq!(s01.rows[0].cells[0].blocks[0].as_para().unwrap().text, "c1");
+        assert_eq!(s01.rows[0].props.grid_before, 1);
+        assert_eq!(s01.rows[0].props.grid_after, 0);
     }
 
     #[test]
