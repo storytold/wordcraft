@@ -5,7 +5,7 @@
 //! setting an agent changes and the same setting changed here take one path. Settings the app keeps
 //! outside the engine are written directly by [`OptionsModel::set`].
 
-use craft::behavior::{EditEvent, MotionMode, keyed};
+use craft::behavior::{EditEvent, MotionMode, Proposal, keyed};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show, ShowCollection, ShowContainer};
@@ -14,7 +14,7 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PrefValue, PreferencesModel, PreferencesPage, RowKind, RowSpec};
-use craft::ui::runtime::env::{LengthUnits, UnitKind, Units};
+use craft::ui::runtime::env::{Env, LengthUnits, UnitKind, Units};
 use craft::ui::runtime::memory::Remember;
 #[cfg(not(target_arch = "wasm32"))]
 use craft::ui::runtime::windows::WindowHost;
@@ -887,6 +887,16 @@ struct DefaultFileLocation {
     rejected: Option<(String, String)>,
 }
 
+/// Keep both actions in view when the path field scrolls into focus. Only wrap
+/// if the space left for the path is narrower than two control heights.
+fn folder_controls(ui: &Ui) -> Row {
+    let tokens = &Env::of(ui).tokens;
+    let apply = Button::new(tl!("Apply")).measure_in(ui, Proposal::Ideal);
+    let clear = Button::new(tl!("Clear")).measure_in(ui, Proposal::Ideal);
+    let minimum = 2.0 * apply.y.max(clear.y) + apply.x + clear.x + 2.0 * tokens.space.gap.inline;
+    Row::new().wrap(ui.available_width() < minimum)
+}
+
 impl OptionsModel<'_> {
     /// The default local file location field; whether the setting changed.
     fn default_file_location(&mut self, ui: &mut Ui) -> bool {
@@ -899,7 +909,7 @@ impl OptionsModel<'_> {
                 location.saved = saved;
                 location.rejected = None;
             }
-            Row::new().show(ui, |ui, _| {
+            folder_controls(ui).show(ui, |ui, _| {
                 let field = TextField::new(tl!("Default local file location:"), Bind::bound(&mut location.draft))
                     .limit(None)
                     .placeholder(tl!("Not set: the system's choice"))
@@ -1036,7 +1046,7 @@ impl OptionsModel<'_> {
             seen: Option<String>,
         }
         let mut changed = false;
-        Row::new().id_salt(key).show(ui, |ui, cx| {
+        folder_controls(ui).id_salt(key).show(ui, |ui, cx| {
             let draft = &mut cx.keep::<Draft>();
             if draft.seen.as_deref() != Some(saved.as_str()) {
                 draft.text = saved.clone();

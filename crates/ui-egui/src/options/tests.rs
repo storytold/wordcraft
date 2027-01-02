@@ -1082,3 +1082,39 @@ fn interface_size_steps_from_auto_percent() {
     let stepped = h.state().ui.interface_size.percent().expect("stepping from Auto should set a manual percent");
     assert!(stepped > 51, "stepping up from Auto should start from Auto size, got {stepped}%");
 }
+
+#[test]
+fn scaled_folder_fields_keep_their_actions_inside_options() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut a = app();
+    a.run("ui.interfaceSize", json!({"percent": 200})).unwrap();
+    a.run("ui.backstage", json!({"value": true, "page": "options", "pane": "save"})).unwrap();
+    let mut h = crate::test_harness::builder().build_eframe(|_| a);
+    h.run_steps(4);
+    // A window 1,000 pixels across. Allow enough height to see the last row without scrolling.
+    h.set_size(egui::vec2(1000.0 / h.ctx.zoom_factor(), 1800.0));
+    for (pane, label) in [("advanced", "User templates:"), ("language", "Dictionaries folder:"), ("save", "Default local file location:")] {
+        h.state_mut().run("ui.backstage", json!({"value": true, "page": "options", "pane": pane})).unwrap();
+        h.run_steps(6);
+        let field = h.get_by_role_and_label(Role::TextInput, label).rect();
+        assert!(field.width() > field.height(), "{pane} field {field:?}");
+        for action in ["Apply", "Clear"] {
+            let button = h.get_by_role_and_label(Role::Button, action).rect();
+            assert!(button.width() > button.height() && !field.intersects(button), "{pane} {action} {button:?}, field {field:?}");
+        }
+    }
+    let label = "Default local file location:";
+    h.get_by_role_and_label(Role::TextInput, label).focus();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, label).type_text("relative/folder");
+    h.run_steps(3);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    let apply = h.get_by_role_and_label(Role::Button, "Apply");
+    assert!(apply.accesskit_node().is_focused());
+    apply.click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("isn't a full path").is_some());
+}
