@@ -332,8 +332,13 @@ fn define(s: &mut Session, v: &Value) -> CmdResult {
                 continue;
             }
             let id = style.id.clone();
+            // A style that takes its list from this one keeps its own level only while this style
+            // holds a list entry, so leave the "no list" value (as Modify Style does) for it to
+            // read: relinking then restores that level.
+            let inherited_from =
+                s.doc.styles.styles.iter().any(|x| x.numbering_from_base && x.id != id && s.doc.styles.chain(&x.id).iter().any(|c| c.id == id));
             if let Some(st) = Arc::make_mut(&mut s.doc.styles).get_mut(&id) {
-                st.para.numbering = None;
+                st.para.numbering = inherited_from.then_some(NumRef { num: 0, level: i as u8 });
                 changed.push(id);
             }
         }
@@ -704,6 +709,25 @@ mod tests {
         assert_eq!(s.doc.styles.get("Heading4").unwrap().para.numbering.unwrap().level, 1);
         s.run("edit.undo", &json!({})).unwrap();
         assert_eq!(numbered(&mut s), before);
+    }
+
+    #[test]
+    fn unlinking_and_relinking_a_base_style_keeps_the_level_of_styles_that_inherit_from_it() {
+        let mut s = headings("Heading3");
+        let list = s.run("list.define", &json!({"levels": [{"style": "Heading1"}], "apply": false})).unwrap()["num"].clone();
+        let num = list.as_u64().unwrap() as u32;
+        {
+            let h3 = std::sync::Arc::make_mut(&mut s.doc.styles).get_mut("Heading3").unwrap();
+            h3.based_on = Some("Heading1".into());
+            h3.numbering_from_base = true;
+            h3.para.numbering = Some(wordcraft_doc::props::NumRef { num, level: 2 });
+        }
+        s.run("list.define", &json!({"num": list, "levels": [{"style": null}], "apply": false})).unwrap();
+        assert_eq!(s.doc.styles.get("Heading1").unwrap().para.numbering.map(|n| n.num), Some(0));
+        assert_eq!(s.doc.styles.get("Heading3").unwrap().para.numbering, Some(wordcraft_doc::props::NumRef { num: 0, level: 2 }));
+        assert_eq!(numbered(&mut s), [n(None, "Heading1"), n(None, "Heading2"), n(None, "Heading3")]);
+        s.run("list.define", &json!({"num": list, "levels": [{"style": "Heading1"}], "apply": false})).unwrap();
+        assert_eq!(s.doc.styles.get("Heading3").unwrap().para.numbering, Some(wordcraft_doc::props::NumRef { num, level: 2 }));
     }
 
     /// #1793: the Multilevel List gallery's heading presets number headings through their styles
