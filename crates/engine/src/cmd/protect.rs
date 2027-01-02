@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use wordcraft_doc::para::{InlineObject, OBJ};
 use wordcraft_doc::props::{CellProps, CharProps, RowProps, TableProps};
-use wordcraft_doc::{Block, Blocks, Document, Path, PermRange, Pos, StoryRef};
+use wordcraft_doc::{Block, Blocks, ContentControl, ControlKind, Document, Path, PermRange, Pos, StoryRef};
 
 use crate::{CmdError, CmdResult, CommandSpec, Session, p};
 
@@ -53,6 +53,14 @@ pub fn enforced(doc: &Document) -> bool {
 /// limits the styles, not the editing.
 pub fn editing_restricted(doc: &Document) -> bool {
     doc.settings.protection.as_deref().is_some_and(|m| m != "none")
+}
+
+/// Compare cannot resolve revisions in an original whose change tracking is locked.
+pub(super) fn check_compare_original(doc: &Document) -> Result<(), CmdError> {
+    if doc.settings.protection.as_deref() == Some("trackedChanges") {
+        return Err(CmdError::Disabled("review.compare: document protection is in effect for the original document".into()));
+    }
+    Ok(())
 }
 
 /// May `author` edit inside the range?
@@ -328,6 +336,10 @@ pub(crate) fn greyed_out(s: &Session, id: &str, facts: impl FnOnce() -> Facts) -
 /// lets it run as long as it only changes the exceptions (checked afterwards with
 /// [`outside_unchanged`]).
 pub(crate) fn check_before(s: &Session, id: &str, params: &Value) -> Result<bool, CmdError> {
+    // Refuse before Session::run forces tracking on. An explicit original is checked after load.
+    if id == "review.compare" && p::str(params, "original").is_none() {
+        check_compare_original(&s.doc)?;
+    }
     let Some(mode) = s.doc.settings.protection.as_deref() else { return Ok(false) };
     if always_allowed(id, params) {
         return Ok(false);
@@ -437,7 +449,8 @@ enum HoleMode {
 }
 
 /// Did a command leave everything outside the editable regions as it was? Compares the text,
-/// run formatting and paragraph formatting outside the ranges `author` may edit, in every story,
+/// run formatting and paragraph formatting outside the ranges `author` may edit, in every story
+/// (filling in forms: and that every field is still there, around its interior),
 /// and the formatting of every table, row and cell that holds any of that protected content, and what
 /// reaches the whole document: page setup, the document defaults and the existing styles
 /// (applying a style may add one), the glossary's building blocks, the document's settings and
@@ -492,6 +505,10 @@ fn sections(doc: &Document) -> Vec<&wordcraft_doc::SectionProps> {
 enum Piece {
     Text(String, CharProps),
     Object(Option<InlineObject>),
+    /// A marker of a content control that stays in the form (filling in forms): the fields
+    /// themselves are protected content, only their interiors are open. The start marker says
+    /// which field it is ([`field`]).
+    Field(Option<Box<ContentControl>>),
     Mark(Box<wordcraft_doc::ParaProps>, CharProps),
     /// Tables nested deeper than the paragraph walk reaches, compared as a whole.
     Deep(String),
@@ -508,6 +525,20 @@ enum Piece {
 /// stays ordinary protected content, and the text after it stays protected.
 fn paired_control_markers(doc: &Document, story: StoryRef) -> HashSet<(Path, usize)> {
     doc.control_ranges(story).into_iter().flat_map(|r| [(r.start.path, r.start.off), (r.end.path, r.end.off)]).collect()
+}
+
+/// A field of a form without what filling it in changes: a ticked box, a chosen item or date, and
+/// whether its placeholder still shows.
+fn field(control: &ContentControl) -> ContentControl {
+    let mut field = control.clone();
+    field.showing_placeholder = false;
+    match &mut field.kind {
+        ControlKind::CheckBox { checked, .. } => *checked = false,
+        ControlKind::ComboBox { last_value, .. } | ControlKind::DropDown { last_value, .. } => last_value.clear(),
+        ControlKind::Date { full_date, .. } => full_date.clear(),
+        _ => {}
+    }
+    field
 }
 
 /// Everything outside the editable regions, in order.
@@ -563,12 +594,19 @@ fn outside(doc: &Document, mode: &HoleMode) -> Vec<Piece> {
                             HoleMode::Controls => match obj {
                                 Some(InlineObject::ControlStart { control }) if paired.contains(&(path.clone(), r.start + i)) => {
                                     flush(&mut out, &mut piece, props, in_hole(&open, &fillable));
+                                    // A field that is not inside another's interior must stay.
+                                    if !in_hole(&open, &fillable) {
+                                        out.push(Piece::Field(Some(Box::new(field(control)))));
+                                    }
                                     fillable.push(control.lock.can_edit());
                                     boundary = true;
                                 }
                                 Some(InlineObject::ControlEnd) if paired.contains(&(path.clone(), r.start + i)) => {
                                     flush(&mut out, &mut piece, props, in_hole(&open, &fillable));
                                     fillable.pop();
+                                    if !in_hole(&open, &fillable) {
+                                        out.push(Piece::Field(None));
+                                    }
                                     boundary = true;
                                 }
                                 _ => {}
@@ -672,10 +710,11 @@ pub(crate) fn typing_pos(s: &Session, p: &Pos) -> Pos {
     let editable: HashSet<u32> = s.doc.perm_ranges().iter().filter(|r| editable_by(r, &s.author)).map(|r| r.id).collect();
     // Count the preceding objects once. Each adjacent marker can then use the matching
     // object directly, forwards for starts and backwards for ends, even with short storage.
-    let index = before.chars().filter(|c| *c == OBJ).count();
+    let index = before.chars().inspect(|_| wordcraft_doc::work::steps(1)).filter(|c| *c == OBJ).count();
     let w = OBJ.len_utf8();
     let mut off = p.off;
     for (ch, object) in after.chars().zip(para.objects.iter().skip(index)) {
+        wordcraft_doc::work::steps(1);
         if ch != OBJ || !matches!(object, InlineObject::PermStart { id, .. } if editable.contains(id)) {
             break;
         }
@@ -686,6 +725,7 @@ pub(crate) fn typing_pos(s: &Session, p: &Pos) -> Pos {
     }
     if let Some(objects) = para.objects.get(..index) {
         for (ch, object) in before.chars().rev().zip(objects.iter().rev()) {
+            wordcraft_doc::work::steps(1);
             if ch != OBJ || !matches!(object, InlineObject::PermEnd { id } if editable.contains(id)) {
                 break;
             }

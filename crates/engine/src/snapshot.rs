@@ -62,9 +62,9 @@ impl EditSnapshot {
 }
 
 /// What `run` keeps to take a failed mutating command back: the document, the selection, the
-/// undo and redo stacks, the open typing group, the undo steps dropped so far and the column
-/// block.
-pub(super) type RunSnapshot = (Document, Selection, Vec<Arc<Undo>>, Vec<Arc<Undo>>, bool, u64, Option<ColumnBlock>);
+/// undo and redo stacks, the open typing group, the undo steps dropped so far, and the column
+/// block with whether the column mode is on.
+pub(super) type RunSnapshot = (Document, Selection, Vec<Arc<Undo>>, Vec<Arc<Undo>>, bool, u64, (Option<ColumnBlock>, bool));
 
 /// A layout made and what it was made for: ((revision, proofing dictionaries' generation), width, read height, view, read line
 /// spacing, layout, proofing, outline, (deletions left out, deletions marked Hidden, body

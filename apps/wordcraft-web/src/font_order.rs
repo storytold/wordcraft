@@ -1,8 +1,9 @@
-//! Order the bounded browser font candidate list before the app reads any font bytes.
+//! Order the bounded browser font candidate list before the app reads any font bytes, and limit what it loads.
 
 use std::collections::BTreeSet;
 
 use wordcraft_engine::cmd::font::font_key;
+use wordcraft_fonts::UserFontError;
 
 /// Most local font candidates inspected, including entries we skip.
 const MAX_SYSTEM_FONTS_TRIED: u32 = 4000;
@@ -18,6 +19,38 @@ pub(crate) fn prioritized_indices(count: u32, preferred: &BTreeSet<String>, mut 
         indices.partition(|&i| family_at(i).is_some_and(|family| preferred.contains(&font_key(&family))));
     requested.extend(remaining);
     requested
+}
+
+/// Most local fonts one Load System Installed Fonts installs (a designer's machine has thousands).
+const MAX_SYSTEM_FONTS: usize = 500;
+/// Most font bytes one Load System Installed Fonts takes in (wasm memory is small).
+const MAX_SYSTEM_FONT_BYTES: usize = 256 << 20;
+
+/// What one Load System Installed Fonts has taken in so far.
+#[derive(Default)]
+pub(crate) struct FontBudget {
+    pub fonts: usize,
+    pub bytes: usize,
+}
+
+impl FontBudget {
+    pub fn is_spent(&self) -> bool {
+        self.fonts >= MAX_SYSTEM_FONTS || self.bytes >= MAX_SYSTEM_FONT_BYTES
+    }
+
+    pub fn has_room_for(&self, bytes: usize) -> bool {
+        self.bytes.saturating_add(bytes) <= MAX_SYSTEM_FONT_BYTES
+    }
+
+    /// A font that is there already is let go of again, so it leaves the room to the fonts after it. Otherwise
+    /// each load would spend its room on the fonts of the load before (#10441). A refused font still counts.
+    pub fn record<T>(&mut self, bytes: usize, result: &Result<T, UserFontError>) {
+        if matches!(result, Err(UserFontError::AlreadyAvailable(_))) {
+            return;
+        }
+        self.fonts += usize::from(result.is_ok());
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
 }
 
 #[cfg(test)]
@@ -50,5 +83,31 @@ mod tests {
         });
         assert_eq!(ordered, [0, 1, 2]);
         assert!(!looked_up);
+    }
+
+    /// Eight fonts of 40 MiB: six fit in one load.
+    #[test]
+    fn a_second_load_goes_on_after_the_fonts_of_the_first() {
+        const SIZE: usize = 40 << 20;
+        let mut installed = BTreeSet::new();
+        let mut load = || {
+            let mut budget = FontBudget::default();
+            for font in 1..=8 {
+                if budget.is_spent() || !budget.has_room_for(SIZE) {
+                    continue;
+                }
+                let result = if installed.insert(font) { Ok(()) } else { Err(UserFontError::AlreadyAvailable(Vec::new())) };
+                budget.record(SIZE, &result);
+            }
+            (budget.fonts, installed.len())
+        };
+        assert_eq!(load(), (6, 6));
+        assert_eq!(load(), (2, 8));
+        assert_eq!(load(), (0, 8));
+
+        // A file that is no font is read for nothing, so it counts.
+        let mut budget = FontBudget::default();
+        budget.record::<()>(MAX_SYSTEM_FONT_BYTES, &Err(UserFontError::NotAFont));
+        assert!(budget.is_spent());
     }
 }

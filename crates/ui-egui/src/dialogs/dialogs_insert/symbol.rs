@@ -496,7 +496,7 @@ fn symbol_body(
     settings: &mut FontPickerSettings,
     picking: bool,
 ) -> bool {
-    Stack::new().show(ui, |ui, _| {
+    Stack::new().fill_width().show(ui, |ui, _| {
         if picking {
             // A bullet is one character in a font: the Special Characters tab has nothing for it.
             form.tab = 0;

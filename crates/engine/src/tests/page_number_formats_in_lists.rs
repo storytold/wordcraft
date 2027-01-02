@@ -309,6 +309,61 @@ fn stored_pages(view: &str) -> Vec<Vec<String>> {
     out
 }
 
+#[test]
+fn stored_page_numbers_ignore_hidden_text_shown_in_the_editor() {
+    let filler = "hidden ".repeat(1400);
+    let mut s = Session::new(wordcraft_doc::Document::from_text(&format!("One\n{filler}\nTwo")));
+    for heading in ["One", "Two"] {
+        run(&mut s, "select.text", json!({"text": heading}));
+        run(&mut s, "styles.apply", json!({"style": "Heading 1"}));
+    }
+    run(&mut s, "select.text", json!({"text": filler}));
+    run(&mut s, "format.hidden", json!({}));
+    run(&mut s, "caret.docStart", json!({}));
+    run(&mut s, "references.toc", json!({"levels": 1, "hyperlinks": true, "rightAlign": false}));
+    let printed = field_results(&s, "PAGEREF");
+    assert_eq!(printed, ["1", "1"]);
+    for marks in [true, false] {
+        s.prefs.marks.hidden = !marks;
+        run(&mut s, "view.marks", json!({"value": marks}));
+        assert!(s.layout().pages.len() > 1, "the editor shows the hidden text");
+        run(&mut s, "references.updateFields", json!({"all": true}));
+        assert_eq!(field_results(&s, "PAGEREF"), printed);
+        assert!(s.layout().pages.len() > 1, "the view survives the update");
+        assert_eq!(s.view.marks, marks);
+        assert_eq!(s.prefs.marks.hidden, !marks);
+    }
+}
+
+#[test]
+fn stored_page_numbers_ignore_field_codes_shown_in_the_editor() {
+    let mut doc = wordcraft_doc::Document::from_text("\nHeading");
+    let p = doc.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+    for i in 0..200 {
+        let field = InlineObject::Field {
+            instr: format!("REF long_bookmark_name_{i}"),
+            result: String::new(),
+            locked: true,
+            dirty: false,
+            code: false,
+            form: String::new(),
+        };
+        p.insert_object(p.len(), field, &Default::default()).unwrap();
+    }
+    let mut s = Session::new(doc);
+    run(&mut s, "select.text", json!({"text": "Heading"}));
+    run(&mut s, "styles.apply", json!({"style": "Heading 1"}));
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "insert.crossReference", json!({"to": "heading", "target": "Heading", "show": "page"}));
+    let printed = field_results(&s, "PAGEREF");
+    assert_eq!(printed, ["1"]);
+    run(&mut s, "view.fieldCodes", json!({"value": true}));
+    assert!(s.layout().pages.len() > 1);
+    run(&mut s, "references.updateFields", json!({"all": true}));
+    assert_eq!(field_results(&s, "PAGEREF"), printed);
+    assert!(s.view.field_codes);
+}
+
 /// Web Layout, Draft and Outline lay the document out as one continuous page; the page numbers
 /// stored in the document are still those of the printed pages (#9871).
 #[test]

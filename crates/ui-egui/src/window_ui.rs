@@ -293,6 +293,7 @@ impl WordApp {
             print: _,
             ribbon: _,
             caption_labels: _,
+            bullet_library: _,
             last_caption_label: _,
             ink_pens: _,
             initials: _,

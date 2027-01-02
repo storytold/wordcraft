@@ -1,0 +1,1 @@
+- 2026-12-27 · In an equation whose text has a size of its own, brackets, fraction and root lines and big operators are now that size too, not the size of the text around the equation.
