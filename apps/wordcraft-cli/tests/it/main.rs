@@ -11,6 +11,7 @@ mod inspect_language;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod malloc_tuning;
 mod man_and_completions;
+mod mcp_refused_paths;
 mod mcp_roots;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod non_utf8_args;
