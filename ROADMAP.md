@@ -548,6 +548,7 @@ Imported Word 97–2003 `.doc`/`.dot` files now ask for a supported DOCX target 
 
 | Date | What landed |
 |---|---|
+| 2026-11-21 | trivial | Save As: a File name field above Browse…, filled with the name Save would suggest and following the title until edited; Browse… and the web download use it (#5800) |
 | 2026-12-13 | **Page breaks (#3403):** Ctrl+Enter, Insert › Page Break and Blank Page put the break in a paragraph of its own and the caret goes on after it, on the new page, so the first Enter adds a line there. Backspace and Delete by the break join paragraphs as usual. Follows Word for Mac and Windows (user-checked on Mac); Word for the web differs. In a table cell or a one-line content control the break stays in the paragraph |
 | 2026-10-27 | Tracked multi-paragraph replacements keep inserted paragraph breaks on Accept All and original marks on Reject All (#4530) |
 | 2026-11-18 | trivial | Progress log: an MCP tool call with an extra top-level argument still runs (#6972) |

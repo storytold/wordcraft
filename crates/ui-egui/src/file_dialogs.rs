@@ -631,13 +631,21 @@ impl WordApp {
 
     /// File › Save As › Browse uses the host's save path.
     pub fn save_as_dialog(&mut self) {
+        self.save_as_dialog_named(None);
+    }
+
+    /// [`Self::save_as_dialog`] under the name typed in Save As › File name, when there is one
+    /// (#5800): the dialog opens with it, and the web build downloads under it.
+    pub(crate) fn save_as_dialog_named(&mut self, typed: Option<&str>) {
+        let name = typed.and_then(|t| self.typed_save_name(t));
         if !self.browser_saves() {
-            let _ = self.save_as(AfterSave::Nothing);
+            let _ = self.save_as_named(AfterSave::Nothing, name);
             return;
         }
 
         // The browser's picker needs the document bytes with the request.
-        match self.run("file.saveAs", json!({})) {
+        let params = name.map_or_else(|| json!({}), |name| json!({"path": name}));
+        match self.run("file.saveAs", params) {
             Ok(_) => {
                 self.clear_save_as_error();
                 self.ui.backstage = false;
@@ -709,7 +717,12 @@ impl WordApp {
 
     /// Ask where to save, save there, then do `after`.
     pub(crate) fn save_as(&mut self, after: AfterSave) -> Asked {
-        let name = self.default_save_name();
+        self.save_as_named(after, None)
+    }
+
+    /// [`Self::save_as`] suggesting `name` (a file name with its extension) instead of the default.
+    fn save_as_named(&mut self, after: AfterSave, name: Option<String>) -> Asked {
+        let name = name.unwrap_or_else(|| self.default_save_name());
         let mut req = PickRequest::save("document").file_name(name.clone()).save_as(true);
         req.filters = crate::save_types::save_filters(&name);
         let req = self.in_document_folder(req);
