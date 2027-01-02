@@ -21218,3 +21218,39 @@ fn docx_radio_export_refuses_before_writing_and_warns_only_on_flattened_copy() {
     assert!(checkbox_only.is_file());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn text_delete_at_paragraph_end_respects_content_control_locks() {
+    // Case 1: next paragraph starts with a content-locked control.
+    {
+        let mut s = s();
+        run(&mut s, "text.insert", json!({"text": "first"}));
+        run(&mut s, "text.newParagraph", json!({}));
+        run(&mut s, "developer.richText", json!({}));
+        run(&mut s, "text.insert", json!({"text": "locked"}));
+        run(&mut s, "developer.properties", json!({"lockEdit": true}));
+        run(&mut s, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": 5}}));
+        assert!(s.run("text.delete", &json!({})).is_err(), "cannot join paragraph into a content-locked control");
+        assert_eq!(s.doc.body.len(), 2);
+    }
+
+    // Case 2: a content-locked control spans across the paragraph break.
+    let mut s2 = s();
+    run(&mut s2, "text.insert", json!({"text": "a"}));
+    run(&mut s2, "text.newParagraph", json!({}));
+    run(&mut s2, "text.insert", json!({"text": "b"}));
+    run(
+        &mut s2,
+        "select.range",
+        json!({
+            "anchor": {"story": "body", "path": [0], "off": 0},
+            "focus": {"story": "body", "path": [1], "off": 1}
+        }),
+    );
+    run(&mut s2, "developer.richText", json!({}));
+    run(&mut s2, "developer.properties", json!({"lockEdit": true}));
+    let end_p0 = s2.doc.para(StoryRef::Body, &wordcraft_doc::Path(vec![0])).unwrap().len();
+    run(&mut s2, "caret.set", json!({"pos": {"story": "body", "path": [0], "off": end_p0}}));
+    assert!(s2.run("text.delete", &json!({})).is_err(), "cannot delete paragraph break inside a content-locked control");
+    assert_eq!(s2.doc.body.len(), 2);
+}
