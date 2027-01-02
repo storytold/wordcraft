@@ -354,10 +354,26 @@ fn effect_slider(
     });
 }
 
+/// A color edit changes just this component on each shape. With mixed colors
+/// the dialog has no current swatch to restore.
+fn effect_color(app: &mut WordApp, ui: &mut Ui, label: &str, effect: &str, colors: Mixed<Rgb>) {
+    let current = colors.same().copied();
+    let value = current.map_or_else(|| tl!("Mixed").to_string(), |c| format!("#{}", c.hex()));
+    let mut button = Button::new(crate::i18n::fmt(label, &[("color", &value)])).id_salt(("effect_color", effect));
+    if let Some(color) = current {
+        button = button.icon(craft::ui::primitives::IconSpec::swatch(srgba(color, 1.0)));
+    }
+    if clicked(&button.show(ui)) {
+        let target = Target::at("shape.effects", json!({"merge":true, effect:{"color":null}}), &format!("/{effect}/color"));
+        colors::open_for(app, &target, current, craft::color_ui::ui::ColorPickerTab::Standard);
+    }
+}
+
 fn effects_section(app: &mut WordApp, ui: &mut Ui, target: egui::Id, effects: &[ShapeEffects]) {
     let shadows = || effects.iter().filter_map(|e| e.shadow);
     let glows = || effects.iter().filter_map(|e| e.glow);
     if effect_toggle(app, ui, tl!("Shadow"), "shadow", common_value(effects.iter().map(|e| e.shadow.is_some()))) {
+        effect_color(app, ui, tl!("Shadow color {color}…"), "shadow", common_value(shadows().map(|e| e.color)));
         effect_slider(app, ui, target, tl!("Shadow angle"), ("shadow", "angle"), shadows().map(|s| s.angle), (UnitKind::Degrees, 360.0));
         effect_slider(
             app,
@@ -380,6 +396,7 @@ fn effects_section(app: &mut WordApp, ui: &mut Ui, target: egui::Id, effects: &[
         );
     }
     if effect_toggle(app, ui, tl!("Glow"), "glow", common_value(effects.iter().map(|e| e.glow.is_some()))) {
+        effect_color(app, ui, tl!("Glow color {color}…"), "glow", common_value(glows().map(|e| e.color)));
         effect_slider(app, ui, target, tl!("Glow size"), ("glow", "size"), glows().map(|g| g.size), (UnitKind::Points, MAX_GLOW));
         effect_slider(app, ui, target, tl!("Glow opacity"), ("glow", "transparency"), glows().map(|g| g.transparency), (UnitKind::Percent, 100.0));
     }
@@ -819,6 +836,47 @@ mod tests {
             },
             a,
         )
+    }
+
+    #[test]
+    fn changing_an_effect_color_keeps_the_other_effect_and_its_own_geometry() {
+        use craft::color_ui::ui::{ColorPickerDialog, PickedColor};
+        use egui::accesskit::Role;
+        let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+        a.run("insert.shape", json!({"kind":"rectangle"})).unwrap();
+        a.run("shape.fill", json!({"color":null})).unwrap();
+        a.run("shape.outline", json!({"color":null})).unwrap();
+        a.run("shape.effects", json!({"shadow":{"color":"123456","angle":25,"distance":11}, "glow":{"color":"112233","size":9,"transparency":25}}))
+            .unwrap();
+        a.run("view.formatShapePane", json!({"value":true})).unwrap();
+        let effects = |app: &WordApp| {
+            let Some((_, InlineObject::Shape { effects, .. })) = super::current_object(app) else { panic!("expected a shape") };
+            effects
+        };
+        let original = effects(&a);
+        let mut h = harness(a);
+        for (label, shadow) in [("Shadow color #123456…", true), ("Glow color #112233…", false)] {
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::Button, label).focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(3);
+            let dialog = h.state_mut().dialog_host.get_mut::<ColorPickerDialog>().unwrap();
+            dialog.set_color(PickedColor::rgb(craft::theme::Srgba::rgb(1.0, 0.0, 0.0)));
+            let ctx = h.ctx.clone();
+            assert!(h.state_mut().dialog_host.confirm::<ColorPickerDialog>(&ctx));
+            crate::dialogs::host::settle(h.state_mut(), &ctx);
+            let mut expected = original;
+            let red = wordcraft_doc::Rgb(255, 0, 0);
+            if shadow {
+                expected.shadow.as_mut().unwrap().color = red;
+            } else {
+                expected.glow.as_mut().unwrap().color = red;
+            }
+            assert_eq!(effects(h.state()), expected);
+            assert!(h.state_mut().session.undo());
+            assert_eq!(effects(h.state()), original);
+        }
     }
 
     /// #6644: edit the distance with the keyboard while the other effects stay
