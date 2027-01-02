@@ -182,7 +182,7 @@ impl Lp {
         }
         self.depth -= 1;
         // Big operators take the following term as their operand.
-        nary_operands(out, self.depth)
+        lift_nary_number_marks(nary_operands(out, self.depth), 0)
     }
 
     /// A command argument: a `{group}` or one token.
@@ -1069,6 +1069,50 @@ fn accent_node(character: char, expression: &[MNode], output: &mut String, depth
     braced(expression, output, depth);
 }
 
+/// Keep equation-number marks (`#` with `!lit && !nor`, e.g. from `\tag`) outside n-ary operands
+/// so `E=\sum_i x_i\tag{1}` keeps its number mark at row level while literal `\#` stays inside.
+fn lift_nary_number_marks(nodes: Arg, depth: usize) -> Arg {
+    if depth > MAX_DEPTH {
+        return nodes;
+    }
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        match node {
+            MNode::Nary { chr, lim_loc, grow, sub_hide, sup_hide, sub, sup, e } => {
+                let e = lift_nary_number_marks(e, depth + 1);
+                let mut kept = Vec::with_capacity(e.len());
+                let mut lifted = Vec::new();
+                let mut it = e.into_iter();
+                while let Some(child) = it.next() {
+                    if let MNode::Run(r) = &child
+                        && !r.lit
+                        && !r.nor
+                        && let Some(b) = r.text.find('#')
+                    {
+                        if b > 0 {
+                            let mut left = r.clone();
+                            left.text.truncate(b);
+                            kept.push(MNode::Run(left));
+                            let mut right = r.clone();
+                            right.text = r.text.get(b..).unwrap_or("").to_string();
+                            lifted.push(MNode::Run(right));
+                        } else {
+                            lifted.push(child);
+                        }
+                        lifted.extend(it);
+                        break;
+                    }
+                    kept.push(child);
+                }
+                out.push(MNode::Nary { chr, lim_loc, grow, sub_hide, sup_hide, sub, sup, e: kept });
+                out.extend(lifted);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn plain_tag_run(run: &MRun) -> bool {
     !run.nor
         && !run.lit
@@ -1351,6 +1395,57 @@ mod tests {
             ]],
         }];
         assert_eq!(to_latex(&structured_amp), r"a\&=1\#\frac{1}{2}");
+    }
+
+    #[test]
+    fn nary_at_end_keeps_equation_number_tag() {
+        // \sum, \int and \prod before \tag / \tag* must not pull the number mark into their operand.
+        for (input, expected_tex) in [
+            (r"E=\sum_i x_i\tag{1}", r"E=\sum_{i} {{x}_{i}}\tag{1}"),
+            (r"E=\sum_i x \tag{1}", r"E=\sum_{i} {x}\tag{1}"),
+            (r"E=\sum_{i=1}^{n} x_i \tag*{A}", r"E=\sum_{i=1}^{n} {{x}_{i}}\tag*{A}"),
+            (r"I=\int_0^1 f(x) dx \tag{2}", r"I=\int_{0}^{1} {f(x)dx}\tag{2}"),
+            (r"I=\int f \tag*{B}", r"I=\int {f}\tag*{B}"),
+            (r"P=\prod_{k=1}^{n} a_k \tag{3}", r"P=\prod_{k=1}^{n} {{a}_{k}}\tag{3}"),
+            (r"P=\prod_k a_k \tag*{C}", r"P=\prod_{k} {{a}_{k}}\tag*{C}"),
+            (r"S=\sum_i \sum_j x_{ij} \tag{4}", r"S=\sum_{i} {\sum_{j} {{x}_{ij}}}\tag{4}"),
+            (r"S=\sum_i \sum_j x \tag*{D}", r"S=\sum_{i} {\sum_{j} {x}}\tag*{D}"),
+        ] {
+            let nodes = parse_latex(input);
+            let [MNode::EqArr { rows }] = &nodes[..] else { panic!("{input} -> {nodes:#?}") };
+            assert_eq!(rows.len(), 1, "{input}");
+            assert!(crate::math::has_number_mark(&rows[0]), "{input} -> {nodes:#?}");
+            let tex = to_latex(&nodes);
+            assert_eq!(tex, expected_tex, "{input}");
+            assert_eq!(parse_latex(&tex), nodes, "{input} round-trip via {tex}");
+        }
+
+        // Multi-line align with n-ary operators at the end of tagged rows.
+        let aligned = parse_latex(r"\begin{align} a &= \sum_i x_i \tag{1} \\ b &= \int_0^1 f dx \tag*{A} \end{align}");
+        let [MNode::EqArr { rows }] = &aligned[..] else { panic!("{aligned:#?}") };
+        assert_eq!(rows.len(), 2);
+        assert!(crate::math::has_number_mark(&rows[0]), "{aligned:#?}");
+        assert!(crate::math::has_number_mark(&rows[1]), "{aligned:#?}");
+        let aligned_tex = to_latex(&aligned);
+        assert_eq!(aligned_tex, r"\begin{align*}a&=\sum_{i} {{x}_{i}}\tag{1}\\b&=\int_{0}^{1} {fdx}\tag*{A}\end{align*}");
+        assert_eq!(parse_latex(&aligned_tex), aligned, "aligned round-trip via {aligned_tex}");
+
+        // Counter-check: literal `\#` stays inside the n-ary operand and does not number the equation.
+        let lit_only = parse_latex(r"\sum_i \# S_i");
+        assert!(!matches!(lit_only.as_slice(), [MNode::EqArr { .. }]), "{lit_only:#?}");
+        let [MNode::Nary { e, .. }] = &lit_only[..] else { panic!("{lit_only:#?}") };
+        assert!(e.iter().any(|n| matches!(n, MNode::Run(r) if r.lit && r.text == "#")), "{e:#?}");
+        let lit_tex = to_latex(&lit_only);
+        assert_eq!(lit_tex, r"\sum_{i} {\#{S}_{i}}");
+        assert_eq!(parse_latex(&lit_tex), lit_only, "lit round-trip via {lit_tex}");
+
+        // Combined literal `\#` inside the operand and `\tag{5}` outside as the equation number.
+        let lit_and_tag = parse_latex(r"\sum_i \# S_i \tag{5}");
+        let [MNode::EqArr { rows }] = &lit_and_tag[..] else { panic!("{lit_and_tag:#?}") };
+        assert!(crate::math::has_number_mark(&rows[0]), "{lit_and_tag:#?}");
+        let lit_and_tag_tex = to_latex(&lit_and_tag);
+        assert_eq!(lit_and_tag_tex, r"\sum_{i} {\#{S}_{i}}\tag{5}");
+        assert_eq!(parse_latex(&lit_and_tag_tex), lit_and_tag, "lit+tag round-trip via {lit_and_tag_tex}");
     }
 
     #[test]
