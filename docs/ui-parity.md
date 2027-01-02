@@ -30,6 +30,8 @@ own (`AGENTS.md`: no Microsoft iconography, ever).
 
 > **Compare Documents** · 2026-12-16 · `review.compare` reports zero changes for identical copies with pending run, paragraph mark or paragraph formatting (#11010).
 
+> **Comment test** · 2026-12-30 · The balloon test replaces the entire comment and checks that Escape restores its original text without saving the draft (#9453).
+
 > **Comments pane** · 2026-12-18 · Select and copy text from a resolved comment without reopening it (#11351).
 
 > **Shape Format update** · 2026-12-17 · Shape Format › Arrange now includes the Group menu used by Layout and Picture Format (#7018).
@@ -183,6 +185,7 @@ View › Macros and the tools.macros command report the failing step by its posi
 
 ## Revision history
 
+> 2026-12-30 · Folded the comment paint check into the Escape test (#9453).
 > 2026-12-25 · The refused comment resolution test now checks an unposted reply in the Comments pane (#9754).
 
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).

@@ -765,10 +765,15 @@ fn escape_reverts_a_comment_draft() {
     };
 
     click_balloon(&mut h, id);
-    type_in(&mut h, "Discarded ");
-    assert!(draft_text(h.state()).is_some_and(|d| d.contains("Discarded")), "the draft was recorded before Escape");
-    assert!(edit_field(&h).and_then(|n| n.value()).is_some_and(|v| v.contains("Discarded")), "the Edit field showed the typed draft before Escape");
+    // Replace the whole message. The saved comment still says "Original" while the editor
+    // should paint only the draft, so a lookup by the card's accessible name is insufficient.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.app_frame();
+    type_in(&mut h, "Discarded");
+    assert_eq!(draft_text(h.state()).as_deref(), Some("Discarded"), "the draft replaced the original");
+    assert_eq!(edit_field(&h).and_then(|n| n.value()).as_deref(), Some("Discarded"), "the Edit field shows the replacement");
     assert!(paints_inside(&h, card(&h), "Discarded"), "the balloon paints the draft before Escape");
+    assert!(!paints_inside(&h, card(&h), "Original"), "the saved text is hidden during the edit");
     assert!(draft_in_access_tree(&h), "the window's accessibility tree exposes the draft before Escape");
     assert!(window_paints_draft(&h), "the window paints the draft before Escape");
     h.event(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
@@ -776,9 +781,6 @@ fn escape_reverts_a_comment_draft() {
     assert_eq!(draft_text(h.state()), None, "the draft is gone");
     assert_eq!(comment_text(h.state(), id), "Original", "nothing was written");
     assert!(edit_field(&h).is_none(), "Escape closes the inline Edit field");
-    // The card's painted text, not the window's accessible names: the card's own name comes from the comment, and the
-    // picture Size dialog's "Original size" and Compare's "Original document" hold the word too, so a name would
-    // satisfy this even if the balloon painted nothing (#9218).
     assert!(paints_inside(&h, card(&h), "Original"), "the balloon paints the comment's original text again");
     assert!(!paints_inside(&h, card(&h), "Discarded"), "no discarded draft remains painted in the balloon");
     assert!(!draft_in_access_tree(&h), "no accessible name or value still exposes the discarded draft");
@@ -901,31 +903,6 @@ fn inserting_a_comment_shows_and_focuses_the_new_balloon_across_entry_points() {
         leave_field(&mut h);
         assert_eq!(comment_text(h.state(), new_id), note, "{note}: comment text saved");
     }
-}
-
-/// #9218: the balloon's check reads the text its card paints, not the window's accessible names. A card scrolled out of
-/// the balloon column keeps the name it takes from the stored comment while it paints none of it, so a name search
-/// would pass with nothing drawn.
-#[test]
-fn the_balloon_check_reads_painted_text_not_its_name() {
-    let (mut h, id) = comment_harness_in(egui::vec2(1440.0, 900.0), 0);
-    let card = |h: &H| h.state().canvas.balloon_rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r).expect("the comment has a balloon");
-    assert!(paints_inside(&h, card(&h), "Original"), "a card in view paints the comment's text");
-    // Scroll the card up out of the balloon column.
-    h.event(egui::Event::PointerMoved(card(&h).center()));
-    h.event(egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: vec2(0.0, -200.0),
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Unknown,
-        modifiers: Default::default(),
-    });
-    h.app_frame();
-    let card = card(&h);
-    // The card still has its name (since craft-libs#3504 with bounds of no area on the column's edge), so a search
-    // of the window's names would still find the comment's text.
-    assert!(h.query_all_by_label_contains("WordCraft User: Original").next().is_some(), "the scrolled-out card keeps its name");
-    assert!(!paints_inside(&h, card, "Original"), "and paints none of the comment's text: the balloon check reads paint, so it fails");
 }
 
 /// #3268: clicking a balloon's Reply button, typing a reply and clicking away posts it as a
