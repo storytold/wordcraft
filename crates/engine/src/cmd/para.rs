@@ -96,6 +96,18 @@ pub fn specs() -> Vec<CommandSpec> {
             })
         })
         .params(r#"{"left"?: pt, "right"?: pt, "firstLine"?: pt (negative = hanging)}"#),
+        CommandSpec::new("para.increaseSpaceBefore", "Increase Space Before Paragraph", "Layout › Paragraph", |s, _| {
+            format::step_spacing(s, true, 6.0)
+        }),
+        CommandSpec::new("para.decreaseSpaceBefore", "Decrease Space Before Paragraph", "Layout › Paragraph", |s, _| {
+            format::step_spacing(s, true, -6.0)
+        }),
+        CommandSpec::new("para.increaseSpaceAfter", "Increase Space After Paragraph", "Layout › Paragraph", |s, _| {
+            format::step_spacing(s, false, 6.0)
+        }),
+        CommandSpec::new("para.decreaseSpaceAfter", "Decrease Space After Paragraph", "Layout › Paragraph", |s, _| {
+            format::step_spacing(s, false, -6.0)
+        }),
         CommandSpec::new("para.lineSpacing", "Line and Paragraph Spacing", "Home › Paragraph", line_spacing)
             .params(r#"{"value": number (multiple) } | {"atLeast": pt} | {"exactly": pt}"#),
         CommandSpec::new("para.single", "Single Spacing", "Home › Paragraph › Line Spacing", |s, _| ls(s, LineSpacing::Multiple(1.0))).key("Mod+1"),

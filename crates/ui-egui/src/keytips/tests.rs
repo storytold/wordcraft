@@ -778,6 +778,29 @@ fn the_text_highlight_color_keytip_turns_highlighter_mode_on() {
 }
 
 #[test]
+fn pinned_spacing_button_works_with_its_keytip() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable as _;
+    let mut a = app();
+    let command = "para.increaseSpaceAfter";
+    let count = a.session.ribbon.qat().len() as i64;
+    a.run("tools.customizeRibbon", serde_json::json!({"qatAdd": command})).unwrap();
+    a.run("tools.customizeRibbon", serde_json::json!({"qatMove": {"command": command, "by": -count}})).unwrap();
+    let mut h = harness(a);
+    h.get_by_role_and_label(Role::Button, "Increase Space After Paragraph");
+    let gap = |app: &WordApp| {
+        let s = &app.session;
+        s.doc.styles.resolve_para(&s.doc.para_at(&s.sel.focus).unwrap().props).space_after
+    };
+    let initial = gap(h.state());
+    h.input_mut().events.push(key_event(egui::Key::F10, true, egui::Modifiers::NONE));
+    crate::test_harness::frame(&mut h);
+    h.input_mut().events.push(key_event(egui::Key::Num1, true, egui::Modifiers::NONE));
+    crate::test_harness::frames(&mut h, 3);
+    assert!(gap(h.state()) > initial);
+}
+
+#[test]
 fn qat_keytips_follow_custom_order_and_skip_disabled_commands() {
     let mut a = app();
     a.run("tools.customizeRibbon", serde_json::json!({"qatAdd": "format.bold"})).unwrap();
