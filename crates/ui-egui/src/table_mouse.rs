@@ -49,7 +49,8 @@ struct TableDrag {
     /// Where the selection was last made to (a drag from a selection area selects as it goes).
     sent: (f32, f32),
     /// The selection that last selecting made, so the release paints only while it is still the
-    /// one the gesture made (a command may have replaced it while the button was down).
+    /// one the gesture made. `None` once a command has replaced it while the button was down
+    /// (checked before the gesture selects again), and for a gesture that never paints.
     selected: Option<wordcraft_engine::Selection>,
     /// The resize reach at the press (page points).
     reach: f32,
@@ -325,11 +326,27 @@ impl<'a> TableMouse<'a> {
         if let Some(placed) = self.pages.iter().find(|placed| placed.page == d.page) {
             d.to = page_point(placed, pos);
         }
+        self.check_owned(&mut d);
         if d.target.spot != Spot::Handle && d.to != d.sent && self.app.run_keep_view("table.selectAt", Self::drag_params(&d)).is_ok() {
             d.sent = d.to;
-            d.selected = Some(self.app.session.sel.clone());
+            self.note_selected(&mut d);
         }
         *cx.press_slot::<TableDrag>() = Some(d);
+    }
+
+    /// Before the gesture selects again: if the live selection is no longer the one it made, a command
+    /// replaced it, and the gesture must not paint (selecting again would hide that).
+    fn check_owned(&self, d: &mut TableDrag) {
+        if d.selected.as_ref() != Some(&self.app.session.sel) {
+            d.selected = None;
+        }
+    }
+
+    /// The gesture just selected: the live selection is the one it made, unless it lost ownership.
+    fn note_selected(&self, d: &mut TableDrag) {
+        if d.selected.is_some() {
+            d.selected = Some(self.app.session.sel.clone());
+        }
     }
 
     /// The button went up at `pos` after `clicks` presses in a row. A handle moves the table when the pointer
@@ -357,18 +374,19 @@ impl<'a> TableMouse<'a> {
             }
             return;
         }
+        self.check_owned(&mut d);
         if d.to != d.sent {
             if let Err(e) = self.app.run_keep_view("table.selectAt", Self::drag_params(&d)) {
                 self.app.status(e);
                 return;
             }
-            d.selected = Some(self.app.session.sel.clone());
+            self.note_selected(&mut d);
         } else if matches!(d.target.spot, Spot::Cell(..)) && clicks == 2 {
             if let Err(e) = self.app.run("table.selectRow", json!({})) {
                 self.app.status(e);
                 return;
             }
-            d.selected = Some(self.app.session.sel.clone());
+            self.note_selected(&mut d);
         }
         // The table owns this gesture, so the canvas's text release won't paint it. Only the
         // selection the gesture made is painted: one a command put in its place meanwhile is not.
