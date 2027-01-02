@@ -28,6 +28,24 @@ use crate::WordApp;
 const NEW_KEY: &str = "newStyle";
 const MODIFY_KEY: &str = "modifyStyle";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Strikethrough {
+    #[default]
+    None,
+    Single,
+    Double,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Capitalization {
+    #[default]
+    Normal,
+    SmallCaps,
+    AllCaps,
+}
+
 /// The values of Modify Style.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ModifyStyleForm {
@@ -37,6 +55,8 @@ pub(crate) struct ModifyStyleForm {
     size: f64,
     bold: bool,
     italic: bool,
+    strikethrough: Strikethrough,
+    capitalization: Capitalization,
     /// `RRGGBB`, or "auto".
     color: String,
     before: f64,
@@ -85,6 +105,21 @@ impl ModifyStyleForm {
             size: f64::from(rc.size),
             bold: rc.bold,
             italic: rc.italic,
+            // When both flags are set, show the effect the layout engine draws.
+            strikethrough: if rc.double_strike {
+                Strikethrough::Double
+            } else if rc.strike {
+                Strikethrough::Single
+            } else {
+                Strikethrough::None
+            },
+            capitalization: if rc.caps {
+                Capitalization::AllCaps
+            } else if rc.small_caps {
+                Capitalization::SmallCaps
+            } else {
+                Capitalization::Normal
+            },
             color: match rc.color {
                 wordcraft_doc::TextColor::Rgb(c) => c.hex(),
                 wordcraft_doc::TextColor::Auto => "auto".into(),
@@ -121,6 +156,15 @@ impl ModifyStyleForm {
         }
         if w.is_none_or(|w| w.italic != self.italic) {
             chr.insert("italic".into(), json!(self.italic));
+        }
+        // A changed choice must also turn off the other effect, which may come from a base style.
+        if w.is_none_or(|w| w.strikethrough != self.strikethrough) {
+            chr.insert("strike".into(), json!(self.strikethrough == Strikethrough::Single));
+            chr.insert("doubleStrike".into(), json!(self.strikethrough == Strikethrough::Double));
+        }
+        if w.is_none_or(|w| w.capitalization != self.capitalization) {
+            chr.insert("smallCaps".into(), json!(self.capitalization == Capitalization::SmallCaps));
+            chr.insert("caps".into(), json!(self.capitalization == Capitalization::AllCaps));
         }
         // Automatic too, as the Font dialog sends it; an unparsable colour sends none.
         if w.is_none_or(|w| w.color != self.color)
@@ -310,6 +354,22 @@ fn body(ui: &mut Ui, form: &mut ModifyStyleForm, catalog: &Arc<Catalog>, setting
             Field::new(label(tl!("Size:")))
                 .show(ui, |ui, _| NumberField::new(label(tl!("Size:")), Bind::bound(&mut size)).range(1.0..=1638.0).step(0.5).show(ui));
             Field::new(label(tl!("Color:"))).show(ui, |ui, _| TextField::new(label(tl!("Color:")), Bind::bound(&mut form.color)).show(ui));
+            Field::new(label(tl!("Strikethrough:"))).show(ui, |ui, _| {
+                let entries = [
+                    Entry::new(Strikethrough::None, label(tl!("None"))),
+                    Entry::new(Strikethrough::Single, label(tl!("Single"))),
+                    Entry::new(Strikethrough::Double, label(tl!("Double"))),
+                ];
+                Select::new(label(tl!("Strikethrough:")), Bind::bound(&mut form.strikethrough), &entries).show(ui);
+            });
+            Field::new(label(tl!("Capitalization:"))).show(ui, |ui, _| {
+                let entries = [
+                    Entry::new(Capitalization::Normal, label(tl!("Normal"))),
+                    Entry::new(Capitalization::SmallCaps, label(tl!("Small caps"))),
+                    Entry::new(Capitalization::AllCaps, label(tl!("All caps"))),
+                ];
+                Select::new(label(tl!("Capitalization:")), Bind::bound(&mut form.capitalization), &entries).show(ui);
+            });
             form.size = size.unwrap_or(form.size);
             Row::new().show(ui, |ui, _| {
                 Checkbox::new(Bind::bound(&mut form.bold)).label(label(tl!("Bold"))).id_salt("bold").show(ui);
@@ -410,6 +470,8 @@ impl StackDialog for ModifyStyleDialog {
             "after" => f.after = value.as_f64().ok_or_else(wrong)?,
             "bold" => f.bold = value.as_bool().ok_or_else(wrong)?,
             "italic" => f.italic = value.as_bool().ok_or_else(wrong)?,
+            "strikethrough" => f.strikethrough = serde_json::from_value(value).map_err(|_| wrong())?,
+            "capitalization" => f.capitalization = serde_json::from_value(value).map_err(|_| wrong())?,
             "align" => f.align = value.as_str().ok_or_else(wrong)?.to_string(),
             "left" => f.left = value.as_f64().ok_or_else(wrong)?,
             "right" => f.right = value.as_f64().ok_or_else(wrong)?,
@@ -434,6 +496,8 @@ impl StackDialog for ModifyStyleDialog {
             "color": f.color,
             "bold": f.bold,
             "italic": f.italic,
+            "strikethrough": f.strikethrough,
+            "capitalization": f.capitalization,
             "before": f.before,
             "after": f.after,
             "align": f.align,

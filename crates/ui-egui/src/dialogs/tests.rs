@@ -3243,6 +3243,38 @@ fn manage_styles_opens_on_caret_style() {
     assert_eq!(fields_of(h.state(), "manageStyles")["selected"], "Heading1", "explicit style param still overrides caret style");
 }
 
+/// #4544: switching effects overrides the inherited alternative, without pinning untouched effects.
+#[test]
+fn modify_style_changes_inherited_text_effects_and_leaves_other_pairs_alone() {
+    let mut a = app_with("Body text.");
+    a.run("styles.modify", json!({"style": "Normal", "chr": {"doubleStrike": true, "smallCaps": true}})).unwrap();
+    let mut h = app_harness(a);
+    h.run_steps(2);
+    let id = open_named(&mut h, "modifyStyle", json!({"style": "Heading1"}));
+    let fields = fields_of(h.state(), "modifyStyle");
+    assert_eq!(fields["strikethrough"], "double");
+    assert_eq!(fields["capitalization"], "smallCaps");
+    let ctx = h.ctx.clone();
+    assert!(h.state_mut().dialog_host.set_json_field(&ctx, id, "strikethrough", json!("dotted")).is_err());
+    assert_eq!(fields_of(h.state(), "modifyStyle")["strikethrough"], "double");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Strikethrough:").click();
+    h.run_steps(3);
+    h.get_by_label("Single").click();
+    h.run_steps(2);
+    assert_eq!(fields_of(h.state(), "modifyStyle")["strikethrough"], "single");
+    press(&mut h, "OK");
+    let chr = &h.state().session.doc.styles.get("Heading1").unwrap().chr;
+    assert_eq!((chr.strike, chr.double_strike), (Some(true), Some(false)));
+    assert_eq!((chr.caps, chr.small_caps), (None, None));
+
+    open_named(&mut h, "modifyStyle", json!({"style": "Strong"}));
+    set_field(&mut h, "modifyStyle", "capitalization", json!("allCaps"));
+    press(&mut h, "OK");
+    let chr = &h.state().session.doc.styles.get("Strong").unwrap().chr;
+    assert_eq!((chr.caps, chr.small_caps), (Some(true), Some(false)));
+    assert_eq!((chr.strike, chr.double_strike), (None, None));
+}
+
 /// #5833: Modify Style rejects a tab it does not draw and keeps the previous selection.
 #[test]
 fn modify_style_rejects_unsupported_tab() {
