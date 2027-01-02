@@ -1,0 +1,1 @@
+- 2026-12-26 · Paragraph borders and shading look as in Word: the box stands a little out past the text, double lines are drawn and spaced at their full size, a page break in a text frame no longer starts a page, and captions numbered per chapter start over at each heading.

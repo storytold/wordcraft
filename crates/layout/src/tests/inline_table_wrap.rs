@@ -791,8 +791,8 @@ fn inline_table_moves_nested_paint_with_a_merged_restart_without_moving_short_co
         );
         let outlines = items.iter().filter_map(|item| match item {
             Placed::Rule { x0, y0, x1, y1, border } if border.color == Some(NESTED_BORDER) => {
-                // Double horizontal rules have two outer edges 1.2 widths from the centreline.
-                let outset = if (x1 - x0).abs() > EPS { 1.2 * NESTED_BORDER_WIDTH } else { 0.0 };
+                // Double horizontal rules have two outer edges 1.5 widths from the centreline.
+                let outset = if (x1 - x0).abs() > EPS { 1.5 * NESTED_BORDER_WIDTH } else { 0.0 };
                 Some((y0.min(*y1) - outset, y0.max(*y1) + outset))
             }
             _ => None,
@@ -848,7 +848,7 @@ fn initial_inline_table_clears_nested_stroke_when_a_drawing_moves_it_down() {
                 Placed::Rule { x0, y0, x1, y1, border }
                     if border.color == Some(NESTED_BORDER) && y0 == y1 && x0.min(*x1) < picture.right() && x0.max(*x1) > picture.x =>
                 {
-                    Some(y0 - 1.2 * NESTED_BORDER_WIDTH)
+                    Some(y0 - 1.5 * NESTED_BORDER_WIDTH)
                 }
                 _ => None,
             })
@@ -861,6 +861,43 @@ fn initial_inline_table_clears_nested_stroke_when_a_drawing_moves_it_down() {
             assert!(rows[0].1.y < picture.bottom() - EPS);
             assert!(painted_top < rows[0].1.y - EPS, "unobstructed placement keeps the ordinary row origin");
         }
+    }
+}
+
+/// ODF's width is a whole double border's, so a table with one goes where it goes with a single one
+/// as wide, beside a drawing and, by what a merged row's nested table paints, below it.
+#[test]
+fn inline_table_with_an_odf_double_border_is_placed_like_with_a_single_one() {
+    let first_cell = |style: BorderStyle, nested: bool| {
+        let borders = Some(Borders::all(Border { style, ..Border::single(NESTED_BORDER_WIDTH) }));
+        let mut doc = cover(Wrap::Square, WrapText::BothSides, false);
+        doc.settings.odf = Some(Default::default());
+        let width = if nested { doc.last_section.text_width() } else { 150.0 };
+        let Block::Para(p) = Arc::make_mut(&mut doc.body[0]) else { panic!("expected cover paragraph") };
+        let InlineObject::Image { h, .. } = &mut p.objects[0] else { panic!("expected cover picture") };
+        *h = 100.0;
+        let outer = table(&mut doc, width, 2);
+        if nested {
+            for (row, merge) in outer.rows.iter_mut().zip([VMerge::Restart, VMerge::Continue]) {
+                row.props.height = Some(20.0);
+                row.props.height_rule = HeightRule::Exact;
+                row.cells[0].props.vmerge = merge;
+            }
+            let mut blocks = nested_paint_fixture(24.0);
+            let Block::Table(inner) = Arc::make_mut(&mut blocks[0]) else { panic!("expected nested table") };
+            inner.props.borders = borders;
+            outer.rows[0].cells[0].blocks = blocks;
+        } else {
+            outer.props.borders = borders;
+        }
+        let layout = lay(&doc);
+        let (cell, picture) = (cells(&layout, 0)[0].1, drawing(&layout));
+        assert_eq!(cell.y >= picture.bottom(), nested, "beside the drawing, or below it: {cell:?} {picture:?}");
+        cell
+    };
+    for nested in [false, true] {
+        let (double, single) = (first_cell(BorderStyle::Double, nested), first_cell(BorderStyle::Single, nested));
+        assert!((double.x - single.x).abs() < EPS && (double.y - single.y).abs() < EPS, "nested {nested}: {double:?} {single:?}");
     }
 }
 

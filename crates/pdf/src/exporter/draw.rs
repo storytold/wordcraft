@@ -357,12 +357,13 @@ impl Exporter<'_> {
                 s.set_stroke(Some(stroke(w, Some(StrokeDash { array, offset: 0.0 }), LineCap::Butt)));
                 seg(s, 0.0, 0.0);
             }
-            LineStyle::Double => {
-                // Two thinner lines either side of the centre line.
+            LineStyle::Double | LineStyle::BorderDouble => {
+                // Two lines either side of the centre line, thinner ones for text.
+                let (off, line) = if style == LineStyle::Double { (w * 0.9, w * 0.6) } else { (w, w) };
                 let (dx, dy) = (x1 - x0, y1 - y0);
                 let len = (dx * dx + dy * dy).sqrt().max(1e-3);
-                let (nx, ny) = (-dy / len * w * 0.9, dx / len * w * 0.9);
-                s.set_stroke(Some(stroke(w * 0.6, None, LineCap::Butt)));
+                let (nx, ny) = (-dy / len * off, dx / len * off);
+                s.set_stroke(Some(stroke(line, None, LineCap::Butt)));
                 seg(s, nx, ny);
                 seg(s, -nx, -ny);
             }

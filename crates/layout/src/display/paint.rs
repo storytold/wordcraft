@@ -109,8 +109,9 @@ pub enum Stroke {
     /// Three thin lines side by side (a `triple` border).
     Triple,
     Wave,
-    /// Word's border patterns (paragraph, cell and table borders): dots one width on, one off;
-    /// dashes three on, one off; dash and dot.
+    /// Word's border patterns (paragraph, cell and table borders): two lines of the width with a gap
+    /// as wide between them; dots one width on, one off; dashes three on, one off; dash and dot.
+    BorderDouble,
     BorderDotted,
     BorderDashed,
     BorderDotDash,
@@ -126,7 +127,7 @@ impl Stroke {
             Stroke::BorderDotted => Some(&[1.0, 1.0]),
             Stroke::BorderDashed => Some(&[3.0, 1.0]),
             Stroke::BorderDotDash => Some(&[3.0, 1.0, 1.0, 1.0]),
-            Stroke::Solid | Stroke::Double | Stroke::Triple | Stroke::Wave => None,
+            Stroke::Solid | Stroke::Double | Stroke::BorderDouble | Stroke::Triple | Stroke::Wave => None,
         }
     }
 }

@@ -1067,6 +1067,28 @@ fn flat_lines_in_a_group_are_drawn() {
     assert_eq!(flat, empty + 2, "the horizontal and the vertical line, not the one without length");
 }
 
+/// Word draws a double border as two lines of its size with a gap as wide between them. In an ODF
+/// document the size is the whole border's.
+#[test]
+fn a_double_border_is_two_lines_and_a_gap_of_one_width() {
+    use wordcraft_doc::props::{Border, BorderStyle, Borders};
+    let lines = |odf: bool| {
+        let mut p = Paragraph::with_text("Ruled", CharProps::default());
+        let line = Border { style: BorderStyle::Double, width: 3.0, color: None, space: 1.0 };
+        p.props.borders = Some(Borders { bottom: Some(line), ..Default::default() });
+        let mut d = Document::new();
+        d.settings.odf = odf.then(Default::default);
+        d.body = vec![para_block(p)];
+        let mut found = stroked_segments(&export(&d, &PdfOptions { tagged: false, ..Default::default() }).unwrap());
+        found.sort_by(|l, r| l.0.y.total_cmp(&r.0.y));
+        let [(a, _, w), (b, _, v)] = found[..] else { panic!("two lines, got {found:?}") };
+        assert!((w - v).abs() < 1e-3 && (b.y - a.y - 2.0 * w).abs() < 1e-3, "{found:?}");
+        w
+    };
+    assert!((lines(false) - 3.0).abs() < 1e-3);
+    assert!((lines(true) - 1.0).abs() < 1e-3);
+}
+
 /// #1740: a triple border is three lines in the PDF (it was drawn as a double one).
 #[test]
 fn triple_borders_export_three_lines() {

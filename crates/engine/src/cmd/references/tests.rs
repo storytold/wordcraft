@@ -1544,6 +1544,34 @@ fn quoted_field_argument_backslash_escapes() {
     assert_eq!(text_result(r#"TITLE "ab" \* Upper"#, new_property_value(r#"TITLE "ab" \* Upper"#).unwrap()), "AB");
 }
 
+/// `SEQ \s 1` starts over at each heading of level 1, found by the built-in style's name: localized
+/// Word writes ids like `1` or `berschrift1` for `heading 1`. A custom style of that name is no heading.
+#[test]
+fn seq_starts_over_at_a_heading_with_a_localized_style_id() {
+    for (builtin, expected) in [(true, ["1", "1"]), (false, ["1", "2"])] {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("One\nFig \nTwo\nFig "));
+        let sheet = std::sync::Arc::make_mut(&mut s.doc.styles);
+        sheet.upsert(wordcraft_doc::Style { id: "1".into(), name: "heading 1".into(), builtin, ..Default::default() });
+        for (i, path) in s.doc.para_paths(StoryRef::Body).into_iter().enumerate() {
+            let p = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+            if i % 2 == 0 {
+                p.props.style = Some("1".into());
+            } else {
+                let instr = r"SEQ Figure \* ARABIC \s 1".into();
+                let field = InlineObject::Field { instr, result: "9".into(), locked: false, dirty: false, code: false, form: String::new() };
+                p.insert_object(0, field, &CharProps::default()).unwrap();
+            }
+        }
+        let mut results = Vec::new();
+        output_fields(&s.doc).expect("fresh numbers").objects_in_reading_order(&mut |o| {
+            if let InlineObject::Field { result, .. } = o {
+                results.push(result.clone());
+            }
+        });
+        assert_eq!(results, expected, "built in: {builtin}");
+    }
+}
+
 /// Output (PDF, print, page images) shows the body's unlocked SEQ, STYLEREF and REF fields with
 /// their fresh results, as Word fills them in when it prints or exports even with "Update fields
 /// before printing" off; NUMWORDS and a locked field keep their stored results there, and the

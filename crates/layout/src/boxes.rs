@@ -447,7 +447,6 @@ pub(crate) fn layout_box(ctx: &mut Ctx, input: BoxInput<'_>) -> BoxLayout {
                 if below {
                     edges.bottom = 0.0;
                 }
-                edges.joined = [above, below];
                 let lead = pl.lines.first().map_or(0.0, |l| l.top.max(0.0)) + edges.top;
                 if above && Band::reaches_up(prev_band, &pl, 0.0, width, cell_edges) {
                     edges.up = (y + lead - prev_end).max(0.0);
@@ -826,9 +825,9 @@ pub(crate) fn joined(doc: &Document, blocks: &Blocks, i: usize, j: Option<usize>
 
 /// The room a paragraph's top or bottom border takes in the text flow: its distance from the
 /// text plus its width (Word).
-fn border_room(b: Option<Border>) -> f32 {
+fn border_room(b: Option<Border>, odf: bool) -> f32 {
     b.filter(Border::is_visible).map_or(0.0, |b| {
-        let extent = b.space + b.width;
+        let extent = b.space + display::rule_extent(&b, odf);
         if extent.is_finite() { extent.max(0.0) } else { 0.0 }
     })
 }
@@ -836,14 +835,12 @@ fn border_room(b: Option<Border>) -> f32 {
 /// How a piece of a paragraph meets the paragraphs around it: the room taken by its top and
 /// bottom borders (0: none drawn there — the paragraph goes on from or into one of its border
 /// group, or it is split there) and how far its shading and side borders reach up to join the
-/// paragraph above in its group, and whether it goes on from the paragraph above and into the one
-/// below in that group (its side lines don't run on past those ends).
+/// paragraph above in its group.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Edges {
     pub(crate) top: f32,
     pub(crate) bottom: f32,
     pub(crate) up: f32,
-    pub(crate) joined: [bool; 2],
 }
 
 impl Edges {
@@ -851,10 +848,9 @@ impl Edges {
     pub(crate) fn own(pl: &ParaLayout, l0: usize, l1: usize) -> Edges {
         let b = pl.rp.borders.unwrap_or_default();
         Edges {
-            top: if l0 == 0 { border_room(b.top) } else { 0.0 },
-            bottom: if l1 >= pl.lines.len() { border_room(b.bottom) } else { 0.0 },
+            top: if l0 == 0 { border_room(b.top, pl.odf) } else { 0.0 },
+            bottom: if l1 >= pl.lines.len() { border_room(b.bottom, pl.odf) } else { 0.0 },
             up: 0.0,
-            joined: [false; 2],
         }
     }
 
@@ -895,7 +891,7 @@ impl Band {
     /// shading.
     pub(crate) fn of(pl: &ParaLayout, x: f32, width: f32, cell_edges: Option<(f32, f32)>) -> Option<Band> {
         let color = pl.rp.shading.filter(|_| pl.rp.borders.is_none())?;
-        let (left, right) = reach_cell_edges(text_sides(pl, x, width), width, cell_edges.map_or((None, None), |(l, r)| (Some(l), Some(r))));
+        let (left, right) = reach_cell_edges(pl, text_sides(pl, x, width), width, cell_edges.map_or((None, None), |(l, r)| (Some(l), Some(r))));
         Some(Band { color, left, right })
     }
 
@@ -1105,22 +1101,27 @@ fn shade_to_cell_edges(items: &mut [Placed], pl: &ParaLayout, width: f32, cell_e
         if *color != shade {
             continue;
         }
-        let (l, r) = reach_cell_edges((rect.x, rect.right()), width, (left, right));
+        let (l, r) = reach_cell_edges(pl, (rect.x + pl.box_outset.0, rect.right() - pl.box_outset.1), width, (left, right));
         *rect = Rect::new(l, rect.y, r - l, rect.h);
     }
 }
 
-/// The sides `(l, r)` of a fill in a text column `width` wide once it reaches out to the cell's
-/// edges `(left, right)` (a side without one stays): a side at the column's edge, or beyond it,
-/// goes out to the cell's.
-fn reach_cell_edges((l, r): (f32, f32), width: f32, (left, right): (Option<f32>, Option<f32>)) -> (f32, f32) {
+/// The sides a fill of paragraph `pl` is drawn with, `(l, r)` its sides before the outset, in a text
+/// column `width` wide in a cell with the edges `(left, right)` (`None`: that side stays): a side
+/// at the column's edge, or beyond it, goes out to the cell's; the others stand out by the outset,
+/// inside the cell.
+fn reach_cell_edges(pl: &ParaLayout, (l, r): (f32, f32), width: f32, (left, right): (Option<f32>, Option<f32>)) -> (f32, f32) {
+    let (out_l, out_r) = (l - pl.box_outset.0, r + pl.box_outset.1);
     let l = match left {
         Some(left) if l <= 0.01 => l.min(left),
-        _ => l,
+        // ODF's outset is padding the indent holds: past the cell it is the indent's doing.
+        Some(left) if !pl.odf => out_l.max(left),
+        _ => out_l,
     };
     let r = match right {
         Some(right) if r >= width - 0.01 => r.max(right),
-        _ => r,
+        Some(right) if !pl.odf => out_r.min(right),
+        _ => out_r,
     };
     (l, r)
 }
@@ -1151,26 +1152,23 @@ pub(crate) fn push_para(
     let (y_own, e) = if shared { (y + own.top - first.top, Edges { top: 0.0, up: 0.0, ..e }) } else { (y, e) };
     let (left, right) = text_sides(pl, x, width);
     let (top, bottom) = (y_own - e.top - e.up, y + h + e.bottom);
-    // The outer edges of the side borders.
+    // The outer edges of the box, side borders included.
     let sides = pl.rp.borders.unwrap_or_default();
-    let (lx, rx) = (left - border_room(sides.left), right + border_room(sides.right));
+    let (lx, rx) = (left - pl.box_outset.0 - border_room(sides.left, pl.odf), right + pl.box_outset.1 + border_room(sides.right, pl.odf));
     if let Some(c) = pl.rp.shading {
-        let pad = pl.rp.borders.as_ref().map(|b| b.left.map(|l| l.space).unwrap_or(4.0)).unwrap_or(0.0);
-        let (sl, sr) = (lx.min(left - pad), rx.max(right + pad));
-        items.push(Placed::Fill { rect: Rect::new(sl, top, sr - sl, bottom - top), color: c });
+        items.push(Placed::Fill { rect: Rect::new(lx, top, rx - lx, bottom - top), color: c });
     }
     items.push(lines);
     if let Some(b) = &pl.rp.borders {
-        // All four lines lie beyond their distance from the text (`lx`, `rx`: the side lines'
-        // outer edges); `box_rules` runs the top and bottom over the side lines to those edges.
-        let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |t| t.width / 2.0);
+        // All four lines lie beyond their distance from the text; `box_rules` runs the top and
+        // bottom over the side lines to the box's edges, where a line with none to meet ends.
+        let half = |o: Option<Border>| o.filter(Border::is_visible).map_or(0.0, |t| display::rule_extent(&t, pl.odf) / 2.0);
         let (cl, cr) = (lx + half(b.left), rx - half(b.right));
         let tb = b.top.filter(|t| e.top > 0.0 && t.is_visible());
         let bb = b.bottom.filter(|t| e.bottom > 0.0 && t.is_visible());
-        let ty = tb.map_or(top, |t| y_own - t.space - t.width / 2.0);
-        let by = bb.map_or(bottom, |t| y + h + t.space + t.width / 2.0);
-        // Open at the top where it goes on over the shared line.
-        box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], [e.joined[0] || shared, e.joined[1]]);
+        let ty = tb.map_or(top, |t| y_own - t.space - display::rule_extent(&t, pl.odf) / 2.0);
+        let by = bb.map_or(bottom, |t| y + h + t.space + display::rule_extent(&t, pl.odf) / 2.0);
+        box_rules(items, (cl, ty, cr, by), [tb, bb, b.left, b.right], |_, met| met.map_or(0.0, |m| display::rule_reach(&m, pl.odf)));
     }
     y + h
 }
@@ -1236,24 +1234,23 @@ pub(crate) fn join_shading(items: &mut Vec<Placed>, reading: &mut Vec<usize>) {
 }
 
 /// The visible lines of a border box with corners `(x0, y0)` and `(x1, y1)` (`[top, bottom, left,
-/// right]`), ending square as Word draws them: a top or bottom line runs on over half the side
-/// line it meets, or half its own width where there is none, so single-line boxes close at the
-/// corners; a side line runs on to the outer edge of the top or bottom line it meets, or by half
-/// its own width where there is none, unless the box goes on there (`joined`: at the top, at the
-/// bottom).
-pub(crate) fn box_rules(items: &mut Vec<Placed>, (x0, y0, x1, y1): (f32, f32, f32, f32), sides: [Option<Border>; 4], joined: [bool; 2]) {
+/// right]`), ending square as Word draws them: a line runs on past each corner by `over` (the
+/// line, the one it meets there), half the line it meets, so single-line boxes close.
+pub(crate) fn box_rules(
+    items: &mut Vec<Placed>,
+    (x0, y0, x1, y1): (f32, f32, f32, f32),
+    sides: [Option<Border>; 4],
+    over: impl Fn(Border, Option<Border>) -> f32,
+) {
     let [top, bottom, left, right] = sides.map(|b| b.filter(Border::is_visible));
-    let half = |t: &Border| display::rule_width(t) / 2.0;
     for (t, y) in [(top, y0), (bottom, y1)] {
         if let Some(t) = t {
-            let over = |side: Option<Border>| half(&side.unwrap_or(t));
-            items.push(Placed::Rule { x0: x0 - over(left), y0: y, x1: x1 + over(right), y1: y, border: t });
+            items.push(Placed::Rule { x0: x0 - over(t, left), y0: y, x1: x1 + over(t, right), y1: y, border: t });
         }
     }
     for (t, x) in [(left, x0), (right, x1)] {
         if let Some(t) = t {
-            let end = |o: Option<Border>, joined: bool| if joined { 0.0 } else { half(&o.unwrap_or(t)) };
-            items.push(Placed::Rule { x0: x, y0: y0 - end(top, joined[0]), x1: x, y1: y1 + end(bottom, joined[1]), border: t });
+            items.push(Placed::Rule { x0: x, y0: y0 - over(t, top), x1: x, y1: y1 + over(t, bottom), border: t });
         }
     }
 }

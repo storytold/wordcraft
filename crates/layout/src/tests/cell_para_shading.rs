@@ -8,6 +8,8 @@ use wordcraft_geom::Rect;
 
 const CELL: Rgb = Rgb(0xFF, 0, 0);
 const PARA: Rgb = Rgb(0xBF, 0xBF, 0xBF);
+/// How far shading stands out past the paragraph's indents (Word).
+const OUTSET: f32 = 1.5;
 
 /// The page's fills, laid out from a one-cell red table holding `p`.
 fn page_fills(p: Paragraph) -> Vec<(Rgb, Rect)> {
@@ -66,8 +68,22 @@ fn wrapped_paragraph_shading_covers_the_cell_margins_on_every_line() {
 #[test]
 fn indented_paragraph_shading_starts_at_its_indent() {
     let (cell, para) = fills("Header", 20.0);
-    assert!((para.x - (cell.x + 1.4 + 20.0)).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
+    assert!((para.x - (cell.x + 1.4 + 20.0 - OUTSET)).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
     assert!((para.right() - cell.right()).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
+}
+
+/// With no cell margin to stand in, the shading of a paragraph indented by less than its outset ends
+/// at the cell's edge.
+#[test]
+fn slightly_indented_paragraph_shading_stays_in_a_cell_without_margins() {
+    for bidi in [false, true] {
+        let mut p = rtl_para(0.5);
+        p.props.bidi = Some(bidi);
+        p.props.indent_right = Some(0.5);
+        let f = page_fills_with_margin(p, 0.0);
+        let (cell, para) = (fill(&f, CELL), fill(&f, PARA));
+        assert!(para.x >= cell.x - 0.01 && para.right() <= cell.right() + 0.01, "bidi {bidi}: cell {cell:?} paragraph {para:?}");
+    }
 }
 
 #[test]
@@ -90,8 +106,8 @@ fn bordered_paragraph_shading_stays_within_its_borders() {
     let f = page_fills_with_margin(p, 5.4);
     let (cell, para) = (fill(&f, CELL), fill(&f, PARA));
     // The fill reaches the border rules, not the cell's edges.
-    assert!((para.x - 75.9).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
-    assert!((para.right() - 168.1).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
+    assert!((para.x - (75.9 - OUTSET)).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
+    assert!((para.right() - (168.1 + OUTSET)).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
     assert!(para.x > cell.x + 1.0 && para.right() < cell.right() - 1.0, "cell {cell:?} paragraph {para:?}");
     assert!(para.y >= cell.y && para.bottom() <= cell.bottom(), "cell {cell:?} paragraph {para:?}");
 }
@@ -118,7 +134,7 @@ fn rtl_paragraph_shading_stops_at_its_start_indent_on_the_right() {
     let f = page_fills(rtl_para(20.0));
     let (cell, para) = (fill(&f, CELL), fill(&f, PARA));
     assert!((para.x - cell.x).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
-    assert!((para.right() - (cell.right() - 1.4 - 20.0)).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
+    assert!((para.right() - (cell.right() - 1.4 - 20.0 + OUTSET)).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
 }
 
 #[test]
@@ -129,6 +145,6 @@ fn rtl_bordered_paragraph_shading_stays_within_its_borders() {
     p.props.borders = Some(Borders { top: side, left: side, bottom: side, right: side, ..Default::default() });
     let f = page_fills_with_margin(p, 5.4);
     let (cell, para) = (fill(&f, CELL), fill(&f, PARA));
-    assert!((para.x - 75.9).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
-    assert!((para.right() - 168.1).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
+    assert!((para.x - (75.9 - OUTSET)).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
+    assert!((para.right() - (168.1 + OUTSET)).abs() < 0.01, "cell {cell:?} paragraph {para:?}");
 }
