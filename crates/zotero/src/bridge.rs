@@ -533,6 +533,9 @@ impl Bridge {
             };
             let url = format!("{PLACEHOLDER_URL}{key}");
             let Some((a, b)) = find_link(s, &url) else { return Err(format!("placeholder {key} was not found")) };
+            if !fields::can_insert_at(&s.doc, &a) {
+                return Err("a citation can't go here (only in the text, a footnote or an endnote)".into());
+            }
             self.begin_edit(s);
             let text = s.doc.copy_range(&a, &b);
             let mut text = text;
