@@ -16,6 +16,9 @@ use wordcraft_doc::props::{Rgb, TextColor, VMerge};
 use wordcraft_doc::table::Table;
 use wordcraft_doc::{Block, Document, Paragraph, PartKind, Path, Pos, StoryRef};
 
+mod function_words;
+mod text_language;
+
 /// Most issues reported (a hostile document can't make the report huge).
 const MAX_ISSUES: usize = 500;
 /// This many empty paragraphs in a row look like spacing made with Enter.
@@ -23,10 +26,11 @@ const BLANK_RUN: usize = 3;
 
 /// The checker's findings for `doc`, errors first, then warnings, then tips.
 pub fn check(doc: &Document) -> Vec<Value> {
-    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()] };
+    let mut c = Checker { doc, issues: [Vec::new(), Vec::new(), Vec::new()], language: Vec::new(), layer_cache: None, field_cover: None };
     c.document_language();
     c.run();
     c.visual_headings();
+    c.language_tips();
     let mut issues: Vec<Value> = c.issues.into_iter().flatten().collect();
     issues.truncate(MAX_ISSUES);
     issues
@@ -36,6 +40,13 @@ struct Checker<'a> {
     doc: &'a Document,
     /// Findings by severity: errors, warnings, tips.
     issues: [Vec<Value>; 3],
+    /// `textLanguage` tips, held back until every other finding is in.
+    language: Vec<Value>,
+    /// The `textLanguage` table style layers of the last table seen: story, innermost table path
+    /// (`None` outside tables), layers.
+    layer_cache: Option<(StoryRef, Option<Path>, std::rc::Rc<[Option<wordcraft_doc::CharProps>]>)>,
+    /// The range fields of the story being checked, for `textLanguage`.
+    field_cover: Option<text_language::FieldCover>,
 }
 
 fn at(story: StoryRef, path: &Path, off: usize) -> Pos {
@@ -157,6 +168,7 @@ impl Checker<'_> {
             }
             self.links(story, &path, p);
             self.contrast(story, &path, p, rp.shading, background);
+            self.text_language(story, &path, p);
         }
         self.blank_run(&blank);
         for tp in tables {
