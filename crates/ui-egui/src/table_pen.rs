@@ -194,7 +194,7 @@ impl CanvasTool for TablePenCanvasTool<'_> {
                     && let Some(pg) = page_under(self.body.pages, p)
                 {
                     let [x, y] = page_xy(pg, p);
-                    if let Some(e) = table_draw::erase_target(layout, pg.page, x, y) {
+                    if let Some(e) = table_draw::eraser_hit(layout, &self.app.session.doc, pg.page, x, y) {
                         line(
                             screen(pg.page, e.from.0, e.from.1),
                             screen(pg.page, e.to.0, e.to.1),
