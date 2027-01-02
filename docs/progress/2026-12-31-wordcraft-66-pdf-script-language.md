@@ -1,0 +1,1 @@
+- 2026-12-31 · PDF export keeps a script-specific default language such as Arabic in the catalog and XMP when it is the only language specified (#66).
