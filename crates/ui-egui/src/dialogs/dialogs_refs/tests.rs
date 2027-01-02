@@ -65,6 +65,104 @@ fn caption_dialog_numbers_with_chapters() {
     assert_eq!(a.prefs().caption_labels, vec!["Plate".to_string()]);
 }
 
+#[test]
+fn caption_labels_stay_distinct_in_a_translated_interface() {
+    let mut a = app("Chart");
+    a.ui.caption_labels = vec!["Figură".into(), "Chart".into()];
+    let f = CaptionForm::read(&a);
+    let previous = crate::i18n::current();
+    crate::i18n::apply_language(crate::i18n::fixture_lang("ro", "\tFigure\tFigură\n\tChart\tDiagramă\n\tTable\tTabel\n"));
+    let shown = ["Figure", "Figură", "Chart", "Table"].map(|name| f.display_label(name).to_owned());
+    crate::i18n::apply_language(previous);
+    assert_eq!(shown, ["Figure", "Figură", "Chart", "Tabel"]);
+}
+
+#[test]
+fn caption_dialog_can_continue_a_documents_labels_without_importing_them() {
+    let mut a = app("Chart\nPhoto");
+    a.run("select.text", json!({"text": "Chart"})).unwrap();
+    a.run("references.caption", json!({"label": "Figură", "text": "First"})).unwrap();
+    let bytes = wordcraft_engine::io::save_bytes("chart.docx", &a.session.doc).unwrap();
+    let reopened = wordcraft_engine::io::open_bytes("chart.docx", &bytes).unwrap();
+    let mut a = WordApp::new(Session::new(reopened), Services::default());
+    a.run("select.text", json!({"text": "Photo"})).unwrap();
+    a.run("references.caption", json!({})).unwrap();
+    let mut f = form::<CaptionForm>(&a);
+    assert!(f.labels.iter().any(|label| label == "Figură"));
+    f.label = "Figură".into();
+    f.prepare(&a);
+    assert_eq!(f.preview(), "Figură 2");
+    close(&mut a);
+    a.run("references.caption", f.params()).unwrap();
+    assert!(a.session.doc.plain_text(StoryRef::Body).contains("Figură 2"));
+    assert!(a.prefs().caption_labels.is_empty());
+    a.ui.caption_labels.push("Figură".into());
+    assert_eq!(CaptionForm::read(&a).labels.iter().filter(|s| *s == "Figură").count(), 1);
+}
+
+/// Setting a field from outside, as an agent does, rebuilds the form from its JSON. A label that
+/// only the document has still can't be deleted.
+#[test]
+fn a_documents_label_cannot_be_deleted_after_a_field_is_set_from_outside() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let mut a = app("Chart\nPhoto");
+    a.ui.caption_labels.push("Plate".into());
+    a.run("select.text", json!({"text": "Chart"})).unwrap();
+    a.run("references.caption", json!({"label": "Map", "text": "First"})).unwrap();
+    let id = crate::dialogs::open(&mut a, "caption", &json!({})).expect("Insert Caption opens");
+    let mut h = crate::test_harness::builder().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        |ui, app: &mut WordApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        a,
+    );
+    h.run_steps(4);
+    let ctx = h.ctx.clone();
+    for (label, deletable) in [("Plate", true), ("Map", false)] {
+        h.state_mut().dialog_host.set_json_field(&ctx, id, "label", json!(label)).expect("the label is a field");
+        h.run_steps(3);
+        let button = h.get_by_role_and_label(Role::Button, "Delete Label");
+        assert_eq!(!button.accesskit_node().is_disabled(), deletable, "{label}");
+    }
+}
+
+/// Two processes have the same profile open. The idle one has no local change to trigger
+/// a settings merge before Insert Caption opens.
+#[test]
+fn caption_dialog_sees_labels_saved_by_another_process() {
+    use craft::settings::{SettingsStore, SharedSettings};
+    let dir = std::env::temp_dir().join(format!("wc-caption-labels-{}", std::process::id()));
+    let window = || app("A chart").with_settings(SharedSettings::new(SettingsStore::open_at(&dir).0));
+    let (mut first, mut second) = (window(), window());
+    first.ui.caption_labels.push("Figură".into());
+    assert!(matches!(first.flush_prefs(), Some(Ok(()))));
+    second.run("references.caption", json!({})).unwrap();
+    let mut f = form::<CaptionForm>(&second);
+    assert_eq!(f.labels.iter().filter(|s| *s == "Figură").count(), 1);
+    // The label we just discovered can be deleted here and stays deleted after a restart.
+    f.deleted.push("Figură".into());
+    f.applied(&mut second, Filed::Act(caption::DELETE_LABEL), Ok(&[]));
+    assert!(matches!(second.flush_prefs(), Some(Ok(()))));
+    assert!(window().ui.caption_labels.is_empty());
+    first.run("references.caption", json!({})).unwrap();
+    assert!(!form::<CaptionForm>(&first).labels.iter().any(|s| s == "Figură"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn new_caption_label_is_available_immediately_in_a_second_window() {
+    use craft::settings::{SettingsStore, SharedSettings};
+    let dir = std::env::temp_dir().join(format!("wc-caption-new-{}", std::process::id()));
+    let window = || app("A chart").with_settings(SharedSettings::new(SettingsStore::open_at(&dir).0));
+    let mut first = window();
+    caption::NewLabelForm { name: "Tabel".into() }.applied(&mut first, Filed::Ok, Ok(&[]));
+    assert_eq!(window().ui.caption_labels, ["Tabel"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Delete Label drops the label the form deleted, not a custom label that the app took in (from
 /// another WordCraft process) after the form opened.
 #[test]

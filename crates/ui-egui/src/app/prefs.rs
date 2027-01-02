@@ -168,6 +168,28 @@ impl WordApp {
         }
     }
 
+    /// An idle process does not save, so it may not have seen another process's label changes.
+    /// Refresh just this list on opening Insert Caption, never on a paint pass.
+    pub(crate) fn refresh_caption_labels(&mut self) {
+        use craft::settings::{Location, OpenOptions, SettingsStore, Source};
+
+        let Some(settings) = self.settings.clone() else { return };
+        let mut store = settings.lock();
+        let Some(dir) = store.dir().map(ToOwned::to_owned) else { return };
+        if store.is_dirty() || store.get().caption_labels != self.ui.caption_labels {
+            // Merge pending edits through the regular save path. A failed save keeps the local list.
+            drop(store);
+            let _ = self.flush_prefs();
+            return;
+        }
+        let (saved, report) = SettingsStore::<Prefs>::read(&OpenOptions::new(Location::Dir(dir)));
+        if matches!(report.source, Source::File) && !report.has_problems() && saved.caption_labels != self.ui.caption_labels {
+            // Advance the merge base too, so Delete Label works for a newly discovered name.
+            self.ui.caption_labels = saved.caption_labels;
+            store.update_loaded(|p| p.caption_labels.clone_from(&self.ui.caption_labels));
+        }
+    }
+
     /// Takes the lists that a save merged with another WordCraft process's changes
     /// ([`craft::settings::SettingsStore::take_merged_change`]): those that [`Prefs`]' merge rule
     /// merges entry by entry, each as [`WordApp::apply_prefs`] takes it. Without them, the next save

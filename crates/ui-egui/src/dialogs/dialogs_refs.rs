@@ -33,6 +33,9 @@ pub use toc::{FiguresForm, TocForm};
 /// Opens the References dialog `name`, over `parent` when it is a child. `None` for a name this
 /// module does not own.
 pub(crate) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option<DialogId>) -> Option<DialogId> {
+    if name == "caption" || (parent.is_none() && matches!(name, "newLabel" | "captionNumbering")) {
+        app.refresh_caption_labels();
+    }
     match name {
         "caption" => Some(open_form(app, parent, CaptionForm::read(app))),
         "newLabel" | "captionNumbering" => {
