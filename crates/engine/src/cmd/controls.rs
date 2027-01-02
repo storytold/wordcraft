@@ -365,6 +365,24 @@ pub fn refuses_paragraph(s: &Session) -> bool {
     })
 }
 
+/// Whether the paragraph breaks in a text are suppressed where it goes in: a one-line
+/// control takes no paragraph break, so the text stays one paragraph there. A control that
+/// takes no typing (a check box, a drop-down) is left before the text goes in, so its
+/// breaks are honored like any other text's.
+///
+/// The whole selection has to be in that control: the text goes in where the selection
+/// was, and a selection that reaches out of the control takes its marker with it, so the
+/// caret ends up outside, where the breaks are honored. Both ends of the selection are
+/// checked, so a backward selection is held to the same rule.
+pub fn suppresses_paragraph_breaks(s: &Session) -> bool {
+    let Some(r) = s.doc.control_at(&s.sel.focus) else { return false };
+    if !refuses_paragraph(s) || !r.control.kind.takes_typing() {
+        return false;
+    }
+    let (a, b) = s.sel.ordered();
+    s.doc.control_at(&a).is_some_and(|start| start.start == r.start && start.end == r.end) && r.contains(&b)
+}
+
 /// Before a deletion or a cut: a selection from in front of a check box to behind its mark takes
 /// the control's end too, one more step that nobody sees, so that the box goes whole. Where a box
 /// that was put in behind a mark ends together with the box around it, both go. One whose contents
