@@ -309,6 +309,8 @@ fn similar_formatting_from_select_and_styles_stops_at_the_first_match() {
     for pane in [false, true] {
         h.state_mut().run("caret.set", json!({"pos":Pos::body(1,1)})).unwrap();
         h.run_steps(2);
+        // Each entry point has to produce the message itself, not leave the last one's.
+        h.state_mut().status = None;
         if pane {
             h.state_mut().run("view.stylesPane", json!({"value":true})).unwrap();
             h.run_steps(3);
@@ -322,6 +324,7 @@ fn similar_formatting_from_select_and_styles_stops_at_the_first_match() {
         }
         h.run_steps(4);
         assert_eq!(h.state().session.sel.ordered(), (Pos::body(0, 0), Pos::body(0, 5)));
-        assert!(status_text(h.state()).is_some_and(|s| s.contains("first of 2")));
+        assert!(status_text(h.state()).is_some_and(|s| s.contains("first of 2")), "pane={pane}: the status comes from this activation");
+        assert!(h.state().canvas.focused(&h.ctx), "pane={pane}: the page has the keyboard after the first match");
     }
 }

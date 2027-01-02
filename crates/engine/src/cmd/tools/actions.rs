@@ -286,7 +286,8 @@ pub(super) fn hf_nav(s: &mut Session, dir: i32) -> CmdResult {
     sel_result(s)
 }
 
-/// The most ranges `select.similar` returns; `runs` still counts every match.
+/// The most ranges `select.similar` returns; `runs` still counts every match in the paragraphs
+/// `para_paths` reaches (cells nested deeper than [`wordcraft_doc::PARA_WALK_DEPTH`] are skipped).
 const MAX_SIMILAR_RANGES: usize = 500;
 
 /// Until separate selections are supported, select only the first match. Return the first
