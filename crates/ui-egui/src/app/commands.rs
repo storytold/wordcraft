@@ -573,8 +573,10 @@ impl WordApp {
         let retry = matches!(id, "file.open" | "file.newFromTemplate").then(|| params.clone());
         let retry_path = retry.clone();
         let r = self.execute(id, params);
+        // One of several picked files asks for nothing: the pick names it instead (#2158).
         if let (Err(e), Some(params)) = (&r, retry)
             && wordcraft_engine::io::needs_password(e)
+            && !self.opening_several
         {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("");
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
@@ -1436,7 +1438,7 @@ impl WordApp {
                 let ext = pending.unwrap_or_else(|| "pdf".into());
                 (self.export_request(&ext), file_dialogs::AfterPick::Export { ext })
             }
-            _ => (PickRequest::open("document"), file_dialogs::AfterPick::OpenDocument { document }),
+            _ => (PickRequest::open_many("document"), file_dialogs::AfterPick::OpenDocument { document }),
         };
         let request = request.fallback(true);
         let inside_roots = |dir: &std::path::PathBuf| wordcraft_engine::file_access::check_read(&dir.to_string_lossy()).is_ok();

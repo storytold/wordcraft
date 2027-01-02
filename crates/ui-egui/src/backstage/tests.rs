@@ -167,6 +167,40 @@ fn browse_from_start_explains_a_failed_open_and_allows_retry() {
     assert!(focused, "Browse kept keyboard focus for the retry");
 }
 
+/// #2158 with #1464: several files picked by Browse from the empty window, none of which opens.
+/// The Open page's alert names each file with its own cause, as it does for one file.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn browse_from_start_explains_each_of_several_failed_opens() {
+    let dir = craft_testkit::TempDir::new("browse-several").unwrap();
+    let partial = dir.file("partial.docx").unwrap();
+    let absent = dir.file("absent.docx").unwrap();
+    let bytes = wordcraft_engine::io::save_bytes("plain.docx", &wordcraft_doc::Document::from_text("Pine/elm/oak")).unwrap();
+    std::fs::write(&partial, &bytes[..bytes.len() / 2]).unwrap();
+    let _ = std::fs::remove_file(&absent);
+    // The cause without the path it may begin with: the alert names the file itself.
+    let causes = [&partial, &absent].map(|path| {
+        let cause = wordcraft_engine::io::open_path(path).expect_err("the file does not open");
+        cause.strip_prefix(&format!("{}: ", path.display())).map(str::to_owned).unwrap_or(cause)
+    });
+    assert_ne!(causes[0], causes[1], "two causes to tell apart");
+
+    let files = Arc::new(ScriptedFiles::held());
+    let mut app = app_with_files(&files);
+    assert!(app.start_screen());
+    let mut h = harness(app, egui::vec2(1440.0, 900.0));
+    h.get_by_label("Open").click();
+    h.run_steps(4);
+    h.get_by_label("Browse…").click();
+    h.run_steps(4);
+    assert!(files.answer(Picked::Paths(vec![partial, absent])).is_some(), "Browse requested a file");
+    h.run_steps(4);
+    assert!(!h.state().has_document() && h.state().ui.backstage && h.state().ui.backstage_page == "open");
+    for (name, cause) in [("partial.docx", &causes[0]), ("absent.docx", &causes[1])] {
+        assert!(announces_open_failure(&h, name, cause), "the alert gives {name} with {cause}");
+    }
+}
+
 /// #2938: opening a deleted file from Recent keeps File open and the page shows the error instead
 /// of closing it on a greyed-out window.
 #[test]

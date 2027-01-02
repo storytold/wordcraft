@@ -145,6 +145,7 @@ impl WordApp {
             ctx: None,
             ime_origin: false,
             user_origin: false,
+            opening_several: false,
             read_aloud_error: None,
             autosave_path: None,
             autosave_choice: None,
