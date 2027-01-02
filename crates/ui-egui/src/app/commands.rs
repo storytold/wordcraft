@@ -1245,6 +1245,14 @@ impl WordApp {
                 self.canvas.open_url = Some("https://discord.gg/artcraft".into());
                 json!({})
             }
+            "ui.systemTextPointer" => {
+                match p.get("value") {
+                    None => {}
+                    Some(Value::Bool(on)) => self.ui.system_text_pointer = *on,
+                    Some(_) => return Some(Err("`value` must be true or false".into())),
+                }
+                json!({"systemTextPointer": self.ui.system_text_pointer})
+            }
             "ui.caretAnimation" => {
                 // File › Options › Advanced › Animation: `value` true or false turns the caret's
                 // glide and fading blink on or off; no value reads it.
@@ -1678,6 +1686,7 @@ pub(crate) fn works_without_document(id: &str) -> bool {
             | "ui.fileBrowser"
             | "ui.makeDefaultApp"
             | "ui.discord"
+            | "ui.systemTextPointer"
             | "ui.caretAnimation"
             | "ui.startScreen"
             | "ui.citations.provider"

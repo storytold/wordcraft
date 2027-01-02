@@ -4822,9 +4822,18 @@ fn text_cursor_by_shell_uses_painted_ibeam_only_on_native_windows() {
     use craft::behavior::cursor::{Cursor, CursorIcon as BehaviorCursorIcon, PaintedCursor};
     use craft::host::target::{Os, Runtime, ShellInfo};
 
-    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Native)), Cursor::Painted(PaintedCursor::IBeam));
-    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native)), Cursor::System(BehaviorCursorIcon::Text));
-    assert_eq!(super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web)), Cursor::System(BehaviorCursorIcon::Text));
+    assert_eq!(
+        super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Native), false),
+        Cursor::Painted(PaintedCursor::IBeam)
+    );
+    assert_eq!(
+        super::input::text_cursor(&ShellInfo::default().os(Os::Linux).runtime(Runtime::Native), false),
+        Cursor::System(BehaviorCursorIcon::Text)
+    );
+    assert_eq!(
+        super::input::text_cursor(&ShellInfo::default().os(Os::Windows).runtime(Runtime::Web), false),
+        Cursor::System(BehaviorCursorIcon::Text)
+    );
 }
 
 /// #7802: on native Windows the system crosshair is a monochrome XOR cursor that turns white over a

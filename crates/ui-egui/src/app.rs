@@ -242,7 +242,7 @@ impl WordApp {
         env.motion = self.ui.animations.motion_drawn(self.software_drawing);
         env.sizes = std::sync::Arc::clone(&APP_SIZES);
         // Windows can show its own I-beam white over a light field (#7757, #8983); other platforms ignore this.
-        env.values.set(WindowsTextCursor::Painted);
+        env.values.set(if self.ui.system_text_pointer { WindowsTextCursor::System } else { WindowsTextCursor::Painted });
         env
     }
 

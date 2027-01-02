@@ -18,7 +18,8 @@ fn with_model<R: 'static>(app: &mut WordApp, motion_full: bool, f: impl FnOnce(&
         job: Option<Box<dyn FnOnce(&mut WordApp, bool) -> R>>,
         out: Option<R>,
     }
-    let job: Box<dyn FnOnce(&mut WordApp, bool) -> R> = Box::new(move |app, full| f(&mut OptionsModel::new(app, 1.0, full)));
+    let job: Box<dyn FnOnce(&mut WordApp, bool) -> R> =
+        Box::new(move |app, full| f(&mut OptionsModel::new(app, 1.0, full, &craft::host::target::ShellInfo::current())));
     let state = State { app: std::mem::replace(app, self::app()), job: Some(job), out: None };
     let mut h = crate::test_harness::builder().build_ui_state(
         move |_ui, st: &mut State<R>| {
@@ -1081,4 +1082,36 @@ fn interface_size_steps_from_auto_percent() {
 
     let stepped = h.state().ui.interface_size.percent().expect("stepping from Auto should set a manual percent");
     assert!(stepped > 51, "stepping up from Auto should start from Auto size, got {stepped}%");
+}
+
+#[test]
+fn system_text_pointer_survives_restart_for_windows_pages_and_fields() {
+    use craft::host::target::{Caps, Os, Runtime, ShellInfo};
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let windows = |a| {
+        let shell = ShellInfo::current().os(Os::Windows).runtime(Runtime::Native).caps(Caps::native(Os::Windows));
+        crate::test_harness::builder_with(move || craft::ui::InstallSpec::new(shell, std::sync::Arc::new(craft::ui::testing::windows::NoWindows)))
+            .with_size(egui::vec2(1440.0, 1000.0))
+            .build_eframe(move |_| a)
+    };
+    let mut a = app();
+    a.run("ui.backstage", json!({"value":true, "page":"options", "pane":"advanced"})).unwrap();
+    let mut h = windows(a);
+    h.run_steps(4);
+    h.get_by_role_and_label(Role::CheckBox, "Use the system text pointer (I-beam)").click();
+    h.run_steps(3);
+    let mut restored = app();
+    restored.apply_prefs(serde_json::from_value(serde_json::to_value(h.state().prefs()).unwrap()).unwrap());
+    let mut h = windows(restored);
+    h.run_steps(4);
+    let page = h.state().canvas.shown.pages[0].rect;
+    let size = h.get_all_by_role(Role::TextInput).find(|n| n.value().is_some_and(|s| s.trim().parse::<f64>().is_ok())).unwrap().rect();
+    for at in [page.center_top() + egui::vec2(0.0, 150.0), size.center()] {
+        h.hover_at(at);
+        h.run_steps(3);
+        assert!(h.output().platform_output.cursor_image.is_none());
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::Text);
+    }
 }
