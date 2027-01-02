@@ -135,6 +135,9 @@ crate; WordCraft supplies the tools, resources and instructions. What that means
 - A `tools/call` whose declared arguments do not match the tool's schema (a missing required
   argument or one of the wrong type) or that names an unknown tool returns a tool result with
   `isError: true` naming the problem, not a JSON-RPC error.
+- A `batch` tool call stops once its serialized results pass 64 MiB (even with `keepGoing: true`),
+  returning `isError: true` with a last `omitted: true` entry naming the command whose result was
+  left out (or, for a failed command whose error did not fit, a short form of its error).
 - An extra top-level argument the tool's schema does not list is ignored and the call runs, as it
   did before the shared core (#6972); the schemas leave the argument object open, so a client
   following one may send it. Only the top level is affected: `execute`'s `params` are the
@@ -305,7 +308,7 @@ test source in File › Options › Language and on the bar's Install.
 | `list_commands` | every command (filter with `query`) — over 270 of them |
 | `execute` | run one command: `{command: "insert.table", params: {rows: 3, cols: 4}}` (an empty table; for a filled one use `insert_table`) |
 | `insert_table` | insert a filled table in one call: `{values: [["Month", "Cases"], ["January", 12]], header: true, style?}` (same as `insert.spreadsheet`). Omit `style` to use GridTable1Light when present or the normal insert-table style. |
-| `batch` | run several commands in order |
+| `batch` | run several commands in order (stops on error unless `keepGoing`, and always at 64 MiB of results) |
 | `new_document` | blank, sample, letter, resume, report; opens beside the open documents |
 | `open_document` / `save_document` | docx, doc (open only), odt, rtf, html, md, tex, txt, json; save also pdf, png |
 | `list_documents` | the open documents: `id`, `title`, `path`, `dirty`, `active` |

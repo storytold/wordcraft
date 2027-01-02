@@ -112,7 +112,7 @@ fn listed_tools() -> Value {
         tool(
             "batch",
             "Run several commands",
-            "Run commands in order; stops at the first error unless keepGoing. `doc` sends every command to that open document.",
+            "Run commands in order; stops at the first error unless keepGoing, and always once the results pass 64 MiB (the last entry then has omitted: true and says which command's result was left out). `doc` sends every command to that open document.",
             with_doc(obj(
                 json!({"commands": {"type": "array", "items": {"type": "object", "properties": {"command": {"type": "string"}, "params": {"type": "object"}}, "required": ["command"]}}, "keepGoing": {"type": "boolean"}}),
                 &["commands"]
@@ -238,6 +238,47 @@ fn with_active_id(b: &mut dyn Backend, r: Result<Value, String>) -> Result<Value
     Ok(v)
 }
 
+/// Most bytes of results one `batch` keeps for its reply.
+const MAX_BATCH_OUTPUT: usize = 64 << 20;
+
+/// Most double-escaped JSON bytes kept from a failed command's error in an `omitted` entry.
+const MAX_OMITTED_ERROR: usize = 200;
+
+/// Length of `s` written as a JSON string, counted without keeping the escaped text.
+fn json_string_len(s: &str) -> usize {
+    s.bytes().fold(2usize, |len, b| {
+        let add = match b {
+            b'"' | b'\\' | 0x08..=0x0a | 0x0c | 0x0d => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+        len.saturating_add(add)
+    })
+}
+
+/// Short form of `e` whose double-escaped JSON string fits in `MAX_OMITTED_ERROR` bytes
+/// (including any trailing `"…"`).
+fn short_error(e: &str) -> String {
+    let char_cost = |ch: char| match ch {
+        '"' | '\\' => 4,
+        '\u{08}' | '\t' | '\n' | '\u{0c}' | '\r' => 3,
+        c if (c as u32) < 0x20 => 7,
+        c => c.len_utf8(),
+    };
+    let (mut used, mut cut) = (0usize, 0usize);
+    for (i, ch) in e.char_indices() {
+        let c = char_cost(ch);
+        if used + c > MAX_OMITTED_ERROR {
+            return format!("{}…", &e[..cut]);
+        }
+        used += c;
+        if used + 3 <= MAX_OMITTED_ERROR {
+            cut = i + ch.len_utf8();
+        }
+    }
+    e.to_string()
+}
+
 fn wrap(r: Result<Value, String>) -> ToolResult {
     match r {
         Ok(v) => ToolResult::json(&v),
@@ -288,20 +329,61 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
         },
         "batch" => {
             let keep = a.get("keepGoing").and_then(Value::as_bool).unwrap_or(false);
+            let commands = a.get("commands").and_then(Value::as_array).cloned().unwrap_or_default();
             let mut out = Vec::new();
-            for c in a.get("commands").and_then(Value::as_array).cloned().unwrap_or_default() {
+            // Counted as the reply stores it: the array is text content, so its quotes and
+            // backslashes are escaped again.
+            let cost = |entry: &Value| json_string_len(&entry.to_string()) - 1;
+            let omitted_error = |detail: Option<&str>| match detail {
+                Some(e) => {
+                    format!("the batch's results passed {MAX_BATCH_OUTPUT} bytes; this command failed ({e}) and the commands after it did not run")
+                }
+                None => format!(
+                    "the batch's results passed {MAX_BATCH_OUTPUT} bytes; this command's result is left out and the commands after it did not run"
+                ),
+            };
+            // Reserve room for the largest `omitted` entry any command in this batch could produce
+            // (the longest double-escaped id, `ok: false`, and a short error at `MAX_OMITTED_ERROR`
+            // double-escaped bytes), so switching to `omitted` never passes `MAX_BATCH_OUTPUT`.
+            let worst_id = commands
+                .iter()
+                .filter_map(|c| c.get("command").and_then(Value::as_str))
+                .max_by_key(|id| json_string_len(&json!(id).to_string()))
+                .unwrap_or("");
+            let worst_short = "a".repeat(MAX_OMITTED_ERROR);
+            let reserve = cost(&json!({"command": worst_id, "ok": false, "omitted": true, "error": omitted_error(Some(&worst_short))}));
+            // What the results hold so far: past MAX_BATCH_OUTPUT the batch stops, rather than
+            // keeping copies of a document command after command until the reply is written.
+            // The array's own brackets and quotes come first, and each entry brings a comma.
+            let mut size = json_string_len("[]");
+            let total = commands.len();
+            for (i, c) in commands.into_iter().enumerate() {
                 let id = c.get("command").and_then(Value::as_str).unwrap_or("");
                 let r = exec(b, id, c.get("params").cloned().unwrap_or(json!({})), doc);
                 let failed = r.is_err();
-                out.push(match r {
-                    Ok(v) => json!({"command": id, "ok": true, "result": v}),
-                    Err(e) => json!({"command": id, "ok": false, "error": e}),
-                });
-                if failed && !keep {
+                let (entry, detail) = match r {
+                    Ok(v) => (json!({"command": id, "ok": true, "result": v}), None),
+                    Err(e) => (json!({"command": id, "ok": false, "error": e}), Some(e)),
+                };
+                let next = size.saturating_add(cost(&entry));
+                let need_reserve = if i + 1 < total { reserve } else { 0 };
+                let fits_with_reserve = next.saturating_add(need_reserve) <= MAX_BATCH_OUTPUT;
+                let stop_for_budget = if failed { next > MAX_BATCH_OUTPUT || !fits_with_reserve } else { !fits_with_reserve };
+                if fits_with_reserve || (failed && next <= MAX_BATCH_OUTPUT) {
+                    size = next;
+                    out.push(entry);
+                } else {
+                    // `ok` stays the command's own outcome: a command that ran keeps its effect.
+                    let short = detail.as_deref().map(short_error);
+                    out.push(json!({"command": id, "ok": !failed, "omitted": true, "error": omitted_error(short.as_deref())}));
+                }
+                if (failed && !keep) || stop_for_budget {
                     return ToolResult { content: vec![json!({"type": "text", "text": Value::Array(out).to_string()})], is_error: true };
                 }
             }
-            ToolResult::json(&Value::Array(out))
+            // Compact, as the budget above counts it (pretty-printing would add indentation the
+            // budget never saw).
+            ToolResult::text(Value::Array(out).to_string())
         }
         "new_document" => {
             let r = exec(b, "file.new", json!({"template": st("template").unwrap_or("blank")}), None);
@@ -431,6 +513,152 @@ mod tests {
         assert_eq!(b.seen.take().expect("called").1["doc"], json!(7));
         call_tool(&mut b, "execute", &json!({"command": "text.insert", "params": {"text": "x"}}));
         assert!(b.seen.take().expect("called").1.get("doc").is_none());
+    }
+
+    /// A backend whose every result is `payload` (1 MiB of text or quotes, say).
+    struct FixedReply {
+        payload: String,
+        calls: usize,
+    }
+
+    impl Backend for FixedReply {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+            self.calls += 1;
+            Ok(Value::String(self.payload.clone()))
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "fixed".into()
+        }
+    }
+
+    #[test]
+    fn json_string_len_matches_serde_json() {
+        let mut sample: String = (0u8..=0x7f).map(char::from).collect();
+        sample.push_str("héllo — 日本語");
+        assert_eq!(json_string_len(&sample), serde_json::to_string(&sample).unwrap().len());
+        assert_eq!(json_string_len(""), serde_json::to_string("").unwrap().len());
+    }
+
+    /// Many small results are counted at their real length: what fits is not cut.
+    #[test]
+    fn a_batch_that_fits_exactly_is_sent_whole() {
+        let commands: Vec<Value> = (0..1000).map(|_| json!({"command": "edit.copy"})).collect();
+        let mut b = FixedReply { payload: "x".repeat(67_052), calls: 0 };
+        let r = call_tool(&mut b, "batch", &json!({"commands": commands}));
+        let sent = json_string_len(r.content[0]["text"].as_str().unwrap_or_default());
+        assert!(!r.is_error && b.calls == 1000, "{} commands ran, {sent} bytes", b.calls);
+        assert!(MAX_BATCH_OUTPUT - sent < 1_000, "{sent}");
+    }
+
+    #[test]
+    fn a_batch_budgets_the_escaped_text_it_returns() {
+        // Each result is 2 MiB as JSON and 4 MiB once the array is stored as text.
+        let commands: Vec<Value> = (0..40).map(|_| json!({"command": "edit.copy"})).collect();
+        let mut b = FixedReply { payload: "\"".repeat(1 << 20), calls: 0 };
+        let r = call_tool(&mut b, "batch", &json!({"commands": commands, "keepGoing": true}));
+        assert!(r.is_error);
+        assert!(b.calls <= (MAX_BATCH_OUTPUT >> 22) + 1, "{} commands ran", b.calls);
+        // The whole reply is within the budget, what says which result is missing included, and close to it.
+        let sent = json_string_len(r.content[0]["text"].as_str().unwrap_or_default());
+        assert!(sent <= MAX_BATCH_OUTPUT && sent > MAX_BATCH_OUTPUT - (5 << 20), "{sent}");
+    }
+
+    #[test]
+    fn a_batch_stops_once_its_results_pass_the_output_budget() {
+        // 200 commands of 1 MiB results each kept 200 MiB until the reply; it stops at 64 MiB.
+        let commands: Vec<Value> = (0..200).map(|_| json!({"command": "edit.copy"})).collect();
+        let mut b = FixedReply { payload: "x".repeat(1 << 20), calls: 0 };
+        assert!(!b.has_ui());
+        assert_eq!(b.describe(), "fixed");
+        let r = call_tool(&mut b, "batch", &json!({"commands": commands, "keepGoing": true}));
+        assert!(r.is_error);
+        assert!(b.calls <= (MAX_BATCH_OUTPUT >> 20) + 1, "{} commands ran", b.calls);
+        let text = r.content[0]["text"].as_str().unwrap_or_default();
+        assert!(json_string_len(text) <= MAX_BATCH_OUTPUT, "{}", json_string_len(text));
+        assert!(text.contains("left out"));
+        // The command whose result was dropped still ran, so it is not reported as failed.
+        let last = serde_json::from_str::<Value>(text).unwrap().as_array().unwrap().last().cloned().unwrap();
+        assert_eq!((last["ok"].clone(), last["omitted"].clone()), (json!(true), json!(true)));
+        // A small batch is untouched.
+        let r = call_tool(&mut b, "batch", &json!({"commands": [{"command": "edit.copy"}]}));
+        assert!(!r.is_error);
+        // Its reply is the compact text the budget counts, with no pretty-printing on top.
+        let text = r.content[0]["text"].as_str().unwrap_or_default();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(text, parsed.to_string());
+    }
+
+    #[test]
+    fn a_batch_reserves_room_for_a_later_longer_command_id() {
+        let long_id = "\"".repeat(200_000);
+        let mut commands: Vec<Value> = (0..63).map(|_| json!({"command": "a"})).collect();
+        commands.push(json!({"command": long_id}));
+        commands.push(json!({"command": "tail"}));
+        let mut b = FixedReply { payload: "x".repeat(1 << 20), calls: 0 };
+        let r = call_tool(&mut b, "batch", &json!({"commands": commands, "keepGoing": true}));
+        assert!(r.is_error);
+        let text = r.content[0]["text"].as_str().unwrap_or_default();
+        assert!(json_string_len(text) <= MAX_BATCH_OUTPUT, "{}", json_string_len(text));
+        let arr = serde_json::from_str::<Value>(text).unwrap();
+        let last = arr.as_array().unwrap().last().unwrap();
+        assert_eq!(last["omitted"], json!(true));
+    }
+
+    #[test]
+    fn a_failed_command_at_the_budget_keeps_its_error() {
+        struct Scripted {
+            replies: Vec<Result<Value, String>>,
+            calls: usize,
+        }
+        impl Backend for Scripted {
+            fn call(&mut self, _: &str, _: Value) -> Result<Value, String> {
+                let r = self.replies[self.calls].clone();
+                self.calls += 1;
+                r
+            }
+            fn has_ui(&self) -> bool {
+                false
+            }
+            fn describe(&self) -> String {
+                "scripted".into()
+            }
+        }
+
+        // Fill up to ~63.99 MiB, leaving ~300 bytes under the cap (inside the omitted reserve).
+        let filler_len = MAX_BATCH_OUTPUT - 350;
+        let small_err = "missing bookmark `intro`";
+        let mut b = Scripted {
+            replies: vec![Ok(Value::String("x".repeat(filler_len - 100))), Err(small_err.to_string()), Ok(Value::String("never".into()))],
+            calls: 0,
+        };
+        let commands = json!([{"command": "a"}, {"command": "b"}, {"command": "c"}]);
+        let r = call_tool(&mut b, "batch", &json!({"commands": commands, "keepGoing": true}));
+        assert!(r.is_error);
+        assert_eq!(b.calls, 2);
+        let text = r.content[0]["text"].as_str().unwrap_or_default();
+        assert!(json_string_len(text) <= MAX_BATCH_OUTPUT, "{}", json_string_len(text));
+        let arr = serde_json::from_str::<Value>(text).unwrap();
+        let last = arr.as_array().unwrap().last().unwrap();
+        assert_eq!(last["ok"], json!(false));
+        assert!(last.get("omitted").is_none());
+        assert_eq!(last["error"], json!(small_err));
+
+        // When the error itself does not fit under the cap, `omitted` carries a short form of it.
+        let huge_err = format!("bad param: {}\x01\"\\", "z".repeat(4096));
+        let mut b =
+            Scripted { replies: vec![Ok(Value::String("x".repeat(filler_len - 500))), Err(huge_err), Ok(Value::String("never".into()))], calls: 0 };
+        let r = call_tool(&mut b, "batch", &json!({"commands": commands, "keepGoing": true}));
+        assert!(r.is_error);
+        assert_eq!(b.calls, 2);
+        let text = r.content[0]["text"].as_str().unwrap_or_default();
+        assert!(json_string_len(text) <= MAX_BATCH_OUTPUT, "{}", json_string_len(text));
+        let arr = serde_json::from_str::<Value>(text).unwrap();
+        let last = arr.as_array().unwrap().last().unwrap();
+        assert_eq!((last["ok"].clone(), last["omitted"].clone()), (json!(false), json!(true)));
+        assert!(last["error"].as_str().unwrap().contains("bad param:"));
     }
 
     /// The window's screenshot reply carries the picture as `base64`; the tool returns it as an image.
