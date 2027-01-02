@@ -21,7 +21,8 @@ fn slot_of_mut(slot: wordcraft_layout::HfSlot, set: &mut wordcraft_doc::section:
 
 /// The header (or footer) shown on the caret's page/section (including an inherited one from an
 /// earlier section), or a newly created one in the caret's section if none exists yet (#5855).
-pub(super) fn shown_or_create_hf_part(s: &mut Session, header: bool) -> u32 {
+/// Return the owning section's direction too, so editing a linked part uses its own context.
+pub(super) fn shown_or_create_hf_part(s: &mut Session, header: bool) -> (u32, bool) {
     let sec = crate::cmd::page::hf_section_of_focus(s);
     let slot = {
         let layout = s.layout();
@@ -29,16 +30,17 @@ pub(super) fn shown_or_create_hf_part(s: &mut Session, header: bool) -> u32 {
         page.and_then(|pg| layout.pages.get(pg)).map(|pg| pg.hf_slot).unwrap_or_default()
     };
     let sections = s.doc.sections();
-    if let Some(id) = sections
+    if let Some(found) = sections
         .iter()
         .take(sec + 1)
         .rev()
-        .find_map(|(_, sp)| slot_of(slot, if header { &sp.headers } else { &sp.footers }))
-        .filter(|id| s.doc.parts.contains_key(id))
+        .find_map(|(_, sp)| slot_of(slot, if header { &sp.headers } else { &sp.footers }).map(|id| (id, sp.rtl)))
+        .filter(|(id, _)| s.doc.parts.contains_key(id))
     {
-        return id;
+        return found;
     }
-    hf_part(s, header)
+    let rtl = sections.get(sec).is_some_and(|(_, sp)| sp.rtl);
+    (hf_part(s, header), rtl)
 }
 
 /// The header (or footer) of the caret's section in the slot the caret's page uses (first page,

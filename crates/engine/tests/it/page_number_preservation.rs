@@ -396,3 +396,53 @@ fn reopened_cached_page_numbers_keep_noops_and_gallery_changes() {
         }
     }
 }
+
+#[test]
+fn page_number_positions_are_visual_in_rtl_sections_and_styles() {
+    for top in [true, false] {
+        let position = if top { "top" } else { "bottom" };
+        for section_rtl in [false, true] {
+            let mut doc = Document::from_text("Body");
+            doc.last_section.rtl = section_rtl;
+            if !section_rtl {
+                Arc::make_mut(&mut doc.styles).get_mut("Normal").unwrap().para.bidi = Some(true);
+            }
+            let mut s = Session::new(doc);
+            let check = |doc: &Document, side: Align| {
+                let id = if top { doc.last_section.headers.default } else { doc.last_section.footers.default }.unwrap();
+                let story = StoryRef::Part(id);
+                assert_eq!(fields(doc, story, "PAGE"), 1);
+                let para = doc.para(story, &Path::top(0)).unwrap();
+                let props = doc.styles.resolve_para(&para.props);
+                assert!(props.bidi, "{position}, RTL section: {section_rtl}");
+                assert_eq!(props.align.visual(props.bidi), side, "{position}, RTL section: {section_rtl}");
+            };
+            s.run("insert.pageNumber", &json!({"position":position,"align":"right"})).unwrap();
+            check(&s.doc, Align::Right);
+            let mut reopened = Session::new(wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap());
+            check(&reopened.doc, Align::Right);
+            reopened.run("insert.pageNumber", &json!({"position":position,"align":"left","format":"x of y"})).unwrap();
+            check(&reopened.doc, Align::Left);
+            reopened.run("edit.undo", &json!({})).unwrap();
+            check(&reopened.doc, Align::Right);
+        }
+    }
+}
+
+#[test]
+fn numbering_an_inherited_footer_uses_its_owning_section_direction() {
+    let mut doc = Document::from_text("First\nSecond");
+    let id = doc.add_part(PartKind::Footer, vec![para_block(Paragraph::new().styled("Footer"))]);
+    let mut first = doc.last_section.clone();
+    first.rtl = true;
+    first.footers.default = Some(id);
+    doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(first));
+    let mut s = Session::new(doc);
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("insert.pageNumber", &json!({"position":"bottom","align":"left"})).unwrap();
+    let number = s.doc.para(StoryRef::Part(id), &Path::top(0)).unwrap();
+    let props = s.doc.styles.resolve_para(&number.props);
+    assert!(props.bidi);
+    assert_eq!(props.align.visual(props.bidi), Align::Left);
+    assert!(s.doc.last_section.footers.default.is_none(), "the footer stays linked");
+}
