@@ -818,6 +818,7 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         shown: b.shown,
         lines: Vec::new(),
         label,
+        width: env.width,
         height: 0.0,
         text_len: p.text.len(),
         joined_cluster_starts,

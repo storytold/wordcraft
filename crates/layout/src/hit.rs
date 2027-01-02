@@ -447,6 +447,22 @@ fn float_table_areas(page: &Page) -> Vec<(&Path, Rect)> {
         .collect()
 }
 
+/// The whole column of a paragraph outside tables, including its indents.
+fn in_column(page: &Page, l: &LineHit, x: f32) -> bool {
+    let mut left = l.x;
+    if l.story == StoryRef::Body {
+        // A single column fills the body, including in continuous views, where indents
+        // are never mirrored. In paged columns undo the shift applied in Flow::emit.
+        if let [(_, section)] = page.sect_frames.as_slice()
+            && section.columns.count == 1
+        {
+            return page.body.x <= x && x < page.body.right();
+        }
+        left -= crate::flow::mirror_shift(&l.para.rp, page.number, false);
+    }
+    left <= x && x < left + l.para.width
+}
+
 /// How far `v` is outside the band `top..top + h`.
 fn band_dist(v: f32, top: f32, h: f32) -> f32 {
     if v < top {
@@ -478,7 +494,29 @@ impl DocLayout {
         }
         let lines = page_lines(p, story);
         let nearest = |a: &&LineHit, b: &&LineHit| score(a, x, y).total_cmp(&score(b, x, y));
-        let at = |l: &LineHit| Pos { story: l.story, path: l.path.clone(), off: l.para.off_at_x(l.li, x - l.x) };
+        let at = |best: &LineHit| {
+            // Below an inline table, a wide indent can make the cell above score closer
+            // than the line we clicked. Give that line its indent, within its own column
+            // and the clicked cell (if the table is nested).
+            let depth = cell.map_or(0, |(table, ..)| table.depth() + 1);
+            let line = if best.path.depth() > depth && best.bottom < y {
+                let below = |l: &&LineHit| {
+                    l.top <= y
+                        && y < l.bottom
+                        && l.path > best.path
+                        && l.path.depth() == depth
+                        && l.para.rp.frame.is_none()
+                        && match cell {
+                            Some((t, r, c)) => in_cell(l.path, t, r, c),
+                            None => in_column(p, l, x),
+                        }
+                };
+                lines.iter().filter(below).min_by(nearest).unwrap_or(best)
+            } else {
+                best
+            };
+            Pos { story: line.story, path: line.path.clone(), off: line.para.off_at_x(line.li, x - line.x) }
+        };
         if let Some((table, row, col)) = cell {
             if let Some(best) = lines.iter().filter(|l| in_cell(l.path, table, row, col)).min_by(nearest) {
                 return Some(at(best));
