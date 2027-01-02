@@ -1,0 +1,1 @@
+- 2026-12-29 · Choose a heading style directly from a visual heading warning in the Accessibility pane (#10035).
