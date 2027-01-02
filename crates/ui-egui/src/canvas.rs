@@ -952,7 +952,8 @@ fn show_pages(app: &mut WordApp, ui: &mut Ui, layout: &Arc<DocLayout>, full: Rec
     // The describer owns its snapshot, as the source does, so the page view can hold it while the body edits the app.
     let described = preview_sel(app).unwrap_or(app.session.sel_ends()).clone();
     let describer = crate::a11y::DocumentDescriber::new(source.doc(), layout.clone(), (described.anchor.clone(), described.focus.clone()));
-    let regions = crate::table_pen::regions(app, layout);
+    let mut regions = crate::table_pen::regions(app, layout);
+    regions.extend(crate::objects::border_drag_regions(app, ui, layout, scale as f32, state.fit != Fit::None));
 
     let mut tool_response: Option<ToolHostResponse> = None;
     let mut strip_click: Option<Pos2> = None;
