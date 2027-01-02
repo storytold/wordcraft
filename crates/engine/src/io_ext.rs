@@ -112,7 +112,75 @@ fn with_chart_pictures(doc: &Document) -> Document {
             if graphic.kind == GraphicKind::Chart && !graphic.items.is_empty() && !float.hidden
                 && w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
     };
-    output.objects_mut(&visible_chart, &mut |obj| {
+    // HTML and RTF both omit groups. A chart group in the text has to become one picture,
+    // not a row of separate pictures: sibling positions and stacking are part of the drawing.
+    let grouped_chart = |o: &InlineObject| {
+        matches!(o, InlineObject::Group { w, h, float, .. }
+            if w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0 && !float.hidden
+            && float.wrap == wordcraft_doc::para::Wrap::Inline
+            && o.group_rects(0.0, 0.0, *w, *h).iter().any(|(_, child)| visible_chart(child)))
+    };
+    output.objects_mut(&|o| visible_chart(o) || grouped_chart(o), &mut |obj| {
+        if grouped_chart(obj) {
+            let Some((w, h, float)) = obj.frame() else { return };
+            let area = wordcraft_geom::Rect::new(0.0, 0.0, w, h);
+            let mut local = obj.clone();
+            if let Some(f) = local.float_mut() {
+                f.rot = 0.0;
+                f.flip_h = false;
+                f.flip_v = false;
+            }
+            let page = wordcraft_layout::Page::default();
+            let opts = wordcraft_layout::display::DisplayOptions::default();
+            let mut drawn = Document::new();
+            drawn.media = std::mem::take(&mut media.media);
+            if let InlineObject::Group { children, .. } = &mut local {
+                for child in children.iter_mut().filter(|c| visible_chart(&c.obj)) {
+                    let InlineObject::Graphic { w, h, alt, float, graphic } = &child.obj else { continue };
+                    let rect = wordcraft_geom::Rect::new(0.0, 0.0, *w, *h);
+                    let items = wordcraft_layout::display::graphic_draws(doc, graphic, rect, 1.0);
+                    let png = wordcraft_render::render_items(doc, &items, rect, 2.0_f32.min(1024.0 / w.max(*h)), &Default::default()).to_png();
+                    if !png.is_empty() {
+                        child.obj = InlineObject::Image {
+                            media: drawn.add_media(png, "png"),
+                            w: *w,
+                            h: *h,
+                            alt: alt.clone(),
+                            float: float.clone(),
+                            crop: [0.0; 4],
+                            fx: Default::default(),
+                            ole: None,
+                        };
+                    }
+                }
+            }
+            let items = wordcraft_layout::display::object_display(doc, &page, &local, area, None, &opts);
+            let png = wordcraft_render::render_items(&drawn, &items, area, 2.0_f32.min(1024.0 / w.max(h)), &Default::default()).to_png();
+            media.media = drawn.media;
+            if !png.is_empty() && !items.is_empty() {
+                let alt = if obj.alt_text().is_empty() {
+                    local
+                        .group_rects(0.0, 0.0, w, h)
+                        .iter()
+                        .filter_map(|(_, child)| (!child.alt_text().is_empty()).then_some(child.alt_text()))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                } else {
+                    obj.alt_text().to_string()
+                };
+                *obj = InlineObject::Image {
+                    media: media.add_media(png, "png"),
+                    w,
+                    h,
+                    alt,
+                    float: float.clone(),
+                    crop: [0.0; 4],
+                    fx: Default::default(),
+                    ole: None,
+                };
+            }
+            return;
+        }
         let InlineObject::Graphic { w, h, alt, float, graphic } = obj else { return };
         let area = wordcraft_geom::Rect::new(0.0, 0.0, *w, *h);
         let items = wordcraft_layout::display::graphic_draws(doc, graphic, area, 1.0);
