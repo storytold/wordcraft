@@ -3418,6 +3418,75 @@ fn the_shapes_menu_inserts_every_shape_kind() {
     }
 }
 
+/// A host's menu stands in for its commands in a custom group that holds them all, and each row runs its command. A group
+/// that lost one keeps plain buttons, so no command is on the ribbon that the user took off it.
+#[test]
+fn a_custom_group_shows_a_host_menu_for_the_commands_it_holds() {
+    use egui::accesskit::Role;
+    use wordcraft_doc::{StoryRef, para::PAGE_BREAK, props::Align};
+    let shown = |commands: &[&str]| {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::from_text("Text")), crate::Services::default());
+        let item = |id: &str, label| super::HostMenuItem { command: craft::keymap::CommandRef::new(id), label };
+        let menu = |label, items| super::HostMenu { label, icon: craft::behavior::IconId::new("pageBreak"), items };
+        app.host_menus = vec![
+            menu("Breaks", vec![item("insert.pageBreak", None), item("insert.blankPage", Some("Empty Sheet"))]),
+            menu("Pages", vec![item("insert.blankPage", None), item("insert.coverPage", None)]),
+        ];
+        let ribbon = &mut app.session.ribbon;
+        let tab = ribbon.new_tab(Some("Mine"), Some("Home")).unwrap();
+        for id in commands {
+            ribbon.add(&app.session.registry, &tab, "New Group", id, None).unwrap();
+        }
+        tab_harness(app, "Mine")
+    };
+    let button = |h: &Harness, name: &str| h.query_by_role_and_label(Role::Button, name).is_some();
+
+    let mut h = shown(&["insert.blankPage", "insert.table", "insert.pageBreak"]);
+    assert!(button(&h, "Breaks") && button(&h, "Table"));
+    assert!(!button(&h, "Page Break") && !button(&h, "Blank Page"));
+    h.get_by_role_and_label(Role::Button, "Breaks").click();
+    crate::test_harness::frames(&mut h, 3);
+    assert!(h.query_all(menu_row("Page Break")).next().is_some());
+    let breaks = |h: &Harness| h.state().session.doc.final_text(StoryRef::Body).matches(PAGE_BREAK).count();
+    let before = breaks(&h);
+    click_row(&mut h, "Empty Sheet");
+    assert_eq!(breaks(&h), before + 2, "a blank page is two breaks, a page break one");
+
+    // Menus that share a command both show, so the commands only one of them has stay in reach.
+    let h = shown(&["insert.pageBreak", "insert.blankPage", "insert.coverPage"]);
+    assert!(button(&h, "Breaks") && button(&h, "Pages"));
+
+    // So do menus that run one command with different parameters, and each row runs it with its own.
+    let mut h = shown(&["para.align"]);
+    let preset = |label, align| super::HostMenu {
+        label,
+        icon: craft::behavior::IconId::new("pageBreak"),
+        items: vec![super::HostMenuItem {
+            command: craft::keymap::CommandRef::with_params("para.align", json!({"value": align})),
+            label: Some("Apply Preset"),
+        }],
+    };
+    h.state_mut().host_menus = vec![preset("Middle", "center"), preset("End", "right")];
+    crate::test_harness::frames(&mut h, 3);
+    assert!(button(&h, "Middle") && button(&h, "End"));
+    for (menu, align) in [("Middle", Align::Center), ("End", Align::Right)] {
+        h.get_by_role_and_label(Role::Button, menu).click();
+        crate::test_harness::frames(&mut h, 3);
+        click_row(&mut h, "Apply Preset");
+        let session = &h.state().session;
+        assert_eq!(session.doc.para_at(&session.sel.focus).unwrap().props.align, Some(align), "{menu}");
+    }
+
+    let mut h = shown(&["insert.blankPage", "insert.table"]);
+    assert!(button(&h, "Blank Page") && !button(&h, "Breaks"));
+
+    // The host can change its menus while the ribbon rests.
+    let table = super::HostMenuItem { command: craft::keymap::CommandRef::new("insert.table"), label: None };
+    h.state_mut().host_menus[0].items = vec![table];
+    crate::test_harness::frames(&mut h, 3);
+    assert!(button(&h, "Breaks") && !button(&h, "Table"));
+}
+
 /// #11180: Insert › Page Break on the ribbon leaves the caret at the start of the new page with
 /// the page still holding the keyboard, so typing goes on there at once.
 #[test]
