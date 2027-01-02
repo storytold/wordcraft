@@ -79,6 +79,7 @@ fn new_ctx<'a>(
     });
     Ctx {
         doc,
+        styles: wordcraft_doc::resolve::StyleResolver::new(&doc.styles),
         numbering: wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering),
         cache,
         opts,

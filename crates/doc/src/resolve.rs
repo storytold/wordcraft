@@ -1,12 +1,14 @@
 //! Style resolution: document defaults → paragraph style chain → character style chain → direct
 //! formatting, into concrete values for layout.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::props::{
     Align, Border, Borders, CharProps, Highlight, LineSpacing, NumRef, ParaProps, Rgb, TabAlign, TabStop, TextColor, ThemeFont, Underline, VertAlign,
 };
-use crate::styles::{StyleKind, StyleSheet};
+use crate::styles::{Style, StyleKind, StyleSheet, list_indents, style_chain};
 
 /// Automatic (HTML-style) paragraph spacing, points: what Word for Windows gives `w:beforeAutospacing`
 /// and `w:afterAutospacing` at any font size (measured).
@@ -364,7 +366,121 @@ const MAX_LINES: f32 = 132.0;
 impl StyleSheet {
     /// Paragraph properties after defaults and the style chain (without direct formatting).
     pub fn para_style_props(&self, style: &str) -> (ParaProps, CharProps) {
-        self.para_style_props_over(style, self.default_para.clone(), self.default_chr.clone())
+        StyleResolver::linear(self).para_style_props(style)
+    }
+
+    /// What a table style's paragraph formatting `table` changes for a paragraph with `p`, once
+    /// the paragraph style chain is applied over it (ECMA-376 §17.7.2): each property it gives
+    /// that the chain doesn't set. Formats without table styles state these directly.
+    pub fn table_para_patch(&self, p: &ParaProps, table: &ParaProps) -> ParaProps {
+        let style = p.style.clone().unwrap_or_else(|| "Normal".into());
+        let mut with = self.default_para.clone();
+        with.overlay(&ParaProps { style: None, ..table.clone() });
+        let (with, _) = StyleResolver::linear(self).para_style_props_over(&style, with, CharProps::default());
+        let (without, _) = StyleResolver::linear(self).para_style_props_over(&style, self.default_para.clone(), CharProps::default());
+        diff_patch(&with, &without)
+    }
+
+    /// What a table style's run formatting `table` changes for a run of character style
+    /// `run_style` in a paragraph of style `para_style`, once the paragraph and character style
+    /// chains are applied over it (ECMA-376 §17.7.2).
+    pub fn table_char_patch(&self, para_style: Option<&str>, run_style: Option<&str>, table: &CharProps) -> CharProps {
+        let chain = |defaults: CharProps| {
+            let (_, mut cp) = StyleResolver::linear(self).para_style_props_over(para_style.unwrap_or("Normal"), ParaProps::default(), defaults);
+            if let Some(cs) = run_style {
+                for s in self.chain(cs) {
+                    if s.kind == StyleKind::Character || s.kind == StyleKind::Paragraph {
+                        cp.overlay(&s.chr);
+                    }
+                }
+            }
+            cp.fmt_change = None;
+            cp
+        };
+        let mut with = self.default_chr.clone();
+        with.overlay(&CharProps { style: None, fmt_change: None, ..table.clone() });
+        diff_patch(&chain(with), &chain(self.default_chr.clone()))
+    }
+
+    /// Resolve a paragraph's properties.
+    pub fn resolve_para(&self, p: &ParaProps) -> ResolvedPara {
+        StyleResolver::linear(self).resolve_para(p)
+    }
+
+    /// Resolve a paragraph's properties; `table` is the paragraph formatting of the table style of
+    /// the table the paragraph is in. The order is that of ECMA-376 §17.7.2: document defaults, the
+    /// table style, the paragraph style chain, direct formatting. So the table style replaces
+    /// document defaults (Table Grid's single spacing beats the defaults' 8 pt after), but any
+    /// property the paragraph style chain sets, Normal included, beats the table style.
+    pub fn resolve_para_in(&self, p: &ParaProps, table: Option<&ParaProps>) -> ResolvedPara {
+        StyleResolver::linear(self).resolve_para_in(p, table)
+    }
+
+    /// Resolve character formatting for a run in a paragraph of style `para_style`.
+    pub fn resolve_char(&self, para_style: Option<&str>, c: &CharProps) -> ResolvedChar {
+        StyleResolver::linear(self).resolve_char(para_style, c)
+    }
+
+    /// Resolve character formatting for a run in a paragraph of style `para_style`; `table` is the
+    /// run formatting of the table style (with the cell's conditional formatting) of the table the
+    /// paragraph is in. Order: document defaults, the table style, the paragraph style chain, the
+    /// character style chain, direct formatting (ECMA-376 §17.7.2).
+    pub fn resolve_char_in(&self, para_style: Option<&str>, table: Option<&CharProps>, c: &CharProps) -> ResolvedChar {
+        StyleResolver::linear(self).resolve_char_in(para_style, table, c)
+    }
+}
+
+/// Style resolution for an immutable sheet. Build once for repeated layout lookups.
+/// The index borrows the sheet, so edits cannot leave it stale. Duplicate IDs keep the first
+/// definition, just as [`StyleSheet::get`] does; nothing is reordered or serialized.
+pub struct StyleResolver<'a> {
+    sheet: &'a StyleSheet,
+    index: Option<HashMap<&'a str, &'a Style>>,
+}
+
+impl<'a> StyleResolver<'a> {
+    pub fn new(sheet: &'a StyleSheet) -> Self {
+        crate::work::style_visits(sheet.styles.len());
+        let mut index = HashMap::with_capacity(sheet.styles.len());
+        for style in &sheet.styles {
+            index.entry(style.id.as_str()).or_insert(style);
+        }
+        Self { sheet, index: Some(index) }
+    }
+
+    /// Resolve one-off calls without allocating an index.
+    pub fn linear(sheet: &'a StyleSheet) -> Self {
+        Self { sheet, index: None }
+    }
+
+    /// Look up the first definition of a style ID, just like the underlying sheet.
+    pub fn get(&self, id: &str) -> Option<&'a Style> {
+        match &self.index {
+            Some(index) => {
+                crate::work::style_visits(1);
+                index.get(id).copied()
+            }
+            None => self.sheet.get(id),
+        }
+    }
+
+    fn chain(&self, id: &str) -> Vec<&Style> {
+        style_chain(id, |id| self.get(id))
+    }
+
+    /// Resolve table formatting using the same inheritance rules as the sheet.
+    pub fn table_style(&self, id: &str) -> Option<crate::styles::TableStyleProps> {
+        crate::styles::merge_table_style(id, self.chain(id))
+    }
+
+    /// Style indents that override a list level, as in [`StyleSheet::indents_over_list`].
+    pub fn indents_over_list(&self, id: &str) -> (bool, bool) {
+        list_indents(&self.chain(id))
+    }
+
+    /// Paragraph properties after defaults and the style chain (without direct formatting).
+    pub fn para_style_props(&self, style: &str) -> (ParaProps, CharProps) {
+        self.para_style_props_over(style, self.sheet.default_para.clone(), self.sheet.default_chr.clone())
     }
 
     /// The paragraph style chain of `style` applied over `pp` / `cp`. A style the document doesn't
@@ -391,39 +507,6 @@ impl StyleSheet {
         (pp, cp)
     }
 
-    /// What a table style's paragraph formatting `table` changes for a paragraph with `p`, once
-    /// the paragraph style chain is applied over it (ECMA-376 §17.7.2): each property it gives
-    /// that the chain doesn't set. Formats without table styles state these directly.
-    pub fn table_para_patch(&self, p: &ParaProps, table: &ParaProps) -> ParaProps {
-        let style = p.style.clone().unwrap_or_else(|| "Normal".into());
-        let mut with = self.default_para.clone();
-        with.overlay(&ParaProps { style: None, ..table.clone() });
-        let (with, _) = self.para_style_props_over(&style, with, CharProps::default());
-        let (without, _) = self.para_style_props_over(&style, self.default_para.clone(), CharProps::default());
-        diff_patch(&with, &without)
-    }
-
-    /// What a table style's run formatting `table` changes for a run of character style
-    /// `run_style` in a paragraph of style `para_style`, once the paragraph and character style
-    /// chains are applied over it (ECMA-376 §17.7.2).
-    pub fn table_char_patch(&self, para_style: Option<&str>, run_style: Option<&str>, table: &CharProps) -> CharProps {
-        let chain = |defaults: CharProps| {
-            let (_, mut cp) = self.para_style_props_over(para_style.unwrap_or("Normal"), ParaProps::default(), defaults);
-            if let Some(cs) = run_style {
-                for s in self.chain(cs) {
-                    if s.kind == StyleKind::Character || s.kind == StyleKind::Paragraph {
-                        cp.overlay(&s.chr);
-                    }
-                }
-            }
-            cp.fmt_change = None;
-            cp
-        };
-        let mut with = self.default_chr.clone();
-        with.overlay(&CharProps { style: None, fmt_change: None, ..table.clone() });
-        diff_patch(&chain(with), &chain(self.default_chr.clone()))
-    }
-
     /// Resolve a paragraph's properties.
     pub fn resolve_para(&self, p: &ParaProps) -> ResolvedPara {
         self.resolve_para_in(p, None)
@@ -436,7 +519,7 @@ impl StyleSheet {
     /// property the paragraph style chain sets, Normal included, beats the table style.
     pub fn resolve_para_in(&self, p: &ParaProps, table: Option<&ParaProps>) -> ResolvedPara {
         let style = p.style.clone().unwrap_or_else(|| "Normal".into());
-        let mut defaults = self.default_para.clone();
+        let mut defaults = self.sheet.default_para.clone();
         if let Some(t) = table {
             defaults.overlay(&ParaProps { style: None, ..t.clone() });
         }
@@ -471,7 +554,7 @@ impl StyleSheet {
     /// paragraph is in. Order: document defaults, the table style, the paragraph style chain, the
     /// character style chain, direct formatting (ECMA-376 §17.7.2).
     pub fn resolve_char_in(&self, para_style: Option<&str>, table: Option<&CharProps>, c: &CharProps) -> ResolvedChar {
-        let mut defaults = self.default_chr.clone();
+        let mut defaults = self.sheet.default_chr.clone();
         if let Some(t) = table {
             defaults.overlay(&CharProps { style: None, fmt_change: None, ..t.clone() });
         }
@@ -502,6 +585,9 @@ fn diff_patch<T: Serialize + serde::de::DeserializeOwned + Default>(with: &T, wi
     let patch: serde_json::Map<String, serde_json::Value> = w.into_iter().filter(|(k, v)| o.get(k) != Some(v)).collect();
     serde_json::from_value(serde_json::Value::Object(patch)).unwrap_or_default()
 }
+
+#[cfg(test)]
+mod indexed_tests;
 
 #[cfg(test)]
 mod tests {

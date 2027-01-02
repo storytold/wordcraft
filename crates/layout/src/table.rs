@@ -241,7 +241,7 @@ fn natural_length(items: &[Placed]) -> f32 {
 
 /// The table's style with its based-on chain merged.
 fn table_style(ctx: &Ctx, t: &Table) -> Option<TableStyleProps> {
-    ctx.doc.styles.table_style(t.props.style.as_deref()?)
+    ctx.styles.table_style(t.props.style.as_deref()?)
 }
 
 /// The table's default cell margins: its own, else its style's, else Word's.
@@ -269,18 +269,18 @@ const EMPTY_TEXT: f32 = 12.0;
 
 /// Paragraph indents alone take no content width in a cell. An empty list item still
 /// has a label, including when its numbering comes from a paragraph style.
-fn empty_unnumbered(p: &Paragraph, doc: &wordcraft_doc::Document) -> bool {
-    p.text.is_empty() && p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).is_none_or(|n| n.num == 0)
+fn empty_unnumbered(p: &Paragraph, styles: &wordcraft_doc::resolve::StyleResolver<'_>) -> bool {
+    p.text.is_empty() && p.props.numbering.or_else(|| styles.resolve_para(&p.props).numbering).is_none_or(|n| n.num == 0)
 }
 
 /// What one paragraph needs: the longest run of text without a break opportunity (`min`) and
 /// its longest line when nothing wraps (`max`), indents included.
-fn measure_para(p: &wordcraft_doc::Paragraph, env: &crate::para::ParaEnv) -> (f32, f32) {
+fn measure_para(p: &wordcraft_doc::Paragraph, env: &crate::para::ParaEnv, styles: &wordcraft_doc::resolve::StyleResolver<'_>) -> (f32, f32) {
     use crate::para::ClKind;
-    if empty_unnumbered(p, env.doc) {
+    if empty_unnumbered(p, styles) {
         return (0.0, 0.0);
     }
-    let pl = crate::para::layout_para(p, env);
+    let pl = crate::para::layout_para_with_styles(p, env, styles);
     let rp = &pl.rp;
     let indents = rp.indent_left.max(0.0) + rp.indent_right.max(0.0) + rp.indent_first.max(0.0);
     let (mut word, mut min) = (0.0f32, 0.0f32);
@@ -325,7 +325,8 @@ fn measure_para(p: &wordcraft_doc::Paragraph, env: &crate::para::ParaEnv) -> (f3
 /// after [`MEASURE_BUDGET`] paragraphs the remaining rows are skipped.
 pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f32, f32)> {
     use wordcraft_doc::Block;
-    let style = t.props.style.as_deref().and_then(|id| doc.styles.table_style(id));
+    let styles = wordcraft_doc::resolve::StyleResolver::new(&doc.styles);
+    let style = t.props.style.as_deref().and_then(|id| styles.table_style(id));
     let margins_def = default_margins(t, style.as_ref());
     let ncols = grid_cols(t).clamp(1, wordcraft_doc::table::MAX_COLS);
     let fields = crate::FieldCtx::default();
@@ -371,7 +372,7 @@ pub fn measure_table_columns(doc: &wordcraft_doc::Document, t: &Table) -> Vec<(f
                                 break 'rows;
                             }
                             budget -= 1;
-                            let (a, b) = measure_para(p, &env);
+                            let (a, b) = measure_para(p, &env, &styles);
                             min = min.max(a);
                             max = max.max(b);
                         }
@@ -2365,7 +2366,7 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
     for (i, b) in blocks.iter().enumerate() {
         let here = at.map(|a| [a, &[i as u32]].concat());
         let (l, h) = match &**b {
-            Block::Para(p) if empty_unnumbered(p, ctx.doc) => (0.0, 0.0),
+            Block::Para(p) if empty_unnumbered(p, &ctx.styles) => (0.0, 0.0),
             Block::Para(p) => {
                 let label = list_level(ctx, p).map(|l| (String::new(), l));
                 match &here {
@@ -2398,7 +2399,7 @@ fn blocks_content(ctx: &mut Ctx, blocks: &Blocks, text: Option<&CellText>, depth
 
 /// The list level `p` is in, for its indents (without counting it: measuring isn't laying out).
 fn list_level(ctx: &Ctx, p: &Paragraph) -> Option<wordcraft_doc::numbering::Level> {
-    let n = p.props.numbering.or_else(|| ctx.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
+    let n = p.props.numbering.or_else(|| ctx.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
     ctx.numbering.level(n.num, n.level).cloned()
 }
 

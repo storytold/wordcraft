@@ -169,6 +169,7 @@ impl StyleIndex {
             styles.entry(st.name.to_lowercase()).or_insert_with(|| v.clone());
             styles.insert(st.id.to_lowercase(), v);
         }
+        let resolver = wordcraft_doc::resolve::StyleResolver::new(&doc.styles);
         let numbering = wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering);
         let mut counters = Counters::default();
         let mut ordinals: HashMap<String, u32> = HashMap::new();
@@ -182,7 +183,7 @@ impl StyleIndex {
             let ord = ordinals.entry(style.clone()).or_insert(0);
             *ord = ord.saturating_add(1);
             let ordinal = *ord;
-            let num = p.props.numbering.or_else(|| doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
+            let num = p.props.numbering.or_else(|| resolver.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
             let (mut label, mut levels, mut level) = (None, Vec::new(), 0u8);
             if let Some(n) = num
                 && let Some((l, def)) = counters.next_label_indexed(&numbering, n.num, n.level)

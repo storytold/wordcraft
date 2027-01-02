@@ -836,7 +836,7 @@ impl StyleSheet {
     }
 
     pub fn get(&self, id: &str) -> Option<&Style> {
-        self.styles.iter().find(|s| s.id == id)
+        self.styles.iter().inspect(|_| crate::work::style_visits(1)).find(|s| s.id == id)
     }
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Style> {
         self.styles.iter_mut().find(|s| s.id == id)
@@ -859,17 +859,7 @@ impl StyleSheet {
     }
     /// The `based_on` chain from the root down to `id` (bounded, cycle-safe).
     pub fn chain(&self, id: &str) -> Vec<&Style> {
-        let mut out = Vec::new();
-        let mut cur = self.get(id);
-        while let Some(s) = cur {
-            if out.len() >= 32 || out.iter().any(|o: &&Style| o.id == s.id) {
-                break;
-            }
-            out.push(s);
-            cur = s.based_on.as_deref().and_then(|b| self.get(b));
-        }
-        out.reverse();
-        out
+        style_chain(id, |id| self.get(id))
     }
     /// Which indents (left, first line) of a paragraph that gets its list from style `id` the style
     /// chain sets over the list level's own. Word applies the level's indents on top of the most
@@ -877,40 +867,12 @@ impl StyleSheet {
     /// and the styles it is based on don't (Heading 3 with its own left indent on Heading 2's
     /// list). `(false, false)` when no style in the chain gives a list.
     pub fn indents_over_list(&self, id: &str) -> (bool, bool) {
-        let chain = self.chain(id);
-        let Some(k) = chain.iter().rposition(|s| s.para.numbering.is_some()) else { return (false, false) };
-        let set = |v: Option<f32>, chars: Option<f32>| v.is_some() || chars.is_some_and(|c| c != 0.0);
-        chain.get(k..).unwrap_or_default().iter().fold((false, false), |(l, f), s| {
-            (l || set(s.para.indent_left, s.para.indent_left_chars), f || set(s.para.indent_first, s.para.indent_first_chars))
-        })
+        list_indents(&self.chain(id))
     }
     /// Table style `id` with its based-on chain merged, base styles first (`None` when there is no
     /// such table style). Styles of other kinds in the chain are skipped.
     pub fn table_style(&self, id: &str) -> Option<TableStyleProps> {
-        let chain: Vec<&Style> = self.chain(id).into_iter().filter(|s| s.kind == StyleKind::Table).collect();
-        if chain.last().is_none_or(|s| s.id != id) {
-            return None;
-        }
-        let mut out = TableStyleProps::default();
-        for s in chain {
-            // Word gives a table nothing from Normal Table, whatever the file's definition of it
-            // says, whether the table names it or a style based on it: no paragraph or text
-            // formatting, lines, margins or shading, and no conditional parts (measured in Word
-            // for Windows). The styles based on it add theirs to that.
-            if s.is_normal_table() {
-                out = TableStyleProps::default();
-                continue;
-            }
-            out.para.overlay(&s.para);
-            out.chr.overlay(&s.chr);
-            if let Some(t) = &s.table {
-                out.parts.overlay(t);
-            }
-        }
-        out.para.style = None;
-        out.chr.style = None;
-        out.chr.fmt_change = None;
-        Some(out)
+        merge_table_style(id, self.chain(id))
     }
     /// Whether table style `id` is Normal Table or based on it.
     pub fn table_style_has_normal_table(&self, id: &str) -> bool {
@@ -1055,6 +1017,57 @@ fn table_styles() -> Vec<Style> {
         ));
     }
     v
+}
+
+pub(crate) fn merge_table_style(id: &str, chain: Vec<&Style>) -> Option<TableStyleProps> {
+    let chain: Vec<&Style> = chain.into_iter().filter(|s| s.kind == StyleKind::Table).collect();
+    if chain.last().is_none_or(|s| s.id != id) {
+        return None;
+    }
+    let mut out = TableStyleProps::default();
+    for s in chain {
+        // Word gives a table nothing from Normal Table, whatever the file's definition of it
+        // says, whether the table names it or a style based on it: no paragraph or text
+        // formatting, lines, margins or shading, and no conditional parts (measured in Word
+        // for Windows). The styles based on it add theirs to that.
+        if s.is_normal_table() {
+            out = TableStyleProps::default();
+            continue;
+        }
+        out.para.overlay(&s.para);
+        out.chr.overlay(&s.chr);
+        if let Some(t) = &s.table {
+            out.parts.overlay(t);
+        }
+    }
+    out.para.style = None;
+    out.chr.style = None;
+    out.chr.fmt_change = None;
+    Some(out)
+}
+
+/// List-relative style indents, shared by linear and indexed resolution.
+pub(crate) fn list_indents(chain: &[&Style]) -> (bool, bool) {
+    let Some(k) = chain.iter().rposition(|s| s.para.numbering.is_some()) else { return (false, false) };
+    let set = |v: Option<f32>, chars: Option<f32>| v.is_some() || chars.is_some_and(|c| c != 0.0);
+    chain.get(k..).unwrap_or_default().iter().fold((false, false), |(l, f), s| {
+        (l || set(s.para.indent_left, s.para.indent_left_chars), f || set(s.para.indent_first, s.para.indent_first_chars))
+    })
+}
+
+/// Follow either a linear or indexed lookup with the same depth and cycle rules.
+pub(crate) fn style_chain<'a>(id: &str, get: impl Fn(&str) -> Option<&'a Style>) -> Vec<&'a Style> {
+    let mut out = Vec::new();
+    let mut cur = get(id);
+    while let Some(s) = cur {
+        if out.len() >= 32 || out.iter().any(|o: &&Style| o.id == s.id) {
+            break;
+        }
+        out.push(s);
+        cur = s.based_on.as_deref().and_then(&get);
+    }
+    out.reverse();
+    out
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ pub(crate) enum Pass {
 /// Walk state while paginating.
 pub(crate) struct Ctx<'a> {
     pub(crate) doc: &'a Document,
+    pub(crate) styles: wordcraft_doc::resolve::StyleResolver<'a>,
     pub(crate) numbering: wordcraft_doc::numbering::NumberingIndex<'a>,
     pub(crate) cache: &'a mut LayoutCache,
     pub(crate) opts: &'a LayoutOptions,
@@ -238,7 +239,7 @@ impl Ctx<'_> {
     /// A paragraph's resolved properties with its spacing in lines turned into points as layout
     /// places it: a line is the section's line pitch when it has a line grid, else 12 pt.
     pub(crate) fn resolve_spaced(&self, props: &wordcraft_doc::props::ParaProps) -> wordcraft_doc::resolve::ResolvedPara {
-        let mut rp = self.doc.styles.resolve_para(props);
+        let mut rp = self.styles.resolve_para(props);
         if rp.space_lines.iter().any(|l| *l != 0.0) {
             rp.set_line_unit(self.grid.line.unwrap_or(wordcraft_doc::resolve::LINE_UNIT));
         }
@@ -294,7 +295,7 @@ impl Ctx<'_> {
             fitted: &[],
             joined: false,
         };
-        let pl = Arc::new(para::layout_para(&p, &env));
+        let pl = Arc::new(para::layout_para_with_styles(&p, &env, &self.styles));
         self.numbers.insert(n, pl.clone());
         pl
     }
@@ -307,14 +308,14 @@ impl Ctx<'_> {
     /// Whether `p`'s paragraph mark is hidden, with hidden text not shown: Word then shows the
     /// paragraph on one line with the next one (#3986). A section's closing mark never joins.
     pub(crate) fn mark_hidden(&self, p: &Paragraph, table_chr: Option<&CharProps>) -> bool {
-        !self.opts.show_hidden && p.section.is_none() && self.doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, &p.mark).hidden
+        !self.opts.show_hidden && p.section.is_none() && self.styles.resolve_char_in(p.props.style.as_deref(), table_chr, &p.mark).hidden
     }
 
     /// Whether `p` shows none of its text (it has none, or all of it is hidden and not shown).
     pub(crate) fn text_hidden(&self, p: &Paragraph, table_chr: Option<&CharProps>) -> bool {
         p.text.is_empty()
             || (!self.opts.show_hidden
-                && p.runs.iter().all(|r| r.len == 0 || self.doc.styles.resolve_char_in(p.props.style.as_deref(), table_chr, &r.props).hidden))
+                && p.runs.iter().all(|r| r.len == 0 || self.styles.resolve_char_in(p.props.style.as_deref(), table_chr, &r.props).hidden))
     }
 
     /// The list label of `p`, advancing the list counters: call it once per paragraph, in
@@ -323,12 +324,12 @@ impl Ctx<'_> {
     pub(crate) fn has_label(&self, p: &Paragraph) -> bool {
         p.props
             .numbering
-            .or_else(|| self.doc.styles.resolve_para(&p.props).numbering)
+            .or_else(|| self.styles.resolve_para(&p.props).numbering)
             .filter(|n| n.num != 0)
             .is_some_and(|n| self.numbering.shows_label(n.num, n.level))
     }
     pub(crate) fn next_label(&mut self, p: &Paragraph) -> Option<(String, Level)> {
-        let n = p.props.numbering.or_else(|| self.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
+        let n = p.props.numbering.or_else(|| self.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0)?;
         if let Some(log) = &mut self.num_log
             && !log.contains(&n.num)
         {
@@ -358,7 +359,7 @@ impl Ctx<'_> {
         }
         self.cache.misses += 1;
         let typing = key.typing;
-        let pl = Arc::new(para::layout_para(
+        let pl = Arc::new(para::layout_para_with_styles(
             p,
             &self.para_env(ParaEnvInput {
                 width,
@@ -371,6 +372,7 @@ impl Ctx<'_> {
                 fitted: &fitted,
                 joined: self.shares_line(p),
             }),
+            &self.styles,
         ));
         self.cache.paras.insert(key, pl.clone());
         pl
@@ -401,7 +403,7 @@ impl Ctx<'_> {
             return Some(pl.clone());
         }
         self.cache.misses += 1;
-        let pl = Arc::new(para::layout_para(
+        let pl = Arc::new(para::layout_para_with_styles(
             p,
             &self.para_env(ParaEnvInput {
                 width,
@@ -414,6 +416,7 @@ impl Ctx<'_> {
                 fitted: &[],
                 joined: self.shares_line(p),
             }),
+            &self.styles,
         ));
         self.cache.paras.insert(key, pl.clone());
         Some(pl)
@@ -439,7 +442,7 @@ impl Ctx<'_> {
         }
         self.cache.misses += 1;
         let typing = key.typing;
-        let m = measure(&para::layout_para(
+        let m = measure(&para::layout_para_with_styles(
             p,
             &self.para_env(ParaEnvInput {
                 width,
@@ -452,6 +455,7 @@ impl Ctx<'_> {
                 fitted: &fitted,
                 joined: self.shares_line(p),
             }),
+            &self.styles,
         ));
         self.cache.measures.insert(key, m);
         m
@@ -647,6 +651,7 @@ mod tests {
         let mut cache = LayoutCache::new();
         let mut ctx = Ctx {
             doc: &doc,
+            styles: wordcraft_doc::resolve::StyleResolver::new(&doc.styles),
             numbering: wordcraft_doc::numbering::NumberingIndex::new(&doc.numbering),
             cache: &mut cache,
             opts: &opts,

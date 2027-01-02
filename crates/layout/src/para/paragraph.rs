@@ -5,24 +5,25 @@ use super::grid::{auto_space, snap_chars};
 use super::justify::hyphenation_points;
 use super::lines::break_lines;
 use super::model::{ClKind, Cluster, Enclosed, Glyph, Label, LabelRun, ParaEnv, RubyLayout, StyleRun, undrawable_bullet};
-use super::proof::{ProofRun, is_list_item, proof_issues};
+use super::proof::{ProofRun, proof_issues};
+use wordcraft_doc::resolve::StyleResolver;
 use wordcraft_fonts::ShapeContext;
 
 use super::{
-    Arc, COLUMN_BREAK, CharProps, Document, FIELD_SHADING, InlineObject, LINE_BREAK, NoteKind, OBJ, PAGE_BREAK, PTabAlign, PTabBase, ParaLayout,
-    Paragraph, ResolvedChar, ResolvedPara, TabLeader, field_code_text, field_text_on, reference_link,
+    Arc, COLUMN_BREAK, CharProps, FIELD_SHADING, InlineObject, LINE_BREAK, NoteKind, OBJ, PAGE_BREAK, PTabAlign, PTabBase, ParaLayout, Paragraph,
+    ResolvedChar, ResolvedPara, TabLeader, field_code_text, field_text_on, reference_link,
 };
 
 /// A run's formatting resolved in the paragraph's style and table.
 struct Resolver<'a> {
-    doc: &'a Document,
+    styles: &'a StyleResolver<'a>,
     style: Option<&'a str>,
     table: Option<&'a CharProps>,
 }
 
 impl Resolver<'_> {
     fn char(&self, c: &CharProps) -> Arc<ResolvedChar> {
-        Arc::new(self.doc.styles.resolve_char_in(self.style, self.table, c))
+        Arc::new(self.styles.resolve_char_in(self.style, self.table, c))
     }
 }
 
@@ -102,9 +103,9 @@ fn is_special(c: char) -> bool {
 }
 
 /// The paragraph's formatting: its style's, the table's and the list level's indents.
-fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
+fn paragraph_props(p: &Paragraph, env: &ParaEnv, styles: &StyleResolver<'_>) -> ResolvedPara {
     let doc = env.doc;
-    let mut rp = doc.styles.resolve_para_in(&p.props, env.table.map(|t| &t.para));
+    let mut rp = styles.resolve_para_in(&p.props, env.table.map(|t| &t.para));
     // Before Word 2013 layout (compatibility mode 15) a row split across pages divides its cells'
     // text at any line: widow/orphan control doesn't apply in a table (measured in modes 12, 14).
     if env.table.is_some() && doc.settings.effective_compat_mode() < wordcraft_doc::COMPAT_MODE_CURRENT {
@@ -115,13 +116,13 @@ fn paragraph_props(p: &Paragraph, env: &ParaEnv) -> ResolvedPara {
     }
     // Indents in characters are measured in the paragraph mark's font size.
     if rp.indent_chars.iter().any(|c| *c != 0.0) {
-        rp.set_char_unit(doc.styles.resolve_char_in(p.props.style.as_deref(), env.table.map(|t| &t.chr), &p.mark).size);
+        rp.set_char_unit(styles.resolve_char_in(p.props.style.as_deref(), env.table.map(|t| &t.chr), &p.mark).size);
     }
     // Spacing in lines: a line is the section's line pitch when it has a line grid.
     if rp.space_lines.iter().any(|l| *l != 0.0) {
         rp.set_line_unit(env.grid.line.unwrap_or(wordcraft_doc::resolve::LINE_UNIT));
     }
-    list_indents(&mut rp, p, env);
+    list_indents(&mut rp, p, env, styles);
     // An empty paragraph that ends a section shows no shading and no borders, whether the next
     // section is continuous or starts a new page; one with text shows both, as does any other
     // empty paragraph (measured in Word for Windows, #3975).
@@ -152,12 +153,12 @@ fn odf_padding(rp: &mut ResolvedPara) {
 /// List level indents apply unless the paragraph sets its own, or, for a list from the style,
 /// the style giving the list (or one based on it) does (`indents_over_list`). A paragraph
 /// that switches its style's list off (`num: 0`) drops the styles' indents, as Word does.
-fn list_indents(rp: &mut ResolvedPara, p: &Paragraph, env: &ParaEnv) {
+fn list_indents(rp: &mut ResolvedPara, p: &Paragraph, env: &ParaEnv, styles: &StyleResolver<'_>) {
     let own_left = p.props.indent_left.is_some() || p.props.indent_left_chars.is_some_and(|c| c != 0.0);
     let own_first = p.props.indent_first.is_some() || p.props.indent_first_chars.is_some_and(|c| c != 0.0);
     if let Some((_, lvl)) = &env.label {
         let (style_left, style_first) =
-            if p.props.numbering.is_some() { (false, false) } else { env.doc.styles.indents_over_list(p.props.style.as_deref().unwrap_or("Normal")) };
+            if p.props.numbering.is_some() { (false, false) } else { styles.indents_over_list(p.props.style.as_deref().unwrap_or("Normal")) };
         if !own_left && !style_left {
             rp.indent_left = lvl.indent;
         }
@@ -737,16 +738,25 @@ fn installed_east_asian_fonts(cx: &Cx, db: &wordcraft_fonts::FontDb, wanted: boo
 
 /// Lay out one paragraph.
 pub fn layout_para(p: &Paragraph, env: &ParaEnv) -> ParaLayout {
+    layout_para_with_styles(p, env, &StyleResolver::linear(&env.doc.styles))
+}
+
+pub(crate) fn layout_para_with_styles(p: &Paragraph, env: &ParaEnv, styles: &StyleResolver<'_>) -> ParaLayout {
     #[cfg(test)]
     crate::test_fonts();
-    layout_para_in(p, env, wordcraft_fonts::FontDb::global())
+    layout_with_db(p, env, wordcraft_fonts::FontDb::global(), styles)
 }
 
 /// Lay out one paragraph against `db`.
+#[cfg(test)]
 pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts::FontDb) -> ParaLayout {
+    layout_with_db(p, env, db, &StyleResolver::linear(&env.doc.styles))
+}
+
+fn layout_with_db(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts::FontDb, styles: &StyleResolver<'_>) -> ParaLayout {
     let doc = env.doc;
-    let rp = paragraph_props(p, env);
-    let res = Resolver { doc, style: p.props.style.as_deref(), table: env.table.map(|t| &t.chr) };
+    let rp = paragraph_props(p, env, styles);
+    let res = Resolver { styles, style: p.props.style.as_deref(), table: env.table.map(|t| &t.chr) };
     let levels = bidi_levels(&p.text, rp.bidi);
     let b = Builder {
         env,
@@ -823,7 +833,18 @@ pub(crate) fn layout_para_in(p: &Paragraph, env: &ParaEnv, db: &wordcraft_fonts:
         joined_cluster_starts,
         has_page_fields,
         notes,
-        issues: env.proofing.map(|o| proof_issues(p, &runs, &o, env.typing_word, is_list_item(doc, p))).unwrap_or_default(),
+        issues: env
+            .proofing
+            .map(|o| {
+                proof_issues(
+                    p,
+                    &runs,
+                    &o,
+                    env.typing_word,
+                    p.props.numbering.or_else(|| styles.resolve_para(&p.props).numbering).is_some_and(|n| n.num != 0),
+                )
+            })
+            .unwrap_or_default(),
         drop_cap,
         hyph_after: Vec::new(),
         bidi_levels: b.levels,

@@ -39,8 +39,8 @@ pub(crate) fn place_para(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
         p.section.is_none()
             && ctx.quiet_marks.binary_search(&block).is_err()
             && ctx.stacked_marks.binary_search(&block).is_err()
-            && !ctx.doc.styles.resolve_para(&p.props).page_break_before
-            && !ctx.doc.styles.resolve_para(&p.props).bidi
+            && !ctx.styles.resolve_para(&p.props).page_break_before
+            && !ctx.styles.resolve_para(&p.props).bidi
     });
     match goes_on {
         Some(j) => place_para_joined(ctx, pb, p, (block, body_top), j),
@@ -124,7 +124,7 @@ fn place_page_text_frame(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, blo
     if pb.web || ctx.opts.view == ViewMode::Read {
         return false;
     }
-    let Some(fr) = ctx.doc.styles.resolve_para_in(&p.props, None).frame else { return false };
+    let Some(fr) = ctx.styles.resolve_para_in(&p.props, None).frame else { return false };
     if fr.h_anchor != "page" || fr.v_anchor != "page" {
         return false;
     }
@@ -286,7 +286,7 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         // Word keeps the line when a new page's section contains only this mark.
         if p.section.is_some()
             && p.objects.is_empty()
-            && (ctx.opts.show_hidden || !ctx.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden)
+            && (ctx.opts.show_hidden || !ctx.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden)
             && !ctx.has_label(p)
             && (block == 0 || follows_section)
             && pb.at_top()
@@ -301,13 +301,13 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
         // would before any other paragraph: a list item ends the automatic space after the item
         // above, a same-style one the contextual spacing (measured in Word, #3976). An empty
         // paragraph with a hidden mark is laid out as nothing at all (#3982).
-        let closes_section = p.section.is_some() && (ctx.opts.show_hidden || !ctx.doc.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden);
+        let closes_section = p.section.is_some() && (ctx.opts.show_hidden || !ctx.styles.resolve_char(p.props.style.as_deref(), &p.mark).hidden);
         let mut y_left = y;
         let below_content = !pb.at_top();
         if closes_section
             && below_content
             && let Some(above) = prev.as_mut()
-            && drops_space_after(above, &ctx.doc.styles.resolve_para(&p.props), ctx.has_label(p))
+            && drops_space_after(above, &ctx.styles.resolve_para(&p.props), ctx.has_label(p))
         {
             y_left -= above.2;
             above.2 = 0.0;
@@ -321,7 +321,7 @@ fn place_para_alone(ctx: &mut Ctx, pb: &mut PageBuilder, p: &Paragraph, block: u
             // keeps a same-style paragraph's space before after it (Word). What the mark left of the
             // space after above it (`y_left`) drops only as it would before the mark itself.
             // (Only a section's visible closing mark: a hidden empty paragraph is no paragraph at all.)
-            let (style, labelled) = (ctx.doc.styles.resolve_para(&p.props).style, ctx.has_label(p));
+            let (style, labelled) = (ctx.styles.resolve_para(&p.props).style, ctx.has_label(p));
             // Under a table (no paragraph above) it is the paragraph above all the same, with no
             // space after left above it (#11436).
             let prev = if closes_section {
@@ -419,8 +419,8 @@ struct Rooms {
 
 impl Rooms {
     fn of(ctx: &Ctx, block: usize, pl: &ParaLayout) -> Self {
-        let above = joined(ctx.doc, &ctx.doc.body, block, block.checked_sub(1), None);
-        let below = joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None);
+        let above = joined(&ctx.styles, &ctx.doc.body, block, block.checked_sub(1), None);
+        let below = joined(&ctx.styles, &ctx.doc.body, block, Some(block + 1), None);
         let own = Edges::own(pl, 0, pl.lines.len()).sharing(pl);
         Rooms { above, below, top: if above { 0.0 } else { own.top }, bottom: if below { 0.0 } else { own.bottom } }
     }
@@ -1535,7 +1535,7 @@ fn space_after_kept(ctx: &Ctx, block: usize, rp: &wordcraft_doc::resolve::Resolv
         return 0.0;
     }
     if let Some(Block::Para(next)) = ctx.doc.body.get(block + 1).map(|b| &**b) {
-        let nrp = ctx.doc.styles.resolve_para(&next.props);
+        let nrp = ctx.styles.resolve_para(&next.props);
         if nrp.style == rp.style && rp.contextual_spacing {
             return 0.0;
         }
@@ -1633,7 +1633,7 @@ fn next_first_line(ctx: &mut Ctx, block: usize, width: f32, prev: PrevGap, new_p
         counters.section_break(&ctx.doc.numbering);
     }
     match ctx.doc.body.get(block + 1).map(|b| &**b) {
-        Some(Block::Para(p)) if !in_page_frame(ctx, p) && ctx.doc.styles.resolve_para(&p.props).page_break_before => 0.0,
+        Some(Block::Para(p)) if !in_page_frame(ctx, p) && ctx.styles.resolve_para(&p.props).page_break_before => 0.0,
         _ => chain_room(ctx, block + 1, width, Some(prev), new_page, counters, room).unwrap_or(room),
     }
 }
@@ -1667,7 +1667,7 @@ fn chain_room(
                 // Placed at its page position, as `place_page_text_frame` does, and it takes its
                 // list number there: the paragraphs either side of it settle their spacing as if
                 // it weren't there (#6593 review).
-                let numbering = p.props.numbering.or(ctx.doc.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
+                let numbering = p.props.numbering.or(ctx.styles.resolve_para(&p.props).numbering).filter(|n| n.num != 0);
                 if let Some(n) = numbering {
                     counters.next_label_indexed(&ctx.numbering, n.num, n.level);
                 }
@@ -1675,7 +1675,7 @@ fn chain_room(
             }
             Some(Block::Para(p)) => {
                 // Keep list indents and label metrics without consuming the document counters.
-                let rp = ctx.doc.styles.resolve_para(&p.props);
+                let rp = ctx.styles.resolve_para(&p.props);
                 if block > first && rp.page_break_before {
                     return Some(total);
                 }
@@ -1696,7 +1696,7 @@ fn chain_room(
                 };
                 // Its border room, unless it joins the paragraph before (or after) in one box.
                 let own = Edges::own(&pl, 0, pl.lines.len());
-                let top = if joined(ctx.doc, &ctx.doc.body, block, block.checked_sub(1), None) { 0.0 } else { own.top };
+                let top = if joined(&ctx.styles, &ctx.doc.body, block, block.checked_sub(1), None) { 0.0 } else { own.top };
                 // The paragraph closing the section, when the next section starts a new page, keeps
                 // with nothing on this page (Word ignores its Keep with next).
                 let keeps = pl.rp.keep_next && !(new_page && p.section.is_some());
@@ -1707,7 +1707,7 @@ fn chain_room(
                 }
                 // One holding a page or column break isn't kept with the next (#6919).
                 let kept = keeps && (web_view(ctx) || !holds_break(&pl));
-                let bottom = if joined(ctx.doc, &ctx.doc.body, block, Some(block + 1), None) { 0.0 } else { own.bottom };
+                let bottom = if joined(&ctx.styles, &ctx.doc.body, block, Some(block + 1), None) { 0.0 } else { own.bottom };
                 if kept && n < MAX_CHAIN {
                     total += gap + top + pl.height + bottom;
                     if total > limit {
@@ -1810,13 +1810,13 @@ fn chain_starts_at(ctx: &Ctx, block: usize) -> bool {
     let body = &ctx.doc.body;
     // A frame placed at its page position starts no page, whatever its page break before says.
     let starts_page =
-        body.get(block).and_then(|b| b.as_para()).is_some_and(|p| !in_page_frame(ctx, p) && ctx.doc.styles.resolve_para(&p.props).page_break_before);
+        body.get(block).and_then(|b| b.as_para()).is_some_and(|p| !in_page_frame(ctx, p) && ctx.styles.resolve_para(&p.props).page_break_before);
     let kept_before = body[..block.min(body.len())]
         .iter()
         .rev()
         .find(|b| b.as_para().is_none_or(|p| !in_page_frame(ctx, p)))
         .and_then(|b| b.as_para())
-        .is_some_and(|p| ctx.doc.styles.resolve_para(&p.props).keep_next && !holds_page_break(ctx, p));
+        .is_some_and(|p| ctx.styles.resolve_para(&p.props).keep_next && !holds_page_break(ctx, p));
     starts_page || !kept_before
 }
 
@@ -1827,7 +1827,7 @@ fn holds_page_break(ctx: &Ctx, p: &Paragraph) -> bool {
     !web_view(ctx)
         && p.text.char_indices().any(|(i, c)| {
             matches!(c, wordcraft_doc::para::PAGE_BREAK | wordcraft_doc::para::COLUMN_BREAK) && {
-                let rc = ctx.doc.styles.resolve_char_in(p.props.style.as_deref(), None, p.props_of_char(i));
+                let rc = ctx.styles.resolve_char_in(p.props.style.as_deref(), None, p.props_of_char(i));
                 !para::left_out(ctx.doc, &rc, ctx.opts.show_hidden, ctx.opts.hides_deleted(StoryRef::Body))
             }
         })
@@ -1835,7 +1835,7 @@ fn holds_page_break(ctx: &Ctx, p: &Paragraph) -> bool {
 
 /// Whether body paragraph `p`, at `block`, starts a keep-with-next chain.
 fn starts_chain(ctx: &Ctx, p: &Paragraph, block: usize) -> bool {
-    ctx.doc.styles.resolve_para(&p.props).keep_next
+    ctx.styles.resolve_para(&p.props).keep_next
         && ctx.doc.body.get(block).is_some_and(|b| b.as_para().is_some_and(|q| std::ptr::eq(q, p)))
         && chain_starts_at(ctx, block)
 }
@@ -1866,7 +1866,7 @@ fn para_ahead_or_lay(ctx: &mut Ctx, p: &Paragraph, width: f32, label: Option<(St
                 fitted: &[],
                 joined: false,
             };
-            Arc::new(para::layout_para(p, &env))
+            Arc::new(para::layout_para_with_styles(p, &env, &ctx.styles))
         }
     }
 }
