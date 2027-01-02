@@ -53,7 +53,8 @@ pub(super) fn insert_unicode(s: &mut Session, v: &Value) -> CmdResult {
         return Err(CmdError::Failed("A character code cannot insert a line or paragraph break.".into()));
     }
     if s.math.is_some() {
-        return crate::cmd::equation::type_text(s, &serde_json::json!({"text":c.to_string()}));
+        // Not `type_text`: its AutoCorrect would turn `\alpha` + Space into α and drop the space.
+        return crate::cmd::equation::insert_symbol(s, &serde_json::json!({"char": c.to_string()}));
     }
     ins_char(s, c)
 }

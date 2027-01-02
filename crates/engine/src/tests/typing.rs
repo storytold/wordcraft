@@ -2442,6 +2442,16 @@ fn unicode_hex_entry_stays_in_the_active_equation() {
 }
 
 #[test]
+fn unicode_hex_entry_in_an_equation_skips_autocorrect() {
+    let mut s = s();
+    run(&mut s, "insert.equation", json!({}));
+    run(&mut s, "equation.type", json!({"text": "\\alpha"}));
+    run(&mut s, "text.insertUnicode", json!({"code": "0020"}));
+    assert!(s.math.is_some());
+    assert_eq!(s.run("equation.get", &json!({})).unwrap()["linear"], "\\alpha ");
+}
+
+#[test]
 fn alt_numpad_codes_map_like_word_on_windows() {
     use crate::cmd::text::oem_code_page;
     assert_eq!(oem_code_page(None), 437);

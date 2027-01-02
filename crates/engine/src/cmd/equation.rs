@@ -471,7 +471,7 @@ fn insert_structure(s: &mut Session, v: &Value) -> CmdResult {
 
 /// Rejects an empty character; outside editing creates an equation, otherwise inserts the
 /// character at the math caret, marked literal in linear form.
-fn insert_symbol(s: &mut Session, v: &Value) -> CmdResult {
+pub(super) fn insert_symbol(s: &mut Session, v: &Value) -> CmdResult {
     let c = p::req_str(v, "char")?.to_string();
     if c.is_empty() {
         return Err(CmdError::Params("empty char".into()));
