@@ -813,6 +813,42 @@ fn rows_are_inserted_into_a_destination_with_merged_cells_unless_that_splits_a_v
 }
 
 #[test]
+fn rejecting_template_changes_leaves_pasted_rows_alone() {
+    let cell = |row, col| Pos::new(StoryRef::Body, Path(vec![0, row, col, 0]), 0);
+    for whole_row in [true, false] {
+        let mut s = dest(0, 0);
+        if whole_row {
+            s.run("table.selectRow", &json!({})).unwrap();
+        } else {
+            crate::cmd::table::extend_selection(&mut s, cell(1, 0));
+        }
+        s.run("edit.copy", &json!({})).unwrap();
+        s.run("caret.set", &json!({"pos": cell(2, 1)})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("review.trackingOptions", &json!({"trackFormatting": true})).unwrap();
+        s.run("table.rowHeight", &json!({"height": 36.0})).unwrap();
+        s.run("table.shading", &json!({"color": "FFCC00"})).unwrap();
+        s.run("review.trackChanges", &json!({"value": false})).unwrap();
+        s.run("caret.set", &json!({"pos": cell(2, 0)})).unwrap();
+        let before = s.doc.clone();
+        paste(&mut s);
+        // A full row goes above the last row. Two cells down one column grow the table below it.
+        let (new, original) = if whole_row { (2, 3) } else { (3, 2) };
+        let added = t0(&s).rows[new].clone();
+        assert!(added.props.height.is_some());
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.same_content(&before));
+        s.run("edit.redo", &json!({})).unwrap();
+        s.run("review.rejectAll", &json!({})).unwrap();
+        let t = t0(&s);
+        assert!(t.rows[original].props.height.is_none());
+        assert!(t.rows[original].cells[1].props.shading.is_none());
+        assert_eq!(t.rows[new].props.height, added.props.height, "Reject All changed the new row");
+        assert_eq!(t.rows[new].cells[1].props.shading, added.cells[1].props.shading);
+    }
+}
+
+#[test]
 fn inserted_rows_clear_template_fmt_and_merge_changes() {
     use wordcraft_doc::props::{CellMergeChange, CellProps, MergeMark, PropChange};
 
