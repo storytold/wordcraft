@@ -85,8 +85,10 @@ pub struct FontFace {
     /// than the full-width figure in the table. Word's automatic spacing between East Asian and
     /// Latin text is half of it (see `wordcraft_layout::para::grid::auto_space`).
     pub avg_char_width: f64,
-    /// The shaper's view of the face, at the named instance's location for variable fonts.
-    pub hb: harfrust::Font,
+    /// The shaper's view of the face, at the named instance's location for variable fonts,
+    /// built on first shaping call so unused bundled, `craft-fonts`, and variable-instance faces
+    /// do not eagerly allocate shaper tables at startup.
+    pub(crate) hb: std::sync::OnceLock<Option<harfrust::Font>>,
     /// Variable fonts: the named instance's axis settings (user units; empty = default instance)
     /// and the normalised location.
     pub coords: Vec<([u8; 4], f32)>,
@@ -207,6 +209,24 @@ impl FontFace {
     }
     pub fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.data(), self.index).ok()
+    }
+    /// The shaper's view of the face, at the named instance's location for variable fonts,
+    /// built lazily on first use.
+    pub fn hb(&self) -> Option<&harfrust::Font> {
+        self.hb
+            .get_or_init(|| {
+                let source: harfrust::font::Source = match &self.bytes {
+                    FontBytes::Static(b) => (*b).into(),
+                    FontBytes::Owned(v) => (v.clone() as Arc<dyn AsRef<[u8]> + Send + Sync>).into(),
+                };
+                let hb = harfrust::Font::new(source, self.index)?;
+                Some(if self.coords.is_empty() {
+                    hb
+                } else {
+                    hb.instance_builder().variations(self.coords.iter().map(|(t, v)| (harfrust::Tag::new(t), *v))).build()
+                })
+            })
+            .as_ref()
     }
     /// Where in the design space glyphs, metrics and outlines come from.
     pub fn location(&self) -> LocationRef<'_> {

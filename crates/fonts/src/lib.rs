@@ -203,7 +203,11 @@ fn shape_dir(
     around: ShapeContext<'_>,
 ) -> Vec<ShapedGlyph> {
     let mut out = Vec::with_capacity(text.len());
-    let sf = ShaperFont::new(&face.hb);
+    let Some(hb) = face.hb() else {
+        cmap_glyphs(face, text, 0, &map, &mut out);
+        return out;
+    };
+    let sf = ShaperFont::new(hb);
     // One script per shaping call: the shaper picks its script engine (Myanmar, Khmer,
     // Indic, USE reordering…) from the run's script, so "Hi မြန်မာ" in one face must not be
     // shaped as Latin. Runs come in text order; right-to-left callers regroup by cluster.
@@ -219,7 +223,7 @@ fn shape_dir(
         buf.set_post_context(around.after);
         buf.guess_segment_properties();
         buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
-        let plan = shape_plan(face, &buf, features);
+        let plan = shape_plan(face, hb, &buf, features);
         // A run that exhausts the shaper's budget returns Ok with an incomplete buffer.
         if harfrust::shape(&sf, &mut buf, ShapeOptions::new().plan(plan.as_deref()).features(features)).is_err() || !buf.allocation_successful() {
             cmap_glyphs(face, sub, r.start, map, &mut out);
@@ -283,7 +287,7 @@ thread_local! {
 /// oldest dropped past [`MAX_SHAPE_PLANS`]). A kept plan is used only for the same face and when
 /// harfrust's own [`ShapePlanKey::matches`] accepts it (script, direction, language, the face's
 /// variation instance and the features). `None` leaves making it to the shaper.
-fn shape_plan(face: &FontFace, buf: &Buffer, features: &[Feature]) -> Option<std::rc::Rc<ShapePlan>> {
+fn shape_plan(face: &FontFace, hb: &harfrust::Font, buf: &Buffer, features: &[Feature]) -> Option<std::rc::Rc<ShapePlan>> {
     // The buffer's script is unset when it reads as unknown: the guess never sets that.
     let script = buf.script().filter(|s| *s != harfrust::Script::UNKNOWN);
     let language = buf.language();
@@ -291,14 +295,14 @@ fn shape_plan(face: &FontFace, buf: &Buffer, features: &[Feature]) -> Option<std
     if direction == Direction::Invalid {
         return None;
     }
-    let key = ShapePlanKey::new(&face.hb, script, direction).language(language).features(features);
+    let key = ShapePlanKey::new(hb, script, direction).language(language).features(features);
     let of = PlanFace::of(face);
     SHAPE_PLANS.with(|cell| {
         let mut plans = cell.try_borrow_mut().ok()?;
         if let Some((_, plan)) = plans.iter().find(|(f, plan)| *f == of && key.matches(plan)) {
             return Some(plan.clone());
         }
-        let plan = std::rc::Rc::new(ShapePlan::new(&face.hb, direction, script, language, features));
+        let plan = std::rc::Rc::new(ShapePlan::new(hb, direction, script, language, features));
         if plans.len() >= MAX_SHAPE_PLANS {
             plans.remove(0);
         }
@@ -359,6 +363,21 @@ mod tests {
         assert!(g.iter().all(|g| g.x_advance > 0 && g.gid != 0));
     }
 
+    /// Faces defer constructing `harfrust::Font` until their first shaping call.
+    #[test]
+    fn shaper_font_initializes_lazily_on_first_shape() {
+        let db = FontDb::test_fonts();
+        let used = db.face(DEFAULT_FAMILY, "Regular");
+        let unused = db.face("JetBrains Mono", "Regular");
+        assert!(used.hb.get().is_none(), "faces must not build harfrust::Font until shaped");
+        assert!(unused.hb.get().is_none(), "unused faces must not build harfrust::Font at load");
+
+        let shaped = shape(&used, "Hello", &[], |c| c);
+        assert_eq!(shaped.len(), 5);
+        assert!(used.hb.get().is_some(), "first shape initializes harfrust::Font");
+        assert!(unused.hb.get().is_none(), "shaping one face leaves other faces uninitialized");
+    }
+
     /// Shaping with a plan kept from an earlier run gives what the shaper's own plan gives.
     #[test]
     fn kept_shape_plans_shape_as_fresh_ones() {
@@ -367,7 +386,10 @@ mod tests {
             buf.push_str(text);
             buf.guess_segment_properties();
             buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
-            if harfrust::shape(&ShaperFont::new(&face.hb), &mut buf, ShapeOptions::new().features(features)).is_err() {
+            let Some(hb) = face.hb() else {
+                return Vec::new();
+            };
+            if harfrust::shape(&ShaperFont::new(hb), &mut buf, ShapeOptions::new().features(features)).is_err() {
                 return Vec::new();
             }
             buf.glyph_infos().iter().zip(buf.glyph_positions()).map(|(i, p)| (i.glyph_id, i.cluster, p.x_advance, p.x_offset, p.y_offset)).collect()
@@ -403,7 +425,10 @@ mod tests {
             buf.push_str("office");
             buf.guess_segment_properties();
             buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
-            if harfrust::shape(&ShaperFont::new(&face.hb), &mut buf, ShapeOptions::new().features(features)).is_err() {
+            let Some(hb) = face.hb() else {
+                return Vec::new();
+            };
+            if harfrust::shape(&ShaperFont::new(hb), &mut buf, ShapeOptions::new().features(features)).is_err() {
                 return Vec::new();
             }
             buf.glyph_infos().iter().zip(buf.glyph_positions()).map(|(i, p)| (i.glyph_id, p.x_advance)).collect()
