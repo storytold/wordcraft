@@ -63,6 +63,28 @@ fn navigation_table_doc(headers: usize) -> Document {
     doc
 }
 
+/// Leaving an inner table must not restart navigation at the edge of its enclosing cell.
+#[test]
+fn vertical_table_exit_keeps_the_adjacent_outer_paragraph() {
+    let mut doc = Document::new();
+    let mut outer = Table::new(1, 1, 468.0);
+    let text = || {
+        let mut p = wordcraft_doc::Paragraph::with_text("x", Default::default());
+        p.props.indent_right = Some(300.0);
+        wordcraft_doc::para_block(p)
+    };
+    outer.rows[0].cells[0].blocks = vec![text(), wordcraft_doc::Block::Table(Table::new(1, 1, 300.0)).into(), text()];
+    doc.body = vec![wordcraft_doc::Block::Table(outer).into()];
+    let layout = lay(&doc);
+    let from = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, 1, 0, 0, 0]), 0);
+    let goal = layout.caret(&from).unwrap().x + 220.0;
+    for (dir, index) in [(1, 2), (-1, 0)] {
+        let expected = Pos::new(StoryRef::Body, Path(vec![0, 0, 0, index]), 1);
+        let (to, _, page) = layout.vertical(&from, Some(goal), dir, 0).unwrap();
+        assert_eq!((to, page), (expected, 0));
+    }
+}
+
 /// A second paragraph closer to goal x must not win over the entry line of the cell.
 #[test]
 fn vertical_table_page_break_enters_first_paragraph() {

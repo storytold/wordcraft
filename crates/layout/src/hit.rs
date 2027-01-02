@@ -910,9 +910,12 @@ impl DocLayout {
         mut page: usize,
         dir: i32,
     ) -> Option<(LineHit<'a>, usize)> {
-        let (table, source_row, _) = from.path.cell()?;
+        from.path.cell()?;
         let (target_table, target_row, _) = target.path.cell()?;
-        if table == target_table && source_row == target_row {
+        // An inner table also belongs to the enclosing row. On exit, keep the adjacent
+        // paragraph instead of choosing the first or last line of the whole outer cell.
+        let row = &target.path.0[..target.path.0.len() - 2];
+        if from.path.0.starts_with(row) {
             return None;
         }
         // Spans change cell indices between rows. Follow the goal x in the destination row.
@@ -920,7 +923,6 @@ impl DocLayout {
         if *hit_table != target_table || hit_row != target_row {
             return None;
         }
-        let row = &target.path.0[..target.path.0.len() - 2];
         let column_at = |path: &Path| path.0.strip_prefix(row).and_then(|tail| tail.first()).map(|col| *col as usize);
         let candidates: Vec<_> = lines.iter().filter(|line| column_at(line.path) == Some(column)).collect();
         if let Some(line) = nearest(&candidates, dir) {
