@@ -638,3 +638,33 @@ fn defining_a_list_skips_blank_paragraphs_when_enabled() {
     assert_eq!(listed(&s), [true, false, true]);
     assert_eq!(s.doc.para_at(&Pos::body(1, 0)).and_then(|p| p.props.style.clone()), None);
 }
+
+/// #851: remove one override, even an explicit false, without losing the
+/// remaining direct formatting or reaching the paragraph just past the selection.
+#[test]
+fn reset_one_paragraph_property_restores_inheritance_and_tracks_the_change() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First\nSecond\nThird"));
+    run(&mut s, "styles.modify", json!({"style":"Normal","para":{"keepNext":true}}));
+    select_all(&mut s);
+    run(&mut s, "para.set", json!({"props":{"keepNext":false,"pageBreakBefore":true,"indentLeft":18}}));
+    s.sel = crate::Selection { anchor: Pos::body(2, 0), focus: Pos::body(0, 0) };
+    let before = s.doc.clone();
+    for bad in [json!({}), json!({"prop":null}), json!({"prop":"numbering"}), json!({"prop":"style"})] {
+        assert!(s.run("para.resetProperty", &bad).is_err());
+    }
+    assert_eq!(s.doc, before);
+    run(&mut s, "para.resetProperty", json!({"prop":"keepNext"}));
+    for i in 0..2 {
+        let p = &s.doc.para_at(&Pos::body(i, 0)).unwrap().props;
+        assert!(p.keep_next.is_none() && s.doc.styles.resolve_para(p).keep_next);
+        assert_eq!((p.page_break_before, p.indent_left), (Some(true), Some(18.0)));
+    }
+    assert_eq!(s.doc.para_at(&Pos::body(2, 0)).unwrap().props.keep_next, Some(false));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+    run(&mut s, "review.trackChanges", json!({"value":true}));
+    run(&mut s, "para.resetProperty", json!({"prop":"pageBreakBefore"}));
+    assert!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props.page_break_before.is_none());
+    run(&mut s, "review.rejectAll", json!({}));
+    assert_eq!(s.doc.para_at(&Pos::body(0, 0)).unwrap().props, before.para_at(&Pos::body(0, 0)).unwrap().props);
+}

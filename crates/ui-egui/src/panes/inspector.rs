@@ -1,7 +1,8 @@
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Props, Show, ShowContainer};
+use craft::ui::contract::{Props, Show, ShowContainer, Trigger};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
+use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::sections::GroupBox;
 use egui::Ui;
 use serde_json::{Value, json};
@@ -38,6 +39,9 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
             if level_row(ui, "Direct formatting", &txt, empty, "Clear Paragraph Formatting", empty) {
                 clear = Some("paragraphFormatting");
             }
+            if let Some(entries) = para["direct"].as_array() {
+                reset_menu(app, ui, entries);
+            }
         });
         GroupBox::new(tl!("Characters").to_owned(), None).show(ui, |ui, _| {
             let (txt, empty) = match &cstyle_shown {
@@ -66,6 +70,30 @@ pub(super) fn inspector(app: &mut WordApp, ui: &mut Ui) {
     if let Some(level) = clear {
         let _ = app.run("styles.inspectorClear", json!({"level": level}));
         app.canvas.focus_page(&ctx);
+    }
+}
+
+/// Offer only the direct overrides the engine can reset in isolation.
+fn reset_menu(app: &mut WordApp, ui: &mut Ui, entries: &[Value]) {
+    let settings = || entries.iter().filter(|e| e["canReset"] == true).filter_map(|e| e["prop"].as_str());
+    if settings().next().is_none() {
+        return;
+    }
+    let opener = Button::new(tl!("Reset one setting…").to_owned()).show(ui);
+    let mut picked = None;
+    Menu::new(tl!("Reset one setting").to_owned()).opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
+        for prop in settings() {
+            let name = tl!(label_for(prop).unwrap_or(prop));
+            if MenuItem::new(name.to_owned()).id_salt(prop).show(ui).ran {
+                picked = Some((prop, name));
+            }
+        }
+    });
+    if let Some((prop, name)) = picked
+        && app.run("para.resetProperty", json!({"prop":prop})).is_ok()
+    {
+        crate::announce::say(app, crate::i18n::fmt(tl!("Reset {setting}"), &[("setting", name)]));
+        app.canvas.focus_page_after_menu(ui.ctx(), opener.response.id);
     }
 }
 

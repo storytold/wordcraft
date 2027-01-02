@@ -31,6 +31,8 @@ pub fn specs() -> Vec<CommandSpec> {
         .key("Shift+F1")
         .pure(),
         CommandSpec::new("styles.inspect", "Inspect Styles at Selection", "Home › Styles › Style Inspector", |s, _| Ok(inspect(s))).pure(),
+        CommandSpec::new("para.resetProperty", "Reset Paragraph Setting", "Home › Styles › Style Inspector", reset_property)
+            .params(r#"{"prop": "align|lineSpacing|keepNext|keepLines|pageBreakBefore|widowControl"}  (remove one direct override in the selected paragraphs)"#),
         CommandSpec::new("styles.inspectorClear", "Clear Formatting Level", "Home › Styles › Style Inspector", clear)
             .params(r#"{"level": "paragraphStyle|paragraphFormatting|characterStyle|characterFormatting"}"#),
     ]
@@ -84,10 +86,16 @@ pub fn inspect(s: &Session) -> Value {
     let styles = &s.doc.styles;
     let para_base = ParaProps { style: Some(pstyle.clone()), ..Default::default() };
     let pbase = serde_json::to_value(styles.resolve_para(&para_base)).unwrap_or(Value::Null);
-    let pdiff = differences(&pp, &PARA_SKIP, &pbase, &|mut one: ParaProps| {
+    let mut pdiff = differences(&pp, &PARA_SKIP, &pbase, &|mut one: ParaProps| {
         one.style = Some(pstyle.clone());
         serde_json::to_value(styles.resolve_para(&one)).unwrap_or(Value::Null)
     });
+
+    for entry in &mut pdiff {
+        if entry["prop"].as_str().and_then(property_reset).is_some() {
+            entry["canReset"] = json!(true);
+        }
+    }
 
     let cp = char_props(s);
     let cstyle = cp.style.clone();
@@ -110,6 +118,26 @@ pub fn inspect(s: &Session) -> Value {
             "direct": cdiff,
         },
     })
+}
+
+/// Only independent properties. For instance, an indent can also have a
+/// character-unit override, so dropping its point value alone would be misleading.
+fn property_reset(prop: &str) -> Option<fn(&mut ParaProps)> {
+    Some(match prop {
+        "align" => |p| p.align = None,
+        "lineSpacing" => |p| p.line_spacing = None,
+        "keepNext" => |p| p.keep_next = None,
+        "keepLines" => |p| p.keep_lines = None,
+        "pageBreakBefore" => |p| p.page_break_before = None,
+        "widowControl" => |p| p.widow_control = None,
+        _ => return None,
+    })
+}
+
+fn reset_property(s: &mut Session, v: &Value) -> CmdResult {
+    let prop = p::req_str(v, "prop")?;
+    let reset = property_reset(prop).ok_or_else(|| CmdError::Params(format!("cannot reset paragraph property `{prop}` individually")))?;
+    super::para::fmt(s, &reset)
 }
 
 fn clear(s: &mut Session, v: &Value) -> CmdResult {

@@ -367,6 +367,13 @@ refuses it.) Lengths are points. A colour is a hex string `"RRGGBB"` or
   "para": {"spaceBefore": 12, "lineSpacing": {"rule": "multiple", "value": 1.15}, "keepNext": true}}}
 ```
 
+To remove a single direct paragraph setting, call `styles.inspect` and look for
+`canReset: true` in `paragraph.direct` at the start of the selection. Pass its `prop`
+to `para.resetProperty`, for example `{"prop":"keepNext"}`. Each selected paragraph
+then inherits its own style’s setting. This works for `align`, `lineSpacing`, `keepNext`,
+`keepLines`, `pageBreakBefore` and `widowControl`. Other properties are refused.
+In the Style Inspector, use **Reset one setting…** under Paragraph.
+
 ### CharProps
 
 | Field | Type | Values |
