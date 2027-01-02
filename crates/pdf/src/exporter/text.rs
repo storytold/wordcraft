@@ -135,8 +135,15 @@ impl Exporter<'_> {
         // Spaces and punctuation alone between right-to-left words come in reading order too.
         let needs_reorder = (is_rtl || !txt.chars().any(char::is_alphanumeric)) && !left_to_right(glyphs);
         let has_thai_or_lao_clusters = is_thai_or_lao && ranges.windows(2).any(|w| w[0] == w[1]);
-        let can_write_actual = para_tag.is_some() && self.opts.tagged;
-        let (order, ranges, txt, actual_spans) = if !needs_reorder && !has_thai_or_lao_clusters {
+        // Shared ranges also come from precomposed letters shaped as base + combining marks
+        // (#7473): those need the split too, or the mark glyphs get no ToUnicode entry.
+        let has_shared_clusters = ranges.windows(2).any(|w| w[0] == w[1]);
+        // A linked run of a tagged export has no paragraph tag of its own: it collects its
+        // segments' ids in `link_ids` for the link group instead.
+        let tagged_para = para_tag.filter(|_| self.opts.tagged);
+        let linked = tagged_para.is_none() && self.opts.tagged && self.link_ids.is_some();
+        let can_write_actual = tagged_para.is_some() || linked;
+        let (order, ranges, txt, actual_spans) = if !needs_reorder && !has_thai_or_lao_clusters && !has_shared_clusters {
             ((0..glyphs.len()).collect(), ranges, txt, Vec::new())
         } else {
             let (new_txt, parts, actual_spans) = split_clusters_with_actual(&txt, glyphs, &ranges, &self.cmap(face), can_write_actual);
@@ -185,29 +192,44 @@ impl Exporter<'_> {
             s.draw_glyphs(Point::from_xy(sx0, sy0), &kg, font.clone(), &txt, size, false);
         };
         match font {
-            Some(font) => match para_tag.filter(|_| self.opts.tagged) {
-                Some(idx) => {
-                    for (seg_range, actual) in glyph_segments(&placed, &actual_spans) {
-                        if let Some(seg) = placed.get(seg_range) {
-                            let id = s.start_tagged(ContentTag::Span(SpanTag::empty().with_actual_text(actual)));
-                            draw_segment(s, &font, seg);
-                            s.end_tagged();
-                            if let Some(e) = self.tags.get_mut(idx) {
-                                e.children.push(Node::Leaf(id));
+            Some(font) if can_write_actual => {
+                for (seg_range, actual) in glyph_segments(&placed, &actual_spans) {
+                    if let Some(seg) = placed.get(seg_range) {
+                        let id = s.start_tagged(ContentTag::Span(SpanTag::empty().with_actual_text(actual)));
+                        draw_segment(s, &font, seg);
+                        s.end_tagged();
+                        match tagged_para {
+                            Some(idx) => {
+                                if let Some(e) = self.tags.get_mut(idx) {
+                                    e.children.push(Node::Leaf(id));
+                                }
+                            }
+                            None => {
+                                if let Some(ids) = self.link_ids.as_mut() {
+                                    ids.push(id);
+                                }
                             }
                         }
                     }
                 }
-                None => draw_segment(s, &font, &placed),
-            },
+            }
+            Some(font) => draw_segment(s, &font, &placed),
             None => {
                 let draw_outlines = |s: &mut Surface| {
                     if let Some(path) = glyph_outlines(face, size, glyphs) {
                         s.draw_path(&path);
                     }
                 };
-                match para_tag.filter(|_| self.opts.tagged) {
+                match tagged_para {
                     Some(idx) => self.tagged(s, Role::Para(idx), None, |_, s| draw_outlines(s)),
+                    None if linked => {
+                        let id = s.start_tagged(ContentTag::Span(SpanTag::empty()));
+                        draw_outlines(s);
+                        s.end_tagged();
+                        if let Some(ids) = self.link_ids.as_mut() {
+                            ids.push(id);
+                        }
+                    }
                     None => draw_outlines(s),
                 }
             }
@@ -393,13 +415,19 @@ fn glyph_segments<'a>(
     if actual_spans.is_empty() {
         return vec![(0..placed.len(), None)];
     }
+    debug_assert!(actual_spans.windows(2).all(|w| w[0].0.end <= w[1].0.start), "actual spans are built in document order");
     let mut emitted = vec![false; actual_spans.len()];
     let mut segs = Vec::new();
     let mut start = 0usize;
     let mut cur: Option<usize> = None;
     for (pos, (_, _, _, r)) in placed.iter().enumerate() {
+        // Spans are in document order and disjoint, but `placed` is in visual order (right-to-left
+        // runs go backwards through the text), so find the first span ending past the glyph's
+        // start by binary search rather than a forward pointer.
+        let span_ix = actual_spans.partition_point(|s| s.0.end <= r.start);
         let next =
-            actual_spans.iter().position(|(sr, _)| sr.start <= r.start && r.end <= sr.end).filter(|&i| !emitted.get(i).copied().unwrap_or(true));
+            (span_ix < actual_spans.len() && !emitted[span_ix] && actual_spans[span_ix].0.start <= r.start && r.end <= actual_spans[span_ix].0.end)
+                .then_some(span_ix);
         if pos == 0 {
             cur = next;
             continue;
@@ -417,4 +445,101 @@ fn glyph_segments<'a>(
     }
     segs.push((start..placed.len(), cur.and_then(|i| actual_spans.get(i).map(|s| s.1))));
     segs
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    /// Draws á as Inter's base + combining acute glyphs sharing one range, as a tagged export draws
+    /// a linked run (`linked`: the caller collects the segment ids) or a plain one. Returns the
+    /// text of every decoded stream and the ids collected for the link.
+    fn draw_precomposed_cluster(linked: bool) -> (String, Vec<crate::Identifier>) {
+        use crate::{Document, LayoutCache, PdfOptions, Writer, layout};
+        use wordcraft_layout::LayoutOptions;
+
+        let db = wordcraft_fonts::FontDb::global();
+        let face = FaceRef::of(&db.face("Inter", "Regular"));
+        let a = face.glyph_for('a');
+        let acute = face.glyph_for('\u{0301}');
+        assert!(a != 0 && acute != 0, "Inter must carry a and combining acute");
+        let doc = Document::new();
+        let lay = layout(&doc, &mut LayoutCache::new(), &LayoutOptions::default());
+        let opts = PdfOptions::default();
+        let outlined = std::collections::HashSet::new();
+        let mut ex = Exporter {
+            doc: &doc,
+            lay: &lay,
+            opts: &opts,
+            out_index: HashMap::new(),
+            fonts: HashMap::new(),
+            font_error: None,
+            outlined: &outlined,
+            cmaps: HashMap::new(),
+            images: HashMap::new(),
+            vectors: HashMap::new(),
+            tags: Vec::new(),
+            tag_index: HashMap::new(),
+            objects: crate::exporter::ObjectLookup::new(&doc),
+            at: (0, 0),
+            links: Vec::new(),
+            last_link: None,
+            link_ids: None,
+            picture_link_at: HashMap::new(),
+            figure_links: Vec::new(),
+            bookmarks: std::cell::OnceCell::new(),
+        };
+        let settings = crate::krilla::SerializeSettings { compress_content_streams: false, enable_tagging: linked, ..Default::default() };
+        let mut writer = Writer::new_with_language(settings, crate::metadata::metadata(&doc, &opts), None);
+        let pdf = writer.document_mut();
+        let mut page = pdf.start_page_with(crate::PageSettings::new(crate::Size::from_wh(200.0, 200.0).unwrap()));
+        let mut surface = page.surface();
+        ex.link_ids = linked.then(Vec::new);
+        ex.glyphs(
+            &mut surface,
+            (&face, 18.0),
+            &[(a, 72.0, 89.0), (acute, 82.0, 89.0)],
+            GlyphPaint { color: Rgb(0, 0, 0), alpha: 1.0, bold: false, italic: false },
+            ("á", &[0..2, 0..2]),
+            None,
+        );
+        surface.finish();
+        page.finish();
+        let ids = ex.link_ids.take().unwrap_or_default();
+        let bytes = writer.finish().expect("serialize");
+        let pdf = hayro_syntax::Pdf::new(bytes).expect("parse");
+        let mut streams = String::new();
+        for o in pdf.objects() {
+            if let hayro_syntax::object::Object::Stream(st) = o
+                && let Ok(data) = st.decoded()
+            {
+                streams.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        (streams, ids)
+    }
+
+    /// #7473: the exporter gate reaches the decomposed split for a precomposed cluster:
+    /// both glyphs of á (base + combining acute sharing one range) carry ToUnicode entries.
+    #[test]
+    fn precomposed_cluster_glyphs_each_carry_a_codepoint() {
+        let (cmap_text, ids) = draw_precomposed_cluster(false);
+        // The subset's ToUnicode maps both glyphs: base 'a' and combining acute U+0301.
+        assert!(cmap_text.contains("<0061>"), "base glyph mapped: {cmap_text}");
+        assert!(cmap_text.contains("<0301>"), "combining mark glyph mapped: {cmap_text}");
+        assert!(ids.is_empty(), "a plain run collects no link ids");
+    }
+
+    /// A linked run of a tagged export keeps the original spelling: its segment is wrapped in
+    /// `/ActualText` (so the decomposed ToUnicode text doesn't leak into copy and search) and its
+    /// marked-content id is handed to the link.
+    #[test]
+    fn linked_precomposed_cluster_keeps_its_actual_text_and_returns_its_id() {
+        let (streams, ids) = draw_precomposed_cluster(true);
+        assert!(streams.contains("<0061>") && streams.contains("<0301>"), "both glyphs mapped: {streams}");
+        assert!(streams.contains("/ActualText"), "the linked cluster carries /ActualText: {streams}");
+        assert_eq!(ids.len(), 1, "one segment, one id for the link group");
+    }
 }

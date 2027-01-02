@@ -1,8 +1,7 @@
 use super::text::GlyphPaint;
 use super::{
-    ContentTag, Draw, Exporter, Fill, FillRule, LineCap, LineJoin, LineStyle, PathBuilder, Rect, Rgb, Role, ShapeKind, Size, SpanTag, Stroke,
-    StrokeDash, Surface, Transform, append_path, fill, grown, krilla, norm, ok, paint_fill, pdf_line_cap, rect_path, rgb, shape_effects, shape_path,
-    vector_picture,
+    Draw, Exporter, Fill, FillRule, LineCap, LineJoin, LineStyle, PathBuilder, Rect, Rgb, Role, ShapeKind, Size, Stroke, StrokeDash, Surface,
+    Transform, append_path, fill, grown, krilla, norm, ok, paint_fill, pdf_line_cap, rect_path, rgb, shape_effects, shape_path, vector_picture,
 };
 use wordcraft_doc::picfx::PicFx;
 
@@ -113,10 +112,12 @@ impl Exporter<'_> {
     pub(super) fn draw_line_glyphs(&mut self, s: &mut Surface, d: &Draw, idx: usize, turn: Option<TextFrame<'_>>) {
         if self.opts.tagged && self.opts.links && matches!(d, Draw::Glyphs { link: Some(_), .. }) {
             self.last_link = None;
-            let id = s.start_tagged(ContentTag::Span(SpanTag::empty()));
+            // `glyphs` wraps each `/ActualText` segment of the run in its own span and collects
+            // the ids here, so every one joins the link's group.
+            self.link_ids = Some(Vec::new());
             self.draw_glyphs_item(s, d, None, turn);
-            s.end_tagged();
-            self.attach_para_link(idx, id);
+            let ids = self.link_ids.take().unwrap_or_default();
+            self.attach_para_link(idx, ids);
         } else {
             self.draw_glyphs_item(s, d, Some(idx), turn);
         }
