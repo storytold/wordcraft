@@ -561,7 +561,13 @@ fn vert(s: &mut Session, v: &Value, dir: i32) -> CmdResult {
             (p, page)
         }
     };
-    s.set_page_hint(page);
+    // Vertical movement inside a header or footer never crosses pages or sections, so keep an
+    // active `hf_section` intact even if repagination left `page_hint` on another section's page.
+    if s.hf_section.is_some() {
+        s.page_hint = page;
+    } else {
+        s.set_page_hint(page);
+    }
     let gx = s.goal_x;
     apply(s, to, ext);
     s.goal_x = gx;

@@ -281,6 +281,13 @@ fn story_items(page: &Page, story: StoryRef) -> Box<dyn Iterator<Item = &Placed>
     }
 }
 
+/// Whether `story` is laid out in `page`'s header or footer (headers, footers, and text boxes
+/// anchored in them): those repeat on every page rather than flowing across pages.
+fn in_header_or_footer(page: &Page, story: StoryRef) -> bool {
+    matches!(story, StoryRef::Part(_))
+        && page.header.iter().chain(page.footer.iter()).any(|it| matches!(it, Placed::Lines { story: s, .. } if *s == story))
+}
+
 /// The topmost uncovered table cell in `story` under `(x, y)` on `page`.
 fn story_cell_at(page: &Page, story: StoryRef, x: f32, y: f32) -> Option<(&Path, usize, usize)> {
     let pt = Point::new(x, y);
@@ -906,11 +913,36 @@ impl DocLayout {
             let off = l.para.off_at_x(l.li, gx - l.x);
             return Some((Pos { story: l.story, path: l.path.clone(), off }, gx, c.page));
         }
-        // Next/previous page.
+        // Next/previous page. Headers, footers and text boxes in them repeat on every page
+        // rather than flowing across pages; only the body and parts that genuinely continue
+        // onto the adjacent page (footnotes, endnotes, linked text boxes) cross a page boundary.
+        if in_header_or_footer(page, pos.story) {
+            return None;
+        }
         let np = if dir < 0 { c.page.checked_sub(1)? } else { c.page + 1 };
         let p = self.pages.get(np)?;
-        let lines = page_lines(p, pos.story);
-        let l = if dir < 0 { lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))? } else { lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))? };
+        let next_lines = page_lines(p, pos.story);
+        let l = if dir < 0 {
+            next_lines.iter().max_by(|a, b| a.top.total_cmp(&b.top))?
+        } else {
+            next_lines.iter().min_by(|a, b| a.top.total_cmp(&b.top))?
+        };
+        if matches!(pos.story, StoryRef::Part(_)) {
+            let cur_span = lines
+                .iter()
+                .find(|cur| cur.path == &pos.path && cur.li == cur.para.line_of(pos.off))
+                .and_then(|cur| cur.para.lines.get(cur.li))
+                .map(|line| (line.start, line.stop))?;
+            let next_span = l.para.lines.get(l.li).map(|line| (line.start, line.stop))?;
+            let repeats_current =
+                next_lines.iter().any(|n| n.path == &pos.path && n.para.lines.get(n.li).is_some_and(|nl| (nl.start, nl.stop) == cur_span));
+            let cur_key = (&pos.path, cur_span.1, cur_span.0);
+            let next_key = (l.path, next_span.1, next_span.0);
+            let advances = if dir < 0 { next_key < cur_key } else { next_key > cur_key };
+            if repeats_current || !advances {
+                return None;
+            }
+        }
         let off = l.para.off_at_x(l.li, gx - l.x);
         Some((Pos { story: l.story, path: l.path.clone(), off }, gx, np))
     }
