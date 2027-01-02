@@ -136,6 +136,53 @@ pub(super) fn field_mut<'a>(s: &'a mut Source, key: &str) -> Option<&'a mut Stri
     })
 }
 
+/// Edit this occurrence, leaving the page range in the source record alone.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct CitationPages {
+    document: u64,
+    at: wordcraft_doc::Pos,
+    tag: String,
+    original: String,
+    pages: String,
+}
+
+impl CitationPages {
+    fn read(app: &WordApp) -> Option<Self> {
+        let (at, source, pages) = wordcraft_engine::cmd::citations::editable_citation(&app.session)?;
+        Some(Self { document: app.session.document_id(), at, tag: source.tag.clone(), original: pages.into(), pages: pages.into() })
+    }
+}
+
+impl WordForm for CitationPages {
+    fn key(&self) -> &'static str {
+        "citationPages"
+    }
+
+    fn title(&self) -> Label {
+        Label::from(tl!("Edit Citation Pages"))
+    }
+
+    fn body(&mut self, ui: &mut Ui, _cx: &mut FormCx<'_, '_>, _asks: &mut Vec<Asks>) -> bool {
+        let title = Label::from(tl!("Pages:"));
+        Field::new(title.clone()).show(ui, |ui, _| {
+            TextField::new(title.clone(), Bind::bound(&mut self.pages)).show(ui);
+        });
+        true
+    }
+
+    fn check(&self, app: &WordApp) -> Result<(), Label> {
+        if Self::read(app).is_some_and(|c| c.document == self.document && c.at == self.at && c.tag == self.tag && c.original == self.original) {
+            return Ok(());
+        }
+        Err(Label::from(tl!("The citation changed. Cancel and select the citation again.")))
+    }
+
+    fn commands(&self) -> Vec<(String, Value)> {
+        vec![("references.citationPages".into(), json!({"pages": self.pages}))]
+    }
+}
+
 /// Create Source / Edit Source.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -386,6 +433,7 @@ pub(super) fn open(app: &mut WordApp, name: &str, params: &Value, parent: Option
     match name {
         // PLAN: assumed DialogHooks::prepare_only(prepare: fn(&mut WordApp, DialogId)) -> DialogHooks (dialogs-w13)
         "sourceManager" => Some(open_form_with(app, parent, SourceManagerForm::default(), DialogHooks::prepare_only(prepare_manager))),
+        "citationPages" => Some(open_form(app, parent, CitationPages::read(app)?)),
         "createSource" => Some(open_form(app, parent, SourceForm::new(parent.is_none()))),
         "editSource" => {
             let tag = params.get("tag").and_then(Value::as_str)?;
