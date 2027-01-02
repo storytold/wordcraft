@@ -2501,3 +2501,32 @@ fn incidental_field_updates_keep_missing_bookmarks_until_explicit_update_fields(
         [("REF MissingHdr \\h".into(), REFERENCE_NOT_FOUND.into()), ("PAGEREF MissingHdr \\h".into(), BOOKMARK_NOT_DEFINED.into())]
     );
 }
+
+#[test]
+fn update_fields_keeps_ref_and_pageref_for_range_set_and_ask_fields() {
+    let mut s = Session::new(wordcraft_doc::Document::from_text(""));
+    let props = CharProps::default();
+
+    // Range fields (`FieldStart`..`FieldEnd`) for SET and ASK, as imported from complex fields or written by `fields.setCode`.
+    for instr in [r#"SET BodyVar "value""#, r#"ASK AskVar "Prompt?""#] {
+        let end = s.doc.end_of(StoryRef::Body);
+        s.doc.insert_object(&end, InlineObject::FieldStart { instr: instr.into(), locked: false, dirty: false }, &props).unwrap();
+        let end = s.doc.end_of(StoryRef::Body);
+        s.doc.insert_object(&end, InlineObject::FieldEnd, &props).unwrap();
+    }
+    for (instr, cached) in
+        [("REF BodyVar", "cached set"), ("PAGEREF BodyVar", "2"), ("REF AskVar", "cached ask"), ("PAGEREF AskVar", "3"), ("REF Gone", "stale")]
+    {
+        let end = s.doc.end_of(StoryRef::Body);
+        s.doc
+            .insert_object(
+                &end,
+                InlineObject::Field { instr: instr.into(), result: cached.into(), locked: false, dirty: false, code: false, form: String::new() },
+                &props,
+            )
+            .unwrap();
+    }
+
+    s.run("references.updateFields", &json!({})).unwrap();
+    assert_eq!(results_in(&s.doc, &Path::top(0)), ["cached set", "2", "cached ask", "3", REFERENCE_NOT_FOUND]);
+}

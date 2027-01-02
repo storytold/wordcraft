@@ -386,7 +386,7 @@ fn known_bookmark_targets(doc: &wordcraft_doc::Document) -> std::collections::Ha
                     InlineObject::BookmarkStart { name } => {
                         names.insert(name.to_lowercase());
                     }
-                    InlineObject::Field { instr, .. } => {
+                    InlineObject::Field { instr, .. } | InlineObject::FieldStart { instr, .. } => {
                         let kind = wordcraft_layout::fields::field_name(instr);
                         if matches!(kind.as_str(), "SET" | "ASK")
                             && let Some(name) =
