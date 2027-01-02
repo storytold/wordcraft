@@ -7,8 +7,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::super::flatpak_store::{
-    DONE_FILE, HANDLED_DIR, PARTIAL_DIR, SCRIPT, STARTUP_WAIT, Stores, flatpak_host, keep_removed, migrate, on_host, run_with_deadline, store_paths,
-    wait_for_child,
+    DONE_FILE, HANDLED_DIR, PARTIAL_DIR, SCRIPT, STARTUP_WAIT, Stores, flatpak_host, host_copy, keep_removed, migrate, run_with_deadline,
+    store_paths, wait_for_child,
 };
 
 #[test]
@@ -33,10 +33,15 @@ fn store_paths_come_from_the_sandbox_and_host_data_homes() {
 /// The host runs a script under a timer of its own.
 #[test]
 fn the_host_command_runs_the_script_under_its_own_timer() {
-    let cmd = on_host(flatpak_host(), SCRIPT, &[OsStr::new("/old"), OsStr::new("/stage")]);
+    let now = Instant::now();
+    let (cmd, deadline) = host_copy(flatpak_host(), &[OsStr::new("/old"), OsStr::new("/stage")], now);
     assert_eq!(cmd.get_program(), "flatpak-spawn");
     let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-    assert_eq!(args, ["--host", "timeout", "--kill-after=1s", "4s", "sh", "-c", SCRIPT, "sh", "/old", "/stage"]);
+    let timer = &args[3];
+    assert_eq!(args, ["--host", "timeout", "--kill-after=1s", timer, "sh", "-c", SCRIPT, "sh", "/old", "/stage"]);
+    let limit = Duration::from_secs(timer.strip_suffix('s').unwrap().parse().unwrap());
+    assert!(limit > STARTUP_WAIT);
+    assert!(deadline > now + limit + Duration::from_secs(1));
 }
 
 /// The stores of a sandbox whose grant is in effect: it sees the shared store at its own path.
@@ -56,6 +61,31 @@ fn attempt(stores: &Stores, host: impl Fn() -> Command) -> io::Result<()> {
 
 fn run(stores: &Stores) -> bool {
     attempt(stores, here).is_ok()
+}
+
+#[test]
+fn an_install_during_host_staging_keeps_its_pack_and_record() {
+    let root = test_root("install-during-copy");
+    let shared = root.join("shared");
+    let private = old_store(&root);
+    add_french(&private);
+    let stores = granted(&root, &private, &shared);
+    let probe = std::cell::Cell::new(true);
+    let host = || {
+        if !probe.replace(false) {
+            let lock = fs::File::options().write(true).open(shared.join(".lock")).unwrap();
+            lock.try_lock().expect("an install can take the store lock during the host copy");
+            fs::create_dir_all(shared.join("language-packs/de-DE")).unwrap();
+            fs::write(shared.join("language-packs/de-DE/pack.toml"), "installed").unwrap();
+            fs::write(shared.join("language-packs.json"), "new record").unwrap();
+        }
+        here()
+    };
+    attempt(&stores, host).unwrap();
+    assert_eq!(fs::read_to_string(shared.join("language-packs/de-DE/pack.toml")).unwrap(), "installed");
+    assert_eq!(fs::read_to_string(shared.join("language-packs/fr-FR/pack.toml")).unwrap(), "French");
+    assert_eq!(fs::read_to_string(shared.join("language-packs.json")).unwrap(), "new record");
+    let _ = fs::remove_dir_all(&root);
 }
 
 fn old_store(root: &Path) -> PathBuf {

@@ -141,11 +141,21 @@ pub(super) fn flatpak_host() -> Command {
 }
 
 /// `script` with `args`, run through `host`.
-pub(super) fn on_host(mut host: Command, script: &str, args: &[&OsStr]) -> Command {
+fn on_host(mut host: Command, limit: Duration, script: &str, args: &[&OsStr]) -> Command {
     // Keep the host timer independent of the client so it can stop the whole copy if the
     // sandbox kills flatpak-spawn before the host command exits.
-    host.args(["timeout", "--kill-after=1s", "4s", "sh", "-c", script, "sh"]).args(args).stdin(Stdio::null()).stdout(Stdio::null());
+    host.args(["timeout", "--kill-after=1s", &format!("{}s", limit.as_secs()), "sh", "-c", script, "sh"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
     host
+}
+
+/// Staging can outlast startup on slow storage. Bound a stuck client too, allowing the host
+/// timer and its one-second kill grace to finish first.
+pub(super) fn host_copy(host: Command, args: &[&OsStr], now: Instant) -> (Command, Instant) {
+    let limit = Duration::from_secs(60);
+    (on_host(host, limit, SCRIPT, args), now + limit + Duration::from_secs(2))
 }
 
 fn timeout_error() -> io::Error {
@@ -252,21 +262,21 @@ pub(super) fn migrate(stores: &Stores, host: impl Fn() -> Command, deadline: Ins
     // Before writing anything: the folder held here must be the host's shared store.
     let store = Dir::root(&stores.mount)?;
     let identity = OsString::from(store.identity()?);
-    succeed(on_host(host(), PROBE, &[stores.shared.as_os_str(), &identity]), deadline, "the shared font store isn't mounted here")?;
-    // The font store's own lock, so an install, removal or second migration can't race with
-    // this one. A read-only mount fails here.
-    let _lock = store.lock(".lock")?;
+    let probe = on_host(host(), Duration::from_secs(4), PROBE, &[stores.shared.as_os_str(), &identity]);
+    succeed(probe, deadline, "the shared font store isn't mounted here")?;
+    // Only one migration may use the staging area at a time. Hold the store's own lock
+    // just while examining or changing the shared packs. A read-only mount fails here.
+    store.lock_directory()?;
+    let lock = store.lock(".lock")?;
     if is_finished(&stores.mount) {
         return Ok(());
     }
-    let record = store.path(RECORD);
-    // The old record describes the private store: it goes only into a store without its own.
-    let empty = !present(&store.path(PACKS_DIR))? && !present(&record)?;
     for name in names(&store.path(PACKS_DIR))? {
         if !name.as_encoded_bytes().starts_with(b".") {
             handle(&store, &name)?;
         }
     }
+    drop(lock);
     discard(&stores.stage)?;
     // A new name each time: a host copy left running by an earlier attempt can't write into it.
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -274,7 +284,12 @@ pub(super) fn migrate(stores: &Stores, host: impl Fn() -> Command, deadline: Ins
     create_dir_all(&stage)?;
     let handled = stores.shared.join(HANDLED_DIR);
     let args = [stores.private.as_os_str(), stage.as_os_str(), handled.as_os_str()];
-    let copied = succeed(on_host(host(), SCRIPT, &args), deadline, "the host copy didn't finish");
+    let (copy, copy_deadline) = host_copy(host(), &args, Instant::now());
+    let copied = succeed(copy, copy_deadline, "the host copy didn't finish");
+    let _lock = store.lock(".lock")?;
+    // An install may have populated the store while the host was copying.
+    let record = store.path(RECORD);
+    let empty = !present(&store.path(PACKS_DIR))? && !present(&record)?;
     // Whatever the host finished is added, even when its deadline stopped it.
     publish(&store, &stage)?;
     copied?;
@@ -328,6 +343,6 @@ pub(super) fn migrate_private_store() {
         return;
     }
     if let Err(e) = run_with_deadline(STARTUP_WAIT, move |deadline| migrate(&stores, flatpak_host, deadline)) {
-        log::warn!("couldn't copy the Language packs of the old private font store: {e}");
+        log::warn!("the Language pack migration did not finish during startup: {e}");
     }
 }

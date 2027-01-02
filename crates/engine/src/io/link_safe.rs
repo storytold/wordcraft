@@ -47,6 +47,12 @@ impl Dir {
         self.0.metadata().map(|m| format!("{}:{}", m.dev(), m.ino()))
     }
 
+    /// Serialize migrations on the directory itself until this handle is dropped. This is
+    /// independent of the store's lock file, which also guards installs and removals.
+    pub(crate) fn lock_directory(&self) -> io::Result<()> {
+        self.0.lock()
+    }
+
     /// Wait for the exclusive lock on the file `name`, made if missing. Opening it for writing
     /// fails on a read-only mount.
     pub(crate) fn lock(&self, name: &str) -> io::Result<Lock> {
