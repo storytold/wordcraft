@@ -49,13 +49,28 @@ struct LineContext<'a, 'authors, 'author_doc> {
     down: bool,
     auto: Option<Rgb>,
     box_fill: Option<Rgb>,
+    comments: &'a [(usize, usize)],
 }
 
+/// What shows behind commented text when comments are shown.
+const COMMENT_FILL: Rgb = Rgb(0xEF, 0xE3, 0xF7);
+
 impl LineContext<'_, '_, '_> {
-    fn ink(&self, color: &TextColor, background: Option<Rgb>) -> Rgb {
+    /// Whether the comment background is painted behind cluster `k`.
+    fn commented(&self, k: usize) -> bool {
+        self.pl.clusters.get(k).is_some_and(|c| self.comments.iter().any(|&(start, end)| c.start >= start && c.start < end))
+    }
+
+    /// The colour of text in `color`; `cluster` is the cluster it belongs to, if any. Automatic
+    /// colour follows the shape style, else what shows behind: the run's own background, the
+    /// comment background, or the shape's fill.
+    fn ink(&self, color: &TextColor, background: Option<Rgb>, cluster: Option<usize>) -> Rgb {
         match (color, self.auto) {
             (TextColor::Auto, Some(rgb)) => rgb,
-            _ => text_color(color, background.or(self.box_fill)),
+            _ => {
+                let commented = cluster.filter(|_| self.box_fill.is_some()).is_some_and(|k| self.commented(k)).then_some(COMMENT_FILL);
+                text_color(color, background.or(commented).or(self.box_fill))
+            }
         }
     }
 }
@@ -72,12 +87,32 @@ pub(super) fn lines(input: LineRender<'_, '_, '_>, out: &mut Vec<Draw>) {
     };
     // A paragraph shaded over the shape has its own background.
     let box_fill = box_fill.map(|fill| pl.rp.shading.unwrap_or(fill));
+    let comments = para.filter(|_| opts.markup && opts.revisions.comments).map(comment_ranges).unwrap_or_default();
     for li in l0..l1 {
         let Some(line) = pl.lines.get(li) else { continue };
         let top = y + (line.top - first.top);
         let base = top + (line.baseline - line.top);
         let bottom = top + line.height;
-        let ctx = LineContext { doc, story, path, pl, para, line, li, x, top, base, bottom, opts, authors, alpha, down, auto, box_fill };
+        let ctx = LineContext {
+            doc,
+            story,
+            path,
+            pl,
+            para,
+            line,
+            li,
+            x,
+            top,
+            base,
+            bottom,
+            opts,
+            authors,
+            alpha,
+            down,
+            auto,
+            box_fill,
+            comments: &comments,
+        };
         comment_backgrounds(&ctx, out);
         character_backgrounds(&ctx, out);
         draw_label_and_hyphen(&ctx, out);
@@ -117,7 +152,8 @@ fn collect_glyph_run(
     let level = |k: usize| k.checked_sub(line.c0).and_then(|i| line.vis.get(i)).map(|v| v.level);
     while k < line.c1 {
         let Some(c) = pl.clusters.get(k) else { break };
-        if c.style != si || level(k) != level(start) {
+        // Commented text sits on the comment background, so automatic colour differs there.
+        if c.style != si || level(k) != level(start) || (ctx.box_fill.is_some() && ctx.commented(k) != ctx.commented(start)) {
             break;
         }
         let cx = x + line.cl_left(k).unwrap_or(0.0);
@@ -226,12 +262,12 @@ fn draw_glyph_runs(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         // Moved text marked (none) is plain text, its colour setting aside (Word for Mac).
         let plain_move = (moved_from && m.move_from_mark == DeleteMark::None) || (moved_to && m.move_to_mark == InsertMark::None);
         let color = match (ins, del) {
-            _ if plain_move => text_color(&rc.color, rc.shading.or(rc.highlight).or(ctx.box_fill)),
+            _ if plain_move => ctx.ink(&rc.color, rc.shading.or(rc.highlight), Some(run_start)),
             (_, Some(r)) if moved_from => m.move_from_color.unwrap_or_else(|| author(r)),
             (Some(r), _) if moved_to => m.move_to_color.unwrap_or_else(|| author(r)),
             (Some(r), _) => m.insert_color.unwrap_or_else(|| author(r)),
             (None, Some(r)) => m.delete_color.unwrap_or_else(|| author(r)),
-            _ => ctx.ink(&rc.color, rc.shading.or(rc.highlight)),
+            _ => ctx.ink(&rc.color, rc.shading.or(rc.highlight), Some(run_start)),
         };
         // The highlight or shading drawn under this run (as filled in the backgrounds pass).
         let text_bg = rc.highlight.or(rc.shading);
@@ -529,9 +565,7 @@ fn comment_ranges(para: &Paragraph) -> Vec<(usize, usize)> {
 }
 
 fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
-    let Some(para) = ctx.para.filter(|_| ctx.opts.markup && ctx.opts.revisions.comments) else { return };
-    let ranges = comment_ranges(para);
-    for (start, end) in ranges {
+    for &(start, end) in ctx.comments {
         if end <= ctx.line.start || start >= ctx.line.stop {
             continue;
         }
@@ -539,7 +573,7 @@ fn comment_backgrounds(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             if x1 > x0 {
                 out.push(Draw::Fill {
                     rect: Rect::new(ctx.x + x0, ctx.top, x1 - x0, ctx.line.height),
-                    color: Rgb(0xEF, 0xE3, 0xF7),
+                    color: COMMENT_FILL,
                     alpha: ctx.alpha,
                     text_bg: false,
                 });
@@ -654,7 +688,7 @@ fn draw_label_and_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
         }
         for run in &label.runs {
             let Some(style) = ctx.pl.styles.get(run.style as usize) else { continue };
-            let color = del_color.unwrap_or_else(|| ctx.ink(&style.rc.color, None));
+            let color = del_color.unwrap_or_else(|| ctx.ink(&style.rc.color, None, None));
             // Each deleted character shows as #.
             let hash = (del_mark == Some(DeleteMark::Hash)).then(|| style.face.glyph_for('#'));
             out.push(Draw::Glyphs {
@@ -707,7 +741,7 @@ fn draw_hyphen(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             face: style.face,
             size: style.size,
             glyphs: vec![(glyph, hx, ctx.base - style.shift)],
-            color: ctx.ink(&style.rc.color, None),
+            color: ctx.ink(&style.rc.color, None, ctx.line.c1.checked_sub(1).filter(|k| *k >= ctx.line.c0)),
             alpha: ctx.alpha,
             synth_bold: style.synth_bold,
             synth_italic: style.synth_italic,
@@ -818,7 +852,7 @@ fn draw_rubies(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
                 face: st.face,
                 size: st.size,
                 glyphs: run.iter().map(|(_, g)| (g.gid, cx + g.dx, y - g.dy)).collect(),
-                color: ctx.ink(&st.rc.color, st.rc.shading.or(st.rc.highlight)),
+                color: ctx.ink(&st.rc.color, st.rc.shading.or(st.rc.highlight), Some(r.cluster)),
                 alpha,
                 synth_bold: st.synth_bold,
                 synth_italic: st.synth_italic,
@@ -928,7 +962,7 @@ fn tab_leaders(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             face: style.face,
             size: style.size,
             glyphs,
-            color: ctx.ink(&style.rc.color, None),
+            color: ctx.ink(&style.rc.color, None, Some(*k)),
             alpha: ctx.alpha,
             synth_bold: false,
             synth_italic: false,
@@ -990,7 +1024,7 @@ fn enclosures(ctx: &LineContext<'_, '_, '_>, out: &mut Vec<Draw>) {
             rect,
             kind: enclosure.kind,
             fill: None,
-            stroke: Some(ctx.ink(&style.rc.color, None)),
+            stroke: Some(ctx.ink(&style.rc.color, None, Some(*k))),
             stroke_width: enclosure.stroke,
             effects: Default::default(),
             corner: None,

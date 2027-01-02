@@ -339,7 +339,8 @@ impl BoxFills {
     fn add(&mut self, id: u32, rect: Rect, obj: &InlineObject) {
         use wordcraft_doc::fill::Fill;
         let fill = match obj {
-            InlineObject::Shape { fill: Some(Fill::Solid { color, transparency: 0.0 }), .. } => Some(*color),
+            // A line or connector never paints its stored fill.
+            InlineObject::Shape { kind, fill: Some(Fill::Solid { color, transparency: 0.0 }), .. } if !kind.is_open() => Some(*color),
             _ => None,
         };
         self.0.entry(id).or_default().push((rect, fill));

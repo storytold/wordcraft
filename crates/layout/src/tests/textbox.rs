@@ -951,6 +951,60 @@ fn automatic_text_uses_the_opaque_box_fill_behind_it() {
     }
 }
 
+/// A line keeps the fill it had as a box, but never paints it, so text in it has no dark ground.
+#[test]
+fn automatic_text_ignores_the_stored_fill_of_an_open_shape() {
+    use crate::display::{DisplayOptions, Draw, page_display};
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    text_box_with(&mut d, 0, "Auto", 200.0, 60.0, TextBody::default(), super::page_float(100.0, 300.0));
+    let InlineObject::Shape { fill, .. } = &mut d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects[0] else { panic!("shape") };
+    *fill = Some(wordcraft_doc::fill::Fill::solid(Rgb(0, 0, 60)));
+    let draw = |d: &Document| {
+        let draws = page_display(d, &lay(d).pages[0], &DisplayOptions::default());
+        draws.iter().find_map(|i| match i {
+            Draw::Glyphs { text, color, .. } if text.contains("Auto") => Some(*color),
+            _ => None,
+        })
+    };
+    assert_eq!(draw(&d), Some(Rgb::WHITE));
+    let InlineObject::Shape { kind, .. } = &mut d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects[0] else { panic!("shape") };
+    *kind = wordcraft_doc::para::ShapeKind::Line;
+    assert_eq!(draw(&d), Some(Rgb::BLACK));
+}
+
+/// Commented text sits on the light comment background, so its automatic colour is black there
+/// and white beside it, over the dark fill.
+#[test]
+fn automatic_text_over_a_comment_in_a_dark_box_is_black() {
+    use crate::display::{DisplayOptions, Draw, page_display};
+    crate::test_fonts();
+    let mut d = Document::from_text("Body");
+    let id = text_box_with(&mut d, 0, "Auto Other", 200.0, 60.0, TextBody::default(), super::page_float(100.0, 300.0));
+    let InlineObject::Shape { fill, .. } = &mut d.para_mut(StoryRef::Body, &Path::top(0)).unwrap().objects[0] else { panic!("shape") };
+    *fill = Some(wordcraft_doc::fill::Fill::solid(Rgb(0, 0, 60)));
+    let part = d
+        .add_part(wordcraft_doc::PartKind::Comment, vec![wordcraft_doc::para_block(wordcraft_doc::Paragraph::with_text("Note", Default::default()))]);
+    d.comments.insert(0, wordcraft_doc::Comment { author: "A".into(), part, parent: None, ..Default::default() });
+    let props = wordcraft_doc::props::CharProps::default();
+    let story = StoryRef::Part(id);
+    d.insert_object(&wordcraft_doc::Pos::new(story, Path::top(0), 4), InlineObject::CommentEnd { id: 0 }, &props).unwrap();
+    d.insert_object(&wordcraft_doc::Pos::new(story, Path::top(0), 0), InlineObject::CommentStart { id: 0 }, &props).unwrap();
+    let ink = |opts: &DisplayOptions, word: &str| {
+        let draws = page_display(&d, &lay(&d).pages[0], opts);
+        draws.iter().find_map(|i| match i {
+            Draw::Glyphs { text, color, .. } if text.contains(word) => Some(*color),
+            _ => None,
+        })
+    };
+    let shown = DisplayOptions::default();
+    assert_eq!(ink(&shown, "Auto"), Some(Rgb::BLACK));
+    assert_eq!(ink(&shown, "Other"), Some(Rgb::WHITE));
+    let mut hidden = DisplayOptions::default();
+    hidden.revisions.comments = false;
+    assert_eq!(ink(&hidden, "Auto"), Some(Rgb::WHITE));
+}
+
 #[test]
 fn automatic_text_follows_the_fill_of_each_linked_frame() {
     use crate::display::{DisplayOptions, Draw, page_display};
