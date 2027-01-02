@@ -37,6 +37,9 @@ fn a_plain_line_goes_where_the_font_says() {
     assert!(inter > sans && sans > 0.0, "underlines {inter} and {sans} below the baseline");
     assert!(strike < sans_strike && sans_strike < 0.0, "strikethroughs {strike} and {sans_strike} above it");
     assert!(thick > thin && thick_strike > thin_strike, "bold lines {thick}, {thick_strike}; regular {thin}, {thin_strike}");
+    // So they do for the first font of a list; one further on stands in for it.
+    assert_eq!(lines("Inter;Source Sans 3", false, 20.0)[0], (inter, thin));
+    assert_ne!(lines("Not Installed;Inter", false, 20.0)[0], (inter, thin));
 }
 
 /// A letter the font lacks is drawn from another one, but the lines go on as they were, as Word's do.

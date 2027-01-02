@@ -520,10 +520,18 @@ fn draw_emphasis_marks(
 fn underline_place(face: &FontFace, font: &str, size: f32, underline: Underline) -> (f32, f32) {
     let thick = (size / 18.0).max(0.5);
     match (underline, face.underline) {
-        (Underline::Single | Underline::Words, Some(own)) if face.named(font) => ruled(face, size, own),
+        (Underline::Single | Underline::Words, Some(own)) if is_font(face, font) => ruled(face, size, own),
         (Underline::Thick, _) => (size * 0.12, thick * 2.0),
         _ => (size * 0.12, thick),
     }
+}
+
+/// Whether `face` is the font asked for, by any of its names: the first one where `font` lists
+/// several (`Inter;Arial`), as the others stand in for it.
+fn is_font(face: &FontFace, font: &str) -> bool {
+    let first = font.split(';').map(str::trim).find(|f| !f.is_empty()).unwrap_or_default();
+    let name = wordcraft_fonts::word::charset_base_family(first);
+    face.named(name) || face.local_names.iter().any(|l| l.name.eq_ignore_ascii_case(name))
 }
 
 /// The middle (below the baseline) and thickness of a font's own line, given by its top.
