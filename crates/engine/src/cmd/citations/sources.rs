@@ -267,7 +267,7 @@ fn refresh_citations(s: &mut Session) -> Result<(), CmdError> {
             .iter()
             .enumerate()
             .filter_map(|(k, o)| match o {
-                InlineObject::Field { instr, .. } => {
+                InlineObject::Field { instr, locked: false, .. } => {
                     let (tag, pages) = citation_field(instr)?;
                     let &(i, number) = by_tag.get(tag)?;
                     let src = s.doc.sources.get(i)?;

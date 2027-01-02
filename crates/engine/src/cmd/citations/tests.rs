@@ -651,6 +651,30 @@ fn editing_author_and_year_keeps_the_tag_and_updates_the_citation_text() {
 }
 
 #[test]
+fn locked_citation_fields_keep_their_result_on_refresh() {
+    let mut s = Session::new(wordcraft_doc::Document::new());
+    s.run("references.sources", &json!({"add": src_of("Smith, Ann", "2020")})).unwrap();
+    s.run("references.citation", &json!({"tag": "Smi20"})).unwrap();
+    let initial = fields(&s)[0].1.clone();
+    s.run("select.all", &json!({})).unwrap();
+    s.run("fields.lock", &json!({})).unwrap();
+    s.run("caret.docEnd", &json!({})).unwrap();
+    s.run("text.insert", &json!({"text": " "})).unwrap();
+    s.run("references.citation", &json!({"tag": "Smi20"})).unwrap();
+
+    let mut edited = src_of("Jones, Bo", "2021");
+    edited["tag"] = json!("Smi20");
+    s.run("references.sources", &json!({"add": edited})).unwrap();
+    s.run("references.citationStyle", &json!({"style": "IEEE"})).unwrap();
+    s.run("references.updateFields", &json!({})).unwrap();
+
+    let f = fields(&s);
+    assert_eq!(f.len(), 2, "{f:?}");
+    assert_eq!(f[0].1, initial, "locked citation must stay unchanged");
+    assert_eq!(f[1].1, "[1]", "unlocked citation should refresh to IEEE");
+}
+
+#[test]
 fn citing_an_edited_source_that_is_not_last_cites_that_source() {
     let mut s = Session::new(wordcraft_doc::Document::new());
     s.run("references.sources", &json!({"add": src_of("Alice, Ann", "2000")})).unwrap();
