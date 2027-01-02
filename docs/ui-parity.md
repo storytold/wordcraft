@@ -28,6 +28,8 @@ How WordCraft looks and feels next to Word: ribbon, dialogs, panes, keyboard, mo
 Typing behaviour has its own checklist ([`typing-parity.md`](typing-parity.md)). All assets are our
 own (`AGENTS.md`: no Microsoft iconography, ever).
 
+> **Compare and Combine** · 2026-12-30 · In narrow windows each file field can move to a new line with its Browse button. Under More, the destination choices can move below the comparison level so their labels stay readable (#7714).
+
 > **Compare Documents** · 2026-12-16 · `review.compare` reports zero changes for identical copies with pending run, paragraph mark or paragraph formatting (#11010).
 
 > **Comments pane** · 2026-12-18 · Select and copy text from a resolved comment without reopening it (#11351).
@@ -187,6 +189,7 @@ View › Macros and the tools.macros command report the failing step by its posi
 
 > 2026-12-25 · Failed edits leave Repeat on the last successful command and add no steps to the macro recording (#11778).
 
+> 2026-12-30 · Recorded narrow-window layout for Compare and Combine (#7714).
 > 2026-12-24 · Text from File keeps the source pictures behind table cells when the destination already uses their media keys (#11861, #11862).
 
 > 2026-12-24 · A failed macro reports the step that stopped it and how many commands completed (#11777).

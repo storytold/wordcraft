@@ -11,6 +11,8 @@
 > **Security hardening update:** 2026-11-11 · The merged hardening PRs (#5332-#5471) are recorded in the gap #3 note and the parity revision histories; open ones add their entries when they merge. Readiness unchanged.
 > **Floating anchor row segments:** 2026-11-07 · A floating anchor after a manual page/column break counts visible content on the far side of the same wrapped row. Marker-only cover anchors retain their previous-page rule. Synthetic picture spacing, placement and history controls; no new native Word measurement. Readiness estimates unchanged.
 
+> **Review dialogs** · 2026-12-30 · Compare and Combine wrap file pickers and change options in narrow windows (#7714).
+
 > **Page Setup update:** 2026-11-07 · Page Setup number boxes keep long input inside the field, including accepted margin values after focus leaves (#5650); accepted ranges and readiness estimates are unchanged.
 
 **Stage: alpha** · next: beta, ~12 points (~63% → 75% ready for real work, 2026-11-28 re-measure) and ~175–275 h away (incl. #8994/#10029 port follow-ups)
@@ -164,6 +166,7 @@ Headless MCP now uses the same region resolver as other CLI commands. Its initia
 - 2026-12-25: PDF and plain-text exports preserve the active document’s last save time and revision (#12013).
 - 2026-12-25: Updating a contents table or page cross-reference uses page numbers with hidden text and field codes out of view (#9899).
 - 2026-12-25: Track Changes records inserted inline fields, including page numbers at the caret and updating dates (#11824).
+- 2026-12-30 · The document pickers and expanded comparison options now wrap as groups when space runs out (#7714).
 - 2026-12-24: Text from File keeps the source pictures behind table cells when the destination already uses their media keys (#11861, #11862).
 - 2026-12-24: A failed macro reports the step that stopped it and how many commands completed (#11777).
 - 2026-12-21: Layout: text in Apple's Helvetica takes 1.2 em lines, as in Word for Mac, instead of its own one em: a form whose empty paragraphs are set in Helvetica no longer starts its pages higher than Word does (#9320).
@@ -1082,6 +1085,7 @@ MATH glyphs that reference the same construction now share its immutable variant
 > 2026-12-25 · PDF and plain-text exports preserve the active document’s last save time and revision (#12013).
 > 2026-12-25 · Updating a contents table or page cross-reference uses page numbers with hidden text and field codes out of view (#9899).
 > 2026-12-25 · Track Changes records inserted inline fields, including page numbers at the caret and updating dates (#11824).
+> 2026-12-30 · Recorded narrow-window layout for Compare and Combine (#7714).
 > 2026-12-24 · Text from File keeps the source pictures behind table cells when the destination already uses their media keys (#11861, #11862).
 > 2026-12-24 · A failed macro reports the step that stopped it and how many commands completed (#11777).
 

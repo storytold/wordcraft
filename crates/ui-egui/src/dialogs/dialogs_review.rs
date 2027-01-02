@@ -9,7 +9,9 @@ use craft::host::{PickId, PickRequest};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, CollectionEvent, ColumnSpec, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::contract::{
+    Bind, CollectionEvent, ColumnSpec, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, WrapWidth, clicked,
+};
 use craft::ui::dialog::DialogId;
 use craft::ui::display::Text;
 use craft::ui::form::Field;
@@ -188,7 +190,7 @@ impl WordForm for CompareForm {
             if let Some(reason) = &reason {
                 Notice::new(Tone::Neutral, reason.clone()).layout(NoticeLayout::Inline).show(ui);
             }
-            Row::new().show(ui, |ui, _| {
+            Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
                 Field::new(Label::from(tl!("Original document").to_string())).show(ui, |ui, _| {
                     RadioGroup::new(Label::from(tl!("Original document").to_string()), Bind::bound(&mut self.original_current)).show(ui, |ui, _| {
                         Stack::new().show(ui, |ui, _| {
@@ -239,7 +241,7 @@ impl WordForm for CompareForm {
                     ))
                     .show(ui);
                 });
-                Row::new().show(ui, |ui, _| {
+                Row::new().wrap(true).wrap_width(WrapWidth::Room).show(ui, |ui, _| {
                     Field::new(Label::from(tl!("Show changes at:").to_string())).show(ui, |ui, _| {
                         RadioGroup::new(Label::from(tl!("Show changes at:").to_string()), Bind::bound(&mut self.character_level)).show(
                             ui,
@@ -783,15 +785,11 @@ mod tests {
         assert!(texts(&h).iter().any(|t| t.contains("(none)")), "no matches: the hint shows");
     }
 
-    /// #6046: Compare › More shows "Show changes at:" and its two choices each on one line. The
-    /// column is not the grid's last, so it first gets the grid's minimum cell width; wrapped to
-    /// that, its text broke after every few letters and the column stayed that narrow.
-    #[test]
-    fn compare_more_keeps_the_show_changes_at_column_on_one_line() {
+    fn expanded_compare(size: egui::Vec2) -> egui_kittest::Harness<'static, WordApp> {
         use egui_kittest::kittest::Queryable;
         let mut app = app("Original text.");
         app.run("review.compare", json!({})).unwrap();
-        let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(vec2(1440.0, 900.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().allow_missing_glyphs().with_size(size).build_ui_state(
             |ui, app: &mut WordApp| {
                 let ctx = ui.ctx().clone();
                 app.logic(&ctx);
@@ -802,6 +800,39 @@ mod tests {
         h.run_steps(4);
         h.get_by_label("More >>").click();
         h.run_steps(4);
+        h
+    }
+
+    /// #7714: both file rows and both groups of choices stay readable in a narrow window.
+    #[test]
+    fn narrow_compare_keeps_file_pickers_and_result_choices_visible() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let h = expanded_compare(vec2(480.0, 1100.0));
+        let dialog = h.get_by_role_and_label(Role::Dialog, "Compare Documents").rect();
+        let level = h.get_by_role_and_label(Role::RadioButton, "Character level").rect();
+        let destination = h.get_by_role_and_label(Role::RadioButton, "Original document").rect();
+        assert!(destination.top() >= level.bottom(), "the destination group needs its own row: {level:?} {destination:?}");
+        let one_line = h.get_by_role_and_label(Role::RadioButton, "This document").rect().height();
+        for label in ["Word level", "Character level", "Original document", "Revised document", "New document"] {
+            let rect = h.get_by_role_and_label(Role::RadioButton, label).rect();
+            assert!(dialog.contains_rect(rect), "{label} outside {dialog:?}: {rect:?}");
+            assert!(rect.height() <= one_line + 1.0, "{label} wraps: {rect:?}");
+        }
+        let browse: Vec<_> = h.query_all_by_role_and_label(Role::Button, "Browse…").map(|b| b.rect()).collect();
+        assert_eq!(browse.len(), 2);
+        for (label, button) in ["Another file", "Revised document"].into_iter().zip(browse) {
+            let path = h.get_by_role_and_label(Role::TextInput, label).rect();
+            assert!(dialog.contains_rect(button) && dialog.contains_rect(path), "{label} outside {dialog:?}: {path:?} {button:?}");
+            assert!(path.width() > button.width() && path.right() <= button.left(), "{label} squeezed: {path:?} {button:?}");
+        }
+    }
+
+    /// #6046: Compare › More shows "Show changes at:" and its two choices each on one line.
+    #[test]
+    fn compare_more_keeps_the_show_changes_at_column_on_one_line() {
+        use egui_kittest::kittest::Queryable;
+        let h = expanded_compare(vec2(1440.0, 900.0));
         let one_line = h.get_by_label("New document").rect().height();
         for label in ["Word level", "Character level"] {
             let r = h.get_by_label(label).rect();
