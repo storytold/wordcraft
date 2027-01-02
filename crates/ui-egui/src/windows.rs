@@ -119,6 +119,8 @@ pub struct Windows {
     /// root entry must not jump to the saved place.
     // lean: once it closes no window saves its place; hand the key over (save-only) if users miss it.
     main_window: Option<WindowId>,
+    /// The main window is still to be maximized, as the system asked at launch.
+    startup_maximize: bool,
     /// Documents whose window could not open: they get no new window, or every frame would retry.
     failed_open: Vec<u64>,
 }
@@ -136,6 +138,7 @@ impl Windows {
             arranged: arrange::State::default(),
             root_focused: false,
             main_window: None,
+            startup_maximize: false,
             failed_open: Vec::new(),
         }
     }
@@ -229,6 +232,12 @@ impl Windows {
 }
 
 impl WordApp {
+    /// Maximizes the main window when it first shows; the user can restore it afterwards.
+    pub fn with_startup_maximized(mut self, maximized: bool) -> Self {
+        self.windows.startup_maximize = maximized;
+        self
+    }
+
     /// How many windows are open.
     pub fn window_count(&self) -> usize {
         if self.windows.native { self.windows.list.len() } else { 1 }
@@ -619,6 +628,9 @@ impl WordApp {
         // visible root (X11) the root window draws the root entry itself.
         let windowless = windowless_root(&ctx);
         if !windowless {
+            if std::mem::take(&mut self.windows.startup_maximize) {
+                WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::SetMaximized(true));
+            }
             let raise_root = self.windows.list.get_mut(root).is_some_and(|w| std::mem::take(&mut w.raise));
             if raise_root {
                 WindowHost::of(&ctx).act(ViewportId::ROOT, WindowAction::Focus);
@@ -659,6 +671,7 @@ impl WordApp {
                 window = window.first_placed(rect);
                 maximize = maximized;
             } else if first {
+                maximize = std::mem::take(&mut self.windows.startup_maximize);
                 // The first window takes the place the root window had: the saved one, else the default size.
                 let default = egui::Rect::from_min_size(egui::pos2(80.0, 60.0), egui::vec2(1440.0, 920.0));
                 window = window.first_placed(default);
