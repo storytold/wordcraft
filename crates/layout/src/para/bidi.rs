@@ -346,9 +346,14 @@ fn direction_shadow(text: &str, hints: &DirectionHints) -> Option<String> {
     // and separators join it. So a right-to-left stand-in after Arabic text (or for an ALM) is an
     // Arabic letter, and the digits after it keep the type they had; elsewhere it is a Hebrew
     // letter, which keeps them European. W2 looks back no further than the start of an embedding
-    // or isolate, and past one that has ended.
+    // or isolate, nor past the end of an embedding (the text after it is a new level run), but it
+    // does look past an isolate its PDI has closed (rules X6a, X7, BD13). `open` holds, for each
+    // open embedding or isolate, whether it is an isolate and what was before it; a PDF or PDI
+    // with nothing to close is ignored. `isolates` counts the open isolates, so a stray PDI
+    // doesn't search the stack: each entry is searched at most once, when a PDI closes it.
     let mut after_arabic = false;
-    let mut outer: Vec<bool> = Vec::new();
+    let mut open: Vec<(bool, bool)> = Vec::new();
+    let mut isolates = 0usize;
     for (ch, s) in chars.iter().zip(&stand_in) {
         let c = match *s {
             Some(RTL_STAND_IN) if after_arabic || ch.class == AL => ARABIC_STAND_IN,
@@ -357,12 +362,34 @@ fn direction_shadow(text: &str, hints: &DirectionHints) -> Option<String> {
         };
         match if s.is_some() { unicode_bidi::bidi_class(c) } else { ch.class } {
             AL => after_arabic = true,
-            L | R | B => after_arabic = false,
-            LRE | RLE | LRO | RLO | LRI | RLI | FSI => {
-                outer.push(after_arabic);
+            L | R => after_arabic = false,
+            B => {
+                open.clear();
+                isolates = 0;
                 after_arabic = false;
             }
-            PDF | PDI => after_arabic = outer.pop().unwrap_or(false),
+            LRE | RLE | LRO | RLO => {
+                open.push((false, after_arabic));
+                after_arabic = false;
+            }
+            LRI | RLI | FSI => {
+                open.push((true, after_arabic));
+                isolates += 1;
+                after_arabic = false;
+            }
+            PDF => {
+                if open.last().is_some_and(|(isolate, _)| !isolate) {
+                    open.pop();
+                    after_arabic = false;
+                }
+            }
+            PDI if isolates > 0 => {
+                if let Some(n) = open.iter().rposition(|(isolate, _)| *isolate) {
+                    after_arabic = open.get(n).is_some_and(|(_, before)| *before);
+                    open.truncate(n);
+                }
+                isolates -= 1;
+            }
             _ => {}
         }
         shadow.push(c);
@@ -382,7 +409,7 @@ fn direction_shadow(text: &str, hints: &DirectionHints) -> Option<String> {
 /// Empty when no cluster takes a level, or when the text shows explicit embeddings or isolates,
 /// whose levels this doesn't track, so those lines keep their order.
 pub(super) fn line_end_levels(text: &str, rtl_para: bool, hints: &DirectionHints, clusters: &[super::Cluster]) -> Vec<AtLineEnd> {
-    use unicode_bidi::BidiClass::{FSI, LRE, LRI, LRO, PDF, PDI, RLE, RLI, RLO};
+    use unicode_bidi::BidiClass::{FSI, LRE, LRI, LRO, ON, PDF, PDI, RLE, RLI, RLO};
     if !hints.runs.iter().any(|(_, rtl)| *rtl) {
         return Vec::new();
     }
@@ -391,11 +418,11 @@ pub(super) fn line_end_levels(text: &str, rtl_para: bool, hints: &DirectionHints
         return Vec::new();
     }
     let orders = run_orders(&chars, hints);
-    // A bracket keeps the level its pair gives it (UAX #9 rule N0): Word ends "Scala (Lisp)"
-    // with ")" after "Lisp" where the line wraps after it.
-    let bracket = |c: char| {
+    // A bracket keeps the level its pair gives it (UAX #9 rule N0, which pairs brackets of class
+    // ON only): Word ends "Scala (Lisp)" with ")" after "Lisp" where the line wraps after it.
+    let bracket = |ch: &Ch| {
         use unicode_bidi::BidiDataSource;
-        unicode_bidi::HardcodedBidiData.bidi_matched_opening_bracket(c).is_some()
+        ch.shown && ch.class == ON && unicode_bidi::HardcodedBidiData.bidi_matched_opening_bracket(ch.c).is_some()
     };
     // Outside embeddings a character laid out right to left is at level 1, and one laid out left
     // to right at the paragraph's level, or the next even one above it (UAX #9 rules I1 and I2).
@@ -404,7 +431,7 @@ pub(super) fn line_end_levels(text: &str, rtl_para: bool, hints: &DirectionHints
         .iter()
         .map(|cl| {
             let span = char_span(&chars, &(cl.start..cl.end));
-            if chars.get(span.clone()).unwrap_or_default().iter().any(|ch| ch.shown && bracket(ch.c)) {
+            if chars.get(span.clone()).unwrap_or_default().iter().any(bracket) {
                 return AtLineEnd::Stops;
             }
             let mut dirs = chars
@@ -586,8 +613,11 @@ pub(super) fn reorder_line(pl: &ParaLayout, line: &mut Line, width: f32) {
     // their run's direction ([`line_end_levels`]); the break itself and the paragraph's last line
     // keep theirs. Before a manual line break, rule L1 leaves those spaces at that level, as Word
     // does: spaces typed after "Lua" stay between it and the Hebrew word before it.
-    let mut kept = vec![false; n];
+    let mut kept = Vec::new();
     if line.end != LineEnd::Para && !pl.line_end_levels.is_empty() {
+        if line.end == LineEnd::LineBreak {
+            kept.resize(n, false);
+        }
         for (i, k) in (c0..c1).enumerate().rev() {
             match pl.line_end_levels.get(k).copied().unwrap_or(AtLineEnd::Stops) {
                 AtLineEnd::Takes(l) => {
@@ -595,7 +625,7 @@ pub(super) fn reorder_line(pl: &ParaLayout, line: &mut Line, width: f32) {
                         *v = l;
                     }
                     if let Some(kp) = kept.get_mut(i) {
-                        *kp = line.end == LineEnd::LineBreak;
+                        *kp = true;
                     }
                 }
                 AtLineEnd::Passes => {}

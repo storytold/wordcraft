@@ -839,6 +839,27 @@ fn neutrals_at_the_edges_of_a_latin_run_read_left_to_right() {
     }
 }
 
+/// " 50%" in a `w:rtl` run reads as UAX #9 reads it after the explicit controls before it: the
+/// Arabic letter before an isolate its PDI has closed still makes the digits Arabic, whatever the
+/// isolate holds (an embedding left open, a stray PDF), a PDF or PDI with nothing to close changes
+/// nothing, and an embedding that has ended hides what came before it (rule W2).
+#[test]
+fn explicit_controls_keep_the_arabic_context_as_uax9_does() {
+    let tails = |before: &str| {
+        let (s, hints) = run_hints(&[(before, false), (" 50%", true)]);
+        // The number, after the space the run's edge lays out right to left.
+        let n = before.len() + 1;
+        (bidi_levels_in(&s, true, &hints)[n..].to_vec(), unicode_levels(&s, true)[n..].to_vec())
+    };
+    assert_ne!(tails("ب").0, tails("א").0, "the Arabic letter changes the number's order");
+    for before in
+        ["ب", "ب\u{2067}\u{2069}", "ب\u{2067}א\u{202A}a\u{2069}", "ب\u{2067}א\u{202C}\u{2069}", "ب\u{202C}", "ب\u{2069}", "ب\u{202A}a\u{202C}"]
+    {
+        let (ours, uax) = tails(before);
+        assert_eq!(ours, uax, "{before:?}: the number reads as UAX #9 reads it");
+    }
+}
+
 /// Arabic text in `w:rtl` runs is ordered as Hebrew is: a space, comma (also the Arabic comma)
 /// or full stop in a `w:rtl` run between two Latin runs splits them. Its numbers keep what UAX #9 gives them: after an Arabic
 /// letter a European number counts as an Arabic one (rule W2), so a `%` after it reads on its left
@@ -1058,6 +1079,16 @@ fn hostile_direction_hints_never_panic() {
         for rtl in [false, true] {
             let lv = bidi_levels_in(s, rtl, &hints);
             assert!(lv.is_empty() || lv.len() == n, "{s:?}: a level per byte");
+        }
+    }
+    // Explicit controls, nested deep, closed by the wrong kind or not at all (one pass, not one
+    // per stray PDI), in a right-to-left run whose first space takes its direction.
+    let deep = format!(" ب{}{} 5%", "\u{202A}".repeat(25_000), "\u{2069}".repeat(25_000));
+    let nested = format!(" {}ب{}", "\u{2067}\u{202B}".repeat(10_000), "\u{202C}\u{2069}\u{2069}".repeat(10_000));
+    for s in [deep.as_str(), &nested] {
+        let hints = DirectionHints { runs: vec![(0..s.len(), true)], ..Default::default() };
+        for rtl in [false, true] {
+            assert_eq!(bidi_levels_in(s, rtl, &hints).len(), s.len(), "a level per byte");
         }
     }
     // In documents: every run right to left, hidden runs, and lines ending in neutrals.
