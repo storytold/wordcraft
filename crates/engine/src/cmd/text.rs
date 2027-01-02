@@ -11,6 +11,7 @@ use crate::{CmdError, CmdResult, CommandSpec, Selection, Session, p};
 mod autoformat;
 mod delete;
 mod enter_tab;
+mod range;
 mod unicode;
 
 use autoformat::insert;
@@ -27,6 +28,9 @@ pub use unicode::{oem_code_page, system_code_pages, system_oem_code_page};
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         CommandSpec::new("text.insert", "Type Text", "Editing", insert).params(r#"{"text": string, "raw"?: bool, "paragraphs"?: bool} (paragraphs: each line a paragraph, one undo step, at most 10000 lines)"#),
+        CommandSpec::new("text.replaceRange", "Replace Text in Range", "Editing", range::replace)
+            .when(|s| (s.math.is_some() || s.column.is_some()).then_some("finish the equation edit or column selection first"))
+            .params(r#"{"anchor": Pos, "focus": Pos, "text": string} (literal text within one paragraph, UTF-8 byte offsets, equal ends insert, keeps the reader's selection)"#),
         CommandSpec::new("text.newParagraph", "New Paragraph", "Editing", new_paragraph).key("Enter"),
         CommandSpec::new("text.lineBreak", "Line Break", "Editing", line_break).key("Shift+Enter"),
         CommandSpec::new("text.pageBreak", "Page Break", "Insert › Pages", |s, _| page_break(s)).key("Mod+Enter"),

@@ -17,6 +17,7 @@ mod odt_sections;
 mod odt_toc;
 mod page_number_preservation;
 mod recovery_format;
+mod replace_range;
 #[cfg(not(target_arch = "wasm32"))]
 mod rtf_sections;
 #[cfg(not(target_arch = "wasm32"))]

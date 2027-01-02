@@ -230,6 +230,25 @@ window); in the browser, the one the window shows. Commands work on it unless to
 that isn't a whole number from 0 up, is an error and nothing runs. Window commands (`ui.*`) work
 on the active window only: with the id of another document they are an error.
 
+### Editing text without moving the reader
+
+Use `text.replaceRange` to replace literal text within one paragraph. For example, this
+changes the first three ASCII characters in the first body paragraph to "New".
+
+```json
+{"id": 3, "method": "engine.execute", "params": {"command": "text.replaceRange", "params": {"anchor": {"block": 0, "off": 0}, "focus": {"block": 0, "off": 3}, "text": "New"}}}
+```
+
+The endpoints are positions in the stored text. Each takes a zero-based body `block` or
+the full `story` and `path`, plus `off` in UTF-8 bytes. Equal positions insert text.
+An empty string deletes the range. Track Changes and editing restrictions apply as for
+typing. The result gives the reader's selection after the edit. Its endpoints follow
+the surrounding text, including when a tracked deletion keeps the old text in place.
+
+The command refuses invalid positions, ranges spanning paragraphs or containing inline
+objects, replacement of control placeholders and paragraph separators in the new text.
+Finish editing an equation or making a column selection before calling it.
+
 ### The active window
 
 Input and window methods go to the active window, the one focused last: `ui.click`, `ui.key`,

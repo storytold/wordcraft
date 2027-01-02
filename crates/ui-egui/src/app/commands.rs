@@ -661,6 +661,7 @@ impl WordApp {
         );
         if (self.session.selects_whole_story() && !self.session.sel.is_collapsed())
             || id == "select.all"
+            || id == "text.replaceRange"
             || self.canvas.keep_view
             || history_keeps_view
         {

@@ -4793,6 +4793,18 @@ fn a_font_picked_on_the_web_is_added_listed_and_kept() {
     assert!(!a.previews.families().iter().any(|f| f == FAMILY));
 }
 
+/// #10857: an explicit edit elsewhere should not jump back to a reader's offscreen caret.
+#[test]
+fn replacing_an_explicit_range_keeps_the_reading_position() {
+    let mut a = typed();
+    let caret = a.session.sel.focus.clone();
+    a.canvas.scroll_to_caret = false;
+    let at = json!({"block":0,"off":0});
+    a.run("text.replaceRange", json!({"anchor":at,"focus":at,"text":"Added "})).unwrap();
+    assert!(a.session.sel.focus.off > caret.off);
+    assert!(!a.canvas.scroll_to_caret);
+}
+
 /// Issue #859: lifting the pen jumped the view back to the caret, usually on page 1. Drawing
 /// leaves the caret where it was, so the view stays on the ink; typing still follows the caret.
 #[test]
