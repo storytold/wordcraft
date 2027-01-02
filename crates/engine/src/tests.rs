@@ -14,6 +14,7 @@ use crate::{Session, cmd};
 mod bidi;
 mod clear_formatting;
 mod documents;
+mod enter_above_table;
 mod find_apostrophes;
 mod find_paragraphs;
 mod find_picked_formatting;
