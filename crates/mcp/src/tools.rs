@@ -157,6 +157,26 @@ fn listed_tools() -> Value {
             with_doc(obj(json!({"text": s("Text to find"), "occurrence": n("1-based")}), &["text"])),
             false
         ),
+        tool(
+            "format_text",
+            "Format text",
+            "Apply character and paragraph formatting in one call: bold, italic, underline, font, size, colour, highlight, alignment and paragraph style. Applies to the selection, or the caret's run/paragraph when nothing is selected.",
+            with_doc(obj(
+                json!({
+                    "bold": {"type": "boolean"},
+                    "italic": {"type": "boolean"},
+                    "underline": {"type": "boolean"},
+                    "font": s("Font family name"),
+                    "size": n("Font size in points"),
+                    "color": s("Font colour as RRGGBB"),
+                    "highlight": s("Highlight colour name: yellow, brightGreen, turquoise, pink, blue, red, darkBlue, teal, green, violet, darkRed, darkYellow, gray50, gray25, black, or none"),
+                    "align": s("left|center|right|justify"),
+                    "style": s("Paragraph style name or id (e.g. Heading 1)")
+                }),
+                &[]
+            )),
+            false
+        ),
         tool("get_text", "Document text", "Body text with tracked deletions omitted.", with_doc(obj(json!({}), &[])), true),
         tool(
             "inspect_document",
@@ -345,6 +365,54 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, a: &Value) -> ToolResult {
             json!({"text": st("text").unwrap_or(""), "occurrence": a.get("occurrence").cloned().unwrap_or(json!(1))}),
             doc,
         )),
+        "format_text" => {
+            let mut applied: Vec<String> = Vec::new();
+            let mut first_err: Option<String> = None;
+            let mut run = |label: &str, r: Result<Value, String>| match r {
+                Ok(_) => applied.push(label.to_string()),
+                Err(e) => { first_err.get_or_insert(e); }
+            };
+            // Apply the paragraph style first, then character formatting: a later
+            // `para.style` clears explicit font/size/colour set by the other fields.
+            if let Some(st_) = a.get("style").and_then(Value::as_str) {
+                // Select the whole paragraph so a linked character style can't hijack
+                // a partial selection and apply the character style instead.
+                let _ = exec(b, "select.paragraph", json!({}), doc);
+                run("style", exec(b, "para.style", json!({"style": st_}), doc));
+            }
+            if let Some(v) = a.get("bold").and_then(Value::as_bool) {
+                run("bold", exec(b, "format.bold", json!({"value": v}), doc));
+            }
+            if let Some(v) = a.get("italic").and_then(Value::as_bool) {
+                run("italic", exec(b, "format.italic", json!({"value": v}), doc));
+            }
+            if let Some(v) = a.get("underline").and_then(Value::as_bool) {
+                run("underline", exec(b, "format.underline", json!({"value": v}), doc));
+            }
+            if let Some(c) = a.get("font").and_then(Value::as_str) {
+                run("font", exec(b, "format.font", json!({"name": c}), doc));
+            }
+            if let Some(sz) = a.get("size").and_then(Value::as_f64) {
+                run("size", exec(b, "format.size", json!({"size": sz}), doc));
+            }
+            if let Some(c) = a.get("color").and_then(Value::as_str) {
+                run("color", exec(b, "format.color", json!({"color": c}), doc));
+            }
+            if let Some(c) = a.get("highlight").and_then(Value::as_str) {
+                run("highlight", exec(b, "format.highlight", json!({"color": c}), doc));
+            }
+            if let Some(al) = a.get("align").and_then(Value::as_str) {
+                run("align", exec(b, "para.align", json!({"value": al}), doc));
+            }
+            match first_err {
+                Some(e) => ToolResult::error(format!(
+                    "format_text failed: {e} (applied: {})",
+                    if applied.is_empty() { "none".to_string() } else { applied.join(", ") }
+                )),
+                None if applied.is_empty() => ToolResult::error("format_text: no formatting fields provided"),
+                None => ToolResult::text(format!("Applied: {}", applied.join(", "))),
+            }
+        }
         "get_text" => wrap(exec(b, "document.text", json!({}), doc)),
         "inspect_document" => wrap(b.call("document.inspect", addressed(json!({}), doc))),
         "parity" => wrap(b.call("ui.parity", json!({}))),
@@ -389,6 +457,24 @@ mod tests {
         }
         fn describe(&self) -> String {
             "recording".into()
+        }
+    }
+
+    /// A backend that records every call, so a test can read the command order.
+    struct RecordingAll {
+        seen: Vec<(String, Value)>,
+    }
+
+    impl Backend for RecordingAll {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            self.seen.push((method.to_string(), params));
+            Ok(json!({"encrypted": true}))
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "recording-all".into()
         }
     }
 
@@ -462,5 +548,68 @@ mod tests {
         let schema = &open["inputSchema"];
         assert!(schema["properties"]["password"].is_object(), "the schema offers no password");
         assert_eq!(schema["required"], json!(["path"]), "the password stays optional");
+    }
+
+    /// `format_text` advertises every formatting field and none are required.
+    #[test]
+    fn format_text_schema_advertises_all_fields_optional() {
+        let tools = tool_definitions();
+        let fmt = tools.as_array().expect("the tools are a list").iter().find(|t| t["name"] == "format_text").expect("format_text is offered");
+        let schema = &fmt["inputSchema"];
+        for field in ["bold", "italic", "underline", "font", "size", "color", "highlight", "align", "style"] {
+            assert!(schema["properties"][field].is_object(), "format_text schema offers no {field}");
+        }
+        assert_eq!(schema["required"], json!([]), "all format_text fields stay optional");
+    }
+
+    /// `format_text` bold forwards a single `format.bold` command.
+    #[test]
+    fn format_text_bold_forwards_to_format_bold() {
+        let mut b = Recording { seen: None };
+        let r = call_tool(&mut b, "format_text", &json!({"bold": true}));
+        assert!(!r.is_error, "format_text failed: {:?}", r);
+        let (method, call) = b.seen.expect("the backend was called");
+        assert_eq!(method, "engine.execute");
+        assert_eq!(call["command"], json!("format.bold"));
+        assert_eq!(call["params"]["value"], json!(true));
+    }
+
+    /// `format_text` alignment forwards `para.align` with the value.
+    #[test]
+    fn format_text_align_forwards_to_para_align() {
+        let mut b = Recording { seen: None };
+        let r = call_tool(&mut b, "format_text", &json!({"align": "center"}));
+        assert!(!r.is_error, "format_text failed: {:?}", r);
+        let (method, call) = b.seen.expect("the backend was called");
+        assert_eq!(method, "engine.execute");
+        assert_eq!(call["command"], json!("para.align"));
+        assert_eq!(call["params"]["value"], json!("center"));
+    }
+
+    /// With no fields, `format_text` errors instead of silently doing nothing.
+    #[test]
+    fn format_text_without_fields_is_an_error() {
+        let mut b = Recording { seen: None };
+        let r = call_tool(&mut b, "format_text", &json!({}));
+        assert!(r.is_error, "empty format_text should error");
+    }
+
+    /// The paragraph style is applied before character formatting (select.paragraph → para.style
+    /// come before format.size), so the style doesn't wipe the explicit size.
+    #[test]
+    fn format_text_applies_style_before_character_formatting() {
+        let mut b = RecordingAll { seen: Vec::new() };
+        let r = call_tool(&mut b, "format_text", &json!({"style": "Normal", "size": 24.0}));
+        assert!(!r.is_error, "format_text failed: {:?}", r);
+        let commands: Vec<&str> = b
+            .seen
+            .iter()
+            .filter(|(m, _)| m == "engine.execute")
+            .map(|(_, p)| p["command"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(commands[0], "select.paragraph", "the whole paragraph is selected first: {commands:?}");
+        let style = commands.iter().position(|c| *c == "para.style").expect("para.style runs");
+        let size = commands.iter().position(|c| *c == "format.size").expect("format.size runs");
+        assert!(style < size, "style must apply before size: {commands:?}");
     }
 }

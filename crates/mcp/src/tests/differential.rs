@@ -406,6 +406,7 @@ fn every_documented_call_passes_the_argument_check() {
         ("save_document", json!({"path": "a.pdf", "doc": 2})),
         ("type_text", json!({"text": "x", "paragraphs": true, "doc": 2})),
         ("select_text", json!({"text": "x", "occurrence": 2, "doc": 2})),
+        ("format_text", json!({"bold": true, "color": "FF0000", "align": "center", "doc": 2})),
         ("get_text", json!({"doc": 2})),
         ("inspect_document", json!({"doc": 2})),
         ("render_page", json!({"page": 1, "scale": 0.5, "doc": 2})),
@@ -420,7 +421,7 @@ fn every_documented_call_passes_the_argument_check() {
         assert_eq!(check_arguments(defs, name, &args), Ok(()), "{name}");
     }
     // Every tool is covered above.
-    assert_eq!(defs.len(), 19);
+    assert_eq!(defs.len(), 20);
 }
 
 /// Hostile and random input never panics or breaks the stream: every reply is one JSON line.
