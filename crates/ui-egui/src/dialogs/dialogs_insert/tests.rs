@@ -585,6 +585,33 @@ fn date_time_dialog_normalizes_portuguese_language_tags() {
     assert_eq!(f.language, "pt-BR");
 }
 
+#[test]
+fn uk_date_picker_saves_and_inserts_day_first_in_english() {
+    use egui::accesskit::Role;
+    let mut a = WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), Default::default());
+    a.ui.date_time_language = "en-US".into();
+    let mut h = testing::harness(a);
+    let id = crate::dialogs::open(h.state_mut(), "dateTime", &json!({})).unwrap();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::ComboBox, "Language").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.get_by_label("English (United Kingdom)").click();
+    h.run_steps(2);
+    let language = h.get_by_role_and_label(Role::ComboBox, "Language");
+    assert_eq!(language.accesskit_node().value().as_deref(), Some("English (United Kingdom)"));
+    h.get_by_label("Set as Default").click();
+    h.run_steps(3);
+    let saved = DateTimeForm::new(h.state());
+    assert_eq!(saved.language, "en-GB");
+    assert_eq!(saved.format, "dd/MM/yyyy");
+    testing::confirm(&mut h, id);
+    let doc = &h.state().session.doc;
+    let para = doc.para_at(&doc.start_of(wordcraft_doc::StoryRef::Body)).unwrap();
+    assert_eq!(para.props_of_char(0).lang.as_deref(), Some("en-GB"));
+}
+
 /// One table form to `insert.dateTime`: pt-BR fixed text carries its language on the run; `update`
 /// inserts a refreshable field.
 #[test]

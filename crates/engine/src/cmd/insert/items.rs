@@ -154,8 +154,8 @@ pub(super) fn page_number(s: &mut Session, v: &Value) -> CmdResult {
 /// Insert date and time at the caret or selection, formatted with a Word picture or default format.
 pub(super) fn date_time(s: &mut Session, v: &Value) -> CmdResult {
     let language = p::str(v, "language");
-    if language.is_some_and(|l| !matches!(l, "en-US" | "pt-BR")) {
-        return Err(CmdError::Params("language must be en-US or pt-BR".into()));
+    if language.is_some_and(|l| !matches!(l, "en-US" | "en-GB" | "pt-BR")) {
+        return Err(CmdError::Params("language must be en-US, en-GB or pt-BR".into()));
     }
     let mut props = s.typing_props();
     if let Some(lang) = language {
@@ -241,6 +241,8 @@ const ENGLISH: DateNames = DateNames {
     default_time: "h:mm am/pm",
 };
 
+const UK_ENGLISH: DateNames = DateNames { default: "dd/MM/yyyy", default_time: "HH:mm", ..ENGLISH };
+
 /// Portuguese (observed in Word for Mac with a pt-BR document): lower-case names, `MMM` = `out`,
 /// `ddd` = `qui`, and `dd/MM/yyyy` for a field without a picture.
 const PORTUGUESE: DateNames = DateNames {
@@ -280,7 +282,9 @@ const GERMAN_AUSTRIA: DateNames = DateNames {
 fn date_names(lang: Option<&str>) -> &'static DateNames {
     let mut subtags = lang.unwrap_or("").trim().split(['-', '_']);
     let primary = subtags.next().unwrap_or("");
-    if primary.eq_ignore_ascii_case("pt") {
+    if primary.eq_ignore_ascii_case("en") && subtags.next().is_some_and(|region| region.eq_ignore_ascii_case("GB")) {
+        &UK_ENGLISH
+    } else if primary.eq_ignore_ascii_case("pt") {
         &PORTUGUESE
     } else if primary.eq_ignore_ascii_case("de") {
         // Austria keeps `Jänner` / `Jän`; Germany and Switzerland keep `Januar` / `Jan`.
@@ -667,7 +671,7 @@ mod date_time_locale_tests {
     }
 
     /// A `TIME` field without `\@` shows the 24-hour clock in a German document and the 12-hour
-    /// clock in an English one (#8562).
+    /// clock in a US English one (#8562).
     #[test]
     fn bare_time_field_follows_the_document_language() {
         let refreshed = |lang: &str| {
@@ -715,6 +719,22 @@ mod date_time_locale_tests {
             let names = |lang| format_date_parts_in("MMMM MMM", Some(lang), 2026, month, 1, (12, 0, 0), 0);
             assert_eq!(names("de-AT"), names("de-DE"));
         }
+    }
+
+    #[test]
+    fn uk_date_uses_day_first_after_docx_refresh() {
+        let mut s = Session::new(wordcraft_doc::Document::new());
+        s.run("insert.dateTime", &json!({"language": "en-GB", "update": true})).unwrap();
+        let mut doc = wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+        let before = format_date("dd/MM/yyyy");
+        crate::cmd::references::refresh_date_fields(&mut doc);
+        let p = doc.para_at(&doc.start_of(StoryRef::Body)).unwrap();
+        assert_eq!(p.props_of_char(0).lang.as_deref(), Some("en-GB"));
+        let InlineObject::Field { instr, result, .. } = &p.objects[0] else { panic!("expected field") };
+        assert!(instr.contains("dd/MM/yyyy"), "{instr}");
+        assert!(result == &before || result == &format_date("dd/MM/yyyy"), "{result}");
+        let time = default_time_picture(Some("en-GB"));
+        assert_eq!(format_date_parts(time, 2026, 3, 4, (17, 7, 0), 20_516), "17:07");
     }
 
     /// A pt-BR dynamic field keeps its result after DOCX round-trip and refresh.
