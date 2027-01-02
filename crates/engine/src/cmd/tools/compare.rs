@@ -1224,14 +1224,61 @@ fn push_whole(out: &mut Vec<Arc<Block>>, a: Option<&Arc<Block>>, b: Option<&Arc<
     if let Some(x) = b {
         let mut blk = (**x).clone();
         strip_block_revisions(&mut blk, ctx.preserve_del);
-        mark_block_mut(&mut blk, &|c| {
-            if ctx.preserve_del.is_none() {
-                c.del = None;
-            }
-            c.ins = Some(ctx.ins);
-        });
+        mark_inserted(&mut blk, ctx);
         out.push(Arc::new(blk));
     }
+}
+
+/// Tracks every run and paragraph mark of `blk` as inserted.
+fn mark_inserted(blk: &mut Block, ctx: &DiffCtx<'_>) {
+    mark_block_mut(blk, &|c| {
+        if ctx.preserve_del.is_none() {
+            c.del = None;
+        }
+        c.ins = Some(ctx.ins);
+    });
+}
+
+/// The revised paragraph `b` as it is shown inserted whole next to the deleted original `a`: the
+/// text, properties and paragraph mark `word_diff` keeps of it. Matching text keeps what
+/// `word_diff` gives it: the original's run formatting for plain revised text (which has none of
+/// its own) and, under Combine, the original's pending deletions. Revised text that is pending
+/// deletion stays so. The original's deleted text is left out: it is in the deleted paragraph.
+fn revised_whole(doc: &mut Document, a: &Paragraph, b: &Paragraph, ctx: &mut DiffCtx<'_>) -> Paragraph {
+    // Revision numbers `word_diff` gives to the text it deletes and the text it inserts, told apart
+    // from any real one, so that this diff leaves no revision behind in the document.
+    const INS: u32 = u32::MAX - 1;
+    const DEL: u32 = u32::MAX;
+    let opts = CompareOptions { formatting: false, ..*ctx.opts };
+    let (mut char_fallbacks, mut table_fallbacks) = (0usize, 0usize);
+    let mut scratch = DiffCtx {
+        ins: INS,
+        del: DEL,
+        preserve_del: ctx.preserve_del,
+        opts: &opts,
+        author: ctx.author,
+        date: ctx.date,
+        budget: &mut *ctx.budget,
+        char_fallbacks: &mut char_fallbacks,
+        table_fallbacks: &mut table_fallbacks,
+        changes: 0,
+        plain_revised: ctx.plain_revised,
+    };
+    let diffed = word_diff(doc, a, b, &mut scratch);
+    let mut p = diffed.clone();
+    p.text.clear();
+    p.runs.clear();
+    let mut at = 0usize;
+    for r in &diffed.runs {
+        let text = diffed.text.get(at..at.saturating_add(r.len)).unwrap_or_default();
+        at = at.saturating_add(r.len);
+        if r.props.del != Some(DEL) {
+            append_text_segment(&mut p, text, &CharProps { ins: None, fmt_change: None, ..r.props.clone() });
+        }
+    }
+    p.normalize();
+    p.touch();
+    p
 }
 
 /// Compare two block slices (`old` vs `new`) at table nesting `depth`, emitting tracked changes.
@@ -1309,13 +1356,10 @@ fn diff_blocks(doc: &mut Document, old: &[Arc<Block>], new: &[Arc<Block>], ctx: 
                         (Some(Block::Para(pa)), Some(Block::Para(pb))) => match diff_pair(doc, pa, pb, ctx) {
                             Some(p) => out.push(para_block(p)),
                             None => {
-                                let mut pb = pb.clone();
-                                // As in `word_diff`: plain text takes the original's properties.
-                                if ctx.plain_revised && pb.props.is_empty() {
-                                    pb.props = pa.props.formatting();
-                                    pb.mark = pa.mark.clone();
-                                }
-                                push_whole(&mut out, a, Some(&para_block(pb)), ctx);
+                                let mut revised = Block::Para(revised_whole(doc, pa, pb, ctx));
+                                mark_inserted(&mut revised, ctx);
+                                push_whole(&mut out, a, None, ctx);
+                                out.push(Arc::new(revised));
                             }
                         },
                         _ => push_whole(&mut out, a, b, ctx),

@@ -116,6 +116,35 @@ fn plain_revised_text_keeps_the_drop_cap() {
 }
 
 #[test]
+fn plain_revised_text_shown_whole_keeps_the_original_run_formatting() {
+    let mut original = doc("Drop caps are nice", true);
+    if let Some(Block::Para(p)) = original.body.first_mut().map(Arc::make_mut) {
+        p.format(5, 9, &|c| c.bold = Some(true)).unwrap();
+    }
+    let mut s = Session::new(original);
+    s.run("review.compare", &json!({"text": "Some caps are nice"})).unwrap();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    let p = s.doc.body.first().and_then(|b| b.as_para()).unwrap();
+    assert_eq!(p.text, "Some caps are nice");
+    assert_eq!((p.props_of_char(0).bold, p.props_of_char(5).bold, p.props_of_char(10).bold), (None, Some(true), None));
+    assert!(p.props.drop_cap.is_some());
+}
+
+#[test]
+fn a_drop_cap_paragraph_shown_whole_keeps_the_original_pending_deletions() {
+    let mut original = doc("Drop old caps nice", true);
+    original.revisions.push(wordcraft_doc::Revision::new(RevisionKind::Delete, "Prior Author", "2026-10-15T09:30:00Z"));
+    if let Some(Block::Para(p)) = original.body.first_mut().map(Arc::make_mut) {
+        p.format(5, 9, &|c| c.del = Some(0)).unwrap();
+    }
+    let revised = doc("Drop old caps fine", false);
+    let (s, xml) = compare(&original, &revised, "review.combine");
+    let mut s = Session::new(s.doc.clone());
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(s.doc.plain_text(StoryRef::Body), "Drop caps fine", "{xml}");
+}
+
+#[test]
 fn a_bookmark_in_a_drop_cap_paragraph_is_not_doubled() {
     let bookmarked = |text: &str, cap: bool| {
         let mut d = doc(text, cap);
