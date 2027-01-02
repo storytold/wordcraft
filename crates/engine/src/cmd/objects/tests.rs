@@ -3376,3 +3376,245 @@ fn a_follower_pasted_over_itself_stays_in_its_chain() {
     let [chain] = &chains[..] else { panic!("one chain after the paste: {chains:?}") };
     assert_eq!((chain.len(), chain[0], chain[2]), (3, ids[0], ids[2]));
 }
+
+fn drawing_count(s: &Session) -> usize {
+    s.doc.para_paths(StoryRef::Body).iter().filter_map(|p| s.doc.para(StoryRef::Body, p)).flat_map(|p| &p.objects).filter(|o| o.is_drawing()).count()
+}
+
+/// Moving a picture or text box across paragraphs (`arrange.bounds` x/y, `arrange.copyTo` Ctrl+drag)
+/// keeps its anchor character's `CharProps` (tracked insertion revision and hyperlink), so Reject All
+/// removes tracked-inserted/copied objects and Accept All / Undo work cleanly.
+#[test]
+fn moving_a_floating_object_across_paragraphs_keeps_tracked_insertion_and_hyperlink() {
+    let para_y = |s: &mut Session, block: usize| -> f32 {
+        let layout = s.layout();
+        layout.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                wordcraft_layout::Placed::Lines { story, path, l0: 0, y, .. } if *story == StoryRef::Body && path.0 == [block as u32] => Some(*y),
+                _ => None,
+            })
+            .expect("paragraph laid out on page 0")
+    };
+
+    // 1. Pasted picture under Track Changes, dragged onto paragraph 2.
+    let setup_pasted = |is_text_box: bool| {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("First line.\nSecond line.\nThird line."));
+        s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+        if is_text_box {
+            s.run("insert.textBox", &json!({"text": "Note", "width": 80.0, "height": 30.0})).unwrap();
+        } else {
+            let data = super::super::insert::base64_encode(&png(20, 10));
+            s.run("insert.picture", &json!({"data": data, "width": 60})).unwrap();
+        }
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("edit.copy", &json!({})).unwrap();
+        s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("edit.paste", &json!({})).unwrap();
+        // Select the freshly pasted tracked object (first object in paragraph 0).
+        let at = Pos::body(0, 0);
+        select_object(&mut s, &at);
+        assert!(s.doc.para_at(&at).unwrap().props_of_char(at.off).ins.is_some(), "pasted object is tracked-inserted");
+        let y2 = para_y(&mut s, 2);
+        let before_move = s.doc.clone();
+        s.run("arrange.bounds", &json!({"page": 0, "x": 120.0, "y": y2 + 2.0})).unwrap();
+        let (moved_pos, _) = selected(&s).expect("moved object selected");
+        assert_eq!(moved_pos.path.0, [2], "object re-anchored to paragraph 2");
+        assert!(s.doc.para_at(&moved_pos).unwrap().props_of_char(moved_pos.off).ins.is_some(), "tracked insertion survives re-anchoring");
+        (s, before_move)
+    };
+
+    for is_text_box in [false, true] {
+        let (mut s, before_move) = setup_pasted(is_text_box);
+        // Undo restores pre-move state.
+        s.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc, before_move, "undo restores pre-move state (text_box={is_text_box})");
+
+        // Reject All removes the tracked-inserted moved object, leaving only the original.
+        let (mut s, _) = setup_pasted(is_text_box);
+        s.run("review.rejectAll", &json!({})).unwrap();
+        assert_eq!(drawing_count(&s), 1, "Reject All removes the moved tracked insertion (text_box={is_text_box})");
+        if is_text_box {
+            assert_eq!(s.doc.parts.len(), 1, "Reject All prunes the moved text box part");
+        }
+
+        // Accept All keeps both objects cleanly without revisions.
+        let (mut s, _) = setup_pasted(is_text_box);
+        s.run("review.acceptAll", &json!({})).unwrap();
+        assert_eq!(drawing_count(&s), 2, "Accept All keeps both objects (text_box={is_text_box})");
+        assert!(s.doc.body[2].as_para().unwrap().objects.iter().any(|o| o.is_drawing()));
+    }
+
+    // 2. Ctrl+drag (`arrange.copyTo` with x/y) across paragraphs under Track Changes keeps `ins`.
+    let mut s = Session::new(wordcraft_doc::Document::from_text("First line.\nSecond line.\nThird line."));
+    s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    let data = super::super::insert::base64_encode(&png(20, 10));
+    s.run("insert.picture", &json!({"data": data, "width": 60})).unwrap();
+    s.run("select.objects", &json!({"index": 0})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    let y2 = para_y(&mut s, 2);
+    s.run("arrange.copyTo", &json!({"page": 0, "x": 140.0, "y": y2 + 2.0})).unwrap();
+    assert_eq!(drawing_count(&s), 2);
+    let (copy_pos, _) = selected(&s).expect("copy selected");
+    assert_eq!(copy_pos.path.0, [2]);
+    assert!(s.doc.para_at(&copy_pos).unwrap().props_of_char(copy_pos.off).ins.is_some(), "Ctrl+drag copy keeps tracked insertion");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(drawing_count(&s), 1, "Reject All removes Ctrl+drag copy");
+
+    // 3. Inline picture with a hyperlink dragged to float onto another paragraph keeps its link.
+    let mut s = inline_picture_session();
+    s.run("insert.link", &json!({"url": "https://example.com"})).unwrap();
+    let pic = Pos::body(1, 0);
+    select_object(&mut s, &pic);
+    assert_eq!(s.doc.para_at(&pic).unwrap().props_of_char(pic.off).link.as_deref(), Some("https://example.com"));
+    let y0 = para_y(&mut s, 0);
+    s.run("arrange.bounds", &json!({"page": 0, "x": 120.0, "y": y0 + 2.0})).unwrap();
+    let (moved_pos, _) = selected(&s).expect("moved picture selected");
+    assert_eq!(moved_pos.path.0, [0], "re-anchored to paragraph 0");
+    assert_eq!(s.doc.para_at(&moved_pos).unwrap().props_of_char(moved_pos.off).link.as_deref(), Some("https://example.com"));
+}
+
+/// Moving an inline picture or text box in text (`arrange.bounds` with `to`) under Track Changes
+/// records a tracked deletion at the old spot and a tracked insertion at the new spot, so Accept All
+/// keeps the moved object, Reject All restores the original, and Undo restores the pre-move state.
+#[test]
+fn moving_an_inline_object_in_text_tracks_changes_and_accepts_or_rejects() {
+    // 1. Existing inline picture moved to another paragraph under Track Changes.
+    let setup = || {
+        let mut s = inline_picture_session();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        let before = s.doc.clone();
+        s.run("arrange.bounds", &json!({"to": Pos::body(0, 5)})).unwrap();
+        (s, before)
+    };
+    let (mut s, before) = setup();
+    let (new_pos, _) = selected(&s).expect("moved picture selected");
+    assert_eq!(new_pos, Pos::body(0, 5));
+    assert!(s.doc.para_at(&new_pos).unwrap().props_of_char(new_pos.off).ins.is_some(), "new anchor is tracked-inserted");
+    assert!(s.doc.para_at(&Pos::body(1, 0)).unwrap().props_of_char(0).del.is_some(), "old anchor is tracked-deleted");
+    assert_eq!(s.doc.para_at(&new_pos).unwrap().props_of_char(new_pos.off).bold, Some(true), "formatting preserved");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc, before, "one undo step restores exact pre-move state");
+
+    let (mut s, _) = setup();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(body_text(&s), "First▣ paragraph.\n second paragraph.");
+
+    let (mut s, _) = setup();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(body_text(&s), "First paragraph.\n▣ second paragraph.");
+
+    // 2. Same-paragraph forward move under Track Changes keeps offsets consistent with the retained deletion.
+    let mut s = inline_picture_session();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    let len = wordcraft_doc::para::OBJ.len_utf8();
+    // Move from off 0 to after " second" (off = len + 7).
+    s.run("arrange.bounds", &json!({"to": Pos::body(1, len + 7)})).unwrap();
+    let (moved, _) = selected(&s).expect("selected");
+    assert_eq!(moved, Pos::body(1, len + 7), "destination did not shift over retained tracked deletion");
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(body_text(&s), "First paragraph.\n second▣ paragraph.");
+
+    // 3. Moving this author's own tracked-inserted inline picture leaves no ghost deletion, and Reject All removes it.
+    let mut s = inline_picture_session();
+    s.run("edit.copy", &json!({})).unwrap();
+    s.run("caret.set", &json!({"pos": Pos::body(0, 0)})).unwrap();
+    s.run("review.trackChanges", &json!({"value": true})).unwrap();
+    s.run("edit.paste", &json!({})).unwrap();
+    select_object(&mut s, &Pos::body(0, 0));
+    s.run("arrange.bounds", &json!({"to": Pos::body(0, len + 5)})).unwrap();
+    let (moved, _) = selected(&s).expect("selected");
+    assert_eq!(moved, Pos::body(0, 5));
+    assert!(s.doc.para_at(&moved).unwrap().props_of_char(moved.off).ins.is_some());
+    assert_eq!(drawing_count(&s), 2, "own insertion moved outright without duplicating");
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(drawing_count(&s), 1, "Reject All removes the moved own insertion");
+
+    // 4. Existing inline text box moved under Track Changes gets a distinct PartId; Accept/Reject prune cleanly.
+    let setup_box = || {
+        let mut s = Session::new(wordcraft_doc::Document::from_text("First paragraph.\n second paragraph."));
+        s.run("caret.set", &json!({"pos": Pos::body(1, 0)})).unwrap();
+        s.run("insert.textBox", &json!({"text": "Box body"})).unwrap();
+        let orig_id = text_box_target(&s).unwrap().1;
+        s.run("select.objects", &json!({"index": 0})).unwrap();
+        s.run("review.trackChanges", &json!({"value": true})).unwrap();
+        s.run("arrange.bounds", &json!({"to": Pos::body(0, 5)})).unwrap();
+        (s, orig_id)
+    };
+    let (s, orig_id) = setup_box();
+    let (_, obj) = selected(&s).expect("moved text box selected");
+    let new_id = match obj {
+        InlineObject::Shape { story: Some(id), .. } => id,
+        other => panic!("expected text box, got {other:?}"),
+    };
+    assert_ne!(new_id, orig_id, "tracked-deleted and tracked-inserted text boxes must not share a PartId");
+    assert_eq!(s.doc.plain_text(StoryRef::Part(new_id)), "Box body");
+
+    let (mut s, orig_id) = setup_box();
+    s.run("review.acceptAll", &json!({})).unwrap();
+    assert_eq!(body_text(&s), "First▣ paragraph.\n second paragraph.");
+    assert!(!s.doc.parts.contains_key(&orig_id), "Accept All prunes old text box part");
+    assert_eq!(s.doc.parts.len(), 1);
+
+    let (mut s, orig_id) = setup_box();
+    s.run("review.rejectAll", &json!({})).unwrap();
+    assert_eq!(body_text(&s), "First paragraph.\n▣ second paragraph.");
+    assert!(s.doc.parts.contains_key(&orig_id), "Reject All keeps original text box part");
+    assert_eq!(s.doc.parts.len(), 1);
+}
+
+/// Moving an object out of or into a content-locked control refuses without mutating the document;
+/// a delete-only lock (`SdtLocked`) still allows moving its editable contents.
+#[test]
+fn moving_an_object_respects_content_control_edit_locks() {
+    let setup_locked_pic = |lock: &str| {
+        let mut s = inline_picture_session();
+        let len = wordcraft_doc::para::OBJ.len_utf8();
+        s.run("select.range", &json!({"anchor": Pos::body(1, 0), "focus": Pos::body(1, len + 7)})).unwrap();
+        s.run("developer.richText", &json!({"tag": "pic-ctl"})).unwrap();
+        s.run("developer.properties", &json!({"control": "pic-ctl", lock: true})).unwrap();
+        // ControlStart is at (1, 0); the picture is right after it at (1, len).
+        let pic = Pos::body(1, len);
+        select_object(&mut s, &pic);
+        s
+    };
+
+    // Moving OUT of a ContentLocked control (inline or floating re-anchor) is refused.
+    let mut s = setup_locked_pic("lockEdit");
+    let before = s.doc.clone();
+    let sel_before = s.sel.clone();
+    let depth = s.undo_depth();
+    assert!(s.run("arrange.bounds", &json!({"to": Pos::body(0, 5)})).is_err(), "inline move out of ContentLocked must refuse");
+    assert_eq!((&s.doc, &s.sel, s.undo_depth()), (&before, &sel_before, depth));
+    assert!(s.status.contains("can't be edited"), "status: {:?}", s.status);
+
+    let y0 = s.layout().pages[0]
+        .items
+        .iter()
+        .find_map(|it| match it {
+            wordcraft_layout::Placed::Lines { story, path, l0: 0, y, .. } if *story == StoryRef::Body && path.0 == [0] => Some(*y),
+            _ => None,
+        })
+        .unwrap();
+    assert!(s.run("arrange.bounds", &json!({"page": 0, "x": 120.0, "y": y0 + 2.0})).is_err(), "float re-anchor out of ContentLocked must refuse");
+    assert_eq!((&s.doc, &s.sel, s.undo_depth()), (&before, &sel_before, depth));
+
+    // Moving INTO a ContentLocked control is refused.
+    let mut s = inline_picture_session();
+    s.run("select.range", &json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, 5)})).unwrap();
+    s.run("developer.richText", &json!({"tag": "dest-ctl"})).unwrap();
+    s.run("developer.properties", &json!({"control": "dest-ctl", "lockEdit": true})).unwrap();
+    let pic = Pos::body(1, 0);
+    select_object(&mut s, &pic);
+    let len = wordcraft_doc::para::OBJ.len_utf8();
+    let before = s.doc.clone();
+    assert!(s.run("arrange.bounds", &json!({"to": Pos::body(0, len + 2)})).is_err(), "inline move into ContentLocked must refuse");
+    assert_eq!(s.doc, before);
+
+    // Counter-probe: SdtLocked (delete-locked only) allows moving an inline picture out of its content.
+    let mut s = setup_locked_pic("lockDelete");
+    s.run("arrange.bounds", &json!({"to": Pos::body(0, 5)})).unwrap();
+    assert_eq!(selected(&s).unwrap().0, Pos::body(0, 5));
+}

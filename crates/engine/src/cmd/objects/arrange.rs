@@ -85,10 +85,38 @@ fn move_in_text(s: &mut Session, pos: Pos, to: &Pos) -> Result<Pos, CmdError> {
     if same_para && (to.off == pos.off || to.off == pos.off + len) {
         return Ok(pos);
     }
+    let end = Pos { off: pos.off + len, ..pos.clone() };
+    crate::cmd::controls::check_delete(s, &pos, &end)?;
+    crate::cmd::controls::check_insert_at(s, &pos)?;
+    crate::cmd::controls::check_insert_at(s, &to)?;
     let para = s.doc.para_at(&pos).ok_or_else(|| CmdError::Failed("object vanished".into()))?;
     let obj = para.object_at(pos.off).cloned().ok_or_else(|| CmdError::Failed("object vanished".into()))?;
     let props = para.props_of_char(pos.off).clone();
-    s.doc.delete_range(&pos, &Pos { off: pos.off + len, ..pos.clone() })?;
+    if s.doc.settings.track_changes {
+        if props.del.is_some() {
+            return Ok(pos);
+        }
+        let own_insert = props.ins.and_then(|i| s.doc.revisions.get(i as usize)).is_some_and(|rv| rv.author == s.author);
+        if !own_insert {
+            // Copy before marking deleted so a moved text box gets its own part (no shared
+            // PartId) and keeps any link chain cleanly across Accept All / Reject All (#10051).
+            let mut frag = s.doc.copy_range(&pos, &end);
+            let del_rid = crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Delete);
+            crate::cmd::track_delete_as(s, &pos, &end, del_rid)?;
+            let ins_rid = crate::cmd::new_revision(s, wordcraft_doc::RevisionKind::Insert);
+            if let Some(wordcraft_doc::Block::Para(p)) = frag.blocks.first_mut() {
+                for run in &mut p.runs {
+                    run.props.ins = Some(ins_rid);
+                    run.props.del = None;
+                    run.props.fmt_change = None;
+                }
+            }
+            let at = s.doc.clamp(&to);
+            let after = s.doc.insert_fragment_linked(&at, &frag)?;
+            return Ok(Pos { off: after.off.saturating_sub(len), ..after });
+        }
+    }
+    s.doc.delete_range(&pos, &end)?;
     let mut at = to;
     if same_para && at.off > pos.off {
         at.off = at.off.saturating_sub(len);
@@ -185,15 +213,23 @@ fn move_object_once(s: &mut Session, pos: &Pos, page: usize, x: f32, y: f32, (w,
     let at = if anchor.story == pos.story && anchor.path == pos.path && !on_page && layout.object(pos, page).is_some_and(|o| o.page == page) {
         pos.clone()
     } else {
-        let obj = s.doc.para_at(pos).and_then(|p| p.object_at(pos.off)).cloned().ok_or_else(|| CmdError::Failed("object vanished".into()))?;
         let len = wordcraft_doc::para::OBJ.len_utf8();
-        s.doc.delete_range(pos, &Pos { off: pos.off + len, ..pos.clone() })?;
+        let end = Pos { off: pos.off + len, ..pos.clone() };
+        crate::cmd::controls::check_delete(s, pos, &end)?;
+        crate::cmd::controls::check_insert_at(s, pos)?;
+        crate::cmd::controls::check_insert_at(s, &anchor)?;
+        let (obj, props) = s
+            .doc
+            .para_at(pos)
+            .and_then(|p| Some((p.object_at(pos.off)?.clone(), p.props_of_char(pos.off).clone())))
+            .ok_or_else(|| CmdError::Failed("object vanished".into()))?;
+        s.doc.delete_range(pos, &end)?;
         let mut at = anchor;
         if at.story == pos.story && at.path == pos.path && at.off > pos.off {
             at.off = at.off.saturating_sub(len);
         }
         let at = s.doc.clamp(&at);
-        s.doc.insert_object(&at, obj, &wordcraft_doc::CharProps::default())?;
+        s.doc.insert_object(&at, obj, &props)?;
         at
     };
     // First on the page where it was dropped, so the text wraps around it as it will in the end.
