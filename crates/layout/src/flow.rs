@@ -377,15 +377,37 @@ fn mark_text_span(ctx: &Ctx, pb: &PageBuilder, block: usize) -> (f32, f32) {
     use wordcraft_doc::section::{SectionProps, SectionStart};
     let span = |s: &SectionProps| (s.margin_left + s.gutter, s.margin_left + s.gutter + s.text_width());
     let own = span(pb.sect);
-    let Some((_, next)) =
-        ctx.hf.sections.get(pb.sect_idx + 1).filter(|(_, n)| n.start == SectionStart::Continuous && n.text_direction == pb.sect.text_direction)
+    // The reading view lays every section out on one reflowed frame: the page's own.
+    let read = ctx.opts.view == ViewMode::Read;
+    let Some((_, next)) = ctx
+        .hf
+        .sections
+        .get(pb.sect_idx + 1)
+        .filter(|(_, n)| n.start == SectionStart::Continuous && (read || n.text_direction == pb.sect.text_direction))
     else {
         return own;
     };
-    let (mut left, mut right) = if next.text_direction.is_turned() { span(&crate::vertical::unturned_sect(next, 0.0)) } else { span(next) };
+    let (mut left, mut right) = if read {
+        own
+    } else if next.text_direction.is_turned() {
+        span(&crate::vertical::unturned_sect(next, 0.0))
+    } else {
+        span(next)
+    };
     if let Some(after) = block.checked_add(1).and_then(|i| ctx.doc.body.get(i)).and_then(|b| b.as_para()) {
-        let r = ctx.doc.styles.resolve_para(&after.props);
-        let (out_left, out_right) = ((r.indent_left + r.indent_first.min(0.0)).min(r.indent_left).min(0.0), r.indent_right.min(0.0));
+        let mut r = ctx.doc.styles.resolve_para(&after.props);
+        if r.indent_chars.iter().any(|c| *c != 0.0) {
+            r.set_char_unit(ctx.doc.styles.resolve_char_in(after.props.style.as_deref(), None, &after.mark).size);
+        }
+        // Indents are logical: the start edge (and the first line's hanging) is the right one of a
+        // right-to-left paragraph.
+        let (visual_left, visual_right) = r.visual_indents();
+        let first = r.indent_first.min(0.0);
+        let (out_left, out_right) = if r.bidi {
+            (visual_left.min(0.0), (visual_right + first).min(visual_right).min(0.0))
+        } else {
+            ((visual_left + first).min(visual_left).min(0.0), visual_right.min(0.0))
+        };
         // Mirrored indents swap sides on even pages: allow for either.
         let (out_left, out_right) = if r.mirror_indents { (out_left.min(out_right), out_left.min(out_right)) } else { (out_left, out_right) };
         left += out_left;

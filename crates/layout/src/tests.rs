@@ -6236,11 +6236,57 @@ fn an_empty_break_keeps_its_mark_off_a_following_section_with_narrower_margins()
     let layout = lay(&d);
     let page = &layout.pages[0];
     let items = display::page_display(&d, page, &display::DisplayOptions { marks: true, ..Default::default() });
-    for item in &items {
-        if let display::Draw::MarkText { x, size, text, .. } = item {
-            let right = x + display::mark_text_width(text, *size);
-            assert!(right <= 36.0 || *x >= page.w - 36.0, "{text} occupies {x}..{right} inside the next section's text");
-        }
+    let labels: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            display::Draw::MarkText { x, size, text, .. } => Some((text, *x, *x + display::mark_text_width(text, *size))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels.len(), 1, "one compact label fits beside the following text: {labels:?}");
+    for (text, x, right) in labels {
+        assert!(right <= 36.0 || x >= page.w - 36.0, "{text} occupies {x}..{right} inside the next section's text");
+    }
+}
+
+#[test]
+fn an_empty_break_in_the_reading_view_ignores_the_following_sections_page_margins() {
+    crate::test_fonts();
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut d = Document::from_text("Above\n\nBelow");
+    d.last_section = SectionProps { start: SectionStart::Continuous, margin_left: 0.0, margin_right: 0.0, ..Default::default() };
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = Some(Box::new(SectionProps::default()));
+    let opts = LayoutOptions { view: ViewMode::Read, web_width: 300.0, read_height: 600.0, ..Default::default() };
+    let layout = layout(&d, &mut LayoutCache::new(), &opts);
+    let page = &layout.pages[0];
+    let items = display::page_display(&d, page, &display::DisplayOptions { marks: true, ..Default::default() });
+    let labels = items.iter().filter(|item| matches!(item, display::Draw::MarkText { .. })).count();
+    assert_eq!(labels, 1, "the reflowed frame's 18 pt margin holds the label");
+}
+
+#[test]
+fn a_right_to_left_paragraph_after_an_empty_break_reaches_out_on_its_start_side() {
+    crate::test_fonts();
+    use wordcraft_doc::section::{SectionProps, SectionStart};
+    let mut d = Document::from_text("Above\n\nBelow");
+    d.last_section = SectionProps { start: SectionStart::Continuous, ..Default::default() };
+    d.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = Some(Box::new(SectionProps::default()));
+    let below = d.para_mut(StoryRef::Body, &Path::top(2)).unwrap();
+    below.props.bidi = Some(true);
+    below.props.indent_left = Some(-36.0);
+    let layout = lay(&d);
+    let page = &layout.pages[0];
+    let items = display::page_display(&d, page, &display::DisplayOptions { marks: true, ..Default::default() });
+    let labels: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            display::Draw::MarkText { x, size, text, .. } => Some((text, *x, *x + display::mark_text_width(text, *size))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels.len(), 1, "{labels:?}");
+    for (text, x, right) in labels {
+        assert!(right <= page.body.x, "{text} occupies {x}..{right}: the start indent reaches the right margin");
     }
 }
 
