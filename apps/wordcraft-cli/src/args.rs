@@ -142,6 +142,9 @@ pub(crate) struct ConvertArgs {
     /// Print Markup: comments beside each page and tracked changes
     #[arg(long)]
     pub(crate) markup: bool,
+    /// For plain text, label the body, active headers and footers, their visible text boxes and comments
+    #[arg(long, conflicts_with = "markup")]
+    pub(crate) include_stories: bool,
     /// Refresh unlocked fields before saving
     #[arg(long = "update-fields")]
     pub(crate) update_fields: bool,

@@ -160,6 +160,7 @@ wordcraft-cli convert report.docx report.pdf        # docx, pdf, odt, rtf, html,
 wordcraft-cli convert report.docx report.pdf --strict   # exit 1, no file, if a character or picture would be left out
 wordcraft-cli text report.docx                      # body as plain text
 wordcraft-cli text report.docx --include-stories    # also label active headers and footers, their text boxes, and comments
+wordcraft-cli convert report.docx report.txt --include-stories  # save the same labelled stories to a separate text file
 wordcraft-cli inspect report.docx                   # structure as JSON
 wordcraft-cli run --template sample \
   --cmd 'select.text={"text":"Membership"}' --cmd format.bold --save out.docx

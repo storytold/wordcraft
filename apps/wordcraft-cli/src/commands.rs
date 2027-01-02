@@ -504,6 +504,9 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
     let to_png = lower_output.ends_with(".png");
     let to_pdf = lower_output.ends_with(".pdf");
     let extension = &output_extension(&lower_output);
+    if a.include_stories && !matches!(extension.as_str(), "txt" | "text") {
+        return Err(CliError::Usage("convert: --include-stories needs a .txt or .text output".into()));
+    }
     if a.flatten_radio_controls && !wordcraft_engine::io::is_word_package(extension) {
         return Err(CliError::Usage("convert: --flatten-radio-controls needs a .docx, .docm, .dotx or .dotm output".into()));
     }
@@ -530,6 +533,15 @@ fn convert(a: ConvertArgs, io: &mut Io) -> Result<()> {
                 "convert: an .{extension} file cannot keep editable radio groups. Convert to ODT, or to a .docx with --flatten-radio-controls to write locked radio labels"
             )
         }));
+    }
+    if a.include_stories {
+        // Keep the TXT exporter's page and column breaks. Only the console command turns them
+        // into line ends. Use the same CRLF line ends throughout the labelled file.
+        let body = wordcraft_engine::io::save_bytes(&o, &s.doc).map_err(engine_error)?;
+        let text = text_with_stories(&s.doc, std::str::from_utf8(&body).map_err(engine_error)?);
+        let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        wordcraft_engine::io::write_file_beside_open(&o, text.as_bytes(), std::slice::from_ref(&a.input)).map_err(engine_error)?;
+        return write_stdout(io, |w| writeln!(w, "wrote {}", escape_output_path(&o)));
     }
     let r = if to_png {
         s.run("file.exportPng", &json!({"path": o, "page": 1, "markup": a.markup, "strict": a.strict}))
