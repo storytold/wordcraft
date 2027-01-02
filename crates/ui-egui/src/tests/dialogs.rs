@@ -195,7 +195,7 @@ fn recipient_list_dialog_carries_the_filter() {
     .unwrap();
     a.run("mailings.editRecipients", json!({})).unwrap();
     pump(&mut a, &crate::test_harness::context());
-    let Some(RecipientListDialog { draft: RecipientDraft { rows, filter, fields }, .. }) = a.dialog_host.get::<RecipientListDialog>() else {
+    let Some(RecipientListDialog { draft: RecipientDraft { rows, filter, fields, .. }, .. }) = a.dialog_host.get::<RecipientListDialog>() else {
         panic!("no recipient dialog")
     };
     assert_eq!(rows.len(), 3, "every record, not only the filtered ones");
@@ -286,6 +286,132 @@ fn recipient_grid_holds_its_rows_while_a_cell_is_edited() {
     let mut filter = dialogs::RecipientFilter { find: "grace".into(), only_merged: true, held: Some(vec![1]), ..Default::default() };
     filter.show_all();
     assert!(filter.find.is_empty() && !filter.only_merged && filter.held.is_none());
+}
+
+/// #11453: OK in Edit Recipient List edits the session's list, so an amount the list stores keeps
+/// its value in a German letter when another field of its record changes.
+#[test]
+fn recipient_list_dialog_keeps_stored_amounts() {
+    use crate::dialogs::host::testing;
+    let mut a = app();
+    Arc::make_mut(&mut a.session.doc.styles).default_chr.lang = Some("de-DE".into());
+    a.run("mailings.recipients", json!({"rows": [{"Cost": 12.346, "Name": "Ana"}]})).unwrap();
+    a.run("mailings.start", json!({"kind": "directory"})).unwrap();
+    a.run("insert.field", json!({"instr": r#"MERGEFIELD Cost \# "0.00""#, "result": ""})).unwrap();
+    dialogs::open(&mut a, "recipientList", &json!({})).expect("the dialog opens");
+    let mut h = testing::harness(a);
+    h.run_steps(2);
+    let id = craft::ui::dialog::dialog_id("recipientList");
+    let d = h.state_mut().dialog_host.get_mut_by_id::<RecipientListDialog>(id).expect("the recipient dialog is open");
+    let name = d.draft.fields.iter().position(|f| f == "Name").unwrap();
+    d.draft.rows[0][name] = "Anna".into();
+    testing::confirm(&mut h, id);
+    assert!(h.state().dialog_host.get::<RecipientListDialog>().is_none(), "OK closed the dialog");
+    assert_eq!(h.state().session.merge.source[0][name], "Anna");
+    h.state_mut().run("mailings.preview", json!({"value": true})).unwrap();
+    assert_eq!(h.state().session.doc.plain_text(wordcraft_doc::StoryRef::Body), "12.35");
+}
+
+/// #11453 review: Edit Recipient List knows which record each row is and which field each
+/// column is, so removing one of two records that read the same keeps the other's text, and a
+/// renamed field keeps the amounts it stores.
+#[test]
+fn recipient_list_dialog_keeps_record_and_field_identity() {
+    use crate::dialogs::host::testing;
+    use egui_kittest::kittest::Queryable;
+    let mut a = app();
+    Arc::make_mut(&mut a.session.doc.styles).default_chr.lang = Some("de-DE".into());
+    let rows = json!([{"Cost": 12.346, "Name": "Ana"}, {"Cost": "12.346", "Name": "Ana"}, {"Cost": 1.234, "Name": "Bo"}]);
+    a.run("mailings.recipients", json!({"rows": rows, "fields": ["Name", "Cost"]})).unwrap();
+    a.run("mailings.start", json!({"kind": "directory"})).unwrap();
+    a.run("insert.field", json!({"instr": r#"MERGEFIELD Price \# "0.00""#, "result": ""})).unwrap();
+    dialogs::open(&mut a, "recipientList", &json!({})).expect("the dialog opens");
+    let mut h = testing::harness(a);
+    h.run_steps(4);
+    // The first record goes, by its Remove part: the grid's two Ana rows read the same.
+    h.query_all_by_label("Remove recipient").next().expect("a row's Remove part").click();
+    h.run_steps(3);
+    // The Cost field is renamed Price in its header.
+    h.query_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.value().as_deref() == Some("Cost")).expect("the Cost header").click();
+    h.run_steps(2);
+    h.event(egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers { command: true, ..Default::default() },
+    });
+    h.query_all_by_role(egui::accesskit::Role::TextInput).find(|n| n.value().as_deref() == Some("Cost")).unwrap().type_text("Price");
+    h.run_steps(3);
+    let id = craft::ui::dialog::dialog_id("recipientList");
+    let d = h.state_mut().dialog_host.get_mut_by_id::<RecipientListDialog>(id).expect("the recipient dialog is open");
+    assert_eq!(d.draft.fields, ["Name", "Price"], "the header edit renamed the field");
+    assert_eq!(d.draft.rows.len(), 2, "one record went");
+    testing::confirm(&mut h, id);
+    assert!(h.state().dialog_host.get::<RecipientListDialog>().is_none(), "OK closed the dialog");
+    // The text record reads in German; Bo's stored amount is the same in any language.
+    let a = h.state_mut();
+    a.run("mailings.preview", json!({"value": true})).unwrap();
+    assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "12346.00");
+    a.run("mailings.next", json!({})).unwrap();
+    assert_eq!(a.session.doc.plain_text(wordcraft_doc::StoryRef::Body), "1.23");
+}
+
+/// #11453 review: the dialog's rows are records of the list it opened on. When automation
+/// replaces the list while it is open, OK refuses with a message instead of giving the new list's
+/// records the old rows' identity, and the new list is left as it was.
+#[test]
+fn recipient_list_dialog_refuses_an_edit_of_a_replaced_list() {
+    use crate::dialogs::host::testing;
+    use craft::ui::dialog::StackDialog as _;
+    let mut a = app();
+    a.run("mailings.recipients", json!({"rows": [{"Name": "Ana"}, {"Name": "Bo"}]})).unwrap();
+    dialogs::open(&mut a, "recipientList", &json!({})).expect("the dialog opens");
+    let mut h = testing::harness(a);
+    h.run_steps(4);
+    h.state_mut().run("mailings.recipients", json!({"rows": [{"Name": "Cy"}, {"Name": "Dee"}]})).unwrap();
+    let id = craft::ui::dialog::dialog_id("recipientList");
+    testing::confirm(&mut h, id);
+    h.run_steps(3);
+    let d = h.state().dialog_host.get::<RecipientListDialog>().expect("a refused OK keeps the dialog open");
+    assert!(d.json_fields().is_some_and(|f| f["message"].as_str().is_some_and(|m| !m.is_empty())), "the refusal says why");
+    assert_eq!(h.state().session.merge.source, [["Cy"], ["Dee"]], "the replacing list is unchanged");
+}
+
+/// #11453 review: OK that the filter refuses (here, more rules than a filter takes) leaves the
+/// list as it was, so OK with a corrected filter still edits the list the dialog opened on.
+#[test]
+fn recipient_list_dialog_retries_an_edit_its_filter_refused() {
+    use crate::dialogs::host::testing;
+    use craft::ui::dialog::StackDialog as _;
+    let mut a = app();
+    a.run("mailings.recipients", json!({"rows": [{"Name": "Ana"}, {"Name": "Bo"}]})).unwrap();
+    dialogs::open(&mut a, "recipientList", &json!({})).expect("the dialog opens");
+    let mut h = testing::harness(a);
+    h.run_steps(4);
+    let id = craft::ui::dialog::dialog_id("recipientList");
+    let rule = |value: &str| dialogs::FilterRow {
+        field: "Name".into(),
+        op: wordcraft_engine::cmd::mailings::FilterOp::NotEqual,
+        value: value.into(),
+        or: false,
+    };
+    let d = h.state_mut().dialog_host.get_mut_by_id::<RecipientListDialog>(id).expect("the recipient dialog is open");
+    d.draft.rows[0][0] = "Anna".into();
+    d.draft.filter.rules = (0..1000).map(|n| rule(&format!("x{n}"))).collect();
+    testing::confirm(&mut h, id);
+    h.run_steps(3);
+    let d = h.state().dialog_host.get::<RecipientListDialog>().expect("a refused OK keeps the dialog open");
+    assert!(d.json_fields().is_some_and(|f| f["message"].as_str().is_some_and(|m| !m.is_empty())), "the refusal says why");
+    assert_eq!(h.state().session.merge.source, [["Ana"], ["Bo"]], "the refused edit changed nothing");
+    // The filter corrected, OK edits the list.
+    let d = h.state_mut().dialog_host.get_mut_by_id::<RecipientListDialog>(id).expect("the recipient dialog is open");
+    d.draft.filter.rules = vec![rule("Bo")];
+    testing::confirm(&mut h, id);
+    h.run_steps(3);
+    assert!(h.state().dialog_host.get::<RecipientListDialog>().is_none(), "the corrected OK closed the dialog");
+    assert_eq!(h.state().session.merge.source, [["Anna"], ["Bo"]]);
+    assert_eq!(h.state().session.merge.rows, [["Anna"]], "the corrected filter applies");
 }
 
 /// #1576: the real Edit Recipient List grid in a harness (the dialog body, without the app
