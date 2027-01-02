@@ -277,10 +277,11 @@ fn controls(app: &mut WordApp, ui: &mut Ui, fit: usize) -> Option<egui::Rect> {
                 let _ = app.run(if plus { "view.zoomIn" } else { "view.zoomOut" }, json!({}));
             }
         };
+        let (minus_label, plus_label) = if reading { ("Decrease Text Size", "Increase Text Size") } else { ("Zoom Out", "Zoom In") };
         let _ = Row::new().show(ui, |ui, _| {
             let out = IconButton::new(IconId::new("wordcraft.minus"))
-                .label(tl!("Zoom Out").to_string())
-                .tooltip(TooltipSpec::new(tl!("Zoom Out").to_string()))
+                .label(tl!(minus_label).to_string())
+                .tooltip(TooltipSpec::new(tl!(minus_label).to_string()))
                 .show(ui);
             rects.push(out.response.rect);
             if out.response.clicked() {
@@ -304,8 +305,8 @@ fn controls(app: &mut WordApp, ui: &mut Ui, fit: usize) -> Option<egui::Rect> {
                 }
             }
             let out = IconButton::new(IconId::new("wordcraft.plus"))
-                .label(tl!("Zoom In").to_string())
-                .tooltip(TooltipSpec::new(tl!("Zoom In").to_string()))
+                .label(tl!(plus_label).to_string())
+                .tooltip(TooltipSpec::new(tl!(plus_label).to_string()))
                 .show(ui);
             rects.push(out.response.rect);
             if out.response.clicked() {
@@ -313,7 +314,11 @@ fn controls(app: &mut WordApp, ui: &mut Ui, fit: usize) -> Option<egui::Rect> {
             }
             if !reading {
                 // PLAN: assumed Button::room_for (ribbon-w2, S-L418)
-                let out = Button::new(format!("{percent}%")).variant(Variant::GHOST).room_for(format!("{MOST_ZOOM_PERCENT}%")).show(ui);
+                let out = Button::new(format!("{percent}%"))
+                    .variant(Variant::GHOST)
+                    .room_for(format!("{MOST_ZOOM_PERCENT}%"))
+                    .tooltip(TooltipSpec::new(tl!("Zoom").to_string()))
+                    .show(ui);
                 rects.push(out.response.rect);
                 if out.clicked() {
                     let _ = app.run("ui.dialog", json!({"name": "zoom"}));

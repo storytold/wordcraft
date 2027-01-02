@@ -1595,3 +1595,49 @@ fn status_bar_version_tracks_layout_inputs_outside_rev_and_ignores_expired_messa
     app.session.prefs.marks.hidden = !app.session.prefs.marks.hidden;
     assert_ne!(app.ribbon_slot_version(), Some(rb1), "prefs.marks.hidden");
 }
+
+/// #12733: Read Mode names its minus/plus controls Decrease/Increase Text Size (matching its Text
+/// Size slider) and the normal-mode zoom percentage button exposes a Zoom tooltip.
+#[test]
+fn status_bar_read_mode_text_size_buttons_and_zoom_percent_tooltip() {
+    use craft::ui::contract::tooltip;
+    use egui::accesskit::Role;
+
+    let mut h = harness(new_app());
+    let hover = |h: &mut egui_kittest::Harness<'static, WordApp>, rect: egui::Rect| {
+        h.event(egui::Event::PointerMoved(rect.center()));
+        let step_dt = f64::from(h.ctx.input(|i| i.predicted_dt));
+        let delay_frames = (tooltip::DELAY / step_dt).ceil() as usize + 3;
+        h.run_steps(delay_frames);
+    };
+
+    // Normal mode: Zoom Out / Zoom In keep their names, and the percentage button shows a Zoom tooltip.
+    assert!(h.query_by_role_and_label(Role::Button, "Zoom Out").is_some());
+    assert!(h.query_by_role_and_label(Role::Button, "Zoom In").is_some());
+    let pct_rect = h.get_by_role_and_label(Role::Button, "100%").rect();
+    hover(&mut h, pct_rect);
+    assert!(h.query_by_role_and_label(Role::Tooltip, "Zoom").is_some(), "percentage button shows a Zoom tooltip");
+
+    // Read Mode: the slider is Text Size, and the minus/plus buttons become Decrease/Increase Text Size.
+    h.state_mut().run("view.readMode", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Button, "Zoom Out").is_none());
+    assert!(h.query_by_role_and_label(Role::Button, "Zoom In").is_none());
+    let dec = h.get_by_role_and_label(Role::Button, "Decrease Text Size");
+    let dec_rect = dec.rect();
+    let inc = h.get_by_role_and_label(Role::Button, "Increase Text Size");
+    let inc_rect = inc.rect();
+    hover(&mut h, dec_rect);
+    assert!(h.query_by_role_and_label(Role::Tooltip, "Decrease Text Size").is_some(), "minus button tooltip in Read Mode");
+    hover(&mut h, inc_rect);
+    assert!(h.query_by_role_and_label(Role::Tooltip, "Increase Text Size").is_some(), "plus button tooltip in Read Mode");
+
+    // Clicking the Read Mode buttons still adjusts read_zoom.
+    let z0 = h.state().session.view.read_zoom;
+    h.get_by_role_and_label(Role::Button, "Increase Text Size").click();
+    h.run_steps(2);
+    assert!(h.state().session.view.read_zoom > z0, "Increase Text Size increases read_zoom");
+    h.get_by_role_and_label(Role::Button, "Decrease Text Size").click();
+    h.run_steps(2);
+    assert!((h.state().session.view.read_zoom - z0).abs() < 0.01, "Decrease Text Size restores read_zoom");
+}
